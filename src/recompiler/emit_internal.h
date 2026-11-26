@@ -54,6 +54,11 @@ struct Target {
     std::string name;  // function or binding stub to call
     std::string text;  // for Null: the import symbol; for NotAnEntry: a note
     u64 address = 0;   // the guest address asked for
+    // A call or branch that went through a PLT stub skips it, but the stub's `adrp x16, got; ldr x17, [x16, ...];
+    // add x16, ...; br x17` leaves its marks in x16 (the GOT slot) and x17 (the target), and a callee may spill them.
+    bool via_stub = false;
+    u64 stub_slot = 0;    // guest address of the GOT slot, the x16 the last stub left
+    u64 stub_target = 0;  // the value in the slot, the x17 it left
 };
 
 // Lookups over the analysed program, shared by every function (read only).
@@ -93,6 +98,11 @@ struct FunctionOut {
 
 FunctionOut emit_function(const Program& program, size_t module, const Function& function, Stats& stats);
 FunctionOut emit_plt_stub(const Program& program, size_t module, const Function& function, const PltStub& stub, Stats& stats);
+// The test form of the single instruction at module offset `offset` (ttyd-tool recompile --stage tests): a function
+// `void <name>(Context& c)` that runs just that instruction on the context, with every flag computed, and leaves the
+// address of the next instruction in c.jump_target (the branch target when taken). The body is what the real emitter
+// produces for the instruction.
+FunctionOut emit_insn_test(const Program& program, size_t module, u64 offset, const std::string& name, Stats& stats);
 
 // ---------------------------------------------------------------------------------------------------------
 // The per-function emitter.
@@ -100,10 +110,16 @@ FunctionOut emit_plt_stub(const Program& program, size_t module, const Function&
 
 inline constexpr u32 kN = 8, kZ = 4, kC = 2, kV = 1, kAllFlags = 15;
 
+// A system register as Insn::sysreg holds it: o0 (minus 2), op1, CRn, CRm and op2 packed from bit 14 down.
+constexpr u16 sysreg(u32 op0, u32 op1, u32 crn, u32 crm, u32 op2) {
+    return static_cast<u16>(((op0 - 2) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2);
+}
+
 class FunctionEmitter {
 public:
     FunctionEmitter(const Program& program, size_t module, const Function& function, Stats& stats);
     FunctionOut run();
+    FunctionOut run_test(const std::string& name);  // see emit_insn_test
 
 private:
     struct Inst {
@@ -141,11 +157,13 @@ private:
     void emit_insn(const Inst& in);
     void emit_branch(const Inst& in);
     void emit_call(const Inst& in, const Target& t);
+    std::string stub_marks(const Target& t) const;
     void emit_goto(const Inst& in, u64 target_off, const std::string& cond);
     void emit_tail(const Inst& in, u64 target_abs, const std::string& cond);
     void emit_stop(const Inst& in, const char* reason, const std::string& address, const std::string& arg, const std::string& text, bool save = true);
     void emit_indirect(const Inst& in);
     void emit_jump_table(const Inst& in, const JumpTable& jt);
+    void emit_test_branch(const Inst& in);
 
     // --- emit_int.cpp
     void emit_arith(const Inst& in);
@@ -215,6 +233,7 @@ private:
     const Inst* cur_ = nullptr;
     size_t cur_index_ = 0;
     bool ends_flow_ = false;   // the instruction just emitted does not fall through
+    bool test_mode_ = false;   // emitting one instruction as a test function (branches only set the next pc)
     int temp_ = 0;
 };
 

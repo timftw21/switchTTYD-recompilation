@@ -13,7 +13,6 @@ namespace {
 constexpr u32 kDefaultNan32 = 0x7FC00000u;
 constexpr u64 kDefaultNan64 = 0x7FF8000000000000ull;
 constexpr u32 kFpcrDn = 1u << 25;
-constexpr u32 kFpcrFz = 1u << 24;
 
 void raise_invalid() { _mm_setcsr(_mm_getcsr() | 0x1u); }
 void raise_divide_by_zero() { _mm_setcsr(_mm_getcsr() | 0x4u); }
@@ -66,32 +65,35 @@ u64 fp_nan2_64(Context& c, u64 a, u64 b) {
     return kDefaultNan64;
 }
 
-// FPMulAdd: NaNs by FPProcessNaNs3 (signalling first, in operand order op1, op2, addend), but a quiet
-// NaN addend loses to the invalid operation infinity * zero.
+// FPMulAdd: the Arm ARM calls FPProcessNaNs3 with the addend first (FPMulAdd(addend, op1, op2)), so a signalling NaN
+// is taken from the addend, then op1, then op2, and the quiet NaNs in the same order. A quiet NaN addend loses to the
+// invalid operation infinity * zero.
 u32 fp_nan3_32(Context& c, u32 op1, u32 op2, u32 addend) {
+    const bool fz = (c.fpcr & kFpcrFz) != 0;  // a denormal operand is a zero under FZ
     const auto is_inf = [](u32 v) { return (v & 0x7FFFFFFFu) == 0x7F800000u; };
-    const auto is_zero = [](u32 v) { return (v & 0x7FFFFFFFu) == 0; };
+    const auto is_zero = [fz](u32 v) { return (v & 0x7FFFFFFFu) == 0 || (fz && (v & 0x7F800000u) == 0); };
     if (nan32(addend) && !snan32(addend) && !nan32(op1) && !nan32(op2) && ((is_inf(op1) && is_zero(op2)) || (is_zero(op1) && is_inf(op2)))) {
         raise_invalid();
         return kDefaultNan32;
     }
-    for (const u32 v : {op1, op2, addend})
+    for (const u32 v : {addend, op1, op2})
         if (snan32(v)) return process32(c, v);
-    for (const u32 v : {op1, op2, addend})
+    for (const u32 v : {addend, op1, op2})
         if (nan32(v)) return process32(c, v);
     raise_invalid();
     return kDefaultNan32;
 }
 u64 fp_nan3_64(Context& c, u64 op1, u64 op2, u64 addend) {
+    const bool fz = (c.fpcr & kFpcrFz) != 0;
     const auto is_inf = [](u64 v) { return (v & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull; };
-    const auto is_zero = [](u64 v) { return (v & 0x7FFFFFFFFFFFFFFFull) == 0; };
+    const auto is_zero = [fz](u64 v) { return (v & 0x7FFFFFFFFFFFFFFFull) == 0 || (fz && (v & 0x7FF0000000000000ull) == 0); };
     if (nan64(addend) && !snan64(addend) && !nan64(op1) && !nan64(op2) && ((is_inf(op1) && is_zero(op2)) || (is_zero(op1) && is_inf(op2)))) {
         raise_invalid();
         return kDefaultNan64;
     }
-    for (const u64 v : {op1, op2, addend})
+    for (const u64 v : {addend, op1, op2})
         if (snan64(v)) return process64(c, v);
-    for (const u64 v : {op1, op2, addend})
+    for (const u64 v : {addend, op1, op2})
         if (nan64(v)) return process64(c, v);
     raise_invalid();
     return kDefaultNan64;
@@ -172,8 +174,11 @@ typename Fmt<Bits>::U recpe(Context& c, typename Fmt<Bits>::U a) {
         const bool inf = overflow_to_inf(c, sign != 0);
         return inf ? (sign << (Bits - 1)) | (expmask << fracbits) : (sign << (Bits - 1)) | ((expmask - 1) << fracbits) | fracmask;
     }
-    // With flush-to-zero a result that would be denormal is flushed (|value| >= 2^126, 2^1022).
-    if (flush && exp >= static_cast<s64>(Fmt<Bits>::bias_x2)) return sign << (Bits - 1);
+    // With flush-to-zero a result that would be denormal is flushed (|value| >= 2^126, 2^1022), and that raises UFC.
+    if (flush && exp >= static_cast<s64>(Fmt<Bits>::bias_x2)) {
+        _mm_setcsr(_mm_getcsr() | 0x10u);
+        return sign << (Bits - 1);
+    }
     // Scale to a 9-bit fixed point value 0.5 <= x < 1.0 and compute the result exponent.
     u64 f52 = Bits == 64 ? frac : static_cast<u64>(frac) << 29;
     if (exp == 0) {
@@ -263,6 +268,10 @@ u32 fp_rsqrte_32(Context& c, u32 a) { return rsqrte<32>(c, a); }
 u64 fp_rsqrte_64(Context& c, u64 a) { return rsqrte<64>(c, a); }
 u32 fp_recpx_32(Context& c, u32 a) { return recpx<32>(c, a); }
 u64 fp_recpx_64(Context& c, u64 a) { return recpx<64>(c, a); }
+
+// The halfway case of round_away (guest_fp.h): x is n + 0.5, so the sum is exact.
+f32 fp_tie_away_32(f32 x) { return x + __builtin_copysignf(0.5f, x); }
+f64 fp_tie_away_64(f64 x) { return x + __builtin_copysign(0.5, x); }
 
 // URECPE / URSQRTE: unsigned estimates on the top bits of a 32-bit integer.
 u32 guest_urecpe(u32 a) {
@@ -360,28 +369,37 @@ void guest_fpcr_write(Context& c, u64 value) {
     _mm_setcsr(mxcsr_from_fpcr(c.fpcr, _mm_getcsr()));
 }
 
+// The host's MXCSR is per thread, and a new thread starts with the operating system's default. Every thread that runs
+// guest code calls this first: it programs the rounding mode and flush-to-zero from the context's FPCR and starts the
+// exception flags at zero, with every host exception masked.
+void cpu_thread_init(Context& c) {
+    c.fpcr &= kFpcrMask;
+    _mm_setcsr(mxcsr_from_fpcr(c.fpcr, 0x1F80u));
+}
+
+// IDC (an input denormal was flushed under FZ) is never taken from the host: its DE flag is raised for denormal operands
+// when DAZ is off (where Arm raises nothing) and not at all when DAZ, our FZ, flushes them (where Arm raises IDC). It
+// stays in Context::fpsr, which the guest can write; nothing raises it yet (see the milestone report).
 u32 guest_fpsr_read(Context& c) {
     const u32 m = _mm_getcsr();
-    u32 r = c.fpsr & kFpsrQc;
+    u32 r = c.fpsr & (kFpsrQc | kFpsrFlags);  // QC and the flags the helpers raised themselves
     r |= (m & 0x1u);                // IE -> IOC
     r |= ((m >> 2) & 0x1u) << 1;    // ZE -> DZC
     r |= ((m >> 3) & 0x1u) << 2;    // OE -> OFC
     r |= ((m >> 4) & 0x1u) << 3;    // UE -> UFC
     r |= ((m >> 5) & 0x1u) << 4;    // PE -> IXC
-    r |= ((m >> 1) & 0x1u) << 7;    // DE -> IDC
     return r;
 }
 
 void guest_fpsr_write(Context& c, u64 value) {
     const u32 v = static_cast<u32>(value);
-    c.fpsr = v & kFpsrQc;
+    c.fpsr = v & (kFpsrQc | 0x80u);  // QC and IDC stay in the context; the other flags go to the host
     u32 m = _mm_getcsr() & ~0x3Fu;
     m |= (v & 0x1u);                 // IOC -> IE
     m |= ((v >> 1) & 1u) << 2;       // DZC -> ZE
     m |= ((v >> 2) & 1u) << 3;       // OFC -> OE
     m |= ((v >> 3) & 1u) << 4;       // UFC -> UE
     m |= ((v >> 4) & 1u) << 5;       // IXC -> PE
-    m |= ((v >> 7) & 1u) << 1;       // IDC -> DE
     _mm_setcsr(m);
 }
 

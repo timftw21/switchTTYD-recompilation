@@ -44,6 +44,7 @@ const char* stop_reason_name(StopReason reason) {
         case StopReason::UnpredictableEncoding: return "unpredictable_encoding";
         case StopReason::ReturnToOtherRegister: return "return_to_other_register";
         case StopReason::MemoryFault: return "memory_fault";
+        case StopReason::UnsupportedFpMode: return "unsupported_fp_mode";
     }
     return "?";
 }
@@ -64,6 +65,7 @@ const char* stop_reason_text(StopReason reason) {
         case StopReason::UnpredictableEncoding: return "the guest executed a CONSTRAINED UNPREDICTABLE register combination";
         case StopReason::ReturnToOtherRegister: return "RET through a register other than x30 cannot be translated to a host return";
         case StopReason::MemoryFault: return "the host faulted on a guest memory access";
+        case StopReason::UnsupportedFpMode: return "the guest selected flush-to-zero or a directed rounding mode in FPCR, which the translated code does not reproduce exactly";
     }
     return "";
 }

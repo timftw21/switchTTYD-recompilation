@@ -10,3 +10,10 @@ zstd 1.5.7 (decompression sources only)
 LLVM-C (from the Clang/LLVM installation the build requires; not redistributed)
   Licence:  Apache License 2.0 with LLVM Exceptions
   Used by:  ttyd-tool, loaded at run time for AArch64 disassembly in censuses and inspection
+
+Unicorn 2.1.4 (AArch64 only; built locally, not in the repository and not redistributed)
+  Pin:      third_party/unicorn/VERSION.txt (source URL, size, SHA-256, tag commit)
+  Build:    third_party/unicorn/build.cmd, into data/local/unicorn/
+  Licence:  GPL-2.0
+  Used by:  ttyd-tool only, loaded at run time as the reference for the cpu --unicorn checks.
+            Never linked into or shipped with ttyd.

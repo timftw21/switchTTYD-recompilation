@@ -752,11 +752,13 @@ void FunctionEmitter::emit_ldst_simd_struct(const Inst& in) {
 
 namespace {
 
-constexpr u16 sysreg(u32 op0, u32 op1, u32 crn, u32 crm, u32 op2) {
-    return static_cast<u16>(((op0 - 2) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2);
-}
 constexpr u16 kTpidrEl0 = sysreg(3, 3, 13, 0, 2), kTpidrroEl0 = sysreg(3, 3, 13, 0, 3), kCntpctEl0 = sysreg(3, 3, 14, 0, 1),
-              kCntfrqEl0 = sysreg(3, 3, 14, 0, 0), kFpcr = sysreg(3, 3, 4, 4, 0), kFpsr = sysreg(3, 3, 4, 4, 1), kNzcv = sysreg(3, 3, 4, 2, 0);
+              kCntfrqEl0 = sysreg(3, 3, 14, 0, 0), kFpcr = sysreg(3, 3, 4, 4, 0), kFpsr = sysreg(3, 3, 4, 4, 1), kNzcv = sysreg(3, 3, 4, 2, 0),
+              kCtrEl0 = sysreg(3, 3, 0, 0, 1);
+
+// CTR_EL0 of the Cortex-A57 (and so of the Switch): 64-byte cache lines, VIPT instruction caches. Guest code reads it to
+// size its cache maintenance loops (DC CVAU, IC IVAU), which are no-ops here.
+constexpr u64 kCtrEl0Value = 0x8444C004;
 
 std::string sysreg_name(u32 enc) {
     return std::format("s{}_{}_c{}_c{}_{}", 2 + ((enc >> 14) & 1), (enc >> 11) & 7, (enc >> 7) & 15, (enc >> 3) & 15, enc & 7);
@@ -822,6 +824,7 @@ void FunctionEmitter::emit_system(const Inst& in) {
             else if (i.sysreg == kTpidrroEl0) value = "c.tpidrro_el0";
             else if (i.sysreg == kCntpctEl0) value = "guest_cntpct()";
             else if (i.sysreg == kCntfrqEl0) value = "guest_cntfrq()";
+            else if (i.sysreg == kCtrEl0) value = std::format("0x{:x}ull", kCtrEl0Value);
             else if (i.sysreg == kFpcr) value = "c.fpcr";
             else if (i.sysreg == kFpsr) value = "guest_fpsr_read(c)";
             else if (i.sysreg == kNzcv) {
@@ -838,7 +841,13 @@ void FunctionEmitter::emit_system(const Inst& in) {
         default: {  // Msr
             const std::string v = rd_gpr64(i.rt);
             if (i.sysreg == kTpidrEl0) line(std::format("c.tpidr_el0 = {};", v));
-            else if (i.sysreg == kFpcr) line(std::format("guest_fpcr_write(c, {});", v));
+            else if (i.sysreg == kFpcr) {
+                // Threads start with FPCR = 0 and nothing reachable changes it. Flush-to-zero and the directed rounding
+                // modes are not exact here (the host judges tininess after rounding, and the compiler folds constant
+                // operations to nearest), so a write that selects one stops instead of running on approximately.
+                line(std::format("{{ u64 t = {}; if (t & (kFpcrFz | kFpcrRMode)) {{ G_SAVE; guest_stop(c, StopReason::UnsupportedFpMode, {}, t); }} guest_fpcr_write(c, t); }}", v, pc_lit(in)));
+                stats_.add_stop("UnsupportedFpMode", std::format("{} 0x{:08x}", program_.module_name(module_), in.off));
+            }
             else if (i.sysreg == kFpsr) line(std::format("guest_fpsr_write(c, {});", v));
             else if (i.sysreg == kNzcv) {
                 const u8 need = in.need;

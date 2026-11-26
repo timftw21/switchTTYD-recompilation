@@ -223,6 +223,7 @@ G_INLINE u64 guest_cntfrq() { return 19'200'000; }
 u32 guest_fpsr_read(Context& c);                 // runtime: QC from the context, exception flags from the host
 void guest_fpsr_write(Context& c, u64 value);    // runtime
 void guest_fpcr_write(Context& c, u64 value);    // runtime: also programs the host rounding mode and flush-to-zero
+void cpu_thread_init(Context& c);                // runtime: a thread's first call: the host MXCSR from c.fpcr, flags clear
 G_INLINE void spin_hint() { _mm_pause(); }
 
 // NZCV <-> flag bits.

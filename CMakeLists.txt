@@ -71,6 +71,7 @@ add_library(ttyd_core STATIC
     src/recompiler/emit_function.cpp
     src/recompiler/emit_int.cpp
     src/recompiler/emit_program.cpp
+    src/recompiler/emit_tests.cpp
     src/recompiler/hints.cpp
     src/recompiler/inspect.cpp
     src/recompiler/link.cpp
@@ -100,25 +101,47 @@ endif()
 # dispatch tables and the binding stubs to data/local/generated/ and lists them in sources.cmake. Without that file
 # ttyd-tool still builds (without guest code), so generation can bootstrap.
 set(TTYD_GUEST_SOURCES_FILE "${CMAKE_SOURCE_DIR}/data/local/generated/sources.cmake")
-target_sources(ttyd-tool PRIVATE src/cpu/cpu_command.cpp)
+# The CPU checks (cpu --smoke, --unicorn, --unicorn-functions). Unicorn itself is never linked: src/cpu/unicorn_oracle.cpp
+# loads data/local/unicorn/unicorn.dll at run time (third_party/unicorn/build.cmd builds it).
+target_sources(ttyd-tool PRIVATE src/cpu/cpu_command.cpp src/cpu/cpu_cases.cpp src/cpu/cpu_function_checks.cpp
+    src/cpu/cpu_insn_checks.cpp src/cpu/unicorn_oracle.cpp)
+
+# Generated code is built with plain host memory accesses and exact arithmetic: wrapping signed overflow, no type-based
+# aliasing, no contraction of a*b+c into a fused multiply-add (FMADD is explicit), no errno from math builtins, no
+# exceptions or RTTI. The warnings switched off are the ones generated straight-line code triggers by design: locals
+# loaded for a register that a path never reads, and set but not read.
+function(ttyd_generated_code_options target)
+    target_include_directories(${target} PRIVATE src)
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(${target} PRIVATE /EHs- /EHc- /GR- /clang:-fwrapv /clang:-fno-strict-aliasing /clang:-fno-math-errno
+            /clang:-ffp-contract=off ${TTYD_WARNINGS})
+    else()
+        target_compile_options(${target} PRIVATE -fno-exceptions -fno-rtti -fwrapv -fno-strict-aliasing -fno-math-errno
+            -ffp-contract=off ${TTYD_WARNINGS})
+    endif()
+    target_compile_options(${target} PRIVATE -Wno-unused-variable -Wno-unused-but-set-variable)
+endfunction()
+
 if(EXISTS "${TTYD_GUEST_SOURCES_FILE}")
     include("${TTYD_GUEST_SOURCES_FILE}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TTYD_GUEST_SOURCES_FILE}")
     add_library(ttyd_guest STATIC ${TTYD_GUEST_SOURCES})
-    target_include_directories(ttyd_guest PRIVATE src)
     target_precompile_headers(ttyd_guest PRIVATE src/cpu/guest.h)
-    # Plain host memory accesses and exact arithmetic: wrapping signed overflow, no type-based aliasing, no
-    # contraction of a*b+c into a fused multiply-add (FMADD is explicit), no errno from math builtins, no
-    # exceptions or RTTI. The warnings switched off are the ones generated straight-line code triggers by design:
-    # locals loaded for a register that a path never reads, and set but not read.
-    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_compile_options(ttyd_guest PRIVATE /EHs- /EHc- /GR- /clang:-fwrapv /clang:-fno-strict-aliasing /clang:-fno-math-errno
-            /clang:-ffp-contract=off ${TTYD_WARNINGS})
-    else()
-        target_compile_options(ttyd_guest PRIVATE -fno-exceptions -fno-rtti -fwrapv -fno-strict-aliasing -fno-math-errno
-            -ffp-contract=off ${TTYD_WARNINGS})
-    endif()
-    target_compile_options(ttyd_guest PRIVATE -Wno-unused-variable -Wno-unused-but-set-variable)
+    ttyd_generated_code_options(ttyd_guest)
     target_link_libraries(ttyd-tool PRIVATE ttyd_guest)
     target_compile_definitions(ttyd-tool PRIVATE TTYD_HAVE_GUEST=1)
+endif()
+
+# The CPU test functions (ttyd-tool recompile --stage tests writes them to data/local/generated_tests/): one function
+# per chosen instruction encoding, built like the guest code and linked into ttyd-tool only. Without the sources.cmake
+# ttyd-tool still builds (without them), so generation can bootstrap.
+set(TTYD_TEST_SOURCES_FILE "${CMAKE_SOURCE_DIR}/data/local/generated_tests/sources.cmake")
+if(EXISTS "${TTYD_TEST_SOURCES_FILE}" AND EXISTS "${TTYD_GUEST_SOURCES_FILE}")
+    include("${TTYD_TEST_SOURCES_FILE}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TTYD_TEST_SOURCES_FILE}")
+    add_library(ttyd_guest_tests STATIC ${TTYD_TEST_SOURCES})
+    target_precompile_headers(ttyd_guest_tests REUSE_FROM ttyd_guest)
+    ttyd_generated_code_options(ttyd_guest_tests)
+    target_link_libraries(ttyd-tool PRIVATE ttyd_guest_tests)
+    target_compile_definitions(ttyd-tool PRIVATE TTYD_HAVE_GUEST_TESTS=1)
 endif()

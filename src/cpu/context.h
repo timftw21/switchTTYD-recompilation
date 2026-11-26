@@ -27,17 +27,22 @@ using f64 = double;
 // helpers in guest.h.
 using V128 = unsigned long long __attribute__((vector_size(16)));
 
-// FPSR bit assignments. The cumulative exception flags (IOC, DZC, OFC, UFC, IXC, IDC) are not kept
-// here: guest floating point runs on the host's SSE unit, so they are read from the host MXCSR when
-// the guest reads FPSR (see guest_fpsr_read in stop.cpp / runtime_fp.cpp). Only QC lives in the context.
+// FPSR bit assignments. Guest floating point runs on the host's SSE unit, so most cumulative exception flags (IOC,
+// DZC, OFC, UFC, IXC, IDC) are read from the host MXCSR when the guest reads FPSR (guest_fpsr_read in runtime_fp.cpp).
+// Context::fpsr holds QC and the flags the helpers detect themselves where SSE has no equivalent (the inexact and
+// invalid results of float-to-integer conversions, the signalling compares); a read ORs the two sources.
 inline constexpr u32 kFpsrQc = 1u << 27;
+inline constexpr u32 kFpsrIoc = 1u << 0, kFpsrIxc = 1u << 4;
+inline constexpr u32 kFpsrFlags = 0x9F;  // IOC DZC OFC UFC IXC IDC
+inline constexpr u32 kFpcrFz = 1u << 24;  // FPCR.FZ: flush denormal inputs and results to zero
+inline constexpr u32 kFpcrRMode = 3u << 22;  // FPCR.RMode: 0 to nearest, 1 towards +inf, 2 towards -inf, 3 towards zero
 
 struct alignas(16) Context {
     u64 x[31];  // x0..x30
     u64 sp;
     u32 nzcv;   // N Z C V in bits 31..28; the rest is zero
     u32 fpcr;   // as written; only the architected bits (AHP, DN, FZ, RMode, ...) are kept
-    u32 fpsr;   // QC (bit 27) and any exception flag bits last written by the guest (see kFpsrQc)
+    u32 fpsr;   // QC (bit 27) and the exception flags the helpers raised themselves (see kFpsrQc)
     u32 reserved0;
     u64 tpidr_el0;
     u64 tpidrro_el0;

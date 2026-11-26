@@ -8,16 +8,20 @@
 #include <print>
 
 #include "common/aes.h"
+#include "common/memory.h"
 #include "common/sha256.h"
 #include "cpu/arena.h"
+#include "cpu/cpu_cases.h"
+#include "cpu/cpu_checks.h"
 #include "cpu/dispatch.h"
+#include "cpu/guest.h"
 #include "cpu/stop.h"
 
 namespace ttyd {
 
 #ifndef TTYD_HAVE_GUEST
 
-int command_cpu(const InstallPaths&, bool, JsonWriter& result) {
+int command_cpu(const InstallPaths&, const CpuOptions&, JsonWriter& result) {
     result.field("ok", false);
     result.field("error", "the generated code is not part of this build: run ttyd-tool recompile --stage all, then build again");
     return 1;
@@ -26,19 +30,6 @@ int command_cpu(const InstallPaths&, bool, JsonWriter& result) {
 #else
 
 namespace {
-
-// xorshift64*: deterministic inputs.
-struct Rng {
-    u64 state = 0x9E3779B97F4A7C15ull;
-    u64 next() {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        return state * 0x2545F4914F6CDD1Dull;
-    }
-    u32 below(u32 n) { return n == 0 ? 0 : static_cast<u32>((next() >> 32) % n); }
-    u8 byte() { return static_cast<u8>(next() >> 56); }
-};
 
 u8* host(u64 address) { return reinterpret_cast<u8*>(address); }
 void st64(u64 address, u64 value) { std::memcpy(host(address), &value, 8); }
@@ -73,6 +64,7 @@ public:
         ctx_ = {};
         ctx_.tpidrro_el0 = tls;
         ctx_.thread_id = 1;
+        cpu_thread_init(ctx_);
         stop_set_current_context(&ctx_);
     }
 
@@ -976,25 +968,26 @@ void test_fft(Smoke& s) {
     }
 }
 
-// Reported when a stop ends the run: the stop report plus what finished before it.
+// Reported when a stop ends the run: the stop report, what the smoke test finished and what the Unicorn checks were doing.
 void on_stop(const std::string& report) {
-    std::println("{{\"command\": \"cpu\", \"ok\": false, \"stopped\": true, \"completed_before_stop\": \"{}\", \"stop\": {}}}", g_partial, report);
+    std::println("{{\"command\": \"cpu\", \"ok\": false, \"stopped\": true, \"completed_before_stop\": \"{}\", \"during\": \"{}\", \"stop\": {}}}", g_partial, check_progress(), report);
     std::fflush(stdout);
 }
 
-}  // namespace
+#ifdef TTYD_HAVE_GUEST_TESTS
+// The guest images in Unicorn at their guest addresses, over the same host memory: text and rodata can be read and
+// executed, data and bss can be read and written.
+void map_guest_images(Oracle& oracle, const GuestTables& tables) {
+    for (size_t i = 0; i < tables.module_count; ++i) {
+        const GuestModuleInfo& m = tables.modules[i];
+        oracle.map_host(m.base, m.data_offset, uc::kProtRead | uc::kProtExec);
+        oracle.map_host(m.base + m.data_offset, (m.data_size + m.bss_size + kPageSize - 1) & ~(kPageSize - 1), uc::kProtRead | uc::kProtWrite);
+    }
+}
+#endif
 
-int command_cpu(const InstallPaths& paths, bool smoke, JsonWriter& result) {
-    if (!smoke) fail("cpu needs a mode: --smoke");
-    const GuestTables& tables = guest_tables();
-    tables_install(&tables);
-    stop_set_hook(on_stop);
-    stop_set_report_file(display(paths.local / "reports" / "cpu-stop.json"));
-    std::println(stderr, "cpu: mapping the linked images into the guest arena");
-    arena_reserve_or_restart();
-    arena_map_images(tables, paths.local / "recompiler");
-    arena_install_fault_handler();
-
+// cpu --smoke: calls translated C-library exports and compares them with the host's C library. Returns true without mismatches.
+bool run_smoke(const GuestTables& tables, JsonWriter& result) {
     Smoke smoke_run(tables);
     std::println(stderr, "cpu: running the C-library cases");
     test_strlen(smoke_run);
@@ -1049,7 +1042,53 @@ int command_cpu(const InstallPaths& paths, bool smoke, JsonWriter& result) {
     }
     result.field("total_cases", total_cases).field("total_mismatches", total_mismatches).field("required_functions_tested", required_found);
     result.end_object();
-    const bool ok = total_mismatches == 0 && required_found;
+    return total_mismatches == 0 && required_found;
+}
+
+constexpr u64 kMemoryBudget = u64{2} << 30;  // private bytes a heavy command may use
+
+}  // namespace
+
+int command_cpu(const InstallPaths& paths, const CpuOptions& options, JsonWriter& result) {
+    if (!options.smoke && !options.unicorn && !options.unicorn_functions) fail("cpu needs a mode: --smoke, --unicorn or --unicorn-functions");
+    const bool unicorn = options.unicorn || options.unicorn_functions;
+#ifndef TTYD_HAVE_GUEST_TESTS
+    if (unicorn) fail("the generated CPU tests are not part of this build: run ttyd-tool recompile --stage tests, then build again");
+#endif
+    // Unicorn first: a missing library should stop the command before anything is mapped.
+    std::optional<Oracle> oracle;
+    if (unicorn) oracle.emplace(uc::library_path(paths.local));
+    const GuestTables& tables = guest_tables();
+    tables_install(&tables);
+    stop_set_hook(on_stop);
+    stop_set_report_file(display(paths.local / "reports" / "cpu-stop.json"));
+    std::println(stderr, "cpu: mapping the linked images into the guest arena");
+    arena_reserve_or_restart();
+    arena_map_images(tables, paths.local / "recompiler");
+    arena_install_fault_handler();
+
+    bool ok = true;
+    if (options.smoke) ok &= run_smoke(tables, result);
+#ifdef TTYD_HAVE_GUEST_TESTS
+    if (unicorn) {
+        map_guest_images(*oracle, tables);
+        result.key("unicorn").begin_object().field("library", display(uc::library_path(paths.local))).field("cpu_model", "Cortex-A57").field("version", "2.1.4").end_object();
+        const CheckFilter filter{options.only, options.cases};
+        if (options.unicorn) {
+            std::println(stderr, "cpu: instruction cases against Unicorn");
+            ok &= run_instruction_checks(*oracle, guest_test_tables(), filter, result);
+        }
+        if (options.unicorn_functions) {
+            std::println(stderr, "cpu: function cases against Unicorn");
+            ok &= run_function_checks(*oracle, tables, guest_test_tables(), filter, result);
+        }
+    }
+#endif
+    const MemoryUse use = memory_use();
+    const bool within_budget = use.peak_private_bytes <= kMemoryBudget;
+    result.key("memory").begin_object().field("peak_private_bytes", use.peak_private_bytes).field("peak_working_set_bytes", use.peak_working_set);
+    result.field("budget_bytes", kMemoryBudget).field("within_budget", within_budget).end_object();
+    ok &= within_budget;
     result.field("ok", ok);
     return ok ? 0 : 1;
 }

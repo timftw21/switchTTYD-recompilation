@@ -703,10 +703,10 @@ template <class F> G_INLINE V128 vfcmgt(V128 a, V128 b) { return __builtin_bit_c
 template <class F> G_INLINE V128 vfacge(V128 a, V128 b) { return vfcmge<F>(vfabs<F>(a), vfabs<F>(b)); }
 template <class F> G_INLINE V128 vfacgt(V128 a, V128 b) { return vfcmgt<F>(vfabs<F>(a), vfabs<F>(b)); }
 // Float to integer lanes (I is the same-width integer type) and back.
-template <class I, int Mode, class F> G_INLINE V128 vfcvt_int(V128 a, u32 fbits) {
+template <class I, int Mode, class F> G_INLINE V128 vfcvt_int(Context& c, V128 a, u32 fbits) {
     const Vec<F> x = as<F>(a);
     Vec<I> r{};
-    for (int i = 0; i < Lanes<F>; ++i) r[i] = fp_to_int<I, Mode>(x[i], fbits);
+    for (int i = 0; i < Lanes<F>; ++i) r[i] = fp_to_int<I, Mode>(c, x[i], fbits);
     return fr<I>(r);
 }
 template <class F, class I> G_INLINE V128 vint_cvtf(V128 a, u32 fbits) {

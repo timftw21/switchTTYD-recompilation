@@ -134,14 +134,32 @@ G_INLINE bool is_qnan(F a) {
     else return (fb(a) & 0x7FF8000000000000ull) == 0x7FF8000000000000ull;
 }
 
+// FPCR.FZ: a denormal operand reads as a zero of the same sign (the Arm ARM's FPUnpack). The host's DAZ does this
+// inside the SSE arithmetic; the routines below choose between their operands instead of computing, so they flush first.
+template <class F>
+G_INLINE F flush_input(Context& c, F a) {
+    if (__builtin_expect((c.fpcr & kFpcrFz) != 0, 0)) {
+        if constexpr (sizeof(F) == 4) {
+            if ((fb(a) & 0x7F800000u) == 0) return fv(fb(a) & 0x80000000u);
+        } else {
+            if ((fb(a) & 0x7FF0000000000000ull) == 0) return fv(fb(a) & 0x8000000000000000ull);
+        }
+    }
+    return a;
+}
+
 template <class F>
 G_INLINE F fpmax(Context& c, F a, F b) {
+    a = flush_input(c, a);
+    b = flush_input(c, b);
     if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
     if (a == b) return __builtin_signbit(a) ? b : a;  // +0 beats -0
     return a > b ? a : b;
 }
 template <class F>
 G_INLINE F fpmin(Context& c, F a, F b) {
+    a = flush_input(c, a);
+    b = flush_input(c, b);
     if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
     if (a == b) return __builtin_signbit(a) ? a : b;  // -0 beats +0
     return a < b ? a : b;
@@ -161,12 +179,37 @@ G_INLINE F fpminnm(Context& c, F a, F b) {
     return fpmin(c, a, b);
 }
 
-// FCMP / FCMPE: the NZCV nibble (N = bit 3) for a compared with b.
+// FCMP / FCMPE: the NZCV nibble (N = bit 3) for a compared with b. FCMPE (`signalling`) raises IOC for any NaN; FCMP only
+// for a signalling NaN, which the host's unordered compare raises itself.
 template <class F>
-G_INLINE u32 fcmp_nzcv(F a, F b) {
-    if (__builtin_expect(a != a || b != b, 0)) return 0x3;
+G_INLINE u32 fcmp_nzcv(Context& c, F a, F b, bool signalling) {
+    if (__builtin_expect(a != a || b != b, 0)) {
+        if (signalling) c.fpsr |= kFpsrIoc;
+        return 0x3;
+    }
     if (a == b) return 0x6;
     return a < b ? 0x8 : 0x2;
+}
+
+// Round to nearest, ties away from zero (FRINTA, FCVTAS, FCVTAU). The library's round() adds 0.5 - epsilon, which follows the
+// FPCR rounding mode and overflows near the largest finite value. This takes round-to-nearest-even (an instruction with
+// its own rounding mode) and moves the exact halfway cases, the only places the two differ, away from zero: x - r is
+// exact, and so is x + 0.5 there. (Written as a sum of an integer and a conditional 1.0, the optimizer turns it into
+// "integer + -0.0", which is -0.0 for +0.0 in the round-down mode; and the halfway sum itself is computed out of line, or
+// the optimizer would compute it for every input and the host would flag the inexact ones.)
+f32 fp_tie_away_32(f32 x);  // runtime: x + 0.5 away from zero
+f64 fp_tie_away_64(f64 x);
+template <class F>
+G_INLINE F round_away(F x) {
+    if constexpr (sizeof(F) == 4) {
+        if (!(__builtin_fabsf(x) < 8388608.0f)) return x;  // an integer already (or infinity, or NaN)
+        const F r = __builtin_roundevenf(x);
+        return __builtin_expect(__builtin_fabsf(x - r) == 0.5f, 0) ? fp_tie_away_32(x) : r;
+    } else {
+        if (!(__builtin_fabs(x) < 4503599627370496.0)) return x;
+        const F r = __builtin_roundeven(x);
+        return __builtin_expect(__builtin_fabs(x - r) == 0.5, 0) ? fp_tie_away_64(x) : r;
+    }
 }
 
 // FRINT*: Mode 0 nearest even, 1 +inf, 2 -inf, 3 zero, 4 nearest away, 5 FPCR mode (FRINTI), 6 FPCR mode, inexact (FRINTX).
@@ -178,7 +221,7 @@ G_INLINE F frint(Context& c, F a) {
         else if constexpr (Mode == 1) r = __builtin_ceilf(a);
         else if constexpr (Mode == 2) r = __builtin_floorf(a);
         else if constexpr (Mode == 3) r = __builtin_truncf(a);
-        else if constexpr (Mode == 4) r = __builtin_roundf(a);
+        else if constexpr (Mode == 4) r = round_away(a);
         else if constexpr (Mode == 5) r = __builtin_nearbyintf(a);
         else r = __builtin_rintf(a);
     } else {
@@ -186,7 +229,7 @@ G_INLINE F frint(Context& c, F a) {
         else if constexpr (Mode == 1) r = __builtin_ceil(a);
         else if constexpr (Mode == 2) r = __builtin_floor(a);
         else if constexpr (Mode == 3) r = __builtin_trunc(a);
-        else if constexpr (Mode == 4) r = __builtin_round(a);
+        else if constexpr (Mode == 4) r = round_away(a);
         else if constexpr (Mode == 5) r = __builtin_nearbyint(a);
         else r = __builtin_rint(a);
     }
@@ -201,41 +244,78 @@ G_INLINE F pow2(int n) {
     else return fv(static_cast<u64>(1023 + n) << 52);
 }
 
+// x * 2^n for finite x without the host raising overflow: a result too large for a double becomes an infinity (the
+// conversion below saturates it anyway). The multiplication otherwise is exact.
+G_INLINE f64 scale_pow2(f64 x, u32 n) {
+    const u64 bits = fb(x);
+    const u32 exponent = static_cast<u32>(bits >> 52) & 0x7FF;
+    if (exponent != 0 && exponent + n >= 0x7FF) return fv((bits & 0x8000000000000000ull) | 0x7FF0000000000000ull);
+    return x * pow2<f64>(static_cast<int>(n));
+}
+
 // FCVTxS / FCVTxU: float to integer, rounded per Mode (0 nearest even, 1 +inf, 2 -inf, 3 zero, 4 nearest
-// away), saturating, NaN -> 0. `fbits` fractional bits (0 for the plain forms).
+// away), saturating, NaN -> 0. `fbits` fractional bits (0 for the plain forms). A NaN or a result outside the range raises
+// IOC, an inexact one IXC (in Context::fpsr; SSE has no such conversion to raise them).
 template <class I, int Mode, class F>
-G_INLINE I fp_to_int(F a, u32 fbits) {
+G_INLINE I fp_to_int(Context& c, F a, u32 fbits) {
     f64 x = static_cast<f64>(a);
-    if (fbits) x *= pow2<f64>(static_cast<int>(fbits));
-    if (__builtin_expect(x != x, 0)) return 0;
+    if (__builtin_expect(x != x, 0)) {
+        c.fpsr |= kFpsrIoc;
+        return 0;
+    }
+    if (fbits) x = scale_pow2(x, fbits);
+    const f64 exact = x;
     if constexpr (Mode == 0) x = __builtin_roundeven(x);
     else if constexpr (Mode == 1) x = __builtin_ceil(x);
     else if constexpr (Mode == 2) x = __builtin_floor(x);
     else if constexpr (Mode == 3) x = __builtin_trunc(x);
-    else x = __builtin_round(x);
+    else x = round_away(x);
+    I result;
+    bool in_range = true;
     if constexpr (std::is_same_v<I, s32>) {
-        if (x >= 2147483648.0) return INT32_MAX;
-        if (x < -2147483648.0) return INT32_MIN;
-        return static_cast<s32>(x);
+        if (x >= 2147483648.0) result = INT32_MAX, in_range = false;
+        else if (x < -2147483648.0) result = INT32_MIN, in_range = false;
+        else result = static_cast<s32>(x);
     } else if constexpr (std::is_same_v<I, u32>) {
-        if (x >= 4294967296.0) return UINT32_MAX;
-        if (x < 0.0) return 0;
-        return static_cast<u32>(x);
+        if (x >= 4294967296.0) result = UINT32_MAX, in_range = false;
+        else if (x < 0.0) result = 0, in_range = false;
+        else result = static_cast<u32>(x);
     } else if constexpr (std::is_same_v<I, s64>) {
-        if (x >= 9223372036854775808.0) return INT64_MAX;
-        if (x < -9223372036854775808.0) return INT64_MIN;
-        return static_cast<s64>(x);
+        if (x >= 9223372036854775808.0) result = INT64_MAX, in_range = false;
+        else if (x < -9223372036854775808.0) result = INT64_MIN, in_range = false;
+        else result = static_cast<s64>(x);
     } else {
-        if (x >= 18446744073709551616.0) return UINT64_MAX;
-        if (x < 0.0) return 0;
-        return static_cast<u64>(x);
+        if (x >= 18446744073709551616.0) result = UINT64_MAX, in_range = false;
+        else if (x < 0.0) result = 0, in_range = false;
+        else {
+            // x is a whole number below 2^64, and the compiler's usual sequence subtracts 2^63 on a path it also
+            // computes speculatively (inexact for most inputs, which the host would flag). Two exact halves instead.
+            const s64 high = static_cast<s64>(__builtin_trunc(x * 2.3283064365386963e-10));  // x / 2^32
+            result = (static_cast<u64>(high) << 32) | static_cast<u64>(static_cast<s64>(x - static_cast<f64>(high) * 4294967296.0));
+        }
     }
+    if (__builtin_expect(!in_range, 0)) c.fpsr |= kFpsrIoc;
+    else if (x != exact) c.fpsr |= kFpsrIxc;
+    return result;
 }
 
 // SCVTF / UCVTF: integer to float, rounded per the host (FPCR) rounding mode, `fbits` fractional bits.
 template <class F, class I>
 G_INLINE F int_to_fp(I v, u32 fbits) {
-    F r = static_cast<F>(v);
+    // The value goes through a general register: without that the optimizer may convert the whole vector register the
+    // value came from (all its lanes, with the host flagging the inexact ones) or fold a conversion of a constant using
+    // round-to-nearest whatever the FPCR says.
+    __asm__("" : "+r"(v));
+    F r;
+    if constexpr (std::is_same_v<I, u64>) {
+        // x86 converts signed 64-bit integers only (AVX-512 has the unsigned form), and the usual sequence for a value
+        // with the top bit set rounds twice and gives -0.0 for 0 in the round-down mode. Halving it with the lost bit
+        // kept as a sticky bit gives one rounding in any mode.
+        if (static_cast<s64>(v) >= 0) r = static_cast<F>(static_cast<s64>(v));
+        else r = static_cast<F>(static_cast<s64>((v >> 1) | (v & 1))) * static_cast<F>(2.0);
+    } else {
+        r = static_cast<F>(v);
+    }
     if (fbits) r *= pow2<F>(-static_cast<int>(fbits));
     return r;
 }
@@ -280,6 +360,12 @@ G_INLINE F frsqrts(Context& c, F a, F b) {
     a = fneg(a);
     if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
     if ((__builtin_isinf(a) && b == 0) || (a == 0 && __builtin_isinf(b))) return static_cast<F>(1.5);
+    // (3 - a*b) / 2 with one rounding. Rounding 3 - a*b first and halving it is the same unless the sum overflows while
+    // the half does not, so a product of 2^126 or more (float; 2^1022 for double), judged from the exponent fields
+    // without raising a host flag, is computed as (a/2)*b + 1.5 (a is then large enough to halve exactly).
+    constexpr int fraction_bits = sizeof(F) == 4 ? 23 : 52, exponent_mask = sizeof(F) == 4 ? 0xFF : 0x7FF, threshold = sizeof(F) == 4 ? 380 : 3068;
+    const int ea = static_cast<int>((fb(a) >> fraction_bits) & exponent_mask), eb = static_cast<int>((fb(b) >> fraction_bits) & exponent_mask);
+    if (__builtin_expect(ea + eb >= threshold, 0)) return fmuladd(c, a * static_cast<F>(0.5), b, static_cast<F>(1.5));
     return fmuladd(c, a, b, static_cast<F>(3.0)) * static_cast<F>(0.5);
 }
 template <class F>

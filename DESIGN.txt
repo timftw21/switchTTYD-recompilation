@@ -112,16 +112,22 @@ Preserve guest addresses, memory layouts and CPU behaviour:
   flags only where they are consumed.
 - Integer: match AArch64 results for division by zero and INT_MIN / -1 (no host
   trap), shift masking, extends and bitfield operations.
-- Floating point and NEON: honour FPCR rounding, flush-to-zero and default-NaN
-  modes. Use fused multiply-add, saturate FCVT* conversions, and implement
-  FMIN/FMAX/FMINNM/FMAXNM, the FRECPE/FRSQRTE estimate tables and NaN
-  propagation exactly. NEON uses Clang vector extensions. Hosts need
+- Floating point and NEON: threads start with FPCR = 0 (round to nearest, no
+  flush-to-zero) and nothing reachable changes it. Honour default-NaN mode. An
+  MSR that selects flush-to-zero or a directed rounding mode stops the run
+  (UnsupportedFpMode): host tininess detection and compile-time folding differ
+  from Arm there. Use fused multiply-add, saturate FCVT* conversions, and
+  implement FMIN/FMAX/FMINNM/FMAXNM, the FRECPE/FRSQRTE estimate tables and
+  NaN propagation exactly. NEON uses Clang vector extensions. Hosts need
   x86-64-v3 (AVX2, FMA3, BMI2).
 - Atomics: turn LDXR/STXR loops into host compare-exchange, give
   acquire/release forms matching orders, and make DMB/DSB fences. Loop
   back-edges carry compiler barriers so polling loops keep their loads.
 - System registers: CNTPCT_EL0/CNTFRQ_EL0 run at 19.2 MHz from the host clock.
-  TPIDRRO_EL0 points at the thread's Horizon TLS block.
+  TPIDRRO_EL0 points at the thread's Horizon TLS block. CTR_EL0 reads
+  0x8444C004, the Cortex-A57 value.
+- Calls: a direct call through a PLT stub skips the stub but leaves x16 and x17
+  as the stub would (the GOT slot and the target).
 
 3. Switch system bindings
 
@@ -241,9 +247,9 @@ opening story sequence, Mario's arrival in Rogueport and the first battle.
 Later sets follow the chapters.
 
 Check instruction semantics against an independent AArch64 reference (Unicorn,
-linked only into ttyd-tool) using generated edge cases. Headless runs can also
-capture function cases (registers plus touched memory) and replay them through
-both.
+loaded at run time by ttyd-tool only) using generated edge cases. Headless runs
+can also capture function cases (registers plus touched memory) and replay them
+through both.
 
 Cover the prologue and chapters 1-8. Include battles with action commands,
 Stylish moves and the audience; partners and partner switching; the Pit of 100
@@ -291,8 +297,11 @@ JSON results and failure exit codes:
   census           instruction, asset and shader counts into knowledge/
   inspect         address to module, function, bytes and disassembly; RomFS
                    files, textures and shaders
-  recompile        analysis, generation and coverage reports
-  cpu              instruction and function cases against the reference
+  recompile        analysis, generation, CPU test generation and coverage
+                   reports
+  cpu              --smoke: translated C-library routines against the host;
+                   --unicorn, --unicorn-functions: instruction and function
+                   cases against Unicorn
   shader           translate, validate and compare shaders
   replay           re-render captured frames or single draws offscreen
   compare          image comparison with masks and tolerances

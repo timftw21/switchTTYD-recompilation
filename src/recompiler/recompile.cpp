@@ -42,9 +42,11 @@ LinkedProgram load_linked_program(const InstallPaths& paths, const Hints& hints)
 fs::path hints_path(const InstallPaths& paths) { return paths.knowledge / "hints" / "recompiler_hints.tsv"; }
 
 int command_recompile(const InstallPaths& paths, std::string_view stage, std::string_view only_module, JsonWriter& result, const GenerateSettings& settings) {
-    if (stage != "link" && stage != "analysis" && stage != "generate" && stage != "all") fail("unknown stage '{}': use link, analysis, generate or all", stage);
+    if (stage != "link" && stage != "analysis" && stage != "generate" && stage != "tests" && stage != "all")
+        fail("unknown stage '{}': use link, analysis, generate, tests or all", stage);
     const bool generate = stage == "generate" || stage == "all";
-    if (generate && !only_module.empty()) fail("generate needs both modules: leave --module out");
+    const bool tests = stage == "tests";
+    if ((generate || tests) && !only_module.empty()) fail("{} needs both modules: leave --module out", stage);
     const auto start = std::chrono::steady_clock::now();
     const Hints hints = load_hints(hints_path(paths));
 
@@ -89,6 +91,13 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         options.shard_window = settings.shard_window;
         options.annotate = settings.annotate;
         generated_ok = generate_program(analysis, hints, options, result);
+        std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
+    }
+    if (tests) {
+        std::println(stderr, "recompile: generating the CPU test sources in {:.1f} s", seconds_since(start));
+        GenerateOptions options;
+        options.out_dir = paths.local / "generated_tests";
+        generated_ok = generate_tests(analysis, hints, options, result);
         std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
     }
     // Peak memory of the whole run, last in the result: it is the one part that differs between runs.

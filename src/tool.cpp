@@ -34,11 +34,17 @@ commands:
   census     count instructions, assets and shaders in the extracted files
   decode-check  verify the A64 decoder against LLVM for every word of every module
   recompile  link main and sdk, then find and analyse every function
-               --stage link | analysis | generate | all   (default: analysis; all = link, analysis, generate)
+               --stage link | analysis | generate | tests | all   (default: analysis; all = link, analysis, generate;
+                                tests = the CPU test sources in data/local/generated_tests)
                --shard-kib <n>  generate: kibibytes of module text per generated shard (default: 32)
                --annotate 1     generate: comment every instruction with its address and disassembly
-  cpu        checks of the translated CPU code
+  cpu        checks of the translated CPU code (the options combine)
                --smoke          call translated sdk C-library exports and compare them with the host C library
+               --unicorn        every instruction form of reachable code against Unicorn (third_party/unicorn/build.cmd
+                                builds it; recompile --stage tests writes the test functions)
+               --unicorn-functions  a sample of whole functions against Unicorn
+               --only <text>    --unicorn: only the forms whose text contains it; --unicorn-functions: only such functions
+               --cases <n>      inputs per encoding (or function) instead of the defaults (96 or 400; 12)
   inspect <module> <offset-hex | symbol>
              the function around an address: seeds, instructions (ours and LLVM's), bytes, symbols
                <module> is rtld, main, subsdk0 or sdk; the offset is relative to the module base
@@ -183,7 +189,7 @@ int main(int argc, char** argv) {
     std::string only_module;
     int window = 16;
     GenerateSettings generate_settings;
-    bool smoke = false;
+    CpuOptions cpu_options;
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -191,8 +197,8 @@ int main(int argc, char** argv) {
             positional.emplace_back(arg);
             continue;
         }
-        if (arg == "--smoke") {
-            smoke = true;
+        if (arg == "--smoke" || arg == "--unicorn" || arg == "--unicorn-functions") {
+            (arg == "--smoke" ? cpu_options.smoke : arg == "--unicorn" ? cpu_options.unicorn : cpu_options.unicorn_functions) = true;
             continue;
         }
         if (i + 1 >= argc) {
@@ -207,6 +213,8 @@ int main(int argc, char** argv) {
         else if (arg == "--stage") stage = display(value);
         else if (arg == "--module") only_module = display(value);
         else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
+        else if (arg == "--only") cpu_options.only = display(value);
+        else if (arg == "--cases") cpu_options.cases = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else {
@@ -216,6 +224,10 @@ int main(int argc, char** argv) {
     }
     if ((command == "inspect") != (positional.size() == 2) || (command != "inspect" && !positional.empty())) {
         std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>\n" : "unexpected argument\n", kUsage);
+        return 2;
+    }
+    if (command == "cpu" && !cpu_options.smoke && !cpu_options.unicorn && !cpu_options.unicorn_functions) {
+        std::print(stderr, "cpu needs a mode: --smoke, --unicorn or --unicorn-functions\n{}", kUsage);
         return 2;
     }
     if (paths.keys.empty()) paths.keys = paths.game / "Keys";
@@ -230,7 +242,7 @@ int main(int argc, char** argv) {
         else if (command == "census") code = command_census(paths, result);
         else if (command == "decode-check") code = command_decode_check(paths, result);
         else if (command == "recompile") code = command_recompile(paths, stage, only_module, result, generate_settings);
-        else if (command == "cpu") code = command_cpu(paths, smoke, result);
+        else if (command == "cpu") code = command_cpu(paths, cpu_options, result);
         else if (command == "inspect") code = command_inspect(paths, positional[0], positional[1], window, result);
         else {
             std::print(stderr, "unknown command {}\n{}", command, kUsage);

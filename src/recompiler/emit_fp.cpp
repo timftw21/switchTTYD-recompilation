@@ -129,7 +129,7 @@ void FunctionEmitter::emit_fp(const Inst& in) {
             if (need == 0) return;
             ++stats_.flag_defs_emitted;
             const std::string a = rdf(i.rn), b = i.form == Form::Zero ? std::format("({})0.0", F(i.size)) : rdf(i.rm);
-            std::string t = std::format("{{ u32 t = fcmp_nzcv({}, {}); ", a, b);
+            std::string t = std::format("{{ u32 t = fcmp_nzcv(c, {}, {}, {}); ", a, b, i.op == Op::Fcmpe);
             if (need & kN) t += "nf = (t >> 3) & 1; ";
             if (need & kZ) t += "zf = (t >> 2) & 1; ";
             if (need & kC) t += "cf = (t >> 1) & 1; ";
@@ -143,7 +143,7 @@ void FunctionEmitter::emit_fp(const Inst& in) {
             if (need == 0) return;
             ++stats_.flag_defs_emitted;
             use_flags(static_cast<u32>(in.flag_use));
-            std::string t = std::format("if ({}) {{ u32 t = fcmp_nzcv({}, {}); ", cond_expr(i.cond), rdf(i.rn), rdf(i.rm));
+            std::string t = std::format("if ({}) {{ u32 t = fcmp_nzcv(c, {}, {}, {}); ", cond_expr(i.cond), rdf(i.rn), rdf(i.rm), i.op == Op::Fccmpe);
             if (need & kN) t += "nf = (t >> 3) & 1; ";
             if (need & kZ) t += "zf = (t >> 2) & 1; ";
             if (need & kC) t += "cf = (t >> 1) & 1; ";
@@ -186,14 +186,14 @@ void FunctionEmitter::emit_fp(const Inst& in) {
                 const bool un = cvt_unsigned(i.op), w = i.rd.wide();
                 const std::string ity = un ? U(w ? 64 : 32) : S(w ? 64 : 32);
                 const u32 fbits = i.form == Form::FixedPoint ? static_cast<u32>(i.imm) : 0;
-                wr_gpr(i.rd, std::format("fp_to_int<{}, {}>({}, {})", ity, round_mode(i.op), rdf(i.rn), fbits));
+                wr_gpr(i.rd, std::format("fp_to_int<{}, {}>(c, {}, {})", ity, round_mode(i.op), rdf(i.rn), fbits));
                 return;
             }
             if (scalar) {  // SIMD scalar form: the integer lands in the register
                 const bool un = cvt_unsigned(i.op);
                 const u32 bits = reg_bits(i.rd);
                 const u32 fbits = i.form == Form::FixedPoint ? static_cast<u32>(i.imm) : 0;
-                line(std::format("{} = {}(({})fp_to_int<{}, {}>({}, {}));", vreg(i.rd.num, false, true), mk_name(bits), U(bits), un ? U(bits) : S(bits), round_mode(i.op), rdf(i.rn), fbits));
+                line(std::format("{} = {}(({})fp_to_int<{}, {}>(c, {}, {}));", vreg(i.rd.num, false, true), mk_name(bits), U(bits), un ? U(bits) : S(bits), round_mode(i.op), rdf(i.rn), fbits));
                 return;
             }
             break;
@@ -682,7 +682,7 @@ void FunctionEmitter::emit_simd_float(const Inst& in) {
         case Op::Fcvtas: case Op::Fcvtau: {
             const bool un = cvt_unsigned(i.op);
             const u32 fbits = i.form == Form::FixedPoint ? static_cast<u32>(i.imm) : 0;
-            wv(std::format("vfcvt_int<{}, {}, {}>({}, {})", un ? U(bits) : S(bits), round_mode(i.op), Fp, vn(), fbits));
+            wv(std::format("vfcvt_int<{}, {}, {}>(c, {}, {})", un ? U(bits) : S(bits), round_mode(i.op), Fp, vn(), fbits));
             return;
         }
         case Op::Fcvtn: case Op::Fcvtxn: {

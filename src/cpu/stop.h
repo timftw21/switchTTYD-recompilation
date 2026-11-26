@@ -28,6 +28,7 @@ enum class StopReason : u32 {
     UnpredictableEncoding,   // CONSTRAINED UNPREDICTABLE register combination
     ReturnToOtherRegister,   // RET through a register other than x30
     MemoryFault,             // the host faulted on a guest access
+    UnsupportedFpMode,       // MSR FPCR selecting flush-to-zero or a rounding mode other than to nearest
 };
 
 const char* stop_reason_name(StopReason reason);

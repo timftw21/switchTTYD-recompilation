@@ -68,5 +68,13 @@ derive (trap words, data inside `.text`), each with its evidence.
   not supported yet; a throw stops the run.
 - **System registers:** guest code reads `CTR_EL0` in 3 places (cache
   maintenance), and nothing else outside TLS, FPCR/FPSR and the counters.
+- **Floating-point environment:** the only code that writes FPCR or reads
+  FPSR is in `sdk`'s fenv functions. `main` imports none of them, and their
+  only callers in `sdk` (`fmal`, `lrintl`, `llrintl`, `nearbyintl`,
+  `__flt_rounds`) are never called. The game runs in FPCR's reset state:
+  round to nearest, no flush-to-zero.
+- **CPU checks:** 21,154 of 64,075 functions have a call closure without SVCs,
+  bindings, indirect calls or other system registers, so they can run whole
+  against Unicorn.
 - **Generated code:** 574 files, 238 MB of C++. A clean build takes about 5
   minutes on 3 workers, at most 340 MB per compiler process.

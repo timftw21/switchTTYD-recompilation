@@ -108,6 +108,9 @@ Target Program::resolve(u64 address) const {
                     t.text = std::format("PLT stub {} 0x{:08x} points at 0x{:x}, which is neither a function nor a binding", module_name(m), off, s->target);
                     return t;
                 }
+                t.via_stub = true;
+                t.stub_slot = lm.base + s->got_slot;
+                t.stub_target = s->target;
                 at = s->target;  // follow the stub to its function or binding
                 found = false;
                 goto next;
@@ -369,6 +372,7 @@ void FunctionEmitter::emit_blocks() {
 }
 
 void FunctionEmitter::emit_block_end(size_t b) {
+    if (test_mode_) return;  // a test function is one instruction; it saves and returns after it
     const Blk& blk = blocks_[b];
     const Inst& last = insts_[blk.first + blk.count - 1];
     if (ends_flow_) return;
@@ -388,6 +392,12 @@ void FunctionEmitter::emit_block_end(size_t b) {
     }
 }
 
+
+// The statements that leave in the context what a PLT stub on the way would have left in x16 and x17 (after G_SAVE, so
+// they win over a stale local; a function that uses the registers itself reloads them after the call).
+std::string FunctionEmitter::stub_marks(const Target& t) const {
+    return t.via_stub ? std::format("c.x[16] = 0x{:x}ull; c.x[17] = 0x{:x}ull; ", t.stub_slot, t.stub_target) : std::string();
+}
 
 void FunctionEmitter::emit_stop(const Inst& in, const char* reason, const std::string& address, const std::string& arg, const std::string& text, bool save) {
     (void)in;
@@ -416,7 +426,7 @@ void FunctionEmitter::emit_tail(const Inst& in, u64 target_abs, const std::strin
         case Target::Kind::Function:
         case Target::Kind::Binding:
             externs_.insert(t.name);
-            line(std::format("{}{{ G_SAVE; [[clang::musttail]] return {}(c); }}", head, t.name));
+            line(std::format("{}{{ G_SAVE; {}[[clang::musttail]] return {}(c); }}", head, stub_marks(t), t.name));
             ++stats_.tail_calls;
             if (t.kind == Target::Kind::Binding) ++stats_.binding_calls;
             break;
@@ -440,7 +450,7 @@ void FunctionEmitter::emit_call(const Inst& in, const Target& t) {
             externs_.insert(t.name);
             x_written_ |= 1u << 30;
             x_read_ |= 1u << 30;  // loaded on entry like every register that is written
-            line(std::format("x30 = {}; G_SAVE; {}(c); G_LOAD;", ret, t.name));
+            line(std::format("x30 = {}; G_SAVE; {}{}(c); G_LOAD;", ret, stub_marks(t), t.name));
             if (t.kind == Target::Kind::Function) ++stats_.direct_calls;
             else ++stats_.binding_calls;
             break;
@@ -497,6 +507,10 @@ void FunctionEmitter::emit_indirect(const Inst& in) {
 void FunctionEmitter::emit_branch(const Inst& in) {
     const Insn& i = in.insn;
     const u64 target = in.off + static_cast<u64>(i.imm);
+    if (test_mode_) {
+        emit_test_branch(in);
+        return;
+    }
     switch (i.op) {
         case Op::B:
             if (is_block_start(target)) emit_goto(in, target, "");
@@ -549,6 +563,48 @@ void FunctionEmitter::emit_branch(const Inst& in) {
             }
             break;
         default: break;
+    }
+}
+
+// A branch in a test function (see emit_insn_test): no transfer happens. The address control would continue at goes to
+// c.jump_target, and BL and BLR set x30 like the real thing. The conditions are the real emitter's.
+void FunctionEmitter::emit_test_branch(const Inst& in) {
+    const Insn& i = in.insn;
+    const std::string target = std::format("0x{:x}ull", abs(in.off + static_cast<u64>(i.imm)));
+    auto set_x30 = [&] {
+        x_written_ |= 1u << 30;
+        x_read_ |= 1u << 30;
+        line(std::format("x30 = {};", pc_lit(in, 4)));
+    };
+    switch (i.op) {
+        case Op::B: line(std::format("c.jump_target = {};", target)); break;
+        case Op::Bl:
+            set_x30();
+            line(std::format("c.jump_target = {};", target));
+            break;
+        case Op::BCond: case Op::Cbz: case Op::Cbnz: case Op::Tbz: case Op::Tbnz: {
+            std::string cond = "true";
+            if (i.op == Op::BCond) {
+                use_flags(cond_mask(i.cond));
+                if (i.cond != Cond::Al && i.cond != Cond::Nv) cond = cond_expr(i.cond);
+            } else if (i.op == Op::Cbz || i.op == Op::Cbnz) {
+                cond = std::format("{} {} 0", rd_gpr(i.rt), i.op == Op::Cbz ? "==" : "!=");
+            } else {
+                cond = std::format("(({} >> {}) & 1) {} 0", rd_gpr64(i.rt), i.imm2, i.op == Op::Tbz ? "==" : "!=");
+            }
+            line(std::format("if ({}) c.jump_target = {};", cond, target));
+            break;
+        }
+        case Op::Blr: {
+            const std::string t = rd_gpr64(i.rn);
+            line(std::format("{{ u64 t = {};", t));
+            set_x30();
+            line("  c.jump_target = t; }");
+            break;
+        }
+        default:  // Br, Ret
+            line(std::format("c.jump_target = {};", rd_gpr64(i.rn)));
+            break;
     }
 }
 
@@ -614,8 +670,39 @@ FunctionOut FunctionEmitter::run() {
     return out;
 }
 
+FunctionOut FunctionEmitter::run_test(const std::string& name) {
+    test_mode_ = true;
+    name_ = name;
+    decode_blocks();
+    classify_flow();
+    labels_.clear();  // a branch to itself would leave an unused label behind
+    compute_liveness();
+    const Inst& in = insts_.front();
+    line(std::format("c.jump_target = {};", pc_lit(in, 4)));  // the next instruction, unless it is a branch that says otherwise
+    emit_blocks();
+    line("G_SAVE;");
+    FunctionOut out;
+    out.text = std::format("// {} 0x{:08x} {:08x} {}\n", program_.module_name(module_), in.off, in.insn.word, a64::to_string(in.insn)) + assemble();
+    out.instructions = 1;
+    ++stats_.functions;
+    return out;
+}
+
 FunctionOut emit_function(const Program& program, size_t module, const Function& function, Stats& stats) {
     return FunctionEmitter(program, module, function, stats).run();
+}
+
+FunctionOut emit_insn_test(const Program& program, size_t module, u64 offset, const std::string& name, Stats& stats) {
+    Function function;
+    function.start = offset;
+    function.end = offset + 4;
+    function.code_words = 1;
+    Block block;
+    block.start = offset;
+    block.end = offset + 4;
+    block.term = Term::Return;
+    function.blocks.push_back(block);
+    return FunctionEmitter(program, module, function, stats).run_test(name);
 }
 
 FunctionOut emit_plt_stub(const Program& program, size_t module, const Function& function, const PltStub& stub, Stats& stats) {

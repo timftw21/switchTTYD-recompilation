@@ -192,8 +192,18 @@ namespace {
 }
 
 #ifdef _WIN32
+// Whether `ip` lies in this executable's own image, where the generated code and the runtime are linked.
+bool in_own_image(u64 ip) {
+    static const u64 begin = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+    static const u64 end = begin + reinterpret_cast<const IMAGE_NT_HEADERS*>(begin + reinterpret_cast<const IMAGE_DOS_HEADER*>(begin)->e_lfanew)->OptionalHeader.SizeOfImage;
+    return ip >= begin && ip < end;
+}
+
 LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    // A fault raised by another module is not a guest fault: a library that commits memory on demand through its own
+    // handler (Unicorn does that for its translated-code buffer) must reach it.
+    if (!in_own_image(reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress))) return EXCEPTION_CONTINUE_SEARCH;
     fault_stop(info->ExceptionRecord->ExceptionInformation[1], reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress),
                info->ExceptionRecord->ExceptionInformation[0] == 1);
 }

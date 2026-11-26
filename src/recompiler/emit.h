@@ -25,4 +25,12 @@ struct GenerateOptions {
 // real semantics (no unsupported instruction) and the emitted instruction count matches the analysis.
 bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const GenerateOptions& options, JsonWriter& result);
 
+// ttyd-tool recompile --stage tests: the sources of the CPU checks against Unicorn, written to options.out_dir
+// (data/local/generated_tests/):
+//   insn_<n>.cpp   test functions, one per chosen instruction encoding (the emitter's output for that single instruction)
+//   tables.cpp     the encodings with their guest addresses and operand forms, and the functions fit for function-level runs
+//   sources.cmake  the list of sources, for the ttyd_guest_tests library
+// Returns true when at least one test function was written.
+bool generate_tests(const ProgramAnalysis& analysis, const Hints& hints, const GenerateOptions& options, JsonWriter& result);
+
 }  // namespace ttyd
