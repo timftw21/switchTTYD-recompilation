@@ -1,0 +1,16 @@
+# Local agent instructions
+AGENTS.md
+
+# The player's game files and keys
+/Paper Mario The Thousand Year Door/
+*.nsp
+*.nca
+*.keys
+
+# Extracted files, generated code, caches, settings, saves and reference screenshots
+/data/local/
+/data/user/
+/screenshots/
+
+# Build output
+/build/

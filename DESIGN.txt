@@ -1,0 +1,440 @@
+Paper Mario: The Thousand-Year Door (Nintendo Switch) recompilation design
+
+Build a native, ahead-of-time recompilation of the Nintendo Switch release for
+Windows x64 and Linux x86-64, and maybe macOS later (section 10). Performance
+comes first, without giving up gameplay, timing, audio or visual parity with
+the game as shipped in the NSPs. Optional enhancements sit on top and are off
+by default (section 12). Use only the player's own NSP files and console keys.
+Use knowledge/ for findings tied to the verified build: addresses, bytes,
+symbols and RomFS paths.
+
+1. Supported game files
+
+The supported build is version 1.0.1: the base application plus its only
+update, both in "Paper Mario The Thousand Year Door/".
+
+  Base    title 0100ECD018EBE000, version 0, key generation 16, no ticket
+          Program NCA 458e66140ece7d956d826e1a5bd3dde3, 5,455,298,560 bytes
+          SHA-256 458e66140ece7d956d826e1a5bd3dde389f893a7aef0f692d5368117e63ac521
+  Update  title 0100ECD018EBE800, version 65536 (1.0.1), key generation 18,
+          common ticket, rights ID 0100ECD018EBE8000000000000000012,
+          requires system 18.1.0
+          Program NCA 0b48cb4ec8db87d3761d16cd35796aaf, 27,780,608 bytes
+          SHA-256 0b48cb4ec8db87d3761d16cd35796aafa87f3a416d15c107a50c62486481fa7e
+
+The update's ExeFS replaces the base ExeFS. The game's RomFS is the base RomFS
+with the update's patch (BKTR) applied. Version 1.0.0 code is not a target.
+
+Both ExeFS images hold rtld, main, subsdk0, sdk and main.npdm. Only main
+changes in 1.0.1 (module ID 0effe4af1dec3a7966b934d4a7c3d2bf566a9c62); rtld,
+subsdk0 and sdk keep their 1.0.0 sizes and module IDs. Together main, subsdk0
+and sdk hold about 20.9 MB of code, roughly 5.2 million instructions.
+
+- main (11.3 MB of code, built as "gogos") is the game. It statically links
+  NintendoWare Atk (sound), Vfx (effects) and G3d (models) and NintendoSDK gfx.
+- subsdk0 ("multimedia") is NVIDIA's video stack behind NintendoSDK's movie
+  library. It drives the video-decode hardware directly.
+- sdk ("nnSdk") is NintendoSDK 15.3.2 with the C library, zlib and NVN.
+
+The RomFS holds 9,959 files (5.43 GB). Of these, 8,726 are zstd frames (16.2 GB
+unpacked, each with a checksum). They hold NintendoWare models (bfres),
+textures (3,456 BNTX containers), shader archives (bfsha), effects (ptcl) and
+fonts, plus scripts and 1,833 ELF objects. The ELF objects are data tables the
+game links itself: they hold no code and refer to nothing outside themselves.
+Sound is a BFSAR archive plus Opus streams; text is MSBT; the 7 movies are WebM
+(VP9 with Opus or Vorbis). Update 1.0.1 changes 75 files (text, field and
+battle scripts) and adds or removes none. knowledge/README.md lists every
+record and finding.
+
+Verify every NCA against the SHA-256 in its content meta. Then record the ExeFS
+module list, each NSO's module ID and segment hashes, the RomFS file index and
+the control data (NACP) in knowledge/supported_target.json. Check those records
+before generation and name the mismatch when files are unsupported. Every NCA
+was built with NintendoSDK 15.3.2, which sets the nn:: API revision the
+bindings follow.
+
+Keys live in "Paper Mario The Thousand Year Door/Keys/" (prod.keys and
+title.keys), dumped from the player's own console. The base NCAs use key-area
+encryption with master key 0x0F. The update NCAs need master key 0x11, and its
+program NCA uses the rights ID above, whose title key is in the update's
+ticket. Keys dumped after the console has run update 1.0.1 cover both.
+Extraction handles key-area and rights-ID NCAs, and reports missing key
+revisions by name, never by value. Keep the NSPs read-only. Never commit keys,
+game files, extracted data, reference screenshots or generated code.
+
+2. Language, toolchain and recompilation
+
+Use C++23 for the game, recompiler, extraction and diagnostic tools; CMake with
+Ninja; and GLSL compiled to SPIR-V at build time for the runtime's own shaders.
+Compile with the latest stable Clang/LLVM release and LLD (23.1.6 on the
+reference workstation). Windows uses clang-cl with the MSVC runtime; Linux uses
+clang++. CMake rejects older Clang majors. Generation, building, playing and
+debugging require no Python.
+
+The game is AArch64 code (ARMv8.0-A, Cortex-A57) in NSO modules. Translate
+main and sdk. main uses only 26 functions from subsdk0, its movie:: API, and
+those are bound natively (section 3), so subsdk0 is not translated. Decompress
+the LZ4 segments and read MOD0, the dynamic section, symbols, relocations and
+unwind tables. Give each module a fixed address, apply relocations during
+generation and resolve imports between modules statically, so PLT stubs become
+direct calls. This loader replaces rtld, which is not translated.
+
+Unwind tables cover 99.4% of main's code and 96% of sdk's, so they are the
+first source of function boundaries. All 60 SVC instructions are in sdk; main
+and subsdk0 reach the system only through imports. sdk contains about 100 LSE
+atomic instructions (ARMv8.1), which the Switch's A57 cannot execute. Treat
+them as unreachable alternates, and confirm the runtime check that selects
+them.
+
+Build function maps by bounded analysis seeded from entry points, exported
+symbols, unwind (FDE) ranges, relocation targets, vtables and direct branch
+targets. Recover jump tables from their address arithmetic. Emit one native
+function per guest function, sharded into address-ordered translation units.
+Direct branches and calls become C++ control flow and direct calls; tail calls
+use [[clang::musttail]]. Indirect calls and branches use a generated table of
+verified targets. Report unresolved instructions, jump tables and call targets
+with addresses and bytes, and resolve their real behaviour before accepting
+the affected path. No build decodes, interprets or dispatches guest
+instructions at runtime.
+
+Preserve guest addresses, memory layouts and CPU behaviour:
+
+- Memory: reserve one guest arena inside the 39-bit address space Horizon gives
+  applications. Modules, heap, stacks, TLS and GPU memory pools all live there,
+  so a guest pointer is the host pointer. Both sides are little-endian. Loads
+  and stores are plain host accesses. Faults become structured guest crash
+  reports. Generated code builds with -fwrapv and -fno-strict-aliasing.
+- Registers: X0-X30, SP, NZCV, V0-V31, FPCR/FPSR and the thread registers live
+  in a per-thread context. Each function promotes them to locals and computes
+  flags only where they are consumed.
+- Integer: match AArch64 results for division by zero and INT_MIN / -1 (no host
+  trap), shift masking, extends and bitfield operations.
+- Floating point and NEON: honour FPCR rounding, flush-to-zero and default-NaN
+  modes. Use fused multiply-add, saturate FCVT* conversions, and implement
+  FMIN/FMAX/FMINNM/FMAXNM, the FRECPE/FRSQRTE estimate tables and NaN
+  propagation exactly. NEON uses Clang vector extensions. Hosts need
+  x86-64-v3 (AVX2, FMA3, BMI2).
+- Atomics: turn LDXR/STXR loops into host compare-exchange, give
+  acquire/release forms matching orders, and make DMB/DSB fences. Loop
+  back-edges carry compiler barriers so polling loops keep their loads.
+- System registers: CNTPCT_EL0/CNTFRQ_EL0 run at 19.2 MHz from the host clock.
+  TPIDRRO_EL0 points at the thread's Horizon TLS block.
+
+3. Switch system bindings
+
+Bind NintendoSDK (nn::) and NVN exports by their mangled names, at the boundary
+where the game reaches the system. Implement them with native file, thread,
+input, audio and Vulkan services. The sdk module's pure computation (C library,
+nn::util, allocators, codecs) is translated like game code. Measured hot
+routines such as memcpy and memset get native replacements.
+
+Do not emulate the Horizon kernel's IPC services, nvdrv, host1x or the Maxwell
+GPU's command processor. Never return success for missing functionality: an
+unbound export or SVC stops the run and reports its symbol, caller address and
+thread. Document any binding that is intentionally empty, with the evidence,
+in knowledge/platform-bindings.tsv. Report binding coverage separately from
+translated code.
+
+- os: guest threads on host threads, with Horizon priorities and core masks
+  recorded. Mutexes, condition variables, events and semaphores use native
+  primitives. Also TLS, ticks, and heap and memory mapping in the guest arena.
+- fs: RomFS from the patched image through a prebuilt index and memory-mapped
+  reads. Save data goes in data/user/save/ using the console save layout, so
+  console saves can be imported and exported. Commits are atomic.
+- hid: npad styles, buttons and sticks from SDL3 gamepads and the keyboard.
+- vi, oe, applet: display, focus and operation-mode messages, docked and
+  handheld modes (verify the game's render sizes in each), performance mode.
+- audio: the AudioRenderer (section 5).
+- codec: Opus decoding (the hardware Opus service) natively, with libopus.
+- movie: main's 26 movie:: imports (WebM extractor and decoder) on native VP9,
+  Opus and Vorbis decoding.
+- settings, time, account, err, nifm: system language and region, clock, one
+  local user, error display and an offline network state.
+- applets: software keyboard (swkbd, used for naming), controller-support and
+  error applets as ImGui dialogs.
+
+main imports 813 symbols: 775 from sdk (nn::audio 223, nn::os 88, nn::util 74,
+nn::hid 35, nn::fs 27, nn::fontll 24, nn::oe 19, nn::codec 14 and others), 26
+from subsdk0 and 12 unresolved weak symbols. Among those weak symbols is GLSLC,
+the runtime shader compiler, which is not linked: every shader ships
+precompiled.
+
+Horizon schedules threads strictly by priority on each core, while host threads
+run freely. Use host threads for play. Diagnostics get a mode that runs guest
+threads in Horizon order to expose ordering bugs. Frame pacing follows the
+game's own NVN present interval against a 60 Hz virtual vblank. The host clock
+drives that vblank, independent of the monitor's refresh rate.
+
+4. Graphics: NVN on Vulkan
+
+Serve NVN through its bootstrap loader and nvnDeviceGetProcAddress with a
+native implementation on Vulkan 1.3 (dynamic rendering, synchronization2,
+timeline semaphores, descriptor indexing). Use VK_EXT_shader_object and
+extended dynamic state, so NVN's separately bound stages and dynamic state need
+no pipeline permutations. Where shader objects are missing, use the Khronos
+shader-object layer. Also use custom border colours, depth clip control,
+provoking vertex and external host memory, with checked fallbacks. Use volk
+and the Vulkan Memory Allocator. The game draws through NintendoSDK gfx and G3d,
+which main links statically and which call NVN, so NVN stays the boundary.
+
+- Memory pools: CPU-visible pools are guest-arena memory imported into Vulkan,
+  with no copies. GPU-only pools get device-local memory.
+- Textures: deswizzle Maxwell block-linear data with compute shaders on upload,
+  and upload only changed data. Explicit NVN uploads and copies are tracked;
+  page write-watch catches direct CPU writes to texture memory. Render targets
+  stay on the GPU and are reswizzled only for CPU readback. Desktop GPUs lack
+  ASTC, so decode ASTC exactly on the GPU where the game uses it.
+- Shaders: ttyd-tool finds every Maxwell (SM 5.3) shader binary in the RomFS
+  and executables and translates it, with its program header, to SPIR-V ahead
+  of time. The RomFS holds 289 nn::gfx shader files (BNSH, 33,668 variations,
+  all precompiled NVN binaries): 227 in the 28 BFSHA archives in shaders/ and
+  62 in the effect files in effect/. knowledge/shader_files.tsv lists them. spirv-val checks each result. Translations are keyed by content
+  hash. Driver binaries are built at load and persisted in data/local/.
+  Shaders are never compiled on the game thread. A shader missing from the
+  ahead-of-time set is an error in diagnostics. During play it is translated
+  on a worker thread, the affected draws are reported, and the next install
+  includes it.
+- Commands: record NVN command buffers into compact native lists and translate
+  them at queue submission. Preserve draw order, barriers, sync objects and
+  query semantics. Match NVN conventions for window origin, depth mode,
+  provoking vertex, sRGB, samplers and border colours.
+- Presentation: present the NVN window textures to the SDL3 swapchain. The
+  reference is 1x native resolution; higher scales are optional.
+
+5. Audio
+
+The game's sound engine, NintendoWare Atk, is translated with main. Its 223
+nn::audio imports drive the AudioRenderer, which is bound natively. Implement
+nn::audio's AudioRenderer natively for the revision the game requests. That covers voices (PCM, DSP-ADPCM), mixes, splitters, biquads and
+effects, at the game's sample rate and update quantum (normally 48 kHz,
+240 samples). Mix on a dedicated thread into an SDL3 audio stream and detect
+underruns. Automated runs mix normally and mute the output. Compare against
+hardware recordings where available.
+
+6. Accuracy
+
+Match the original game's geometry, textures, lighting, paper and depth
+effects, draw order, UI, text, cutscenes, audio and timing. Compare at matching
+mode (docked or handheld), aspect ratio and framing. Allow harmless
+rasterisation and precision differences; investigate any difference that
+changes appearance or gameplay. Visual parity is the acceptance standard.
+
+Visual references are frames taken from YouTube videos of the original game.
+They are stored in screenshots/ and catalogued in knowledge/references.json.
+Each entry records the video URL, timestamp, uploaded resolution, mode (docked
+or handheld) where known, scene, and the save and inputs that reach the same
+view. Allow for YouTube compression, scaling, frame blending and colour-range
+differences. Prefer the highest uploaded resolution, and direct capture-card
+footage over a filmed screen. Prefer scenes with fixed framing (cutscenes,
+menus, battle intros and set camera angles) over free camera views. Calibrate
+tolerances by comparing the same scene in two independent videos. Mask regions
+that animate independently of game state, such as particles, idle animations
+and timers. Rules that video cannot establish come from executable and asset
+evidence.
+
+Collect references in the order the recompilation reaches scenes. The first
+set covers what boot shows: the startup logos, title screen, file select, the
+opening story sequence, Mario's arrival in Rogueport and the first battle.
+Later sets follow the chapters.
+
+Check instruction semantics against an independent AArch64 reference (Unicorn,
+linked only into ttyd-tool) using generated edge cases. Headless runs can also
+capture function cases (registers plus touched memory) and replay them through
+both.
+
+Cover the prologue and chapters 1-8. Include battles with action commands,
+Stylish moves and the audience; partners and partner switching; the Pit of 100
+Trials, Glitz Pit and Trouble Center; and the Switch release's additions, such
+as its galleries and original-soundtrack option. Also cover cutscenes,
+save/reload and every language in the RomFS. Action-command and Stylish
+windows are frame-exact, so input sampling and frame pacing keep the hardware
+cadence (30 fps; confirm from the present interval). Play the full game
+through before release.
+
+7. Performance
+
+Reference hardware: Ryzen 5 5600X, GeForce RTX 5060 Ti, 32 GB RAM, Windows 11.
+
+During play, hold the game's own cadence with no dropped frames at any monitor
+refresh rate. Benchmark mode runs with a virtual clock, VSync off and no frame
+cap. In it, sustain 360 complete game frames per second at 1x native
+resolution: 2.778 ms for update and render. Measure representative scenes:
+Rogueport, a battle, an effects-heavy field area and menus. Record CPU and GPU
+time, median and 99th-percentile frame times, loading times, peak RAM and VRAM,
+and first versus repeated runs. Average FPS alone is insufficient. If
+translated game code alone exceeds the budget, record the evidence before
+revising the target. Enhancements must hold the same frame-time budgets.
+
+The speed comes from the design itself:
+- code compiled ahead of time, with identity-mapped memory;
+- direct calls, including cross-module imports;
+- register promotion and lazy flags;
+- native hot library routines;
+- zero-copy memory pools;
+- cached shaders and textures, uploaded only when changed.
+Use ThinLTO and PGO trained on the benchmark scenarios. Keep allocation,
+blocking I/O, shader compilation and logging off the game, render and audio
+threads. Logging has compile-time levels and none in generated code. Tracing
+and diagnostic counters are opt-in per run and off during play. A background
+thread writes messages. Add threads only for measured bottlenecks.
+
+8. Autonomous, headless debugging
+
+ttyd-tool provides each diagnostic as a non-interactive command with structured
+JSON results and failure exit codes:
+
+  selftest         crypto, hashing and decompression against known answers
+  verify, extract  check and unpack the NSPs
+  census           instruction, asset and shader counts into knowledge/
+  inspect         address to module, function, bytes and disassembly; RomFS
+                   files, textures and shaders
+  recompile        analysis, generation and coverage reports
+  cpu              instruction and function cases against the reference
+  shader           translate, validate and compare shaders
+  replay           re-render captured frames or single draws offscreen
+  compare          image comparison with masks and tolerances
+  audio            render and analyse audio offline
+  run              headless game runs: offscreen Vulkan, muted audio, virtual
+                   clock, input scripts, save import and screenshot checkpoints
+  bench            benchmark scenarios
+  batch            run a manifest of the above in parallel
+
+Every command runs from the verified files alone, without a window or user
+input. Before the first boot, cases come from executable and asset evidence.
+After it, headless runs also record frame captures (NVN calls plus the memory
+they reference) for offline, draw-by-draw replay.
+
+Failures map to guest addresses, symbols, draws, shaders and RomFS paths.
+Crashes produce guest backtraces: a shadow call stack in diagnostic builds and
+the generated address map otherwise. On a hang, a watchdog dumps every guest
+thread.
+
+Work in batches. Each stage writes ranked queues of unresolved targets, unbound
+exports, unsupported instructions, shader misses and image differences, so one
+pass fixes a whole family. Regenerate and rebuild once per batch, reuse indexed
+analysis instead of rescanning, and rebuild only changed shards. Limit
+compiling and linking to three workers, and run memory-heavy stages one at a
+time. Each batch is compared with the last accepted baseline to flag visual
+and performance regressions.
+
+9. Simplicity
+
+Two executables share one core: ttyd (the game with its settings) and ttyd-tool
+(install, recompilation and diagnostics). Gameplay stays in one process.
+Players need three files. Install.cmd verifies, extracts, recompiles and
+builds. Play.cmd starts the game. README.md explains both. Linux uses
+Install.sh and Play.sh.
+
+  Paper Mario The Thousand Year Door/   the player's NSPs, never modified
+  src/play.cpp, src/tool.cpp            the two executables
+  src/common/       files, hashing, AES, JSON and other shared helpers
+  src/install/      NSP verification, decryption, extraction and asset census
+  src/recompiler/   NSO loading, AArch64 analysis and C++ generation
+  src/cpu/          guest context, memory arena, call tables, CPU helpers
+  src/system/       Switch OS and nn:: bindings
+  src/graphics/     NVN on Vulkan and the shader translator
+  src/audio/        audio renderer
+  src/ui/           SDL3 window, input and ImGui settings
+  src/diagnostics/  batches, captures, comparison and benchmarks
+  knowledge/        verified facts about the supported build
+  tests/            scenarios: save, input script, checkpoints, tolerances
+  screenshots/      reference screenshots (local only)
+  data/local/       extracted files, generated code, caches (local only)
+  data/user/        settings, saves and logs (local only)
+  third_party/      pinned dependencies
+  build/            CMake output (local only)
+
+AES (AES-NI), SHA-256 (SHA-NI with a portable fallback) and LZ4 block
+decoding are small in-tree implementations, checked by ttyd-tool selftest.
+Disassembly for inspection and censuses uses LLVM-C from the required
+Clang/LLVM installation.
+
+Dependencies:
+- SDL3 and Dear ImGui;
+- Vulkan headers, volk and the Vulkan Memory Allocator;
+- stb_image and stb_image_write;
+- Unicorn, in ttyd-tool only;
+- zstd 1.5.7 (decompression only, vendored in third_party/zstd), for RomFS
+  assets;
+- libvpx, libopus and a Vorbis decoder, for movies and Opus streams.
+Pin exact versions and list them in THIRD_PARTY_NOTICES.txt. Add others only
+for proven needs. Keep caches bounded. The project's own code is MIT licensed
+(LICENSE); third-party code keeps its own licences.
+
+10. SDL3 and Vulkan
+
+SDL3 owns windows, events, gamepads, keyboard, audio devices and the Vulkan
+surface. One Vulkan renderer serves Windows x64 and Linux x86-64. Headless runs
+create no window and render offscreen on the same device and code path.
+
+macOS through MoltenVK is a maybe, considered only after Windows and Linux are
+complete. It would need separate validation of shader objects (through the
+Khronos layer), external host memory, presentation and performance on Intel
+and Apple Silicon. On Apple Silicon the generated C++ compiles to native ARM64.
+
+11. User-friendly settings
+
+Use Dear ImGui with its SDL3 and Vulkan backends. The installer (ttyd-tool
+install, opened by Install.cmd) has file pickers for the two NSPs and
+prod.keys. It shows verification and progress, and explains every failure in
+plain words.
+
+In game, a settings overlay (F1 or a controller shortcut) provides:
+- display: window, borderless or fullscreen, monitor, resolution scale (1x is
+  the reference), VSync;
+- docked or handheld mode, and system language;
+- enhancements (section 12), with one Original switch that turns them all off;
+- audio volume and output device;
+- controller and keyboard remapping, with a choice between Nintendo label
+  layout and positional layout;
+- game-file status.
+Support keyboard, mouse and controller navigation, persistent settings,
+restore-defaults and clear errors. Opening the overlay sends the game the same
+focus messages as the HOME menu. Keep diagnostics in a separate advanced view.
+
+12. Enhancements
+
+Enhancements are optional and off by default. Accuracy scenarios always run
+with every enhancement off, and each enhancement gets scenarios of its own.
+Each one is a native source change, compiled ahead of time and tied to
+verified addresses in knowledge/. Game code is never patched at runtime.
+
+- Higher frame rates: game logic keeps its original update rate unless
+  executable evidence shows its timing scales, so action-command and Stylish
+  windows stay frame-exact. The extra frames interpolate camera, model,
+  sprite, UI and effect transforms between game updates, up to any frame cap
+  or unlimited. Establish the game's timing model first: fixed step or delta
+  time, and where its timers live.
+- Ultrawide and other aspect ratios: widen the projection and camera coverage.
+  Keep each HUD and menu element anchored as designed, to the 16:9 area or to
+  the screen edge. Fill or pillarbox regions the game never draws. Verify
+  camera coverage, culling, clipping and HUD placement separately from 16:9
+  parity.
+- Further enhancements join this section under the same rules.
+
+Implementation order
+
+1. Verify and extract the NSPs. Record modules, imports, exports, an
+   instruction census, and shader and asset censuses in knowledge/.
+2. Generate and build every module. Prove CPU cases against the reference.
+3. Boot headless with system bindings until the first frame is submitted,
+   with no unbound export left on that path.
+4. Bring up NVN on Vulkan with ahead-of-time shaders, until the first
+   reference set matches offscreen.
+5. Add input, audio, saves and settings. Play on Windows, then Linux.
+6. Cover the full game in scenarios. Meet visual parity and the performance
+   targets, and apply PGO.
+7. Add enhancements, each with its own scenarios. Then decide on macOS.
+
+References
+
+[1] NSO format: https://switchbrew.org/wiki/NSO
+[2] NCA format: https://switchbrew.org/wiki/NCA
+[3] Horizon SVCs: https://switchbrew.org/wiki/SVC
+[4] Arm Architecture Reference Manual: https://developer.arm.com/documentation/ddi0487/latest
+[5] VK_EXT_shader_object: https://registry.khronos.org/vulkan/specs/latest/man/html/VK_EXT_shader_object.html
+[6] Dear ImGui SDL3 backend: https://github.com/ocornut/imgui/blob/master/backends/imgui_impl_sdl3.h
+[7] Dear ImGui Vulkan backend: https://github.com/ocornut/imgui/blob/master/backends/imgui_impl_vulkan.h
+[8] Unicorn engine: https://www.unicorn-engine.org/
+[9] LLVM releases: https://releases.llvm.org/
+[10] MoltenVK: https://github.com/KhronosGroup/MoltenVK

@@ -1,0 +1,17 @@
+directory	files	stored_bytes	unpacked_bytes	shader_files	shader_variations	embedded_bntx	extensions
+map	1880	1448060176	6065460544	0	0	647	probe.bntx.zst x392, probe.header.zst x392, bfres.zst x256, cam.zst x251, csb.zst x251, ctb.zst x251, +3 more
+mobj	2597	530352644	2558270474	0	0	1493	bfres.zst x1453, csb.zst x1066, light.bfres.zst x78
+graphics	502	691481124	2223928124	0	0	494	bntx.zst x414, detail.bntx.zst x80, data x8
+sound	670	1941989744	1989998288	0	0	0	opus x577, elf.zst x64, bfgrp.bin x27, bfsar x1, bnvib.group.bin x1
+character	435	216292250	1540518040	0	0	432	bfres.zst x431, l.bntx.zst x1, m.bntx.zst x1, w.bntx.zst x1, wl.bntx.zst x1
+ui	277	390233781	1159071304	0	0	260	bfres.zst x264, bntx.zst x13
+effect	32	38621516	171626984	62	6265	32	ptcl.zst x31, bfres.zst x1
+capt	37	39479062	126085640	0	0	9	bfres.zst x37
+shaders	28	11417569	123701856	227	27403	0	bfsha.zst x28
+font	23	26981872	88879608	0	0	18	bffnt.zst x18, bfttf.zst x3, bfotf.zst x2
+script	1246	16907024	63647799	0	0	0	bin.zst x1246
+msg	611	44888864	44888864	0	0	0	msbt x598, msbp x13
+movie	7	25084390	25084390	0	0	0	webm x7
+data	1519	1754152	16399122	0	0	0	elf.zst x1518, tsv x1
+gobj	86	1992097	14366552	0	0	63	bfres.zst x54, bntx.zst x32
+item	9	757500	2075712	0	0	8	bfres.zst x9

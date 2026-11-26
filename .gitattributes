@@ -1,0 +1,4 @@
+# LF everywhere, so generated knowledge files stay byte-identical across checkouts.
+* text=auto eol=lf
+# Windows batch files need CRLF.
+*.cmd text eol=crlf

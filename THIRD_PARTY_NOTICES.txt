@@ -1,0 +1,12 @@
+Third-party components
+
+zstd 1.5.7 (decompression sources only)
+  Location: third_party/zstd (see third_party/zstd/VERSION.txt)
+  Source:   https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+  SHA-256:  eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+  Licence:  BSD 3-Clause (third_party/zstd/LICENSE)
+  Used by:  ttyd-tool, for zstd-compressed RomFS assets
+
+LLVM-C (from the Clang/LLVM installation the build requires; not redistributed)
+  Licence:  Apache License 2.0 with LLVM Exceptions
+  Used by:  ttyd-tool, loaded at run time for AArch64 disassembly in censuses and inspection

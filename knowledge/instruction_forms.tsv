@@ -1,0 +1,1491 @@
+form	rtld	main	subsdk0	sdk	total
+ldr x, [x, #]	128	243740	38137	59911	341916
+mov x, x	88	139181	51795	101723	292787
+add x, x, #	55	174561	37927	68826	281369
+bl #	64	125293	51044	72156	248557
+mov w, #	29	114075	46222	66028	226354
+adrp x, #	76	141872	17657	34417	194022
+ldr x, [x]	22	128685	12296	30074	171077
+b #	53	76220	23638	44792	144703
+ldp x, x, [sp, #]	47	47561	20429	45298	113335
+cbz x, #	22	64941	14160	19608	98731
+ldr w, [x, #]	14	44393	24769	24113	93289
+stp x, x, [sp, #]	43	39292	14758	35764	89857
+cmp w, #	24	30477	19823	28108	78432
+ret	39	28633	11674	32637	72983
+mov w, w	8	16721	16653	36753	70135
+add x, sp, #	9	31638	13014	21862	66523
+cmp x, x	32	41026	8077	17076	66211
+ldr x, [sp, #]	7	31741	12986	21418	66152
+blr x	4	47473	3833	12665	63975
+b.eq #	35	39265	8525	15447	63272
+str x, [x, #]	24	40452	7346	13039	60861
+mov w, wzr	18	31368	13091	14959	59436
+str w, [x, #]	3	28406	13078	16572	58059
+b.ne #	20	25039	11082	17952	54093
+cbz w, #	19	17770	12183	18063	48035
+str xzr, [x, #]	1	40157	2845	4473	47476
+add x, x, x	52	16679	12479	17792	47002
+sub x, x, #	9	23705	7682	12654	44050
+udf #	43	13989	5545	22220	41797
+str x, [sp, #]	4	22060	6422	11663	40149
+ldrb w, [x, #]	13	18826	8717	12559	40115
+mov x, xzr	37	23094	6298	9989	39418
+mov x, sp	13	18443	6554	13451	38461
+ldp x, x, [sp], #	18	17686	6269	13727	37700
+cmp w, w	1	11328	9940	13476	34745
+tbz w, #, #	2	18525	3013	7648	29188
+str x, [x]	4	16746	3603	8786	29139
+cmp x, #	18	19509	2998	5775	28300
+strb w, [x, #]	5	14678	5610	6032	26325
+stp x, x, [sp, #]!	15	13032	4280	8695	26022
+cbnz w, #	11	9185	5871	10930	25997
+stp x, x, [x, #]	6	16500	1784	7270	25560
+ldur x, [x, #]	10	9386	6187	8603	24186
+add w, w, w	0	2918	9806	11342	24066
+movk w, #, lsl #	6	9059	5160	9070	23295
+add x, x, x, lsl #	3	13411	3035	6617	23066
+add w, w, #	0	6204	7887	8732	22823
+movk x, #, lsl #	3	8882	2815	11123	22823
+br x	7	6162	4465	11457	22091
+mov x, #	7	9303	3497	8708	21515
+add sp, sp, #	6	6672	3695	10997	21370
+fmul s, s, s	0	17622	562	2923	21107
+stp xzr, xzr, [x, #]	9	15724	950	4416	21099
+csel x, x, x, eq	0	18264	377	1385	20026
+ldp x, x, [x, #]	2	10589	1818	6877	19286
+and w, w, #	10	6419	4126	8356	18911
+lsr x, x, #	2	5593	3340	9256	18191
+ldr w, [x]	16	5786	5215	6390	17407
+tbnz w, #, #	3	8758	2897	5659	17317
+strb wzr, [x, #]	1	14349	1315	1473	17138
+ldr s, [x, #]	0	15535	258	952	16745
+mov v.#, v.#	0	12706	1035	2816	16557
+sub sp, sp, #	4	5636	2431	8341	16412
+ldr x, [x, x, lsl #]	0	14507	507	790	15804
+fadd s, s, s	0	12713	438	2290	15441
+lsl x, x, #	1	8492	1947	4839	15279
+and x, x, #	8	5261	1886	7976	15131
+sub w, w, w	1	1323	5996	7391	14711
+stp x, x, [x]	8	11917	550	1981	14456
+b.lt #	0	6021	3557	4859	14437
+cbnz x, #	6	8235	1773	4107	14121
+sub w, w, #	1	3610	4047	6409	14067
+str wzr, [x, #]	0	8769	2501	2314	13584
+madd x, x, x, x	10	7986	2652	2935	13583
+b.hs #	10	5270	2367	5719	13366
+stur x, [x, #]	0	8254	1885	2870	13009
+str w, [sp, #]	7	3941	3288	5234	12470
+ldr w, [sp, #]	4	3737	4285	4239	12265
+ldrb w, [x]	18	5313	2905	4003	12239
+str w, [x]	3	2360	3904	5949	12216
+b.hi #	3	4806	2681	4427	11917
+ldp x, x, [x]	0	7078	555	3247	10880
+b.lo #	19	3384	2661	4668	10732
+add x, x, w, uxtw #	0	8983	428	671	10082
+movi d, #	0	8728	575	756	10059
+ldrsw x, [x, #]	0	6135	1107	2782	10024
+sub x, x, x	8	3820	1592	4430	9850
+fcmp s, s	0	9041	187	571	9799
+tst w, #	2	6714	994	2016	9726
+fmov s, w	0	8185	229	1294	9708
+fsub s, s, s	0	8666	85	842	9593
+ldrh w, [x, #]	2	3927	1909	3571	9409
+ldrb w, [x, x]	1	2451	1808	4951	9211
+ldr q, [x, #]	0	7912	0	1030	8942
+fmov s, #	0	7960	159	614	8733
+ldur w, [x, #]	0	2821	2710	3112	8643
+str s, [x, #]	0	7580	130	836	8546
+strh w, [x, #]	0	3306	2536	2686	8528
+sxtw x, w	9	1725	2512	4163	8409
+lsl w, w, #	2	1450	3273	3609	8334
+mul x, x, x	2	1357	2659	4227	8245
+b.ge #	0	3924	1610	2388	7922
+ldr x, [x, x]	2	6736	420	728	7886
+lsl w, w, w	0	409	2591	4566	7566
+lsr w, w, #	2	753	3316	3370	7441
+orr w, w, w	0	1880	2103	3365	7348
+fmul v.#, v.#, v.#	0	6721	0	588	7309
+strb w, [x]	1	3929	1158	2159	7247
+mov v.s[#], v.s[#]	0	6851	7	189	7047
+ldp w, w, [x, #]	1	1826	2076	3137	7040
+b.ls #	4	2680	1328	2868	6880
+stur w, [x, #]	1	2601	1801	2341	6744
+b.le #	0	3210	1477	2009	6696
+str q, [x, #]	0	6376	0	111	6487
+b.gt #	1	2142	1704	2418	6265
+str xzr, [sp, #]	0	4041	545	1646	6232
+ldrb w, [sp, #]	0	4155	614	1440	6209
+fcmp s, #	0	5886	77	152	6115
+asr w, w, #	0	354	3026	2722	6102
+mul w, w, w	1	767	2448	2771	5987
+cmp w, #, lsl #	0	4900	332	424	5656
+orr w, w, #	0	2998	829	1774	5601
+stp xzr, xzr, [sp, #]	0	3305	245	1997	5547
+ldurb w, [x, #]	0	2923	934	1633	5490
+str xzr, [x]	0	2723	1162	1414	5299
+csel x, x, xzr, eq	0	5133	45	92	5270
+fadd v.#, v.#, v.#	0	4251	0	829	5080
+stp w, w, [x, #]	6	631	1962	2275	4874
+strb w, [sp, #]	0	2316	521	1823	4660
+stur xzr, [x, #]	0	2566	608	1435	4609
+ldr s, [x]	0	4134	55	331	4520
+fdiv s, s, s	0	3875	115	500	4490
+ldr x, [x, #]!	2	2580	981	816	4379
+subs x, x, #	1	1282	1164	1854	4301
+orr x, x, #	3	2898	239	921	4061
+mov v.s[#], wzr	0	4053	0	0	4053
+mov v.d[#], v.d[#]	0	3799	0	218	4017
+and w, w, w	0	1257	866	1794	3917
+cset w, eq	1	1699	899	1310	3909
+csel w, w, w, lt	0	506	1529	1762	3797
+ldr q, [sp, #]	0	2914	0	877	3791
+cmn w, #	0	1229	1068	1426	3723
+ldr w, [x, x]	1	1085	1204	1404	3694
+ldrsh w, [x, #]	0	794	1410	1267	3471
+cset w, ne	0	1396	847	1138	3381
+asr x, x, #	3	1870	529	964	3366
+str wzr, [sp, #]	0	1792	730	771	3293
+subs w, w, #	0	777	626	1826	3229
+lsr w, w, w	0	313	895	1936	3144
+ldr x, [sp]	2	1003	790	1311	3106
+madd w, w, w, w	0	323	1296	1482	3101
+mov s, v.s[#]	0	3076	0	8	3084
+strb w, [x, x]	0	485	961	1618	3064
+fmul v.#, v.#, v.s[#]	0	2679	0	289	2968
+fmla v.#, v.#, v.s[#]	0	2901	0	2	2903
+ext v.#, v.#, v.#, #	0	2327	0	571	2898
+ldp d, d, [sp, #]	0	2492	43	360	2895
+bfi w, w, #, #	0	309	1373	1200	2882
+csel x, x, x, lo	1	2067	141	649	2858
+fsub v.#, v.#, v.#	0	2063	0	732	2795
+csel w, w, w, gt	0	203	1190	1305	2698
+ldp s, s, [x, #]	0	2281	48	356	2685
+ld1 { v.s }[#], [x]	0	2661	0	18	2679
+str w, [x, x]	0	946	745	967	2658
+ldr w, [x, x, lsl #]	6	831	667	1153	2657
+asr w, w, w	0	6	1234	1372	2612
+sturb w, [x, #]	4	1227	408	906	2545
+ubfx w, w, #, #	0	570	404	1566	2540
+str q, [sp, #]	0	2008	0	512	2520
+b.pl #	0	2203	54	247	2504
+tbl v.#, { v.# }, v.#	0	2463	0	20	2483
+ldarb w, [x]	0	1619	15	824	2458
+csel x, xzr, x, eq	0	1753	58	644	2455
+ldrh w, [x]	0	626	524	1272	2422
+ldrb w, [x, #]!	1	1257	120	1004	2382
+fcvtzs w, s	0	2135	62	182	2379
+strh w, [x]	0	580	663	1110	2353
+csel w, w, w, eq	0	502	698	1141	2341
+strb wzr, [sp, #]	0	1698	94	534	2326
+add w, w, w, lsl #	0	159	1138	993	2290
+stp d, d, [sp, #]	0	2006	41	237	2284
+scvtf s, w	0	1739	91	413	2243
+ldr q, [x]	0	2017	0	208	2225
+movi v.#, #	0	1961	0	230	2191
+ldr d, [x, #]	0	1137	136	895	2168
+ldr s, [sp, #]	0	1826	134	191	2151
+eor w, w, w	3	631	400	1092	2126
+mvn w, w	0	533	396	1180	2109
+str x, [sp]	1	954	379	766	2100
+sturh w, [x, #]	0	1195	422	482	2099
+cmn x, #	0	1370	119	596	2085
+fmul d, d, d	0	289	198	1586	2073
+stp x, xzr, [x, #]	0	1592	159	317	2068
+stp xzr, xzr, [x]	0	1306	119	590	2015
+subs x, x, x	1	1166	158	620	1945
+adr x, #	1	891	341	707	1940
+orr x, x, x	1	383	320	1236	1940
+stp w, w, [sp, #]	0	398	784	749	1931
+neg w, w	1	281	773	864	1919
+sxth w, w	0	165	865	882	1912
+strh wzr, [x, #]	0	1277	244	370	1891
+bfi x, x, #, #	1	192	545	1128	1866
+fneg s, s	0	1640	18	197	1855
+ldp w, w, [x]	0	105	623	1103	1831
+stp x, x, [sp]	1	790	108	917	1816
+add x, x, w, sxtw #	0	542	392	855	1789
+fadd d, d, d	0	296	190	1249	1735
+tst w, w	0	711	633	386	1730
+str wzr, [x]	0	469	642	616	1727
+strb wzr, [x, x]	0	1361	111	252	1724
+smull x, w, w	0	211	579	895	1685
+subs w, w, w	0	134	899	619	1652
+faddp v.#, v.#, v.#	0	1648	0	1	1649
+stp q, q, [x, #]	0	1322	0	306	1628
+bic w, w, w	0	218	110	1297	1625
+ldp q, q, [x, #]	0	1346	0	278	1624
+stp w, w, [x]	0	85	396	1114	1595
+str xzr, [x, x]	0	1444	87	39	1570
+dup v.#, v.s[#]	0	1483	0	82	1565
+str x, [x], #	0	661	132	767	1560
+ldr x, [x], #	20	1132	149	247	1548
+scvtf s, s	0	1225	61	256	1542
+stur q, [x, #]	0	936	0	606	1542
+ldr d, [sp], #	0	1331	36	166	1533
+str s, [x]	0	1235	37	261	1533
+sbfiz x, x, #, #	0	257	449	818	1524
+fmul s, s, v.s[#]	0	1512	0	0	1512
+ubfx x, x, #, #	0	355	118	1013	1486
+str x, [x, x]	9	640	307	524	1480
+ldrsw x, [sp, #]	0	72	140	1210	1422
+stur wzr, [x, #]	0	627	321	442	1390
+strb wzr, [x]	0	621	220	545	1386
+csinc x, x, x, ne	0	1275	2	103	1380
+fmov d, x	0	404	253	710	1367
+and x, x, x	0	761	232	365	1358
+ldrsw x, [x]	0	595	346	412	1353
+str q, [x]	0	1103	0	228	1331
+smaddl x, w, w, x	0	789	175	352	1316
+cneg w, w, mi	0	164	720	425	1309
+str w, [x], #	0	156	375	771	1302
+stlxr w, x, [x]	2	1060	2	229	1293
+str x, [x, #]!	0	401	422	469	1292
+str s, [sp, #]	0	961	138	189	1288
+ldaxr x, [x]	2	1060	2	222	1286
+eor x, x, x	1	473	21	784	1279
+ldrsh w, [x]	0	49	565	654	1268
+ldurh w, [x, #]	0	329	199	717	1245
+tbnz x, #, #	0	103	785	343	1231
+csel w, w, w, lo	0	111	447	653	1211
+neg x, x	0	561	211	438	1210
+stp q, q, [sp, #]	0	765	45	397	1207
+str w, [sp]	1	198	294	713	1206
+ldp w, w, [sp, #]	0	302	428	461	1191
+stp xzr, x, [x, #]	0	713	97	360	1170
+lsl x, x, x	0	432	134	602	1168
+b.mi #	0	807	123	227	1157
+csel w, w, w, hi	0	50	392	703	1145
+strh w, [sp, #]	0	486	265	375	1126
+ldr q, [sp]	0	949	0	176	1125
+ldr d, [sp, #]	0	732	60	296	1088
+add v.#, v.#, v.#	0	0	51	1031	1082
+eor w, w, #	0	618	176	288	1082
+csel w, w, w, ne	0	160	618	289	1067
+ldr w, [x, #]!	0	362	258	440	1060
+str d, [sp, #]!	0	918	28	113	1059
+ands w, w, #	0	477	158	417	1052
+stp xzr, x, [sp, #]	0	680	44	325	1049
+ldrb w, [x], #	4	145	113	753	1015
+frsqrts v.#, v.#, v.#	0	1010	0	2	1012
+ldur q, [x, #]	0	680	0	332	1012
+ldrsh x, [x, #]	0	275	198	526	999
+ldp s, s, [x]	0	851	11	130	992
+stp x, xzr, [x]	0	495	47	447	989
+rev w, w	0	44	138	806	988
+str d, [sp, #]	0	728	47	205	980
+ldrh w, [x, x, lsl #]	0	288	227	458	973
+ldur s, [x, #]	0	839	33	95	967
+lsr x, x, x	2	245	47	673	967
+msub x, x, x, x	4	559	36	366	965
+umulh x, x, x	3	492	48	413	956
+ldr w, [x, w, uxtw #]	0	229	275	440	944
+udiv x, x, x	4	347	154	437	942
+orr w, w, w, lsl #	0	94	573	272	939
+ldrh w, [x, x]	0	182	222	531	935
+umaddl x, w, w, x	3	428	246	243	920
+stp x, xzr, [sp, #]	0	720	48	146	914
+ldr s, [x, x]	0	756	26	130	912
+ldr x, [x, w, uxtw #]	0	683	96	130	909
+str w, [x, x, lsl #]	0	171	292	439	902
+fmov d, #	0	331	169	394	894
+add x, x, w, sxtw	0	97	393	396	886
+fmla v.#, v.#, v.#	0	880	0	0	880
+strh w, [x, x]	0	202	256	415	873
+stur x, [sp, #]	2	619	77	175	873
+add w, w, w, lsr #	0	92	225	546	863
+sdiv w, w, w	0	154	322	386	862
+str x, [x, x, lsl #]	0	466	112	272	850
+add w, w, w, asr #	0	28	341	462	831
+ldrsb w, [x, #]	0	177	258	395	830
+fcsel s, s, s, mi	0	597	59	161	817
+msub w, w, w, w	0	251	205	358	814
+bic v.#, v.#, v.#	0	784	0	19	803
+ldp q, q, [sp, #]	0	731	0	70	801
+cinc w, w, ne	0	187	367	246	800
+cset w, lo	0	375	111	283	769
+clz w, w	0	178	196	393	767
+udiv w, w, w	0	46	379	307	732
+bic w, w, w, asr #	0	148	371	204	723
+ldr w, [x], #	0	104	212	405	721
+sturb wzr, [x, #]	0	463	48	208	719
+str xzr, [x, #]!	0	384	102	231	717
+sub v.#, v.#, v.#	0	0	53	659	712
+zip1 v.#, v.#, v.#	0	678	0	34	712
+ldp s, s, [sp, #]	0	505	97	105	707
+csel x, x, x, ne	0	458	66	182	706
+ldpsw x, x, [x, #]	0	17	279	405	701
+fabs s, s	0	645	0	53	698
+ldp q, q, [x]	0	523	0	171	694
+stp s, s, [x, #]	0	543	10	140	693
+stp s, s, [sp, #]	0	469	100	123	692
+str q, [sp]	0	568	0	121	689
+csel w, wzr, w, eq	0	161	211	313	685
+umov w, v.h[#]	0	684	0	1	685
+st2 { v.#, v.# }, [x]	0	202	6	476	684
+fcmp d, d	0	105	145	427	677
+strb w, [x], #	0	172	103	398	673
+bfxil w, w, #, #	0	80	265	317	662
+cset w, gt	0	257	283	118	658
+fcsel s, s, s, eq	0	526	1	128	655
+ldxr x, [x]	0	526	0	127	653
+mvn x, x	0	291	109	247	647
+add w, w, #, lsl #	0	13	244	388	645
+cinc w, w, eq	0	253	266	126	645
+stxr w, x, [x]	0	526	0	118	644
+csel x, x, x, hi	0	292	67	280	639
+ldursw x, [x, #]	0	84	264	288	636
+fcvt d, s	0	330	146	159	635
+fcsel s, s, s, gt	0	553	24	56	633
+ldrsw x, [x, x]	0	82	287	262	631
+movk x, #	6	427	84	113	630
+stp xzr, xzr, [sp]	0	314	21	295	630
+ccmp w, #, #, ne	0	422	89	110	621
+ldursh w, [x, #]	0	54	289	276	619
+tst x, #	9	112	30	467	618
+xtn v.#, v.#	0	530	0	79	609
+umull x, w, w	0	128	94	376	598
+eor w, w, w, lsr #	0	416	37	143	596
+ldur d, [x, #]	0	270	4	320	594
+str d, [x, #]	0	111	106	374	591
+csel x, x, x, lt	0	283	111	191	585
+sbfx x, x, #, #	0	153	138	293	584
+ldp d, d, [sp], #	0	479	14	83	576
+ldrsh w, [x, x]	0	118	231	223	572
+stur s, [x, #]	0	474	9	89	572
+fsqrt v.#, v.#	0	571	0	0	571
+fcmeq v.#, v.#, #	0	568	0	1	569
+strh w, [x, x, lsl #]	0	182	185	192	559
+mvn v.#, v.#	0	553	0	2	555
+ldr w, [x, w, sxtw #]	0	160	110	284	554
+ldrh w, [sp, #]	0	285	107	161	553
+fsub d, d, d	0	226	33	293	552
+eor w, w, w, asr #	0	0	276	274	550
+sub w, w, w, lsl #	0	81	306	163	550
+ldp x, x, [sp]	0	236	55	255	546
+b.vs #	0	405	46	93	544
+ldar x, [x]	0	31	11	502	544
+fmov w, s	0	122	11	408	541
+sub x, x, x, lsl #	0	220	58	263	541
+ldrb w, [sp]	0	431	13	93	537
+cinc w, w, lt	0	166	116	252	534
+ldrsh w, [x, x, lsl #]	0	29	291	207	527
+zip2 v.#, v.#, v.#	0	500	0	24	524
+fcmeq v.#, v.#, v.#	0	523	0	0	523
+stp q, q, [x]	0	366	0	153	519
+stur xzr, [sp, #]	0	212	110	197	519
+str xzr, [sp]	0	203	81	230	514
+fdiv d, d, d	0	36	141	334	511
+cset w, lt	0	174	209	126	509
+frsqrte v.#, v.#	0	506	0	1	507
+fcvtzs s, s	0	493	4	9	506
+cmp x, x, asr #	0	361	25	117	503
+ldur x, [sp, #]	0	104	10	380	494
+fcsel s, s, s, ge	0	463	0	26	489
+fcmgt v.#, v.#, v.#	0	472	0	14	486
+tst x, x	0	271	68	143	482
+fcvtzs w, d	0	306	78	97	481
+cmp w, w, uxtb	0	17	106	356	479
+ldr s, [x, #]!	0	250	0	223	473
+ccmp x, x, #, ne	0	336	24	108	468
+add x, x, x, lsr #	3	156	102	201	462
+ldaxr w, [x]	0	91	4	358	453
+add x, x, w, uxtw	0	49	144	259	452
+strh w, [x], #	0	46	183	218	447
+strh wzr, [x]	0	315	59	65	439
+and v.#, v.#, v.#	0	328	2	108	438
+sbfx w, w, #, #	0	63	94	275	432
+cset w, hi	0	165	76	185	426
+strh wzr, [sp, #]	0	260	47	117	424
+fsqrt s, s	0	321	43	57	421
+ld2 { v.#, v.# }, [x]	0	0	11	410	421
+stp w, wzr, [x]	0	35	5	378	418
+fcvt s, d	0	172	58	183	413
+strb w, [sp]	0	162	28	223	413
+adds w, w, #	0	115	112	183	410
+cmp w, w, uxth	0	82	30	298	410
+stp d, d, [sp, #]!	0	351	13	46	410
+add x, x, #, lsl #	0	82	48	277	407
+fmls v.#, v.#, v.#	0	403	0	0	403
+ucvtf s, w	0	310	35	55	400
+sxth x, w	0	8	201	190	399
+ands x, x, #	0	130	121	147	398
+adds x, x, #	0	154	74	163	391
+fcsel s, s, s, vc	0	391	0	0	391
+fcvtzu w, s	0	25	4	362	391
+adds w, w, w	0	48	100	241	389
+and w, w, w, lsr #	0	14	331	41	386
+cmp x, w, sxtw	0	197	74	115	386
+fcsel s, s, s, ne	0	382	0	4	386
+ldr d, [x]	0	135	32	219	386
+ldrsw x, [x, x, lsl #]	0	94	78	213	385
+cset w, ge	0	88	196	100	384
+clrex	0	0	2	374	376
+ldr x, [x, w, sxtw #]	0	188	63	125	376
+ror w, w, #	0	22	81	273	376
+rev64 v.#, v.#	0	142	0	233	375
+fabd s, s, s	0	366	0	6	372
+stp q, q, [sp]	0	221	15	134	370
+sqrdmulh v.#, v.#, v.#	0	0	0	368	368
+ldrb w, [x, w, uxtw]	0	7	148	210	365
+ccmp w, #, #, eq	0	123	45	195	363
+dup v.#, w	0	100	5	256	361
+fmax s, s, s	0	320	13	27	360
+ubfiz w, w, #, #	0	23	119	217	359
+ldr s, [x, w, sxtw #]	0	343	6	8	357
+bfxil x, x, #, #	0	1	116	233	350
+csel w, w, w, ge	0	22	166	162	350
+ucvtf s, s	0	263	34	51	348
+ldr w, [sp]	0	133	70	142	345
+sxtb w, w	0	80	108	148	336
+ldrsb w, [x]	0	59	72	201	332
+bsl v.#, v.#, v.#	0	305	0	20	325
+fminnm s, s, s	0	296	5	22	323
+csinc w, w, wzr, gt	0	53	109	158	320
+bit v.#, v.#, v.#	0	199	0	119	318
+fmin s, s, s	0	269	9	36	314
+csel x, x, x, gt	0	95	95	122	312
+fcsel s, s, s, pl	0	307	0	1	308
+fmaxnm s, s, s	0	281	5	19	305
+str d, [x]	0	48	24	231	303
+cmp x, #, lsl #	0	131	61	109	301
+ldp q, q, [sp]	0	257	0	43	300
+st1 { v.s }[#], [x]	0	290	0	10	300
+smulh x, x, x	3	70	94	132	299
+eor x, x, #	0	199	17	82	298
+str w, [x, w, sxtw #]	0	98	30	170	298
+add x, x, x, asr #	0	208	25	63	296
+tbl v.#, { v.#, v.# }, v.#	0	288	0	7	295
+sqdmulh v.#, v.#, v.#	0	0	38	256	294
+str s, [x, x]	0	209	15	68	292
+fcsel s, s, s, le	0	288	1	2	291
+stlxr w, w, [x]	0	91	4	195	290
+add x, sp, #, lsl #	0	236	22	31	289
+and w, w, w, lsl #	0	258	6	23	287
+stur d, [x, #]	0	110	0	175	285
+csel w, wzr, w, lt	0	18	152	113	283
+movi v.#, #, lsl #	0	222	0	58	280
+cmp w, w, sxth	0	43	144	90	277
+scvtf d, w	0	12	35	230	277
+fneg v.#, v.#	0	123	0	146	269
+cmn w, #, lsl #	0	5	129	132	266
+strb w, [x, w, uxtw]	0	12	233	20	265
+ldrsb w, [x, x]	0	81	101	82	264
+csel w, w, wzr, eq	0	38	81	142	261
+sturh wzr, [x, #]	0	168	36	55	259
+nop	3	70	61	124	258
+csel w, w, wzr, gt	0	74	79	101	254
+ldrb w, [x, w, sxtw]	0	13	170	70	253
+cmp x, w, uxtw	0	141	53	58	252
+csneg w, w, w, ge	0	238	9	0	247
+extr w, w, w, #	0	0	185	59	244
+str w, [x, #]!	0	63	137	44	244
+str w, [x, w, uxtw #]	0	93	50	101	244
+str x, [x, w, uxtw #]	0	127	29	86	242
+cset w, le	0	47	173	20	240
+shadd v.#, v.#, v.#	0	0	0	240	240
+shsub v.#, v.#, v.#	0	0	0	240	240
+bif v.#, v.#, v.#	0	222	0	17	239
+stp wzr, w, [x, #]	0	146	28	62	236
+csinv w, w, w, ls	0	0	233	0	233
+ldrsh x, [x]	0	31	88	108	227
+ldrh w, [x], #	0	41	70	115	226
+adds x, x, x	0	6	21	198	225
+stlrb w, [x]	0	0	1	224	225
+str wzr, [x, x]	0	124	53	47	224
+ldr x, [sp], #	0	100	43	78	221
+stur w, [sp, #]	0	159	4	53	216
+sshll v.#, v.#, #	0	106	21	88	215
+trn2 v.#, v.#, v.#	0	62	0	152	214
+bic x, x, x	2	18	8	185	213
+ccmp x, #, #, ne	0	120	30	63	213
+orr x, x, x, lsl #	0	4	104	105	213
+fcsel s, s, s, lt	0	187	9	12	208
+ldr s, [x, x, lsl #]	0	82	1	124	207
+ldrh w, [x, #]!	0	54	64	89	207
+csel w, w, wzr, ne	0	87	58	61	206
+csinc w, w, wzr, ne	0	45	92	68	205
+orr x, xzr, #	0	52	6	147	205
+ldrsh w, [x], #	0	37	87	80	204
+ror x, x, #	0	43	9	152	204
+sdiv x, x, x	0	14	136	52	202
+csinc w, w, wzr, eq	0	49	66	83	198
+ldp x, x, [x, #]!	0	110	12	74	196
+strb wzr, [sp]	0	143	10	38	191
+tbz x, #, #	0	19	114	58	191
+csel w, wzr, w, lo	0	6	28	154	188
+ccmp w, w, #, ne	6	43	34	103	186
+stxr w, w, [x]	0	0	0	184	184
+sub w, w, w, asr #	0	3	87	94	184
+fmov v.#, #	0	168	0	13	181
+stp w, wzr, [x, #]	0	46	66	67	179
+stp s, s, [x]	0	97	1	79	177
+ucvtf s, x	0	123	8	41	172
+bics wzr, w, w	0	62	13	96	171
+orr w, wzr, #	0	4	77	90	171
+addv b, v.#	0	39	0	131	170
+cmeq v.#, v.#, v.#	0	56	0	112	168
+cneg w, w, lt	0	51	53	64	168
+csinc x, x, xzr, hi	0	137	11	18	166
+fmls v.#, v.#, v.s[#]	0	166	0	0	166
+ldar w, [x]	0	24	15	127	166
+str wzr, [sp]	0	67	27	72	166
+ccmp x, x, #, eq	0	124	8	33	165
+sturh w, [sp, #]	0	125	5	35	165
+ld1r { v.# }, [x]	0	78	0	85	163
+and w, w, w, asr #	0	20	93	48	161
+sqrdmulh v.#, v.#, v.s[#]	0	0	0	160	160
+add w, w, w, uxtb	2	9	75	71	157
+fmov x, d	0	5	1	149	155
+ldrsw x, [x], #	0	11	62	82	155
+orr v.#, v.#, v.#	0	20	0	134	154
+ldpsw x, x, [x]	0	4	64	85	153
+ldrh w, [x, w, uxtw #]	0	8	37	108	153
+stp x, xzr, [sp]	0	120	15	18	153
+trn1 v.#, v.#, v.#	0	0	0	152	152
+str xzr, [x, x, lsl #]	0	89	32	28	149
+csel x, x, xzr, lo	0	6	5	137	148
+aese v.#, v.#	0	0	0	146	146
+ldp d, d, [x, #]	0	8	26	112	146
+stp d, d, [x, #]	0	3	10	132	145
+ld2 { v.#, v.# }, [x], x	0	0	0	144	144
+frecps v.#, v.#, v.#	0	134	0	8	142
+sqadd v.#, v.#, v.#	0	0	26	114	140
+aesimc v.#, v.#	0	0	0	138	138
+ldr h, [x, #]	0	100	6	32	138
+cmn x, x	0	5	34	98	137
+str x, [sp, #]!	1	41	34	60	136
+ldrsh w, [sp, #]	0	40	55	39	134
+ldr q, [x, x]	0	107	0	26	133
+aesmc v.#, v.#	0	0	0	132	132
+ccmp w, #, #, ls	0	71	24	37	132
+ldursh x, [x, #]	0	16	54	62	132
+stp x, x, [x], #	0	35	41	56	132
+addv s, v.#	0	14	1	116	131
+cmp w, w, lsl #	0	2	75	54	131
+sub w, w, #, lsl #	0	15	32	84	131
+clz x, x	1	36	10	83	130
+orr w, w, w, lsr #	0	25	42	62	129
+cset w, mi	0	118	2	8	128
+ldp x, x, [x], #	0	8	86	34	128
+smull v.#, v.#, v.#	0	0	12	116	128
+cset w, hs	0	13	15	98	126
+csel w, w, wzr, lt	0	37	38	50	125
+fneg d, d	0	3	0	122	125
+rev x, x	0	11	31	82	124
+eor x, x, x, lsr #	0	32	0	91	123
+mrs x, TPIDRRO_EL0	0	0	0	123	123
+str q, [x], #	0	51	0	72	123
+sub x, x, w, sxtw	0	9	73	41	123
+ands w, w, w	0	49	14	58	121
+fcsel d, d, d, eq	0	18	0	103	121
+st2 { v.#, v.# }, [x], #	0	36	0	85	121
+str wzr, [x, x, lsl #]	0	14	24	83	121
+smlal v.#, v.#, v.#	0	0	0	120	120
+csel w, wzr, w, ne	0	44	22	53	119
+dmb ish	0	0	0	118	118
+extr x, x, x, #	0	0	0	117	117
+aesd v.#, v.#	0	0	0	116	116
+ccmp x, x, #, hs	0	100	3	13	116
+cinc x, x, ne	0	29	43	43	115
+fmax v.#, v.#, v.#	0	111	0	4	115
+fmin v.#, v.#, v.#	0	111	0	4	115
+ldrh w, [x, w, sxtw #]	0	24	46	45	115
+eor w, w, w, lsl #	0	11	46	57	114
+csinc x, x, xzr, ne	0	80	7	26	113
+ccmp w, #, #, hs	0	10	15	87	112
+sha256h q, q, v.#	0	0	0	112	112
+sha256h2 q, q, v.#	0	0	0	112	112
+str xzr, [x], #	0	42	23	47	112
+stp w, w, [sp]	0	20	36	55	111
+csel w, w, wzr, lo	0	34	17	59	110
+cinc x, x, lt	0	56	30	23	109
+ldr q, [x], #	0	37	0	72	109
+ldrsh w, [x, w, sxtw #]	0	1	60	48	109
+eor v.#, v.#, v.#	0	4	0	104	108
+ldarh w, [x]	0	0	0	108	108
+smlal2 v.#, v.#, v.#	0	0	0	108	108
+stlrh w, [x]	0	0	0	108	108
+adc x, x, xzr	0	0	0	107	107
+cneg w, w, ne	0	5	46	56	107
+ldr s, [x], #	0	31	34	42	107
+ldrsw x, [x, w, sxtw #]	0	24	38	44	106
+orn w, w, w	0	32	17	57	106
+str d, [sp]	0	106	0	0	106
+fcmp d, #	0	5	21	79	105
+ldrsb x, [x, #]	0	12	24	69	105
+str wzr, [x, #]!	0	62	34	9	105
+strb w, [x, #]!	0	15	26	64	105
+strh w, [x, w, sxtw #]	0	6	59	40	105
+csel x, x, xzr, ne	0	36	22	46	104
+stlr wzr, [x]	0	22	2	80	104
+ccmp x, #, #, ls	0	26	5	71	102
+cmeq v.#, v.#, #	0	13	0	89	102
+cset w, ls	0	63	7	32	102
+csinc w, w, w, lt	0	45	20	37	102
+stp xzr, x, [sp]	0	9	6	87	102
+add w, w, w, uxth	0	0	69	32	101
+sha1h s, s	0	0	0	100	100
+fccmp s, s, #, le	0	94	1	3	98
+stp xzr, x, [x]	0	64	7	27	98
+cmn w, w	0	10	19	68	97
+ldr d, [x, x, lsl #]	0	0	9	88	97
+ccmp x, #, #, eq	0	41	21	34	96
+csinv w, w, wzr, ne	0	53	18	25	96
+ldrsh w, [x, w, uxtw #]	0	2	23	71	96
+neg x, x, lsl #	0	2	29	65	96
+fabs d, d	0	0	11	84	95
+cinc x, x, eq	0	20	35	39	94
+stp wzr, w, [sp, #]	0	60	16	18	94
+cneg w, w, le	0	21	44	28	93
+fcvtzs w, s, #	0	17	4	72	93
+sbfiz w, w, #, #	0	0	45	48	93
+ldr q, [x, #]!	0	86	0	5	91
+ld2 { v.#, v.# }, [x], #	0	0	3	86	89
+add sp, sp, #, lsl #	0	23	20	45	88
+add w, w, w, sxth	0	0	66	22	88
+add x, x, w, uxtb #	0	53	9	26	88
+csel x, xzr, x, ne	0	7	13	68	88
+fcmge v.#, v.#, v.#	0	85	0	3	88
+str x, [x, w, sxtw #]	0	2	24	61	87
+ucvtf d, w	0	6	50	31	87
+asr x, x, x	0	6	35	45	86
+stp w, w, [x], #	0	11	29	46	86
+sub x, x, w, uxtw	0	61	8	17	86
+ccmp w, #, #, ge	0	45	10	30	85
+cinc x, x, ls	0	0	0	85	85
+ldrsh x, [x, x, lsl #]	0	2	51	32	85
+scvtf d, d	0	9	34	42	85
+csinc w, w, w, ge	0	35	25	24	84
+sha256su0 v.#, v.#	0	0	0	84	84
+sha256su1 v.#, v.#, v.#	0	0	0	84	84
+ccmp w, #, #, le	0	10	64	9	83
+ccmp w, w, #, eq	0	32	21	30	83
+rbit w, w	0	13	4	66	83
+strh wzr, [x, x]	0	31	17	34	82
+ldrsh x, [x], #	0	4	22	55	81
+sqrshrn v.#, v.#, #	0	0	0	81	81
+sub sp, sp, #, lsl #	0	23	17	41	81
+cmp x, w, uxtb	0	3	43	34	80
+fcvtzs v.#, v.#	0	53	0	27	80
+ldr b, [x, #]	0	75	2	3	80
+scvtf v.#, v.#	0	53	0	27	80
+sha1su0 v.#, v.#, v.#	0	0	0	80	80
+sha1su1 v.#, v.#	0	0	0	80	80
+str s, [x, x, lsl #]	0	41	4	35	80
+neg v.#, v.#	0	0	0	79	79
+scvtf s, x	0	28	28	23	79
+ldp w, w, [x], #	1	4	30	43	78
+neg w, w, lsl #	0	12	44	22	78
+csinc w, w, wzr, hs	0	5	66	6	77
+ldrsw x, [x, #]!	0	44	11	22	77
+ldrsh w, [x, #]!	0	5	35	35	75
+ldursb w, [x, #]	0	8	32	35	75
+ucvtf d, d	0	2	45	28	75
+add x, x, w, uxth #	0	3	9	62	74
+csel w, w, wzr, hi	0	2	52	20	74
+fcvtpu x, s	0	70	4	0	74
+csel x, x, x, ge	0	1	47	25	73
+csinc w, w, wzr, lt	0	26	14	33	73
+prfm pldl1keep, [x, #]	0	5	33	35	73
+csinv x, x, xzr, eq	0	15	37	20	72
+frintm d, d	0	0	3	69	72
+ldaxrb w, [x]	0	0	3	69	72
+ldp d, d, [x]	0	1	7	64	72
+ldxr w, [x]	0	0	0	72	72
+stp w, wzr, [sp, #]	0	16	31	25	72
+cinc w, w, gt	0	7	21	43	71
+frecpe v.#, v.#	0	67	0	4	71
+rev16 w, w	0	0	2	69	71
+cmp w, w, lsr #	0	11	25	34	70
+fccmp s, s, #, pl	0	59	5	6	70
+frintm s, s	0	62	3	5	70
+strh wzr, [x, x, lsl #]	0	2	15	53	70
+bic w, w, w, lsr #	0	22	16	31	69
+csinc w, w, wzr, hi	0	13	17	39	69
+fcsel s, s, s, hi	0	64	0	5	69
+sub w, w, w, lsr #	0	0	11	58	69
+mov w, v.s[#]	0	18	13	37	68
+stlxrb w, w, [x]	0	0	3	65	68
+fccmp s, s, #, ge	0	63	0	4	67
+bic x, x, x, asr #	0	11	40	14	65
+cinv w, w, ge	0	0	52	13	65
+csel w, w, w, mi	0	27	16	22	65
+ldrsh x, [x, x]	0	7	27	31	65
+yield	0	0	0	65	65
+cinc w, w, hi	0	11	19	34	64
+fcvtms w, d	0	0	1	62	63
+fsqrt d, d	0	28	10	25	63
+stlxp w, x, x, [x]	0	0	0	63	63
+ldr d, [x], #	0	6	1	55	62
+mov v.s[#], w	0	0	10	52	62
+str s, [x], #	0	46	7	9	62
+cmp w, w, asr #	0	7	33	21	61
+cmp w, w, sxtb	0	33	9	19	61
+csinc w, wzr, w, ge	0	49	2	9	60
+str d, [x], #	0	10	1	49	60
+fccmp s, s, #, mi	0	56	1	2	59
+fcvtzs x, s	0	33	16	10	59
+ldaxrh w, [x]	0	0	0	59	59
+stlr xzr, [x]	0	1	2	56	59
+csinc x, x, x, eq	0	34	0	23	57
+mov sp, x	0	0	37	20	57
+cset w, pl	0	55	1	0	56
+stlr w, [x]	0	5	15	36	56
+str wzr, [x, w, sxtw #]	0	8	5	43	56
+csel w, wzr, w, hi	0	7	20	28	55
+csetm w, ne	0	30	10	15	55
+fccmp s, s, #, ls	0	53	0	2	55
+fcmge v.#, v.#, #	0	53	0	2	55
+ldr q, [x, x, lsl #]	0	52	0	3	55
+stlxrh w, w, [x]	0	0	0	55	55
+csel w, w, w, le	0	1	27	26	54
+fdiv v.#, v.#, v.#	0	54	0	0	54
+fnmul s, s, s	0	51	0	3	54
+rev32 v.#, v.#	0	0	0	54	54
+shrn v.#, v.#, #	0	0	0	54	54
+cmp x, x, lsr #	6	7	10	30	53
+csel w, wzr, w, gt	0	7	21	25	53
+eor x, x, x, ror #	0	0	0	53	53
+str wzr, [x], #	0	9	15	29	53
+ucvtf d, x	0	1	39	13	53
+sub x, x, w, sxtw #	0	1	22	29	52
+csneg w, w, w, le	0	1	23	27	51
+ldr d, [x, x]	0	1	9	41	51
+csinv w, w, wzr, eq	0	14	12	24	50
+fccmp s, s, #, gt	0	48	1	1	50
+sha1p q, s, v.#	0	0	0	50	50
+sshr v.#, v.#, #	0	5	26	19	50
+strh w, [sp]	0	2	23	25	50
+csinc w, w, w, hs	0	23	5	21	49
+ldaxp x, x, [x]	0	0	0	48	48
+orr x, x, x, lsr #	0	0	23	25	48
+str q, [x, x]	0	37	0	11	48
+str s, [x, #]!	0	35	3	10	48
+b.vc #	0	11	9	27	47
+cinc w, w, ge	0	15	23	9	47
+stp wzr, w, [x]	0	5	39	3	47
+strh w, [x, #]!	0	13	21	13	47
+cmhi v.#, v.#, v.#	0	5	1	40	46
+ldr s, [sp]	0	41	3	2	46
+add x, x, w, uxtb	0	3	25	17	45
+stlrb wzr, [x]	0	0	2	43	45
+stp q, q, [x], #	0	5	0	40	45
+stp x, x, [x, #]!	0	24	10	11	45
+csinc x, x, x, lt	0	44	0	0	44
+csinc w, wzr, w, eq	0	5	21	17	43
+csinv x, x, xzr, ne	0	18	9	16	43
+eor w, w, w, ror #	0	0	0	43	43
+ldr h, [x]	0	21	2	20	43
+mov v.d[#], x	0	0	10	33	43
+st4 { v.#, v.#, v.#, v.# }, [x]	0	24	0	19	43
+ccmp w, w, #, ge	0	6	24	12	42
+add w, w, w, sxth #	0	0	15	26	41
+ccmp w, #, #, lt	0	9	10	22	41
+cinc w, w, hs	0	4	18	19	41
+cinc w, w, le	0	2	28	11	41
+str q, [x, #]!	0	30	0	11	41
+adcs x, x, xzr	0	0	0	40	40
+ldrsw x, [x, w, uxtw #]	0	2	19	19	40
+ldur w, [sp, #]	0	8	1	31	40
+mneg x, x, x	0	1	24	15	40
+mrs x, CNTPCT_EL0	0	0	0	40	40
+sbcs x, x, x	0	0	0	40	40
+strb w, [x, w, sxtw]	0	4	22	14	40
+ccmp w, w, #, le	0	9	9	21	39
+csel x, x, xzr, gt	0	16	11	12	39
+csinv w, w, wzr, ge	0	12	8	19	39
+strh w, [x, w, uxtw #]	0	3	9	27	39
+tst w, w, lsr #	0	11	3	25	39
+csinc w, w, w, le	0	5	17	16	38
+csinc w, w, wzr, lo	0	12	11	15	38
+fcvtzs w, d, #	0	0	32	6	38
+stxp w, x, x, [x]	0	0	0	38	38
+csinc w, w, w, eq	0	11	5	21	37
+dmb ishld	0	0	0	37	37
+ldr s, [x, w, uxtw #]	0	19	1	17	37
+sub x, x, x, lsr #	0	1	7	29	37
+wfe	0	0	0	37	37
+ccmp x, #, #, pl	0	34	2	0	36
+csinc w, w, w, gt	0	5	4	27	36
+sqrshrn h, s, #	0	0	0	36	36
+fcvtms w, s	0	24	3	8	35
+shl v.#, v.#, #	0	2	0	33	35
+stlr x, [x]	0	7	3	25	35
+stxrb w, w, [x]	0	0	0	35	35
+cneg w, w, ge	0	15	7	12	34
+fccmp d, d, #, ls	0	1	0	33	34
+ldp d, d, [x], #	0	1	1	32	34
+ldp w, w, [sp]	0	15	9	10	34
+str d, [x, x]	0	5	0	29	34
+stxrh w, w, [x]	0	0	0	34	34
+sub x, x, #, lsl #	0	2	13	19	34
+csel x, x, x, mi	0	28	0	5	33
+csinv w, w, wzr, hs	0	15	3	15	33
+fcsel d, d, d, vs	0	0	0	33	33
+ld1 { v.s }[#], [x], #	0	33	0	0	33
+ldp q, q, [x], #	0	0	0	33	33
+scvtf d, x	0	3	25	5	33
+strb wzr, [x, #]!	0	11	3	19	33
+csel x, xzr, x, lo	0	15	4	13	32
+csel x, xzr, x, lt	0	14	11	7	32
+csinv x, x, xzr, ge	0	5	27	0	32
+ldr d, [x, w, sxtw #]	0	0	3	29	32
+ldrsb x, [x]	0	3	16	13	32
+mov x, v.d[#]	0	0	4	28	32
+neg w, w, asr #	0	1	10	21	32
+ccmp w, w, #, gt	0	5	11	15	31
+csdb	0	0	31	0	31
+ldxrb w, [x]	0	0	0	31	31
+sbc x, x, x	0	0	31	0	31
+strb wzr, [x, w, uxtw]	0	12	8	11	31
+adcs x, x, x	0	0	0	30	30
+adds x, x, x, lsr #	0	0	0	30	30
+cmp x, x, lsl #	0	8	6	16	30
+csel x, xzr, x, hi	0	7	3	20	30
+csinv w, w, w, lo	0	0	30	0	30
+fcsel d, d, d, ge	0	0	0	30	30
+ldrsh x, [sp, #]	0	0	15	15	30
+ldxrh w, [x]	0	0	0	30	30
+sub w, w, w, sxth	0	1	19	10	30
+cmp x, w, uxth	0	18	2	9	29
+fcvtzu w, d	0	0	20	9	29
+fcvtzu x, d, #	0	0	0	29	29
+frinta s, s	0	24	0	5	29
+str q, [x, x, lsl #]	0	12	0	17	29
+ushll v.#, v.#, #	0	2	0	27	29
+ccmp w, #, #, gt	0	5	4	19	28
+ldur h, [x, #]	0	17	0	11	28
+stp d, d, [x], #	0	0	0	28	28
+stp q, q, [sp, #]!	4	0	0	24	28
+str d, [x, x, lsl #]	0	1	7	20	28
+adc x, xzr, xzr	0	0	0	27	27
+csinc x, x, x, ls	0	20	0	7	27
+csinv w, w, wzr, lo	0	2	1	24	27
+dup v.#, v.h[#]	0	27	0	0	27
+fccmp s, s, #, eq	0	27	0	0	27
+ldrsb w, [sp, #]	0	0	23	4	27
+prfm pstl1keep, [x]	0	0	5	22	27
+st4 { v.s, v.s, v.s, v.s }[#], [x], #	0	0	24	3	27
+cmp xzr, x	0	8	8	10	26
+crc32b w, w, w	0	13	0	13	26
+csinc x, x, x, hs	0	2	0	24	26
+faddp s, v.#	0	26	0	0	26
+frintp s, s	0	25	0	1	26
+ldrsb w, [x], #	0	7	7	12	26
+ccmp w, #, #, lo	0	5	4	16	25
+cinc x, x, gt	0	0	3	22	25
+cneg x, x, mi	0	1	7	17	25
+csel x, x, xzr, hi	0	19	2	4	25
+csneg w, w, w, gt	0	0	13	12	25
+csneg w, w, w, lt	0	0	14	11	25
+fcvtzu x, d	0	1	14	10	25
+ldp q, q, [sp], #	4	0	0	21	25
+pmull v.#, v.#, v.#	0	0	0	25	25
+sha1c q, s, v.#	0	0	0	25	25
+sha1m q, s, v.#	0	0	0	25	25
+smax v.#, v.#, v.#	0	0	7	18	25
+sub w, w, w, uxth	0	16	4	5	25
+ccmp x, x, #, ls	0	1	6	17	24
+cneg w, w, eq	0	3	8	13	24
+fcvtzs x, d	0	8	14	2	24
+ld1 { v.#, v.# }, [x]	0	7	0	17	24
+ld1r { v.# }, [x], #	0	2	0	22	24
+ld4 { v.s, v.s, v.s, v.s }[#], [x], #	0	0	24	0	24
+sub x, x, w, uxtw #	0	2	3	19	24
+uabd v.#, v.#, v.#	0	0	0	24	24
+and w, wzr, #	0	14	4	5	23
+cmp xzr, x, lsr #	0	4	13	6	23
+csel w, w, w, pl	0	5	9	9	23
+csinc w, w, w, ne	0	2	3	18	23
+csinc x, x, xzr, eq	0	8	8	7	23
+csinc x, xzr, x, lt	0	23	0	0	23
+ldr d, [x, w, uxtw #]	0	0	0	23	23
+str s, [sp]	0	22	1	0	23
+ccmp wzr, #, #, eq	0	0	0	22	22
+cinc x, x, hs	0	0	16	6	22
+csinc w, w, wzr, le	0	14	6	2	22
+fcsel s, s, s, ls	0	22	0	0	22
+ldrsb w, [x, #]!	0	4	1	17	22
+ldrsh x, [x, w, sxtw #]	0	0	11	11	22
+ldxp x, x, [x]	0	0	0	22	22
+rbit x, x	1	0	0	21	22
+sqrshrn2 v.#, v.#, #	0	0	0	22	22
+st2 { v.#, v.# }, [x], x	0	0	0	22	22
+stp wzr, wzr, [sp, #]	0	12	6	4	22
+str wzr, [x, w, uxtw #]	0	2	9	11	22
+strb wzr, [x], #	0	6	2	14	22
+stur wzr, [sp, #]	0	9	0	13	22
+sxtb x, w	0	2	9	11	22
+ubfiz x, x, #, #	0	9	5	8	22
+dsb sy	0	0	16	5	21
+fmov s, wzr	0	21	0	0	21
+ldr q, [sp], #	0	0	0	21	21
+ccmp w, w, #, lt	0	5	10	5	20
+dup v.#, v.b[#]	0	20	0	0	20
+fcvtps w, s	0	11	0	9	20
+ldrsh x, [x, w, uxtw #]	0	2	0	18	20
+prfm pldl1keep, [x]	0	2	15	3	20
+smull2 v.#, v.#, v.#	0	0	12	8	20
+stp wzr, wzr, [x, #]	0	3	3	14	20
+stp xzr, xzr, [x, #]!	0	1	4	15	20
+ccmp w, w, #, hs	0	3	7	9	19
+cmgt v.#, v.#, v.#	0	4	0	15	19
+csel x, x, x, ls	0	5	0	14	19
+dup v.#, wzr	0	0	19	0	19
+fccmp s, s, #, ne	0	18	0	1	19
+ldr b, [x]	0	12	0	7	19
+ldrh w, [x, w, uxtw]	0	0	9	10	19
+prfm pldl1strm, [x, #]	0	0	12	7	19
+st1 { v.#, v.# }, [x]	0	7	0	12	19
+st1 { v.#, v.# }, [x], #	0	0	1	18	19
+strh wzr, [x], #	0	2	8	9	19
+add x, x, w, sxth	0	2	5	11	18
+add x, x, w, sxth #	0	0	13	5	18
+add x, x, w, uxth	0	2	0	16	18
+ccmp w, w, #, ls	0	0	6	12	18
+csinc x, x, xzr, gt	0	0	3	15	18
+csinv w, w, wzr, ls	0	8	7	3	18
+csneg w, w, w, eq	0	0	10	8	18
+ld4 { v.#, v.#, v.#, v.# }, [x]	0	2	4	12	18
+st1 { v.#, v.#, v.#, v.# }, [x], #	0	0	0	18	18
+cneg x, x, lt	0	4	8	5	17
+csinc w, wzr, w, ne	0	4	9	4	17
+ld1 { v.#, v.#, v.#, v.# }, [x]	0	5	0	12	17
+ldrsb x, [x, x]	0	3	6	8	17
+ldur q, [sp, #]	0	0	0	17	17
+mneg w, w, w	0	1	1	15	17
+pmull2 v.#, v.#, v.#	0	0	0	17	17
+stlxr w, wzr, [x]	0	0	0	17	17
+str xzr, [x, w, uxtw #]	0	8	1	8	17
+sub w, w, w, uxtb	1	0	4	12	17
+add w, w, w, sxtb	0	12	0	4	16
+bics w, w, w	0	6	4	6	16
+csinc w, w, w, ls	0	2	14	0	16
+csinc w, w, wzr, ge	0	6	6	4	16
+csinc w, wzr, w, ls	0	3	8	5	16
+ld1 { v.# }, [x], #	0	0	16	0	16
+ldr q, [x, w, sxtw #]	0	16	0	0	16
+sshl v.#, v.#, v.#	0	0	0	16	16
+stp d, d, [x]	0	3	1	12	16
+uabdl v.#, v.#, v.#	0	0	0	16	16
+ccmp w, #, #, mi	0	15	0	0	15
+ccmp x, x, #, gt	0	0	11	4	15
+csneg w, w, w, ne	0	0	10	5	15
+ld3 { v.#, v.#, v.# }, [x]	0	0	0	15	15
+ldr d, [x, #]!	0	1	0	14	15
+ldur b, [x, #]	0	9	0	6	15
+stp s, s, [sp]	0	14	0	1	15
+ccmp w, w, #, lo	0	1	4	9	14
+cinc w, w, lo	0	8	3	3	14
+csel x, x, x, hs	0	3	0	11	14
+csinv x, x, xzr, lo	0	0	3	11	14
+ldr h, [sp, #]	0	6	8	0	14
+adcs x, xzr, xzr	0	0	0	13	13
+and x, x, x, asr #	0	2	0	11	13
+ccmp w, w, #, hi	0	3	5	5	13
+crc32cb w, w, w	0	0	0	13	13
+csel w, w, w, hs	0	2	2	9	13
+csinc w, w, wzr, ls	0	6	3	4	13
+csinc w, wzr, w, gt	0	10	0	3	13
+dup v.#, x	0	1	0	12	13
+fcsel d, d, d, mi	0	0	0	13	13
+ldp s, s, [x], #	0	1	1	11	13
+ldr q, [x, w, uxtw #]	0	7	0	6	13
+orr w, w, w, asr #	0	0	13	0	13
+str q, [sp, #]!	0	0	0	13	13
+str xzr, [x, w, sxtw #]	0	1	1	11	13
+sub w, w, w, sxtb	0	1	6	6	13
+uzp1 v.#, v.#, v.#	0	11	0	2	13
+ands x, x, x	0	5	0	7	12
+bics xzr, x, x	0	0	0	12	12
+ccmp x, #, #, lo	0	6	0	6	12
+csel w, w, w, ls	0	4	1	7	12
+csel w, w, w, vs	0	0	0	12	12
+csel w, wzr, w, hs	0	0	0	12	12
+csel x, x, x, le	0	1	4	7	12
+csel x, x, xzr, lt	0	2	9	1	12
+eor x, x, x, lsl #	0	0	0	12	12
+fccmp s, s, #, vc	0	12	0	0	12
+fcsel d, d, d, gt	0	0	7	5	12
+fcsel d, d, d, ne	0	0	0	12	12
+ld1 { v.#, v.# }, [x], #	0	0	0	12	12
+ld1 { v.#, v.#, v.#, v.# }, [x], #	0	0	0	12	12
+ld4 { v.h, v.h, v.h, v.h }[#], [x]	0	0	0	12	12
+ldp d, d, [sp]	0	0	0	12	12
+ldp s, s, [sp]	0	11	0	1	12
+ldp w, w, [x, #]!	0	0	8	4	12
+sqshrn v.#, v.#, #	0	0	0	12	12
+st2 { v.h, v.h }[#], [x], #	0	0	0	12	12
+stp w, w, [x, #]!	0	6	4	2	12
+stp x, xzr, [x], #	0	7	1	4	12
+ccmp w, #, #, hi	0	6	1	4	11
+ccmp x, #, #, ge	0	3	6	2	11
+ccmp x, x, #, hi	0	5	0	6	11
+ccmp x, x, #, lo	0	2	1	8	11
+csetm w, eq	0	7	1	3	11
+csinc x, x, x, lo	0	1	2	8	11
+csinv w, w, wzr, le	0	1	3	7	11
+ld4 { v.h, v.h, v.h, v.h }[#], [x], #	0	0	0	11	11
+ldur d, [sp, #]	0	8	0	3	11
+neg w, w, lsr #	0	0	4	7	11
+st1 { v.#, v.#, v.#, v.# }, [x]	0	3	0	8	11
+stp xzr, xzr, [x], #	0	6	1	4	11
+stur q, [sp, #]	0	0	0	11	11
+ccmn x, #, #, ne	0	10	0	0	10
+cmp x, w, sxth	0	0	6	4	10
+cnt v.#, v.#	0	3	0	7	10
+csetm w, lo	0	9	1	0	10
+csetm w, lt	0	6	2	2	10
+csinc w, w, w, hi	0	3	3	4	10
+csinc w, wzr, w, hs	0	4	4	2	10
+csinc x, xzr, x, eq	0	1	0	9	10
+fccmp d, d, #, ge	0	0	0	10	10
+fcsel s, s, s, lo	0	8	0	2	10
+fcvtzu w, s, #	0	2	2	6	10
+ld2 { v.h, v.h }[#], [x], #	0	0	0	10	10
+ldr d, [sp]	0	7	1	2	10
+ldrh w, [sp]	0	3	2	5	10
+prfm pstl1keep, [x, #]	0	0	3	7	10
+prfm pstl1strm, [x, #]	0	0	0	10	10
+sqsub v.#, v.#, v.#	0	0	4	6	10
+strb wzr, [x, w, sxtw]	0	1	6	3	10
+strh wzr, [sp]	0	7	1	2	10
+sturh wzr, [sp, #]	0	3	0	7	10
+adds w, w, w, lsl #	0	0	7	2	9
+cbz wzr, #	0	0	1	8	9
+ccmp x, x, #, ge	0	1	4	4	9
+cinc w, w, ls	0	4	4	1	9
+csel w, w, wzr, ls	0	1	0	8	9
+csel w, wzr, w, le	0	0	1	8	9
+csetm w, le	0	0	9	0	9
+csinc w, wzr, w, lt	0	0	3	6	9
+csinv w, w, w, ge	0	0	4	5	9
+fcsel s, s, s, vs	0	0	0	9	9
+fcvtas x, d	0	0	0	9	9
+isb	0	0	4	5	9
+ld1 { v.# }, [x]	0	0	9	0	9
+ldpsw x, x, [x], #	0	1	4	4	9
+prfm pldl1strm, [x]	0	0	3	6	9
+ror x, x, x	0	1	0	8	9
+smin v.#, v.#, v.#	0	0	0	9	9
+str s, [x, w, sxtw #]	0	7	0	2	9
+ushl v.#, v.#, v.#	0	0	2	7	9
+adds w, w, w, asr #	0	8	0	0	8
+cneg x, x, le	0	0	8	0	8
+csinv w, w, wzr, gt	0	2	2	4	8
+frinta d, d	0	0	0	8	8
+ld1 { v.#, v.# }, [sp], #	0	0	0	8	8
+ld1 { v.#, v.#, v.#, v.# }, [sp], #	0	0	0	8	8
+ld2 { v.s, v.s }[#], [x], #	0	0	8	0	8
+ldrsb w, [x, w, uxtw]	0	0	7	1	8
+srshr v.#, v.#, #	0	0	8	0	8
+st2 { v.s, v.s }[#], [x], #	0	0	8	0	8
+str d, [x, w, sxtw #]	0	0	0	8	8
+strh wzr, [x, #]!	0	4	2	2	8
+sub w, w, w, uxth #	0	0	8	0	8
+uaddl v.#, v.#, v.#	0	0	0	8	8
+uhadd v.#, v.#, v.#	0	0	0	8	8
+add w, w, w, uxth #	0	0	2	5	7
+ands w, w, w, lsr #	0	0	2	5	7
+cneg w, w, gt	0	1	2	4	7
+cneg x, x, eq	0	0	0	7	7
+csel w, wzr, w, mi	0	6	1	0	7
+csetm w, ge	0	0	7	0	7
+csetm w, gt	0	5	1	1	7
+csinc w, w, wzr, mi	0	3	2	2	7
+csinc x, x, x, ge	0	0	2	5	7
+csinc x, x, x, hi	0	4	0	3	7
+csinc x, xzr, x, hs	0	7	0	0	7
+fccmp d, d, #, ne	0	0	0	7	7
+fcsel d, d, d, hi	0	0	2	5	7
+fcvtzu x, s	0	4	0	3	7
+ld3 { v.b, v.b, v.b }[#], [x]	0	0	0	7	7
+ldr h, [x, x]	0	6	0	1	7
+ldr w, [x, w, uxtw]	0	3	4	0	7
+ldrsb w, [x, w, sxtw]	0	1	3	3	7
+ldrsb x, [x], #	0	0	4	3	7
+ldrsw x, [sp]	0	2	5	0	7
+mrs x, FPSR	0	0	0	7	7
+shll v.#, v.#, #	0	0	0	7	7
+stp x, xzr, [x, #]!	0	6	0	1	7
+add sp, sp, x	0	6	0	0	6
+add x, x, w, sxtb #	0	1	2	3	6
+adds w, w, #, lsl #	0	0	3	3	6
+adds x, x, x, lsl #	0	0	1	5	6
+addv h, v.#	0	0	0	6	6
+csel w, w, wzr, hs	0	0	0	6	6
+csetm w, hs	0	0	3	3	6
+csinv w, w, w, eq	0	1	1	4	6
+csinv w, w, w, ne	0	0	3	3	6
+eon w, w, w	0	0	1	5	6
+fccmp d, d, #, le	0	1	0	5	6
+fccmp d, d, #, vs	0	0	0	6	6
+fccmp s, s, #, hi	0	6	0	0	6
+fcsel d, d, d, lo	0	0	0	6	6
+fcvtzs v.#, v.#, #	0	0	0	6	6
+ldr b, [x, x]	0	2	2	2	6
+ldur q, [x]	0	6	0	0	6
+mrs x, FPCR	0	0	0	6	6
+orn v.#, v.#, v.#	0	0	0	6	6
+smsubl x, w, w, x	0	0	0	6	6
+stp wzr, w, [sp]	0	4	0	2	6
+stp xzr, x, [x, #]!	0	5	1	0	6
+strh wzr, [x, w, uxtw #]	0	2	0	4	6
+stur d, [sp, #]	0	4	0	2	6
+stur q, [x]	0	6	0	0	6
+sub sp, sp, x	0	6	0	0	6
+sub x, x, w, sxth	0	0	1	5	6
+sub x, x, x, asr #	0	4	2	0	6
+ushr v.#, v.#, #	0	0	0	6	6
+ccmn x, #, #, hs	0	0	0	5	5
+ccmp x, #, #, hi	0	3	0	2	5
+ccmp x, #, #, hs	0	0	1	4	5
+cinc x, x, hi	0	0	0	5	5
+cmp x, w, sxtw #	0	0	1	4	5
+cneg w, w, hs	0	1	1	3	5
+cneg x, x, ne	0	3	0	2	5
+csel x, x, xzr, vs	0	0	5	0	5
+csel x, xzr, x, gt	0	0	1	4	5
+cset w, vs	0	3	0	2	5
+csinc w, w, wzr, pl	0	4	1	0	5
+csinc x, x, x, le	0	0	2	3	5
+csinv x, x, x, eq	0	0	0	5	5
+dup v.#, v.d[#]	0	5	0	0	5
+fccmp d, d, #, mi	0	0	2	3	5
+fccmp s, s, #, lt	0	5	0	0	5
+fcsel d, d, d, lt	0	1	0	4	5
+fnmul d, d, d	0	0	0	5	5
+frintx s, s	0	1	0	4	5
+ldar wzr, [x]	0	1	0	4	5
+ldurh w, [sp, #]	0	0	1	4	5
+ldursb x, [x, #]	0	0	4	1	5
+msr FPSR, x	0	0	0	5	5
+negs x, x	0	0	0	5	5
+prfm pldl1keep, [x, x]	0	0	5	0	5
+prfm pldl2strm, [x]	0	0	0	5	5
+prfm pstl2strm, [x]	0	0	0	5	5
+rev16 v.#, v.#	0	0	0	5	5
+saddlv d, v.#	0	0	5	0	5
+sqadd s, s, s	0	0	5	0	5
+sub w, w, w, sxth #	0	0	5	0	5
+sub x, sp, #	0	0	0	5	5
+subs w, w, #, lsl #	0	0	2	3	5
+subs w, w, w, lsr #	0	0	1	4	5
+subs x, x, #, lsl #	0	2	2	1	5
+add w, wzr, w	0	1	3	0	4
+bfi w, wzr, #, #	0	0	4	0	4
+ccmn w, #, #, ne	0	1	3	0	4
+cinv x, x, lt	0	0	0	4	4
+cmn x, #, lsl #	0	0	2	2	4
+csetm w, hi	0	4	0	0	4
+csinc w, wzr, w, hi	0	2	1	1	4
+dsb ish	0	0	0	4	4
+eor x, x, x, asr #	0	0	0	4	4
+fabs v.#, v.#	0	0	0	4	4
+fcvtzu d, d	0	0	0	4	4
+fcvtzu w, d, #	0	0	4	0	4
+fmax d, d, d	0	4	0	0	4
+fmin d, d, d	0	4	0	0	4
+frintx d, d	0	0	0	4	4
+ld1 { v.h }[#], [x], #	0	0	0	4	4
+ld4 { v.h, v.h, v.h, v.h }[#], [x], x	0	0	0	4	4
+ldar xzr, [x]	0	0	0	4	4
+ldp q, q, [x, #]!	0	1	0	3	4
+ldrsh w, [x, w, uxtw]	0	0	2	2	4
+ldxp xzr, x, [x]	0	0	0	4	4
+mov v.d[#], xzr	0	0	0	4	4
+ngcs x, x	0	0	0	4	4
+orr v.#, #, lsl #	0	0	0	4	4
+rev16 x, x	0	0	4	0	4
+rev32 x, x	0	0	4	0	4
+ror w, w, w	0	0	2	2	4
+scvtf v.#, v.#, #	0	0	0	4	4
+sqabs v.#, v.#	0	0	4	0	4
+sqrshl v.#, v.#, v.#	0	0	4	0	4
+st1 { v.h }[#], [x], #	0	0	0	4	4
+ushll2 v.#, v.#, #	0	0	0	4	4
+uxtb w, w	0	0	0	4	4
+uxth w, w	0	0	0	4	4
+add w, w, w, uxtb #	0	1	2	0	3
+bic w, w, w, lsl #	0	0	1	2	3
+ccmp x, #, #, le	0	0	1	2	3
+ccmp x, x, #, le	0	0	1	2	3
+cinc x, x, ge	0	0	1	2	3
+cinv w, w, lt	0	0	0	3	3
+cinv w, w, ne	0	0	0	3	3
+cinv x, x, le	0	0	1	2	3
+cmge v.#, v.#, #	0	0	0	3	3
+cneg w, w, lo	0	1	1	1	3
+cneg w, w, pl	0	1	1	1	3
+csel w, wzr, wzr, hi	0	0	0	3	3
+csel x, x, xzr, ls	0	1	0	2	3
+csel x, x, xzr, mi	0	3	0	0	3
+csel x, xzr, x, mi	0	0	3	0	3
+csinc w, w, w, lo	0	0	2	1	3
+csinc w, w, w, mi	0	3	0	0	3
+csinv w, w, w, gt	0	0	2	1	3
+dmb ishst	0	1	0	2	3
+fccmp s, s, #, vs	0	0	0	3	3
+fcvtas w, s	0	3	0	0	3
+fmaxnm d, d, d	0	0	0	3	3
+frintp d, d	0	0	1	2	3
+hint #	0	0	0	3	3
+ldr h, [x, x, lsl #]	0	1	1	1	3
+ldrsh w, [sp]	0	0	2	1	3
+mrs x, CTR_EL0	0	0	0	3	3
+msr FPCR, x	0	0	0	3	3
+msr TPIDR_EL0, x	0	0	0	3	3
+mul v.#, v.#, v.#	0	0	1	2	3
+mvni v.#, #, lsl #	0	0	0	3	3
+prfm pldl2keep, [x, #]	0	3	0	0	3
+prfm pldl2keep, [x]	0	3	0	0	3
+prfum pldl1keep, [x, #]	0	2	0	1	3
+sqxtn s, d	0	0	3	0	3
+st4 { v.#, v.#, v.#, v.# }, [x], #	0	2	0	1	3
+stp s, s, [x], #	0	1	0	2	3
+str s, [x, w, uxtw #]	0	1	1	1	3
+str w, [sp, #]!	0	0	0	3	3
+sub x, x, w, uxth	0	0	1	2	3
+tbnz wzr, #, #	0	0	0	3	3
+adds x, x, w, uxtw	0	0	0	2	2
+cbnz wzr, #	0	0	1	1	2
+ccmn w, #, #, ge	0	0	0	2	2
+ccmp x, #, #, lt	0	0	2	0	2
+cinv w, w, eq	0	0	0	2	2
+cinv w, w, hs	0	0	1	1	2
+cinv w, w, le	0	0	1	1	2
+crc32x w, w, x	0	1	0	1	2
+csel w, w, wzr, mi	0	2	0	0	2
+csel w, wzr, w, ge	0	1	1	0	2
+csel w, wzr, wzr, eq	0	0	0	2	2
+csel w, wzr, wzr, ne	0	0	0	2	2
+csel x, xzr, x, hs	0	0	1	1	2
+cset w, vc	0	2	0	0	2
+csetm w, pl	0	2	0	0	2
+csetm x, ge	0	0	1	1	2
+csetm x, lt	0	0	0	2	2
+csinc x, x, x, gt	0	0	2	0	2
+csinc x, xzr, x, ge	0	2	0	0	2
+csinc x, xzr, x, gt	0	2	0	0	2
+csinv w, w, w, lt	0	0	1	1	2
+csinv w, w, wzr, hi	0	1	0	1	2
+csinv w, w, wzr, lt	0	0	1	1	2
+csinv x, x, xzr, gt	0	0	2	0	2
+csinv x, x, xzr, le	0	0	1	1	2
+csinv x, x, xzr, pl	0	0	2	0	2
+csneg w, wzr, w, gt	0	2	0	0	2
+csneg w, wzr, w, lt	0	0	0	2	2
+csneg x, xzr, x, eq	0	0	2	0	2
+dmb sy	0	0	0	2	2
+fabd d, d, d	0	0	2	0	2
+fccmp d, d, #, eq	0	0	0	2	2
+fccmp d, d, #, gt	0	0	2	0	2
+fcvtas x, s	0	0	0	2	2
+fcvtl v.#, v.#	0	0	0	2	2
+fcvtms x, d	0	0	0	2	2
+fcvtpu w, s	0	2	0	0	2
+fcvtzs d, d	0	1	0	1	2
+fcvtzs x, s, #	0	0	2	0	2
+fcvtzu v.#, v.#	0	0	0	2	2
+fminnm v.#, v.#, v.#	0	0	0	2	2
+frinti s, s	0	1	0	1	2
+frintm v.#, v.#	0	0	0	2	2
+frintz s, s	0	1	0	1	2
+ic ivau, x	0	0	0	2	2
+ld4 { v.#, v.#, v.#, v.# }, [x], #	0	0	0	2	2
+ldaxp xzr, x, [x]	0	0	0	2	2
+ldp s, s, [x, #]!	0	1	0	1	2
+ldp x, xzr, [sp], #	1	0	0	1	2
+ldpsw x, x, [sp, #]	0	0	1	1	2
+ldr b, [x, w, sxtw]	0	2	0	0	2
+ldr w, #	0	0	2	0	2
+ldrb wzr, [x]	0	2	0	0	2
+ldrsh x, [sp]	0	0	1	1	2
+lsl w, w, wzr	0	0	0	2	2
+lsl w, wzr, #	0	0	1	1	2
+movi v.#, #, msl #	0	0	0	2	2
+mrs x, TPIDR_EL0	0	0	0	2	2
+mvni v.#, #	0	0	0	2	2
+mvni v.#, #, msl #	0	0	0	2	2
+neg x, x, lsr #	0	0	2	0	2
+negs w, w	0	0	1	1	2
+smaxv s, v.#	0	0	0	2	2
+sqrshrn s, d, #	0	0	2	0	2
+sqshl s, s, s	0	0	2	0	2
+sqxtn h, s	0	0	2	0	2
+st1 { v.s }[#], [x], #	0	0	0	2	2
+st4 { v.h, v.h, v.h, v.h }[#], [x], #	0	0	0	2	2
+stp x, xzr, [sp, #]!	1	0	0	1	2
+str d, [x, #]!	0	0	0	2	2
+str d, [x, w, uxtw #]	0	0	0	2	2
+str w, [x, w, sxtw]	0	0	0	2	2
+stxr w, wzr, [x]	0	0	0	2	2
+subs w, w, w, lsl #	0	0	1	1	2
+svc #0x26	1	0	0	1	2
+svc #0x27	1	0	0	1	2
+svc #0x28	1	0	0	1	2
+svc #0x6	1	0	0	1	2
+tbz xzr, #, #	0	0	2	0	2
+uaddlv h, v.#	0	0	0	2	2
+umsubl x, w, w, x	0	0	1	1	2
+adcs w, w, w	0	0	0	1	1
+add x, x, wzr, uxtw	0	0	0	1	1
+add x, x, xzr	0	0	1	0	1
+and w, wzr, w, lsr #	0	1	0	0	1
+and x, x, x, lsr #	0	0	1	0	1
+bfxil w, wzr, #, #	0	0	1	0	1
+bic v.#, #	0	0	1	0	1
+cbnz xzr, #	0	0	0	1	1
+ccmn w, #, #, eq	0	0	1	0	1
+ccmn x, #, #, eq	0	0	1	0	1
+ccmp w, #, #, pl	0	1	0	0	1
+ccmp x, #, #, gt	0	0	1	0	1
+ccmp x, x, #, lt	0	0	0	1	1
+cinc x, x, lo	0	0	1	0	1
+cinv x, x, ne	0	0	0	1	1
+cmhs v.#, v.#, v.#	0	0	1	0	1
+cmn w, w, lsl #	0	0	0	1	1
+cmn x, x, lsl #	0	0	0	1	1
+cmp x, w, sxtb	0	0	0	1	1
+cneg w, w, ls	0	0	0	1	1
+crc32cx w, w, x	0	0	0	1	1
+csel w, wzr, wzr, lo	0	0	1	0	1
+csel w, wzr, wzr, lt	0	0	1	0	1
+csel x, x, x, vs	0	0	0	1	1
+csel x, x, xzr, ge	0	1	0	0	1
+csel x, xzr, x, ge	0	0	1	0	1
+csel x, xzr, xzr, hi	0	1	0	0	1
+csel x, xzr, xzr, ne	0	1	0	0	1
+cset x, lo	0	0	0	1	1
+csetm w, mi	0	1	0	0	1
+csinc w, w, w, pl	0	1	0	0	1
+csinc w, wzr, w, le	0	0	0	1	1
+csinc w, wzr, w, lo	0	0	0	1	1
+csinc x, x, x, pl	0	0	0	1	1
+csinc x, x, xzr, lo	0	1	0	0	1
+csinc x, x, xzr, mi	0	1	0	0	1
+csinc x, xzr, x, ls	0	0	0	1	1
+csneg w, w, w, lo	0	0	1	0	1
+csneg w, w, w, ls	0	0	0	1	1
+csneg w, wzr, w, ge	0	0	0	1	1
+csneg w, wzr, w, hs	0	0	1	0	1
+csneg w, wzr, w, lo	0	1	0	0	1
+csneg x, x, x, hi	0	0	0	1	1
+csneg x, xzr, x, ne	0	0	0	1	1
+dc civac, x	0	0	0	1	1
+dc cvau, x	0	0	0	1	1
+dmb st	0	0	0	1	1
+fccmp d, d, #, lt	0	0	1	0	1
+fccmp d, d, #, pl	0	0	0	1	1
+fcsel d, d, d, ls	0	0	0	1	1
+fcvtps w, d	0	1	0	0	1
+fmadd d, d, d, d	0	0	0	1	1
+fmadd s, s, s, s	0	0	0	1	1
+fminnm d, d, d	0	0	0	1	1
+fmov d, xzr	0	1	0	0	1
+frinti d, d	0	0	0	1	1
+frintz d, d	0	0	0	1	1
+ld1 { v.s }[#], [x], x	0	0	0	1	1
+ld3 { v.#, v.#, v.# }, [x], #	0	0	0	1	1
+ld3r { v.#, v.#, v.# }, [x]	0	0	0	1	1
+ldaxr wzr, [x]	0	0	0	1	1
+ldpsw x, x, [sp]	0	0	0	1	1
+ldr h, [sp]	0	0	0	1	1
+ldr h, [x, w, uxtw #]	0	1	0	0	1
+ldr w, [x, w, sxtw]	0	0	0	1	1
+ldrb wzr, [x, x]	0	1	0	0	1
+msr NZCV, x	0	0	0	1	1
+msr NZCV, xzr	0	0	0	1	1
+neg w, wzr	0	0	0	1	1
+orr x, x, xzr	0	0	0	1	1
+prfm pstl1keep, [x, x]	0	0	1	0	1
+sbcs w, w, w	0	0	0	1	1
+sevl	0	0	0	1	1
+smaxv h, v.#	0	0	1	0	1
+smlal v.#, v.#, v.s[#]	0	0	0	1	1
+sqdmulh s, s, s	0	0	1	0	1
+sqxtn v.#, v.#	0	0	0	1	1
+st1 { v.d }[#], [x]	0	0	0	1	1
+st3 { v.#, v.#, v.# }, [x]	0	0	0	1	1
+st3 { v.#, v.#, v.# }, [x], #	0	0	0	1	1
+stlxr w, xzr, [x]	0	0	0	1	1
+stp d, d, [sp]	0	0	0	1	1
+stp q, q, [x, #]!	0	1	0	0	1
+stp s, s, [x, #]!	0	0	0	1	1
+stp w, wzr, [sp]	0	1	0	0	1
+stp wzr, w, [x, #]!	0	0	0	1	1
+str q, [x, w, sxtw #]	0	1	0	0	1
+strh w, [x, w, sxtw]	0	0	1	0	1
+strh wzr, [x, w, sxtw #]	0	0	0	1	1
+strh wzr, [x, xzr, lsl #]	0	0	0	1	1
+stxr w, xzr, [x]	0	0	0	1	1
+sub w, w, w, uxtb #	0	0	1	0	1
+sub x, x, w, sxth #	0	0	1	0	1
+subs w, w, w, sxth	0	1	0	0	1
+subs w, w, w, uxth	0	0	0	1	1
+subs x, x, x, asr #	0	1	0	0	1
+subs x, x, x, lsl #	0	0	0	1	1
+svc #0x1	0	0	0	1	1
+svc #0x10	0	0	0	1	1
+svc #0x11	0	0	0	1	1
+svc #0x12	0	0	0	1	1
+svc #0x13	0	0	0	1	1
+svc #0x14	0	0	0	1	1
+svc #0x15	0	0	0	1	1
+svc #0x16	0	0	0	1	1
+svc #0x17	0	0	0	1	1
+svc #0x18	0	0	0	1	1
+svc #0x19	0	0	0	1	1
+svc #0x1a	0	0	0	1	1
+svc #0x1b	0	0	0	1	1
+svc #0x1c	0	0	0	1	1
+svc #0x1d	0	0	0	1	1
+svc #0x1f	0	0	0	1	1
+svc #0x2	0	0	0	1	1
+svc #0x21	0	0	0	1	1
+svc #0x22	0	0	0	1	1
+svc #0x23	0	0	0	1	1
+svc #0x25	0	0	0	1	1
+svc #0x29	0	0	0	1	1
+svc #0x2a	0	0	0	1	1
+svc #0x2c	0	0	0	1	1
+svc #0x2d	0	0	0	1	1
+svc #0x2f	0	0	0	1	1
+svc #0x3	0	0	0	1	1
+svc #0x32	0	0	0	1	1
+svc #0x33	0	0	0	1	1
+svc #0x34	0	0	0	1	1
+svc #0x35	0	0	0	1	1
+svc #0x36	0	0	0	1	1
+svc #0x4	0	0	0	1	1
+svc #0x40	0	0	0	1	1
+svc #0x41	0	0	0	1	1
+svc #0x43	0	0	0	1	1
+svc #0x44	0	0	0	1	1
+svc #0x45	0	0	0	1	1
+svc #0x48	0	0	0	1	1
+svc #0x49	0	0	0	1	1
+svc #0x4b	0	0	0	1	1
+svc #0x5	0	0	0	1	1
+svc #0x50	0	0	0	1	1
+svc #0x51	0	0	0	1	1
+svc #0x52	0	0	0	1	1
+svc #0x7	0	0	0	1	1
+svc #0x70	0	0	0	1	1
+svc #0x72	0	0	0	1	1
+svc #0x8	0	0	0	1	1
+svc #0x9	0	0	0	1	1
+svc #0xa	0	0	0	1	1
+svc #0xb	0	0	0	1	1
+svc #0xc	0	0	0	1	1
+svc #0xd	0	0	0	1	1
+svc #0xe	0	0	0	1	1
+svc #0xf	0	0	0	1	1
+tbnz xzr, #, #	0	0	1	0	1
+tbz wzr, #, #	0	0	0	1	1
+uaddw v.#, v.#, v.#	0	0	0	1	1
+umov w, v.b[#]	0	0	0	1	1
+uqxtn v.#, v.#	0	0	0	1	1
+usra v.#, v.#, #	0	0	0	1	1
+xtn2 v.#, v.#	0	0	0	1	1

@@ -1,0 +1,201 @@
+// ttyd-tool: install, recompilation and diagnostics (DESIGN.txt section 8).
+//
+// Every command is non-interactive, prints progress to stderr, prints a JSON
+// result to stdout (also saved in data/local/reports/<command>.json) and exits with:
+//   0 success, 1 a check failed or the input is unsupported, 2 usage error, 3 internal error.
+
+#include <print>
+
+#include "common/aes.h"
+#include "common/cpu.h"
+#include "common/file.h"
+#include "common/json.h"
+#include "common/sha256.h"
+#include "install/assets.h"
+#include "install/install.h"
+#include "recompiler/census.h"
+#include "recompiler/lz4.h"
+#include "recompiler/nso.h"
+
+using namespace ttyd;
+
+namespace {
+
+constexpr const char* kUsage = R"(usage: ttyd-tool <command> [options]
+
+commands:
+  selftest   check the crypto, hashing and decompression code against known answers
+  verify     check the NSPs and keys without writing anything
+  extract    verify, then unpack the game into data/local and record findings in knowledge
+  census     count instructions, assets and shaders in the extracted files
+
+options:
+  --game <dir>       folder with the NSPs     (default: "Paper Mario The Thousand Year Door")
+  --keys <dir>       folder with prod.keys    (default: <game>/Keys)
+  --local <dir>      extracted and generated files (default: data/local)
+  --knowledge <dir>  verified findings        (default: knowledge)
+)";
+
+int command_selftest(JsonWriter& result) {
+    int failures = 0;
+    result.key("tests").begin_array();
+    auto check = [&](std::string_view name, bool ok) {
+        result.begin_object().field("name", name).field("ok", ok).end_object();
+        if (!ok) ++failures;
+    };
+
+    // FIPS-197 appendix C.1
+    const auto key = *parse_hex("000102030405060708090a0b0c0d0e0f");
+    const auto plain = *parse_hex("00112233445566778899aabbccddeeff");
+    u8 block[16];
+    const Aes128 aes(key);
+    aes.encrypt_block(plain.data(), block);
+    check("aes128 encrypt (FIPS-197)", hex(block) == "69c4e0d86a7b0430d8cdb78070b4c55a");
+    aes.decrypt_block(block, block);
+    check("aes128 decrypt (FIPS-197)", hex(block) == hex(plain));
+
+    // CTR keystream block i is AES(counter_i); compare bulk and single-block paths.
+    std::vector<u8> zeros(16 * 11, 0);
+    aes.ctr_xor(0x0102030405060708ull, 0xFFFFFFFFFFFFFFF8ull, zeros);
+    bool ctr_ok = true;
+    for (u64 i = 0; i < 11; ++i) {
+        u8 counter[16], expect[16];
+        store_be64(counter, 0x0102030405060708ull);
+        store_be64(counter + 8, 0xFFFFFFFFFFFFFFF8ull + i);
+        aes.encrypt_block(counter, expect);
+        ctr_ok &= std::memcmp(expect, zeros.data() + 16 * i, 16) == 0;
+    }
+    check("aes128 ctr keystream", ctr_ok);
+
+    const std::pair<std::string, std::string> vectors[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {std::string(1000000, 'a'), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"},
+    };
+    for (const bool hardware : {false, true}) {
+        if (hardware && !cpu_has_sha()) continue;
+        sha256_set_hardware(hardware);
+        for (const auto& [text, digest] : vectors)
+            check(std::format("sha256 {} ({} bytes)", hardware ? "sha-ni" : "portable", text.size()),
+                  hex(Sha256::of({reinterpret_cast<const u8*>(text.data()), text.size()})) == digest);
+    }
+    if (cpu_has_sha()) {
+        std::vector<u8> data(70000);
+        u32 x = 12345;
+        for (auto& b : data) b = static_cast<u8>((x = x * 1103515245 + 12345) >> 16);
+        bool same = true;
+        for (size_t n : {0, 1, 55, 56, 63, 64, 65, 127, 128, 1000, 65536, 70000}) {
+            sha256_set_hardware(false);
+            const auto a = Sha256::of(std::span(data).first(n));
+            sha256_set_hardware(true);
+            same &= a == Sha256::of(std::span(data).first(n));
+        }
+        check("sha256 sha-ni matches portable", same);
+    }
+    sha256_set_hardware(true);
+
+    const auto lz4 = [](std::string_view in_hex, size_t size) {
+        const auto in = *parse_hex(in_hex);
+        std::string out(size, '\0');
+        lz4_decompress(in, {reinterpret_cast<u8*>(out.data()), out.size()});
+        return out;
+    };
+    check("lz4 literals", lz4("5068656c6c6f", 5) == "hello");
+    check("lz4 overlapping match", lz4("32616263" "0300", 9) == "abcabcabc");
+    bool rejected = false;
+    try {
+        lz4("3261626308" "00", 9);
+    } catch (const Failure&) {
+        rejected = true;
+    }
+    check("lz4 rejects bad offsets", rejected);
+    result.end_array();
+
+    result.field("sha256_hardware", cpu_has_sha()).field("aes_ni", cpu_has_aes());
+    result.field("ok", failures == 0);
+    return failures == 0 ? 0 : 1;
+}
+
+int command_census(const InstallPaths& paths, JsonWriter& result) {
+    std::vector<NsoModule> modules;
+    for (const char* name : {"rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk"}) {
+        const fs::path path = paths.local / "exefs" / name;
+        if (fs::exists(path)) modules.push_back(load_nso(read_file(path), name));
+    }
+    if (modules.empty()) fail("no modules in {}; run ttyd-tool extract first", display(paths.local / "exefs"));
+    fs::create_directories(paths.knowledge);
+    JsonWriter census;
+    census.begin_object();
+    census.field("note", "Generated by ttyd-tool census from the extracted files. Do not edit by hand.");
+    std::println(stderr, "instruction census");
+    census.key("instructions");
+    write_instruction_census(modules, paths.knowledge, census);
+    std::println(stderr, "asset census");
+    census.key("assets");
+    write_asset_census(paths.local / "romfs", paths.knowledge, census);
+    census.end_object();
+    write_text(paths.knowledge / "census.json", census.text());
+    result.field("ok", true).field("knowledge", "census.json");
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2 || std::string_view(argv[1]) == "help" || std::string_view(argv[1]) == "--help") {
+        std::print("{}", kUsage);
+        return argc < 2 ? 2 : 0;
+    }
+    const std::string command = argv[1];
+    InstallPaths paths{"Paper Mario The Thousand Year Door", {}, "data/local", "knowledge"};
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (i + 1 >= argc) {
+            std::print(stderr, "{} needs a value\n{}", arg, kUsage);
+            return 2;
+        }
+        const fs::path value = utf8_path(argv[++i]);
+        if (arg == "--game") paths.game = value;
+        else if (arg == "--keys") paths.keys = value;
+        else if (arg == "--local") paths.local = value;
+        else if (arg == "--knowledge") paths.knowledge = value;
+        else {
+            std::print(stderr, "unknown option {}\n{}", arg, kUsage);
+            return 2;
+        }
+    }
+    if (paths.keys.empty()) paths.keys = paths.game / "Keys";
+
+    JsonWriter result;
+    result.begin_object().field("command", command);
+    int code = 0;
+    try {
+        if (command == "selftest") code = command_selftest(result);
+        else if (command == "verify") code = command_verify(paths, result);
+        else if (command == "extract") code = command_extract(paths, result);
+        else if (command == "census") code = command_census(paths, result);
+        else {
+            std::print(stderr, "unknown command {}\n{}", command, kUsage);
+            return 2;
+        }
+    } catch (const Failure& f) {
+        // Start a fresh result: the partial one may be mid-object.
+        result = JsonWriter();
+        result.begin_object().field("command", command).field("ok", false).field("error", f.what());
+        std::println(stderr, "error: {}", f.what());
+        code = 1;
+    } catch (const std::exception& e) {
+        result = JsonWriter();
+        result.begin_object().field("command", command).field("ok", false).field("error", std::string("internal error: ") + e.what());
+        std::println(stderr, "internal error: {}", e.what());
+        code = 3;
+    }
+    result.end_object();
+    std::print("{}", result.text());
+    try {
+        write_text(paths.local / "reports" / (command + ".json"), result.text());
+    } catch (const std::exception&) {
+        // The report on stdout is authoritative; a missing copy is not an error.
+    }
+    return code;
+}
