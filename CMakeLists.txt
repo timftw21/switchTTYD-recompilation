@@ -38,6 +38,7 @@ add_library(ttyd_core STATIC
     src/common/cpu.cpp
     src/common/file.cpp
     src/common/json.cpp
+    src/common/memory.cpp
     src/common/sha256.cpp
     src/install/assets.cpp
     src/install/install.cpp
@@ -47,10 +48,26 @@ add_library(ttyd_core STATIC
     src/install/pfs0.cpp
     src/install/romfs.cpp
     src/install/storage.cpp
+    src/recompiler/a64.cpp
+    src/recompiler/accounting.cpp
+    src/recompiler/analysis.cpp
+    src/recompiler/analysis_report.cpp
+    src/recompiler/a64_selftest.cpp
+    src/recompiler/a64_simd.cpp
+    src/recompiler/a64_text.cpp
+    src/recompiler/branch.cpp
     src/recompiler/census.cpp
+    src/recompiler/constflow.cpp
+    src/recompiler/decode_check.cpp
     src/recompiler/disasm.cpp
+    src/recompiler/discover.cpp
+    src/recompiler/hints.cpp
+    src/recompiler/inspect.cpp
+    src/recompiler/link.cpp
     src/recompiler/lz4.cpp
     src/recompiler/nso.cpp
+    src/recompiler/plt.cpp
+    src/recompiler/recompile.cpp
 )
 target_include_directories(ttyd_core PUBLIC src)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS})

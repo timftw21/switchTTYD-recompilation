@@ -13,9 +13,12 @@
 #include "common/sha256.h"
 #include "install/assets.h"
 #include "install/install.h"
+#include "recompiler/a64_selftest.h"
 #include "recompiler/census.h"
+#include "recompiler/decode_check.h"
 #include "recompiler/lz4.h"
 #include "recompiler/nso.h"
+#include "recompiler/recompile.h"
 
 using namespace ttyd;
 
@@ -24,16 +27,25 @@ namespace {
 constexpr const char* kUsage = R"(usage: ttyd-tool <command> [options]
 
 commands:
-  selftest   check the crypto, hashing and decompression code against known answers
+  selftest   check the crypto, hashing, decompression and A64 decoder code against known answers
   verify     check the NSPs and keys without writing anything
   extract    verify, then unpack the game into data/local and record findings in knowledge
   census     count instructions, assets and shaders in the extracted files
+  decode-check  verify the A64 decoder against LLVM for every word of every module
+  recompile  link main and sdk, then find and analyse every function
+               --stage link | analysis   (default: analysis)
+  inspect <module> <offset-hex | symbol>
+             the function around an address: seeds, instructions (ours and LLVM's), bytes, symbols
+               <module> is rtld, main, subsdk0 or sdk; the offset is relative to the module base
 
 options:
   --game <dir>       folder with the NSPs     (default: "Paper Mario The Thousand Year Door")
   --keys <dir>       folder with prod.keys    (default: <game>/Keys)
   --local <dir>      extracted and generated files (default: data/local)
   --knowledge <dir>  verified findings        (default: knowledge)
+  --stage <stage>    recompile stage          (default: analysis)
+  --module <name>    recompile: analyse only main or sdk (default: both)
+  --window <n>       inspect: instructions (or 8-byte words) on each side of the address (default: 16)
 )";
 
 int command_selftest(JsonWriter& result) {
@@ -109,6 +121,8 @@ int command_selftest(JsonWriter& result) {
         rejected = true;
     }
     check("lz4 rejects bad offsets", rejected);
+
+    a64_selftest(check);
     result.end_array();
 
     result.field("sha256_hardware", cpu_has_sha()).field("aes_ni", cpu_has_aes());
@@ -139,6 +153,18 @@ int command_census(const InstallPaths& paths, JsonWriter& result) {
     return 0;
 }
 
+int command_decode_check(const InstallPaths& paths, JsonWriter& result) {
+    std::vector<NsoModule> modules;
+    for (const char* name : {"rtld", "main", "subsdk0", "sdk"}) {
+        const fs::path path = paths.local / "exefs" / name;
+        if (fs::exists(path)) modules.push_back(load_nso(read_file(path), name));
+        else if (std::string_view(name) == "main" || std::string_view(name) == "sdk") fail("{} not found; run ttyd-tool extract first", display(path));
+    }
+    std::println(stderr, "decode-check: {} modules", modules.size());
+    const bool ok = run_decode_check(modules, result);
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -148,8 +174,16 @@ int main(int argc, char** argv) {
     }
     const std::string command = argv[1];
     InstallPaths paths{"Paper Mario The Thousand Year Door", {}, "data/local", "knowledge"};
+    std::string stage = "analysis";
+    std::string only_module;
+    int window = 16;
+    std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
+        if (!arg.starts_with("--")) {
+            positional.emplace_back(arg);
+            continue;
+        }
         if (i + 1 >= argc) {
             std::print(stderr, "{} needs a value\n{}", arg, kUsage);
             return 2;
@@ -159,10 +193,17 @@ int main(int argc, char** argv) {
         else if (arg == "--keys") paths.keys = value;
         else if (arg == "--local") paths.local = value;
         else if (arg == "--knowledge") paths.knowledge = value;
+        else if (arg == "--stage") stage = display(value);
+        else if (arg == "--module") only_module = display(value);
+        else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
         else {
             std::print(stderr, "unknown option {}\n{}", arg, kUsage);
             return 2;
         }
+    }
+    if ((command == "inspect") != (positional.size() == 2) || (command != "inspect" && !positional.empty())) {
+        std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>\n" : "unexpected argument\n", kUsage);
+        return 2;
     }
     if (paths.keys.empty()) paths.keys = paths.game / "Keys";
 
@@ -174,6 +215,9 @@ int main(int argc, char** argv) {
         else if (command == "verify") code = command_verify(paths, result);
         else if (command == "extract") code = command_extract(paths, result);
         else if (command == "census") code = command_census(paths, result);
+        else if (command == "decode-check") code = command_decode_check(paths, result);
+        else if (command == "recompile") code = command_recompile(paths, stage, only_module, result);
+        else if (command == "inspect") code = command_inspect(paths, positional[0], positional[1], window, result);
         else {
             std::print(stderr, "unknown command {}\n{}", command, kUsage);
             return 2;

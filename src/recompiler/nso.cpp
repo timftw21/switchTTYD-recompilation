@@ -78,8 +78,8 @@ const char* symbol_bind_name(u8 bind) {
 
 namespace {
 
-constexpr s64 DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8,
-                DT_STRSZ = 10, DT_INIT = 12, DT_FINI = 13, DT_JMPREL = 23,
+constexpr s64 DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7,
+                DT_RELASZ = 8, DT_STRSZ = 10, DT_INIT = 12, DT_FINI = 13, DT_JMPREL = 23,
                 DT_INIT_ARRAY = 25, DT_FINI_ARRAY = 26, DT_INIT_ARRAYSZ = 27, DT_FINI_ARRAYSZ = 28, DT_RELRSZ = 35,
                 DT_RELR = 36, DT_GNU_HASH = 0x6ffffef5, DT_RELACOUNT = 0x6ffffff9;
 
@@ -223,6 +223,27 @@ Cie parse_cie(const Reader& r, u64 at) {
     return cie;
 }
 
+// Landing pads named by one exception table (LSDA). Handlers are reached only by the unwinder, never by
+// a branch, so the translator needs them as extra entry points of their function.
+void parse_lsda(const Reader& r, u64 lsda, u64 function_start, std::vector<u64>& pads) {
+    u64 at = lsda;
+    const u8 lp_enc = r.u8_at(at++);
+    u64 lp_start = function_start;
+    if (lp_enc != 0xFF) lp_start = r.encoded(at, lp_enc, 0);
+    const u8 type_enc = r.u8_at(at++);
+    if (type_enc != 0xFF) r.uleb(at);  // offset of the type table
+    const u8 site_enc = r.u8_at(at++);
+    const u64 length = r.uleb(at);
+    const u64 end = at + length;
+    while (at < end) {
+        r.encoded(at, site_enc & 0x0F, 0);  // call-site start
+        r.encoded(at, site_enc & 0x0F, 0);  // call-site length
+        const u64 pad = r.encoded(at, site_enc & 0x0F, 0);
+        r.uleb(at);  // action
+        if (pad != 0) pads.push_back(lp_start + pad);
+    }
+}
+
 UnwindInfo parse_unwind(const Reader& r, u64 hdr, u64 hdr_end) {
     UnwindInfo info;
     if (hdr == hdr_end) return info;
@@ -231,7 +252,16 @@ UnwindInfo parse_unwind(const Reader& r, u64 hdr, u64 hdr_end) {
     if (r.u8_at(at) != 1) fail(".eh_frame_hdr version {} is not supported", r.u8_at(at));
     const u8 frame_enc = r.u8_at(at + 1), count_enc = r.u8_at(at + 2), table_enc = r.u8_at(at + 3);
     at += 4;
-    r.encoded(at, frame_enc, hdr);
+    info.eh_frame_start = r.encoded(at, frame_enc, hdr);
+    // The records are length-prefixed and end with a zero length.
+    for (u64 q = info.eh_frame_start;; ) {
+        const u32 length = r.u32_at(q);
+        if (length == 0 || length == 0xFFFFFFFF) {
+            info.eh_frame_end = q + (length == 0 ? 4 : 0);
+            break;
+        }
+        q += 4 + u64{length};
+    }
     info.fde_count = r.encoded(at, count_enc, hdr);
     std::map<u64, Cie> cies;
     for (u64 i = 0; i < info.fde_count; ++i) {
@@ -245,15 +275,61 @@ UnwindInfo parse_unwind(const Reader& r, u64 hdr, u64 hdr_end) {
         auto it = cies.find(cie_at);
         if (it == cies.end()) it = cies.emplace(cie_at, parse_cie(r, cie_at)).first;
         const Cie& cie = it->second;
-        r.encoded(p, cie.fde_encoding, hdr);
+        const u64 pc_begin = r.encoded(p, cie.fde_encoding, hdr);
+        if (pc_begin != start) fail("FDE at 0x{:x} starts at 0x{:x}, but the search table says 0x{:x}", fde, pc_begin, start);
         const u64 range = r.encoded(p, cie.fde_encoding & 0x0F, hdr);
         info.covered_bytes += range;
+        u64 lsda = 0;
         if (cie.has_augmentation_data) {
             r.uleb(p);
-            if (cie.lsda_encoding != 0xFF && r.encoded(p, cie.lsda_encoding, hdr) != 0) ++info.fdes_with_lsda;
+            if (cie.lsda_encoding != 0xFF) {
+                u64 probe = p;
+                const bool present = r.encoded(probe, cie.lsda_encoding & 0x0F, 0) != 0;  // a null pointer is stored as 0
+                const u64 value = r.encoded(p, cie.lsda_encoding, hdr);
+                if (present) lsda = value;
+            }
+        }
+        if (lsda != 0) {
+            ++info.fdes_with_lsda;
+            parse_lsda(r, lsda, start, info.landing_pads);
+        }
+        info.fdes.push_back({start, range, lsda});
+    }
+    std::sort(info.landing_pads.begin(), info.landing_pads.end());
+    info.landing_pads.erase(std::unique(info.landing_pads.begin(), info.landing_pads.end()), info.landing_pads.end());
+    return info;
+}
+
+// Every relocation of the module in file order: DT_RELA, DT_JMPREL, then DT_RELR.
+std::vector<Relocation> parse_relocations(const Reader& r, u64 rela, u64 rela_size, u64 jmprel, u64 jmprel_size, u64 relr, u64 relr_size) {
+    std::vector<Relocation> out;
+    auto read_rela = [&](u64 table, u64 size, Relocation::Table kind) {
+        for (u64 at = table; at < table + size; at += 24) {
+            const u64 info = r.u64_at(at + 8);
+            out.push_back({r.u64_at(at), static_cast<u32>(info), static_cast<u32>(info >> 32), static_cast<s64>(r.u64_at(at + 16)), kind});
+        }
+    };
+    if (rela) read_rela(rela, rela_size, Relocation::Table::Rela);
+    if (jmprel) read_rela(jmprel, jmprel_size, Relocation::Table::Plt);
+    if (relr) {
+        u64 where = 0;
+        auto relative = [&](u64 place) {
+            out.push_back({place, R_AARCH64_RELATIVE, 0, static_cast<s64>(r.u64_at(place)), Relocation::Table::Relr});
+        };
+        for (u64 at = relr; at < relr + relr_size; at += 8) {
+            const u64 entry = r.u64_at(at);
+            if ((entry & 1) == 0) {
+                where = entry;
+                relative(where);
+                where += 8;
+            } else {
+                for (u64 bit = 1; bit < 64; ++bit)
+                    if ((entry >> bit) & 1) relative(where + (bit - 1) * 8);
+                where += 63 * 8;
+            }
         }
     }
-    return info;
+    return out;
 }
 
 }  // namespace
@@ -294,6 +370,7 @@ ModuleInfo analyze_module(const NsoModule& m) {
         s.name = std::string(c_string(strings.subspan(name)));
         s.type = r.u8_at(at + 4) & 0xF;
         s.bind = r.u8_at(at + 4) >> 4;
+        s.other = r.u8_at(at + 5);
         s.section = load<u16>(m.image, at + 6);
         s.value = r.u64_at(at + 8);
         s.size = r.u64_at(at + 16);
@@ -314,6 +391,7 @@ ModuleInfo analyze_module(const NsoModule& m) {
         info.relocations["R_AARCH64_RELATIVE (RELR)"] += relative;
     }
 
+    info.relocation_table = parse_relocations(r, tag(DT_RELA), tag(DT_RELASZ), tag(DT_JMPREL), tag(DT_PLTRELSZ), tag(DT_RELR), tag(DT_RELRSZ));
     info.unwind = parse_unwind(r, info.eh_frame_hdr, info.eh_frame_hdr_end);
 
     if (m.api_info_size) {

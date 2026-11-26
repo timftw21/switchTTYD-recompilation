@@ -35,8 +35,33 @@ struct ElfSymbol {
     std::string name;
     u64 value = 0, size = 0;
     u8 type = 0, bind = 0;
+    u8 other = 0;  // st_other: bits 0-1 are the visibility (0 default, 1 internal, 2 hidden, 3 protected)
     u16 section = 0;
     bool defined() const { return section != 0; }
+};
+
+// AArch64 ELF relocation types the Switch toolchain emits ("ELF for the Arm 64-bit
+// Architecture"). The values are the ELF numbers.
+inline constexpr u32 R_AARCH64_NONE = 0;
+inline constexpr u32 R_AARCH64_ABS64 = 257;
+inline constexpr u32 R_AARCH64_GLOB_DAT = 1025;
+inline constexpr u32 R_AARCH64_JUMP_SLOT = 1026;
+inline constexpr u32 R_AARCH64_RELATIVE = 1027;
+
+// One dynamic relocation: the 8-byte place at module offset `offset`.
+struct Relocation {
+    enum class Table : u8 { Rela, Plt, Relr };
+    u64 offset = 0;
+    u32 type = 0;
+    u32 symbol = 0;  // dynamic symbol index; 0 = none. ModuleInfo::symbols[symbol - 1] is the symbol.
+    s64 addend = 0;  // RELR entries carry no addend: this is the value stored in the place
+    Table table = Table::Rela;
+};
+
+// One frame description entry: a function's extent as the compiler recorded it.
+struct Fde {
+    u64 start = 0, size = 0;  // module offsets
+    u64 lsda = 0;             // module offset of the exception table, 0 when none
 };
 
 struct UnwindInfo {
@@ -44,7 +69,10 @@ struct UnwindInfo {
     u64 fde_count = 0;
     u64 covered_bytes = 0;     // sum of FDE ranges
     u64 fdes_with_lsda = 0;    // functions with C++ exception tables
-    std::vector<u64> starts;   // FDE start addresses (module offsets)
+    std::vector<u64> starts;   // FDE start addresses (module offsets), in table order
+    std::vector<Fde> fdes;     // the same, with each range, in table order
+    std::vector<u64> landing_pads;  // handler addresses named by the exception tables, sorted and unique
+    u64 eh_frame_start = 0, eh_frame_end = 0;  // the .eh_frame records the search table points at (module offsets)
 };
 
 struct ModuleInfo {
@@ -53,6 +81,7 @@ struct ModuleInfo {
     std::map<std::string, u64> dynamic_tags;  // selected tags by name
     std::vector<ElfSymbol> symbols;
     std::map<std::string, u64> relocations;  // count by type
+    std::vector<Relocation> relocation_table;  // every relocation: RELA, then PLT (JMPREL), then RELR
     UnwindInfo unwind;
     std::vector<std::string> api_info;  // "SDK MW+Vendor+Library" strings
     std::string module_path;            // build path stored at the start of .rodata

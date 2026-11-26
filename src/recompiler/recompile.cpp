@@ -1,0 +1,90 @@
+#include "recompiler/recompile.h"
+
+#include <chrono>
+#include <print>
+
+#include "common/memory.h"
+#include "install/supported.h"
+#include "recompiler/analysis.h"
+#include "recompiler/analysis_report.h"
+#include "recompiler/hints.h"
+#include "recompiler/link.h"
+
+namespace ttyd {
+
+namespace {
+
+double seconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+}  // namespace
+
+LinkedProgram load_linked_program(const InstallPaths& paths, const Hints& hints) {
+    // Load order: main, subsdk0, sdk (rtld is replaced by this loader). subsdk0 is never placed; its
+    // exports turn main's movie:: imports into native bindings.
+    std::vector<LinkInput> inputs;
+    for (const char* name : {"main", "subsdk0", "sdk"}) {
+        const fs::path path = paths.local / "exefs" / name;
+        if (!fs::exists(path)) fail("{} not found; run ttyd-tool extract first", display(path));
+        LinkInput in;
+        in.nso = load_nso(read_file(path), name);
+        in.info = analyze_module(in.nso);
+        in.translated = std::string_view(name) != "subsdk0";
+        if (in.nso.name == "main" && in.nso.module_id_text() != supported::main_module_id)
+            fail("main has module ID {}, the supported build has {}", in.nso.module_id_text(), supported::main_module_id);
+        inputs.push_back(std::move(in));
+    }
+    return link_program(std::move(inputs), hints.native_exports());
+}
+
+fs::path hints_path(const InstallPaths& paths) { return paths.knowledge / "hints" / "recompiler_hints.tsv"; }
+
+int command_recompile(const InstallPaths& paths, std::string_view stage, std::string_view only_module, JsonWriter& result) {
+    if (stage != "link" && stage != "analysis") fail("unknown stage '{}': use link or analysis", stage);
+    const auto start = std::chrono::steady_clock::now();
+    const Hints hints = load_hints(hints_path(paths));
+
+    std::println(stderr, "recompile: loading and linking main and sdk");
+    const LinkedProgram program = load_linked_program(paths, hints);
+    const fs::path out = paths.local / "recompiler";
+    write_linked_images(program, out);
+    JsonWriter layout;
+    describe_layout(program, layout);
+    write_text(out / "layout.json", layout.text());
+    std::println(stderr, "recompile: linked in {:.1f} s", seconds_since(start));
+
+    result.field("stage", std::string(stage));
+    result.key("layout").begin_object();
+    result.field("file", display(out / "layout.json"));
+    result.key("modules").begin_array();
+    for (size_t i = 0; i < program.modules.size(); ++i) {
+        const LinkedModule& m = program.modules[i];
+        result.begin_object().field("name", m.nso.name).field("base", std::format("0x{:016x}", m.base));
+        result.field("size", program.layout.modules[i].size).field("image", display(out / (m.nso.name + ".image"))).end_object();
+    }
+    result.end_array();
+    result.field("bindings_base", std::format("0x{:016x}", program.layout.bindings_base));
+    result.field("bindings_end", std::format("0x{:016x}", program.layout.bindings_end));
+    result.field("bindings", program.bindings.size());
+    result.end_object();
+    if (stage == "link") {
+        result.field("ok", true);
+        return 0;
+    }
+
+    std::println(stderr, "recompile: analysing main and sdk");
+    const ProgramAnalysis analysis = analyze_program(program, hints, only_module);
+    std::println(stderr, "recompile: analysed in {:.1f} s; writing results", seconds_since(start));
+    write_analysis_files(analysis, out / "analysis");
+    describe_analysis(analysis, hints, result);
+    // Peak memory of the whole run, last in the result: it is the one part that differs between runs.
+    const MemoryUse use = memory_use();
+    const bool within_budget = use.peak_private_bytes <= kMemoryBudget;
+    result.key("memory").begin_object();
+    result.field("peak_private_bytes", use.peak_private_bytes).field("peak_working_set_bytes", use.peak_working_set);
+    result.field("budget_bytes", kMemoryBudget).field("within_budget", within_budget).end_object();
+    return analysis.ok() && within_budget ? 0 : 1;
+}
+
+}  // namespace ttyd
