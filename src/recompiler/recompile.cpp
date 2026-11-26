@@ -7,6 +7,7 @@
 #include "install/supported.h"
 #include "recompiler/analysis.h"
 #include "recompiler/analysis_report.h"
+#include "recompiler/emit.h"
 #include "recompiler/hints.h"
 #include "recompiler/link.h"
 
@@ -40,8 +41,10 @@ LinkedProgram load_linked_program(const InstallPaths& paths, const Hints& hints)
 
 fs::path hints_path(const InstallPaths& paths) { return paths.knowledge / "hints" / "recompiler_hints.tsv"; }
 
-int command_recompile(const InstallPaths& paths, std::string_view stage, std::string_view only_module, JsonWriter& result) {
-    if (stage != "link" && stage != "analysis") fail("unknown stage '{}': use link or analysis", stage);
+int command_recompile(const InstallPaths& paths, std::string_view stage, std::string_view only_module, JsonWriter& result, const GenerateSettings& settings) {
+    if (stage != "link" && stage != "analysis" && stage != "generate" && stage != "all") fail("unknown stage '{}': use link, analysis, generate or all", stage);
+    const bool generate = stage == "generate" || stage == "all";
+    if (generate && !only_module.empty()) fail("generate needs both modules: leave --module out");
     const auto start = std::chrono::steady_clock::now();
     const Hints hints = load_hints(hints_path(paths));
 
@@ -78,13 +81,23 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
     std::println(stderr, "recompile: analysed in {:.1f} s; writing results", seconds_since(start));
     write_analysis_files(analysis, out / "analysis");
     describe_analysis(analysis, hints, result);
+    bool generated_ok = true;
+    if (generate) {
+        std::println(stderr, "recompile: generating C++ in {:.1f} s", seconds_since(start));
+        GenerateOptions options;
+        options.out_dir = paths.local / "generated";
+        options.shard_window = settings.shard_window;
+        options.annotate = settings.annotate;
+        generated_ok = generate_program(analysis, hints, options, result);
+        std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
+    }
     // Peak memory of the whole run, last in the result: it is the one part that differs between runs.
     const MemoryUse use = memory_use();
     const bool within_budget = use.peak_private_bytes <= kMemoryBudget;
     result.key("memory").begin_object();
     result.field("peak_private_bytes", use.peak_private_bytes).field("peak_working_set_bytes", use.peak_working_set);
     result.field("budget_bytes", kMemoryBudget).field("within_budget", within_budget).end_object();
-    return analysis.ok() && within_budget ? 0 : 1;
+    return analysis.ok() && within_budget && generated_ok ? 0 : 1;
 }
 
 }  // namespace ttyd

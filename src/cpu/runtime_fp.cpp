@@ -1,0 +1,388 @@
+// Floating-point slow paths for guest code: NaN results, FRECPE/FRSQRTE/FRECPX, narrowing conversions, FPCR and
+// FPSR. The inline fast paths are in guest_fp.h; the Arm ARM pseudo-code each function follows is named in
+// its comment (DDI 0487, "FPProcessNaNs", "FPRecipEstimate", "FPRSqrtEstimate", "FPConvertNaN", "FPRecipX").
+
+#include <cmath>
+
+#include "cpu/guest.h"
+
+namespace ttyd {
+
+namespace {
+
+constexpr u32 kDefaultNan32 = 0x7FC00000u;
+constexpr u64 kDefaultNan64 = 0x7FF8000000000000ull;
+constexpr u32 kFpcrDn = 1u << 25;
+constexpr u32 kFpcrFz = 1u << 24;
+
+void raise_invalid() { _mm_setcsr(_mm_getcsr() | 0x1u); }
+void raise_divide_by_zero() { _mm_setcsr(_mm_getcsr() | 0x4u); }
+void raise_overflow() { _mm_setcsr(_mm_getcsr() | 0x28u); }  // overflow and inexact
+
+bool dn(const Context& c) { return (c.fpcr & kFpcrDn) != 0; }
+u32 rmode(const Context& c) { return (c.fpcr >> 22) & 3; }  // 0 nearest, 1 +inf, 2 -inf, 3 zero
+
+bool nan32(u32 a) { return (a & 0x7FFFFFFFu) > 0x7F800000u; }
+bool snan32(u32 a) { return nan32(a) && (a & 0x00400000u) == 0; }
+bool nan64(u64 a) { return (a & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull; }
+bool snan64(u64 a) { return nan64(a) && (a & 0x0008000000000000ull) == 0; }
+
+// FPProcessNaN for one operand known to be a NaN.
+u32 process32(const Context& c, u32 a) {
+    if (snan32(a)) raise_invalid();
+    return dn(c) ? kDefaultNan32 : (a | 0x00400000u);
+}
+u64 process64(const Context& c, u64 a) {
+    if (snan64(a)) raise_invalid();
+    return dn(c) ? kDefaultNan64 : (a | 0x0008000000000000ull);
+}
+
+}  // namespace
+
+u32 fp_nan1_32(Context& c, u32 a) {
+    if (nan32(a)) return process32(c, a);
+    raise_invalid();
+    return kDefaultNan32;
+}
+u64 fp_nan1_64(Context& c, u64 a) {
+    if (nan64(a)) return process64(c, a);
+    raise_invalid();
+    return kDefaultNan64;
+}
+u32 fp_nan2_32(Context& c, u32 a, u32 b) {
+    if (snan32(a)) return process32(c, a);
+    if (snan32(b)) return process32(c, b);
+    if (nan32(a)) return process32(c, a);
+    if (nan32(b)) return process32(c, b);
+    raise_invalid();
+    return kDefaultNan32;
+}
+u64 fp_nan2_64(Context& c, u64 a, u64 b) {
+    if (snan64(a)) return process64(c, a);
+    if (snan64(b)) return process64(c, b);
+    if (nan64(a)) return process64(c, a);
+    if (nan64(b)) return process64(c, b);
+    raise_invalid();
+    return kDefaultNan64;
+}
+
+// FPMulAdd: NaNs by FPProcessNaNs3 (signalling first, in operand order op1, op2, addend), but a quiet
+// NaN addend loses to the invalid operation infinity * zero.
+u32 fp_nan3_32(Context& c, u32 op1, u32 op2, u32 addend) {
+    const auto is_inf = [](u32 v) { return (v & 0x7FFFFFFFu) == 0x7F800000u; };
+    const auto is_zero = [](u32 v) { return (v & 0x7FFFFFFFu) == 0; };
+    if (nan32(addend) && !snan32(addend) && !nan32(op1) && !nan32(op2) && ((is_inf(op1) && is_zero(op2)) || (is_zero(op1) && is_inf(op2)))) {
+        raise_invalid();
+        return kDefaultNan32;
+    }
+    for (const u32 v : {op1, op2, addend})
+        if (snan32(v)) return process32(c, v);
+    for (const u32 v : {op1, op2, addend})
+        if (nan32(v)) return process32(c, v);
+    raise_invalid();
+    return kDefaultNan32;
+}
+u64 fp_nan3_64(Context& c, u64 op1, u64 op2, u64 addend) {
+    const auto is_inf = [](u64 v) { return (v & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull; };
+    const auto is_zero = [](u64 v) { return (v & 0x7FFFFFFFFFFFFFFFull) == 0; };
+    if (nan64(addend) && !snan64(addend) && !nan64(op1) && !nan64(op2) && ((is_inf(op1) && is_zero(op2)) || (is_zero(op1) && is_inf(op2)))) {
+        raise_invalid();
+        return kDefaultNan64;
+    }
+    for (const u64 v : {op1, op2, addend})
+        if (snan64(v)) return process64(c, v);
+    for (const u64 v : {op1, op2, addend})
+        if (nan64(v)) return process64(c, v);
+    raise_invalid();
+    return kDefaultNan64;
+}
+
+// FPConvertNaN: sign and payload kept (the top bits when narrowing), converted to a quiet NaN.
+u64 fp_convert_nan(Context& c, u64 bits, u32 src_bits, u32 dst_bits) {
+    const bool signalling = src_bits == 64 ? snan64(bits) : src_bits == 32 ? snan32(static_cast<u32>(bits)) : (bits & 0x7E00u) == 0x7C00u;
+    if (signalling) raise_invalid();
+    const u64 sign = (bits >> (src_bits - 1)) & 1;
+    u64 frac51;  // fraction bits 50:0 in the double layout
+    if (src_bits == 64) frac51 = bits & ((1ull << 51) - 1);
+    else if (src_bits == 32) frac51 = (bits & 0x3FFFFFull) << 29;
+    else frac51 = (bits & 0x1FFull) << 42;
+    if (dn(c)) return dst_bits == 64 ? kDefaultNan64 : dst_bits == 32 ? kDefaultNan32 : 0x7E00u;
+    if (dst_bits == 64) return (sign << 63) | 0x7FF8000000000000ull | frac51;
+    if (dst_bits == 32) return (sign << 31) | 0x7FC00000u | (frac51 >> 29);
+    return (sign << 15) | 0x7E00u | (frac51 >> 42);
+}
+
+namespace {
+
+u32 recip_estimate(u32 a) {  // a in 256..511
+    a = a * 2 + 1;
+    const u32 b = (1u << 19) / a;
+    return (b + 1) / 2;
+}
+u32 recip_sqrt_estimate(u32 a) {  // a in 128..511
+    if (a < 256) {
+        a = a * 2 + 1;
+    } else {
+        a = (a >> 1) << 1;
+        a = (a + 1) * 2;
+    }
+    u32 b = 512;
+    while (static_cast<u64>(a) * (b + 1) * (b + 1) < (1ull << 28)) ++b;
+    return (b + 1) / 2;
+}
+
+// True when a result of magnitude overflow goes to infinity under the FPCR rounding mode.
+bool overflow_to_inf(const Context& c, bool sign) {
+    switch (rmode(c)) {
+        case 0: return true;
+        case 1: return !sign;
+        case 2: return sign;
+        default: return false;
+    }
+}
+
+template <int Bits>
+struct Fmt;
+template <> struct Fmt<32> { using U = u32; static constexpr int frac = 23, exp = 8; static constexpr u32 bias_x2 = 253, rsqrt_k = 380; };
+template <> struct Fmt<64> { using U = u64; static constexpr int frac = 52, exp = 11; static constexpr u32 bias_x2 = 2045, rsqrt_k = 3068; };
+
+template <int Bits>
+typename Fmt<Bits>::U recpe(Context& c, typename Fmt<Bits>::U a) {
+    using U = typename Fmt<Bits>::U;
+    constexpr int fracbits = Fmt<Bits>::frac, expbits = Fmt<Bits>::exp;
+    constexpr U fracmask = (static_cast<U>(1) << fracbits) - 1;
+    constexpr U expmask = (static_cast<U>(1) << expbits) - 1;
+    const U sign = a >> (Bits - 1);
+    s64 exp = static_cast<s64>((a >> fracbits) & expmask);
+    U frac = a & fracmask;
+    const bool flush = (c.fpcr & kFpcrFz) != 0;
+    if (exp == static_cast<s64>(expmask) && frac != 0) {
+        if constexpr (Bits == 32) return fp_nan1_32(c, a);
+        else return fp_nan1_64(c, a);
+    }
+    if (exp == static_cast<s64>(expmask)) return sign << (Bits - 1);  // infinity -> zero
+    if (exp == 0 && (frac == 0 || flush)) {                           // zero (or flushed denormal) -> infinity
+        raise_divide_by_zero();
+        return (sign << (Bits - 1)) | (expmask << fracbits);
+    }
+    // A denormal below 2^-128 (2^-1024): the reciprocal overflows.
+    const bool tiny = exp == 0 && (frac >> (fracbits - 2)) == 0;
+    if (tiny) {
+        raise_overflow();
+        const bool inf = overflow_to_inf(c, sign != 0);
+        return inf ? (sign << (Bits - 1)) | (expmask << fracbits) : (sign << (Bits - 1)) | ((expmask - 1) << fracbits) | fracmask;
+    }
+    // With flush-to-zero a result that would be denormal is flushed (|value| >= 2^126, 2^1022).
+    if (flush && exp >= static_cast<s64>(Fmt<Bits>::bias_x2)) return sign << (Bits - 1);
+    // Scale to a 9-bit fixed point value 0.5 <= x < 1.0 and compute the result exponent.
+    u64 f52 = Bits == 64 ? frac : static_cast<u64>(frac) << 29;
+    if (exp == 0) {
+        if (((f52 >> 51) & 1) == 0) {
+            exp = -1;
+            f52 = (f52 & ((1ull << 50) - 1)) << 2;
+        } else {
+            f52 = (f52 & ((1ull << 51) - 1)) << 1;
+        }
+    }
+    const u32 scaled = 0x100u | static_cast<u32>((f52 >> 44) & 0xFF);
+    s64 result_exp = static_cast<s64>(Fmt<Bits>::bias_x2) - exp;
+    const u32 estimate = recip_estimate(scaled);
+    u64 fraction = static_cast<u64>(estimate & 0xFF) << 44;
+    if (result_exp == 0) {
+        fraction = (1ull << 51) | (fraction >> 1);
+    } else if (result_exp == -1) {
+        fraction = (1ull << 50) | (fraction >> 2);
+        result_exp = 0;
+    }
+    if constexpr (Bits == 32) return static_cast<u32>((sign << 31) | (static_cast<u32>(result_exp & 0xFF) << 23) | static_cast<u32>(fraction >> 29));
+    else return (sign << 63) | (static_cast<u64>(result_exp & 0x7FF) << 52) | fraction;
+}
+
+template <int Bits>
+typename Fmt<Bits>::U rsqrte(Context& c, typename Fmt<Bits>::U a) {
+    using U = typename Fmt<Bits>::U;
+    constexpr int fracbits = Fmt<Bits>::frac, expbits = Fmt<Bits>::exp;
+    constexpr U fracmask = (static_cast<U>(1) << fracbits) - 1;
+    constexpr U expmask = (static_cast<U>(1) << expbits) - 1;
+    const U sign = a >> (Bits - 1);
+    s64 exp = static_cast<s64>((a >> fracbits) & expmask);
+    U frac = a & fracmask;
+    const bool flush = (c.fpcr & kFpcrFz) != 0;
+    if (exp == static_cast<s64>(expmask) && frac != 0) {
+        if constexpr (Bits == 32) return fp_nan1_32(c, a);
+        else return fp_nan1_64(c, a);
+    }
+    if (exp == 0 && (frac == 0 || flush)) {
+        raise_divide_by_zero();
+        return (sign << (Bits - 1)) | (expmask << fracbits);
+    }
+    if (sign) {
+        raise_invalid();
+        return Bits == 32 ? static_cast<U>(kDefaultNan32) : static_cast<U>(kDefaultNan64);
+    }
+    if (exp == static_cast<s64>(expmask)) return 0;  // +infinity -> +0
+    u64 f52 = Bits == 64 ? frac : static_cast<u64>(frac) << 29;
+    if (exp == 0) {
+        while (((f52 >> 51) & 1) == 0) {
+            f52 = (f52 & ((1ull << 51) - 1)) << 1;
+            --exp;
+        }
+        f52 = (f52 & ((1ull << 51) - 1)) << 1;
+    }
+    u32 scaled;
+    if ((exp & 1) == 0) scaled = 0x100u | static_cast<u32>((f52 >> 44) & 0xFF);
+    else scaled = 0x80u | static_cast<u32>((f52 >> 45) & 0x7F);
+    const s64 result_exp = (static_cast<s64>(Fmt<Bits>::rsqrt_k) - exp) / 2;
+    const u32 estimate = recip_sqrt_estimate(scaled);
+    const u64 fraction = static_cast<u64>(estimate & 0xFF) << 44;
+    if constexpr (Bits == 32) return static_cast<u32>((static_cast<u32>(result_exp & 0xFF) << 23) | static_cast<u32>(fraction >> 29));
+    else return (static_cast<u64>(result_exp & 0x7FF) << 52) | fraction;
+}
+
+template <int Bits>
+typename Fmt<Bits>::U recpx(Context& c, typename Fmt<Bits>::U a) {
+    using U = typename Fmt<Bits>::U;
+    constexpr int fracbits = Fmt<Bits>::frac, expbits = Fmt<Bits>::exp;
+    constexpr U expmask = (static_cast<U>(1) << expbits) - 1;
+    const U fracmask = (static_cast<U>(1) << fracbits) - 1;
+    if (((a >> fracbits) & expmask) == expmask && (a & fracmask) != 0) {
+        if constexpr (Bits == 32) return fp_nan1_32(c, a);
+        else return fp_nan1_64(c, a);
+    }
+    const U sign = a >> (Bits - 1);
+    const U exp = (a >> fracbits) & expmask;
+    const U result_exp = exp == 0 ? expmask - 1 : (~exp & expmask);
+    return (sign << (Bits - 1)) | (result_exp << fracbits);
+}
+
+}  // namespace
+
+u32 fp_recpe_32(Context& c, u32 a) { return recpe<32>(c, a); }
+u64 fp_recpe_64(Context& c, u64 a) { return recpe<64>(c, a); }
+u32 fp_rsqrte_32(Context& c, u32 a) { return rsqrte<32>(c, a); }
+u64 fp_rsqrte_64(Context& c, u64 a) { return rsqrte<64>(c, a); }
+u32 fp_recpx_32(Context& c, u32 a) { return recpx<32>(c, a); }
+u64 fp_recpx_64(Context& c, u64 a) { return recpx<64>(c, a); }
+
+// URECPE / URSQRTE: unsigned estimates on the top bits of a 32-bit integer.
+u32 guest_urecpe(u32 a) {
+    if ((a >> 31) == 0) return 0xFFFFFFFFu;
+    return (recip_estimate(a >> 23) & 0x1FFu) << 23;
+}
+u32 guest_ursqrte(u32 a) {
+    if ((a >> 30) == 0) return 0xFFFFFFFFu;
+    return (recip_sqrt_estimate(a >> 23) & 0x1FFu) << 23;
+}
+
+// FCVTXN: double to single, rounding to odd: an exact result is kept; an inexact one is truncated toward zero with its
+// low bit set (overflow gives the largest finite value, not infinity).
+f32 guest_fcvtxn(Context& c, f64 a) {
+    if (a != a) return fv(static_cast<u32>(fp_convert_nan(c, fb(a), 64, 32)));
+    const f32 nearest = static_cast<f32>(a);
+    if (__builtin_isinf(a) || static_cast<f64>(nearest) == a) return nearest;
+    f32 truncated = nearest;
+    if (__builtin_isinf(nearest)) truncated = __builtin_copysignf(3.4028234663852886e+38f, nearest);  // overflow
+    else if (std::fabs(static_cast<f64>(nearest)) > std::fabs(a)) truncated = std::nextafter(nearest, 0.0f);
+    return fv(fb(truncated) | 1u);
+}
+
+// FCVT half <- double with one rounding, honouring FPCR.RMode.
+u16 fp_f64_to_f16(Context& c, u64 bits) {
+    const u32 sign = static_cast<u32>(bits >> 63) << 15;
+    const u32 exp = static_cast<u32>((bits >> 52) & 0x7FF);
+    const u64 frac = bits & ((1ull << 52) - 1);
+    if (exp == 0x7FF) {
+        if (frac) return static_cast<u16>(fp_convert_nan(c, bits, 64, 16));
+        return static_cast<u16>(sign | 0x7C00u);
+    }
+    if (exp == 0 && frac == 0) return static_cast<u16>(sign);
+    u64 mant = exp == 0 ? frac : (frac | (1ull << 52));
+    const s32 e = exp == 0 ? -1022 : static_cast<s32>(exp) - 1023;
+    // Half normals have e in [-14, 15] and keep 11 bits; below that the shift grows (denormals).
+    s32 shift = 42;
+    if (e < -14) shift += -14 - e;
+    u64 keep, rem, half;
+    if (shift >= 64) {
+        keep = 0;
+        rem = mant;
+        half = shift == 64 ? (1ull << 63) : ~0ull;  // beyond 2^64 the remainder is always below half
+        if (shift > 64) half = ~0ull;
+    } else {
+        keep = mant >> shift;
+        rem = mant & ((1ull << shift) - 1);
+        half = 1ull << (shift - 1);
+    }
+    const bool negative = sign != 0;
+    bool up = false;
+    switch (rmode(c)) {
+        case 0: up = shift > 64 ? false : (rem > half || (rem == half && (keep & 1))); break;
+        case 1: up = !negative && rem != 0; break;
+        case 2: up = negative && rem != 0; break;
+        default: up = false; break;
+    }
+    if (rem != 0) {
+        if (shift >= 64 || e < -14) _mm_setcsr(_mm_getcsr() | 0x30u);  // underflow, inexact
+        else _mm_setcsr(_mm_getcsr() | 0x20u);
+    }
+    u32 result;
+    if (e >= -14) {
+        const u32 value = static_cast<u32>(((e + 15) << 10) + (static_cast<u32>(keep) - 1024u)) + (up ? 1u : 0u);
+        result = value;
+        if (result >= 0x7C00u) {  // overflow
+            raise_overflow();
+            const bool inf = overflow_to_inf(c, negative);
+            result = inf ? 0x7C00u : 0x7BFFu;
+        }
+    } else {
+        result = static_cast<u32>(keep) + (up ? 1u : 0u);  // a carry into bit 10 gives the smallest normal
+    }
+    return static_cast<u16>(sign | result);
+}
+
+// ---- FPCR and FPSR ---------------------------------------------------------------------------------
+
+namespace {
+
+constexpr u32 kFpcrMask = 0x07C00000u;  // AHP, DN, FZ and RMode; the Cortex-A57 has no trap enables
+
+u32 mxcsr_from_fpcr(u32 fpcr, u32 mxcsr) {
+    static constexpr u32 rc[4] = {0, 2, 1, 3};  // Arm RMode -> x86 rounding control
+    mxcsr &= ~(0x6000u | 0x8000u | 0x0040u);
+    mxcsr |= rc[(fpcr >> 22) & 3] << 13;
+    if (fpcr & kFpcrFz) mxcsr |= 0x8000u | 0x0040u;  // flush results and denormal inputs
+    return mxcsr;
+}
+
+}  // namespace
+
+void guest_fpcr_write(Context& c, u64 value) {
+    c.fpcr = static_cast<u32>(value) & kFpcrMask;
+    _mm_setcsr(mxcsr_from_fpcr(c.fpcr, _mm_getcsr()));
+}
+
+u32 guest_fpsr_read(Context& c) {
+    const u32 m = _mm_getcsr();
+    u32 r = c.fpsr & kFpsrQc;
+    r |= (m & 0x1u);                // IE -> IOC
+    r |= ((m >> 2) & 0x1u) << 1;    // ZE -> DZC
+    r |= ((m >> 3) & 0x1u) << 2;    // OE -> OFC
+    r |= ((m >> 4) & 0x1u) << 3;    // UE -> UFC
+    r |= ((m >> 5) & 0x1u) << 4;    // PE -> IXC
+    r |= ((m >> 1) & 0x1u) << 7;    // DE -> IDC
+    return r;
+}
+
+void guest_fpsr_write(Context& c, u64 value) {
+    const u32 v = static_cast<u32>(value);
+    c.fpsr = v & kFpsrQc;
+    u32 m = _mm_getcsr() & ~0x3Fu;
+    m |= (v & 0x1u);                 // IOC -> IE
+    m |= ((v >> 1) & 1u) << 2;       // DZC -> ZE
+    m |= ((v >> 2) & 1u) << 3;       // OFC -> OE
+    m |= ((v >> 3) & 1u) << 4;       // UFC -> UE
+    m |= ((v >> 4) & 1u) << 5;       // IXC -> PE
+    m |= ((v >> 7) & 1u) << 1;       // IDC -> DE
+    _mm_setcsr(m);
+}
+
+}  // namespace ttyd

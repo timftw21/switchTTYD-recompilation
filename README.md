@@ -4,8 +4,10 @@ A native Windows and Linux version of the Nintendo Switch game, built from your
 own copy. The game's code is translated to C++ ahead of time and compiled; it
 does not run in an emulator.
 
-**Status:** step 1 of 7 is done. The tools check your game files and keys, unpack
-the game and record what is inside. Nothing is playable yet.
+**Status:** step 1 of 7 is done and step 2 is under way. The tools check your
+game files and keys, unpack the game and record what is inside. All of the
+game's code now translates to C++ and compiles, and tests of small parts of it
+pass. Nothing is playable yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 
 ## What you need

@@ -1,0 +1,69 @@
+#pragma once
+// The guest CPU context (DESIGN.txt section 2): everything guest code can observe about one thread.
+//
+// Generated functions have the shape `void f(Context& c)`. Each one promotes the registers it uses to
+// local variables, loads them from the context on entry and stores the registers it modified back before
+// every call, indirect branch, tail call, SVC, stop and return (and reloads after every call). The
+// context is therefore the only place registers live between functions, and the only thing a call
+// passes. Guest pointers are host pointers, so this header has no dependency on anything else.
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ttyd {
+
+using u8 = std::uint8_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using s8 = std::int8_t;
+using s16 = std::int16_t;
+using s32 = std::int32_t;
+using s64 = std::int64_t;
+using f32 = float;
+using f64 = double;
+
+// One 128-bit vector register. Lane access (`v[0]`) and element reinterpretation go through the
+// helpers in guest.h.
+using V128 = unsigned long long __attribute__((vector_size(16)));
+
+// FPSR bit assignments. The cumulative exception flags (IOC, DZC, OFC, UFC, IXC, IDC) are not kept
+// here: guest floating point runs on the host's SSE unit, so they are read from the host MXCSR when
+// the guest reads FPSR (see guest_fpsr_read in stop.cpp / runtime_fp.cpp). Only QC lives in the context.
+inline constexpr u32 kFpsrQc = 1u << 27;
+
+struct alignas(16) Context {
+    u64 x[31];  // x0..x30
+    u64 sp;
+    u32 nzcv;   // N Z C V in bits 31..28; the rest is zero
+    u32 fpcr;   // as written; only the architected bits (AHP, DN, FZ, RMode, ...) are kept
+    u32 fpsr;   // QC (bit 27) and any exception flag bits last written by the guest (see kFpsrQc)
+    u32 reserved0;
+    u64 tpidr_el0;
+    u64 tpidrro_el0;
+
+    // The exclusive monitor (LDXR/STXR family): the monitored address, its size in bytes and the value
+    // the load returned. STXR succeeds only when it matches and a compare-exchange from the recorded
+    // value succeeds.
+    u64 excl_addr;
+    u64 excl_lo, excl_hi;
+    u32 excl_size;
+    u32 excl_valid;
+
+    // Hand-over for indirect tail calls (dispatch_jump): the target and the address of the branch.
+    u64 jump_target;
+    u64 jump_site;
+
+    // Identifies the thread in stop reports.
+    u64 thread_id;
+
+    V128 v[32];
+};
+
+static_assert(sizeof(Context) % 16 == 0);
+static_assert(alignof(Context) == 16);
+
+// A translated function, a binding stub or any other guest-callable entry.
+using GuestFn = void (*)(Context&);
+
+}  // namespace ttyd

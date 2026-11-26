@@ -2,8 +2,10 @@
 
 Facts about the supported build (Paper Mario: The Thousand-Year Door 1.0.1),
 read from the verified NSPs. `ttyd-tool extract` and `ttyd-tool census`
-regenerate every file here except this README; do not edit them by hand. The
-output is deterministic, so a diff shows exactly what changed.
+regenerate every file here except this README and `hints/`; do not edit them by
+hand. The output is deterministic, so a diff shows exactly what changed.
+`hints/recompiler_hints.tsv` is written by hand: facts the recompiler cannot
+derive (trap words, data inside `.text`), each with its evidence.
 
 | File | Contents |
 |---|---|
@@ -51,3 +53,20 @@ output is deterministic, so a diff shows exactly what changed.
 - **Movies:** 7 WebM files with VP9 video and Opus (6) or Vorbis (1) audio.
 - **Control data:** 13 supported languages; a 4 MiB user save with a 4 MiB
   journal.
+
+## Findings from step 2 so far (2026-11-26)
+
+- **Linking:** `rtld`'s rule (the first definition in load order main,
+  subsdk0, sdk wins) rebinds 119 symbols. 81 are identical copies in `subsdk0`,
+  5 are IPC and Opus routines that differ, and 33 bind to `main`.
+- **Functions:** 33,437 in `main` and 40,272 in `sdk` (8,932 of them PLT
+  stubs), 4,323,139 reachable instructions. 1,596 jump tables are recovered
+  (40 with an inferred extent) and no indirect branch is unresolved.
+- **LSE atomics:** the ~100 ARMv8.1 helpers in `sdk` sit behind a flag that
+  nothing sets, so they never run on the Switch.
+- **Exceptions:** the exception tables name 1,653 landing pads. Unwinding is
+  not supported yet; a throw stops the run.
+- **System registers:** guest code reads `CTR_EL0` in 3 places (cache
+  maintenance), and nothing else outside TLS, FPCR/FPSR and the counters.
+- **Generated code:** 574 files, 238 MB of C++. A clean build takes about 5
+  minutes on 3 workers, at most 340 MB per compiler process.

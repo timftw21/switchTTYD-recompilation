@@ -40,6 +40,12 @@ add_library(ttyd_core STATIC
     src/common/json.cpp
     src/common/memory.cpp
     src/common/sha256.cpp
+    src/cpu/arena.cpp
+    src/cpu/dispatch.cpp
+    src/cpu/runtime.cpp
+    src/cpu/runtime_crypto.cpp
+    src/cpu/runtime_fp.cpp
+    src/cpu/stop.cpp
     src/install/assets.cpp
     src/install/install.cpp
     src/install/keys.cpp
@@ -61,6 +67,10 @@ add_library(ttyd_core STATIC
     src/recompiler/decode_check.cpp
     src/recompiler/disasm.cpp
     src/recompiler/discover.cpp
+    src/recompiler/emit_fp.cpp
+    src/recompiler/emit_function.cpp
+    src/recompiler/emit_int.cpp
+    src/recompiler/emit_program.cpp
     src/recompiler/hints.cpp
     src/recompiler/inspect.cpp
     src/recompiler/link.cpp
@@ -80,3 +90,35 @@ endif()
 add_executable(ttyd-tool src/tool.cpp)
 target_link_libraries(ttyd-tool PRIVATE ttyd_core)
 target_compile_options(ttyd-tool PRIVATE ${TTYD_WARNINGS})
+if(WIN32)
+    # The guest arena sits at a fixed address (src/cpu/layout.h). High-entropy ASLR scatters stacks and heaps
+    # across the first terabyte and collides with it in about one launch in three; without it they stay low.
+    target_link_options(ttyd-tool PRIVATE /HIGHENTROPYVA:NO)
+endif()
+
+# The generated guest code (DESIGN.txt section 2): ttyd-tool recompile --stage generate writes the shards, the
+# dispatch tables and the binding stubs to data/local/generated/ and lists them in sources.cmake. Without that file
+# ttyd-tool still builds (without guest code), so generation can bootstrap.
+set(TTYD_GUEST_SOURCES_FILE "${CMAKE_SOURCE_DIR}/data/local/generated/sources.cmake")
+target_sources(ttyd-tool PRIVATE src/cpu/cpu_command.cpp)
+if(EXISTS "${TTYD_GUEST_SOURCES_FILE}")
+    include("${TTYD_GUEST_SOURCES_FILE}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TTYD_GUEST_SOURCES_FILE}")
+    add_library(ttyd_guest STATIC ${TTYD_GUEST_SOURCES})
+    target_include_directories(ttyd_guest PRIVATE src)
+    target_precompile_headers(ttyd_guest PRIVATE src/cpu/guest.h)
+    # Plain host memory accesses and exact arithmetic: wrapping signed overflow, no type-based aliasing, no
+    # contraction of a*b+c into a fused multiply-add (FMADD is explicit), no errno from math builtins, no
+    # exceptions or RTTI. The warnings switched off are the ones generated straight-line code triggers by design:
+    # locals loaded for a register that a path never reads, and set but not read.
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(ttyd_guest PRIVATE /EHs- /EHc- /GR- /clang:-fwrapv /clang:-fno-strict-aliasing /clang:-fno-math-errno
+            /clang:-ffp-contract=off ${TTYD_WARNINGS})
+    else()
+        target_compile_options(ttyd_guest PRIVATE -fno-exceptions -fno-rtti -fwrapv -fno-strict-aliasing -fno-math-errno
+            -ffp-contract=off ${TTYD_WARNINGS})
+    endif()
+    target_compile_options(ttyd_guest PRIVATE -Wno-unused-variable -Wno-unused-but-set-variable)
+    target_link_libraries(ttyd-tool PRIVATE ttyd_guest)
+    target_compile_definitions(ttyd-tool PRIVATE TTYD_HAVE_GUEST=1)
+endif()

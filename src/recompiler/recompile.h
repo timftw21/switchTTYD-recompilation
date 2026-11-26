@@ -6,13 +6,19 @@
 //             data/local/recompiler/layout.json
 //   analysis  link, then discover functions and write data/local/recompiler/analysis/*.tsv and a JSON
 //             result (stdout and data/local/reports/recompile.json)
+//   generate  link, analyse, then write the C++ of main and sdk to data/local/generated (all = link, analysis, generate)
 
 #include "install/install.h"
 
 namespace ttyd {
 
+struct GenerateSettings {
+    u64 shard_window = 0x8000;  // bytes of module text per generated shard
+    bool annotate = false;      // comment every instruction with its address and disassembly
+};
+
 // Writes the structured result into `result` and returns the process exit code.
-int command_recompile(const InstallPaths& paths, std::string_view stage, std::string_view only_module, JsonWriter& result);
+int command_recompile(const InstallPaths& paths, std::string_view stage, std::string_view only_module, JsonWriter& result, const GenerateSettings& settings = {});
 
 // ttyd-tool inspect <module> <offset | symbol>: the function around an address, its instructions
 // (our decoder next to LLVM's), raw bytes and nearby symbols.

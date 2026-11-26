@@ -1,0 +1,308 @@
+#pragma once
+// Scalar floating point for guest code (included by guest.h).
+//
+// Arithmetic runs on the host's SSE unit, so the results are the IEEE results the Arm hardware gives, with
+// these differences handled here:
+//  - NaN results. x86 produces a negative default NaN and picks operands by its own rule. After every
+//    operation `r != r` catches a NaN result and the slow path (runtime_fp.cpp) computes what the Arm
+//    ARM's FPProcessNaNs / FPDefaultNaN give, including FPCR.DN.
+//  - FMIN/FMAX/FMINNM/FMAXNM: written out (signed zeros, QNaN handling for the NM forms).
+//  - FCVT* to integers saturate; NaN gives 0. FPSR exception flags come from the host (see the
+//    open questions in the milestone report).
+// FPCR rounding mode and flush-to-zero are programmed into the host MXCSR when the guest writes FPCR.
+
+#include "cpu/context.h"
+
+namespace ttyd {
+
+// ---- raw bits and register lanes ------------------------------------------------------------
+
+template <class F>
+using FBits = std::conditional_t<sizeof(F) == 4, u32, u64>;
+
+G_INLINE u32 fb(f32 x) { return __builtin_bit_cast(u32, x); }
+G_INLINE u64 fb(f64 x) { return __builtin_bit_cast(u64, x); }
+G_INLINE f32 fv(u32 x) { return __builtin_bit_cast(f32, x); }
+G_INLINE f64 fv(u64 x) { return __builtin_bit_cast(f64, x); }
+
+// A scalar register write: lane 0 holds the value and the rest of the 128 bits are zero.
+G_INLINE V128 mk8(u8 x) { return V128{x, 0}; }
+G_INLINE V128 mk16(u16 x) { return V128{x, 0}; }
+G_INLINE V128 mk32(u32 x) { return V128{x, 0}; }
+G_INLINE V128 mk64(u64 x) { return V128{x, 0}; }
+G_INLINE V128 mkf(f32 x) { return V128{fb(x), 0}; }
+G_INLINE V128 mkf(f64 x) { return V128{fb(x), 0}; }
+G_INLINE f32 rf32(V128 v) { return fv(static_cast<u32>(v[0])); }
+G_INLINE f64 rf64(V128 v) { return fv(static_cast<u64>(v[0])); }
+
+// ---- NaN slow paths (runtime_fp.cpp) ---------------------------------------------------------
+
+u32 fp_nan1_32(Context& c, u32 a);
+u64 fp_nan1_64(Context& c, u64 a);
+u32 fp_nan2_32(Context& c, u32 a, u32 b);
+u64 fp_nan2_64(Context& c, u64 a, u64 b);
+u32 fp_nan3_32(Context& c, u32 op1, u32 op2, u32 addend);
+u64 fp_nan3_64(Context& c, u64 op1, u64 op2, u64 addend);
+// FPConvertNaN: the NaN `bits` of a `src_bits`-wide format as a `dst_bits`-wide NaN.
+u64 fp_convert_nan(Context& c, u64 bits, u32 src_bits, u32 dst_bits);
+// FRECPE / FRSQRTE estimates (Arm ARM RecipEstimate / RecipSqrtEstimate) on raw bits, FPCR rounding aware.
+u32 fp_recpe_32(Context& c, u32 a);
+u64 fp_recpe_64(Context& c, u64 a);
+u32 fp_rsqrte_32(Context& c, u32 a);
+u64 fp_rsqrte_64(Context& c, u64 a);
+u32 fp_recpx_32(Context& c, u32 a);
+u64 fp_recpx_64(Context& c, u64 a);
+u32 guest_urecpe(u32 a);
+u32 guest_ursqrte(u32 a);
+// FCVT to half precision from double (a single rounding, which f64 -> f32 -> f16 would not give).
+u16 fp_f64_to_f16(Context& c, u64 bits);
+
+template <class F>
+G_INLINE F nan1(Context& c, F a) {
+    if constexpr (sizeof(F) == 4) return fv(fp_nan1_32(c, fb(a)));
+    else return fv(fp_nan1_64(c, fb(a)));
+}
+template <class F>
+G_INLINE F nan2(Context& c, F a, F b) {
+    if constexpr (sizeof(F) == 4) return fv(fp_nan2_32(c, fb(a), fb(b)));
+    else return fv(fp_nan2_64(c, fb(a), fb(b)));
+}
+template <class F>
+G_INLINE F nan3(Context& c, F op1, F op2, F addend) {
+    if constexpr (sizeof(F) == 4) return fv(fp_nan3_32(c, fb(op1), fb(op2), fb(addend)));
+    else return fv(fp_nan3_64(c, fb(op1), fb(op2), fb(addend)));
+}
+
+// ---- arithmetic -------------------------------------------------------------------------------
+
+template <class F>
+G_INLINE F fadd(Context& c, F a, F b) {
+    F r = a + b;
+    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    return r;
+}
+template <class F>
+G_INLINE F fsub(Context& c, F a, F b) {
+    F r = a - b;
+    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    return r;
+}
+template <class F>
+G_INLINE F fmul(Context& c, F a, F b) {
+    F r = a * b;
+    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    return r;
+}
+template <class F>
+G_INLINE F fdiv(Context& c, F a, F b) {
+    F r = a / b;
+    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    return r;
+}
+template <class F>
+G_INLINE F fsqrt(Context& c, F a) {
+    F r;
+    if constexpr (sizeof(F) == 4) r = __builtin_sqrtf(a);
+    else r = __builtin_sqrt(a);
+    if (__builtin_expect(r != r, 0)) r = nan1(c, a);
+    return r;
+}
+// FMADD and friends: op1 * op2 + addend with one rounding. The caller negates the operands (by flipping
+// the sign bit) for FMSUB, FNMADD and FNMSUB exactly like the Arm ARM's FPNeg before FPMulAdd.
+template <class F>
+G_INLINE F fmuladd(Context& c, F op1, F op2, F addend) {
+    F r;
+    if constexpr (sizeof(F) == 4) r = __builtin_fmaf(op1, op2, addend);
+    else r = __builtin_fma(op1, op2, addend);
+    if (__builtin_expect(r != r, 0)) r = nan3(c, op1, op2, addend);
+    return r;
+}
+template <class F>
+G_INLINE F fneg(F a) {
+    if constexpr (sizeof(F) == 4) return fv(fb(a) ^ 0x80000000u);
+    else return fv(fb(a) ^ 0x8000000000000000ull);
+}
+template <class F>
+G_INLINE F fabsv(F a) {
+    if constexpr (sizeof(F) == 4) return fv(fb(a) & 0x7FFFFFFFu);
+    else return fv(fb(a) & 0x7FFFFFFFFFFFFFFFull);
+}
+
+template <class F>
+G_INLINE bool is_qnan(F a) {
+    if constexpr (sizeof(F) == 4) return (fb(a) & 0x7FC00000u) == 0x7FC00000u;
+    else return (fb(a) & 0x7FF8000000000000ull) == 0x7FF8000000000000ull;
+}
+
+template <class F>
+G_INLINE F fpmax(Context& c, F a, F b) {
+    if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
+    if (a == b) return __builtin_signbit(a) ? b : a;  // +0 beats -0
+    return a > b ? a : b;
+}
+template <class F>
+G_INLINE F fpmin(Context& c, F a, F b) {
+    if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
+    if (a == b) return __builtin_signbit(a) ? a : b;  // -0 beats +0
+    return a < b ? a : b;
+}
+template <class F>
+G_INLINE F fpmaxnm(Context& c, F a, F b) {
+    const F inf = __builtin_inf();
+    if (is_qnan(a) && !is_qnan(b)) a = -inf;
+    else if (is_qnan(b) && !is_qnan(a)) b = -inf;
+    return fpmax(c, a, b);
+}
+template <class F>
+G_INLINE F fpminnm(Context& c, F a, F b) {
+    const F inf = __builtin_inf();
+    if (is_qnan(a) && !is_qnan(b)) a = inf;
+    else if (is_qnan(b) && !is_qnan(a)) b = inf;
+    return fpmin(c, a, b);
+}
+
+// FCMP / FCMPE: the NZCV nibble (N = bit 3) for a compared with b.
+template <class F>
+G_INLINE u32 fcmp_nzcv(F a, F b) {
+    if (__builtin_expect(a != a || b != b, 0)) return 0x3;
+    if (a == b) return 0x6;
+    return a < b ? 0x8 : 0x2;
+}
+
+// FRINT*: Mode 0 nearest even, 1 +inf, 2 -inf, 3 zero, 4 nearest away, 5 FPCR mode (FRINTI), 6 FPCR mode, inexact (FRINTX).
+template <int Mode, class F>
+G_INLINE F frint(Context& c, F a) {
+    F r;
+    if constexpr (sizeof(F) == 4) {
+        if constexpr (Mode == 0) r = __builtin_roundevenf(a);
+        else if constexpr (Mode == 1) r = __builtin_ceilf(a);
+        else if constexpr (Mode == 2) r = __builtin_floorf(a);
+        else if constexpr (Mode == 3) r = __builtin_truncf(a);
+        else if constexpr (Mode == 4) r = __builtin_roundf(a);
+        else if constexpr (Mode == 5) r = __builtin_nearbyintf(a);
+        else r = __builtin_rintf(a);
+    } else {
+        if constexpr (Mode == 0) r = __builtin_roundeven(a);
+        else if constexpr (Mode == 1) r = __builtin_ceil(a);
+        else if constexpr (Mode == 2) r = __builtin_floor(a);
+        else if constexpr (Mode == 3) r = __builtin_trunc(a);
+        else if constexpr (Mode == 4) r = __builtin_round(a);
+        else if constexpr (Mode == 5) r = __builtin_nearbyint(a);
+        else r = __builtin_rint(a);
+    }
+    if (__builtin_expect(r != r, 0)) r = nan1(c, a);
+    return r;
+}
+
+// 2^n as a float of type F (n in -126..127 for f32).
+template <class F>
+G_INLINE F pow2(int n) {
+    if constexpr (sizeof(F) == 4) return fv(static_cast<u32>(127 + n) << 23);
+    else return fv(static_cast<u64>(1023 + n) << 52);
+}
+
+// FCVTxS / FCVTxU: float to integer, rounded per Mode (0 nearest even, 1 +inf, 2 -inf, 3 zero, 4 nearest
+// away), saturating, NaN -> 0. `fbits` fractional bits (0 for the plain forms).
+template <class I, int Mode, class F>
+G_INLINE I fp_to_int(F a, u32 fbits) {
+    f64 x = static_cast<f64>(a);
+    if (fbits) x *= pow2<f64>(static_cast<int>(fbits));
+    if (__builtin_expect(x != x, 0)) return 0;
+    if constexpr (Mode == 0) x = __builtin_roundeven(x);
+    else if constexpr (Mode == 1) x = __builtin_ceil(x);
+    else if constexpr (Mode == 2) x = __builtin_floor(x);
+    else if constexpr (Mode == 3) x = __builtin_trunc(x);
+    else x = __builtin_round(x);
+    if constexpr (std::is_same_v<I, s32>) {
+        if (x >= 2147483648.0) return INT32_MAX;
+        if (x < -2147483648.0) return INT32_MIN;
+        return static_cast<s32>(x);
+    } else if constexpr (std::is_same_v<I, u32>) {
+        if (x >= 4294967296.0) return UINT32_MAX;
+        if (x < 0.0) return 0;
+        return static_cast<u32>(x);
+    } else if constexpr (std::is_same_v<I, s64>) {
+        if (x >= 9223372036854775808.0) return INT64_MAX;
+        if (x < -9223372036854775808.0) return INT64_MIN;
+        return static_cast<s64>(x);
+    } else {
+        if (x >= 18446744073709551616.0) return UINT64_MAX;
+        if (x < 0.0) return 0;
+        return static_cast<u64>(x);
+    }
+}
+
+// SCVTF / UCVTF: integer to float, rounded per the host (FPCR) rounding mode, `fbits` fractional bits.
+template <class F, class I>
+G_INLINE F int_to_fp(I v, u32 fbits) {
+    F r = static_cast<F>(v);
+    if (fbits) r *= pow2<F>(-static_cast<int>(fbits));
+    return r;
+}
+
+// FCVT between precisions. NaNs go through FPConvertNaN.
+G_INLINE f64 fcvt_to_f64(Context& c, f32 a) {
+    const f64 r = static_cast<f64>(a);
+    if (__builtin_expect(r != r, 0)) return fv(fp_convert_nan(c, fb(a), 32, 64));
+    return r;
+}
+G_INLINE f32 fcvt_to_f32(Context& c, f64 a) {
+    const f32 r = static_cast<f32>(a);
+    if (__builtin_expect(r != r, 0)) return fv(static_cast<u32>(fp_convert_nan(c, fb(a), 64, 32)));
+    return r;
+}
+G_INLINE f32 fcvt_f16_to_f32(Context& c, u16 h) {
+    const f32 r = _cvtsh_ss(h);
+    if (__builtin_expect(r != r, 0)) return fv(static_cast<u32>(fp_convert_nan(c, h, 16, 32)));
+    return r;
+}
+G_INLINE f64 fcvt_f16_to_f64(Context& c, u16 h) {
+    const f64 r = static_cast<f64>(_cvtsh_ss(h));
+    if (__builtin_expect(r != r, 0)) return fv(fp_convert_nan(c, h, 16, 64));
+    return r;
+}
+G_INLINE u16 fcvt_f32_to_f16(Context& c, f32 a) {
+    const u16 r = _cvtss_sh(a, _MM_FROUND_CUR_DIRECTION);
+    if (__builtin_expect(a != a, 0)) return static_cast<u16>(fp_convert_nan(c, fb(a), 32, 16));
+    return r;
+}
+
+// FRECPS / FRSQRTS: the fused Newton steps (2 - a*b, (3 - a*b) / 2); infinity times zero gives the constant.
+template <class F>
+G_INLINE F frecps(Context& c, F a, F b) {
+    a = fneg(a);
+    if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
+    if ((__builtin_isinf(a) && b == 0) || (a == 0 && __builtin_isinf(b))) return static_cast<F>(2.0);
+    return fmuladd(c, a, b, static_cast<F>(2.0));
+}
+template <class F>
+G_INLINE F frsqrts(Context& c, F a, F b) {
+    a = fneg(a);
+    if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
+    if ((__builtin_isinf(a) && b == 0) || (a == 0 && __builtin_isinf(b))) return static_cast<F>(1.5);
+    return fmuladd(c, a, b, static_cast<F>(3.0)) * static_cast<F>(0.5);
+}
+template <class F>
+G_INLINE F frecpe(Context& c, F a) {
+    if constexpr (sizeof(F) == 4) return fv(fp_recpe_32(c, fb(a)));
+    else return fv(fp_recpe_64(c, fb(a)));
+}
+template <class F>
+G_INLINE F frsqrte(Context& c, F a) {
+    if constexpr (sizeof(F) == 4) return fv(fp_rsqrte_32(c, fb(a)));
+    else return fv(fp_rsqrte_64(c, fb(a)));
+}
+template <class F>
+G_INLINE F frecpx(Context& c, F a) {
+    if constexpr (sizeof(F) == 4) return fv(fp_recpx_32(c, fb(a)));
+    else return fv(fp_recpx_64(c, fb(a)));
+}
+// FMULX: like FMUL, but infinity times zero gives 2.0 (with the sign of the product's operands).
+template <class F>
+G_INLINE F fmulx(Context& c, F a, F b) {
+    if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
+    if ((__builtin_isinf(a) && b == 0) || (a == 0 && __builtin_isinf(b))) return __builtin_signbit(a) != __builtin_signbit(b) ? static_cast<F>(-2.0) : static_cast<F>(2.0);
+    return a * b;
+}
+
+}  // namespace ttyd

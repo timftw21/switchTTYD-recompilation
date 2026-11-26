@@ -1,0 +1,28 @@
+#pragma once
+// ttyd-tool recompile --stage generate: the C++ for main and sdk (DESIGN.txt sections 2 and 9).
+//
+// Writes data/local/generated/:
+//   <module>_<window>.cpp   address-ordered shards: every function whose start lies in one aligned window of the
+//                           module's text, in address order (a stable key: a change rebuilds one shard)
+//   dispatch_<n>.cpp        the address -> function table, in address order, in parts
+//   bindings.cpp            one stub per bound import, and the binding table
+//   tables.cpp              module layout, symbol names and the GuestTables that tie it together
+//   sources.cmake           the list of all sources, for the CMake build of the ttyd_guest library
+// A file is written only when its content changed, so Ninja rebuilds only the shards that differ.
+
+#include "common/json.h"
+#include "recompiler/analysis.h"
+
+namespace ttyd {
+
+struct GenerateOptions {
+    fs::path out_dir;
+    u64 shard_window = 0x8000;  // bytes of module text per shard (by function start address)
+    bool annotate = false;      // add the address and disassembly of every instruction as a comment (debugging)
+};
+
+// Generates every function of the analysed modules. Returns true when every reachable instruction was emitted with
+// real semantics (no unsupported instruction) and the emitted instruction count matches the analysis.
+bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const GenerateOptions& options, JsonWriter& result);
+
+}  // namespace ttyd

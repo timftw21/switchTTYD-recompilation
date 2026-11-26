@@ -1,0 +1,224 @@
+#include "cpu/arena.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <print>
+#include <vector>
+
+#include "common/sha256.h"
+#include "cpu/stop.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <signal.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#endif
+
+namespace ttyd {
+
+namespace {
+
+bool g_reserved = false;
+u64 g_carve_next = 0;
+bool g_handler_installed = false;
+
+u64 page_down(u64 v) { return v & ~(kPageSize - 1); }
+u64 page_up(u64 v) { return (v + kPageSize - 1) & ~(kPageSize - 1); }
+
+void check_inside(u64 address, u64 size, const char* what) {
+    if (size == 0 || address < layout::kArenaBase || address + size > layout::kArenaEnd || address + size < address)
+        fail("{}: range 0x{:x}+0x{:x} is outside the guest arena", what, address, size);
+}
+
+}  // namespace
+
+bool arena_reserved() { return g_reserved; }
+
+void arena_reserve() {
+    if (g_reserved) return;
+#ifdef _WIN32
+    void* p = VirtualAlloc(reinterpret_cast<void*>(layout::kArenaBase), layout::kArenaSize, MEM_RESERVE, PAGE_NOACCESS);
+    if (p != reinterpret_cast<void*>(layout::kArenaBase)) {
+        const DWORD error = GetLastError();
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+        // Name the first thing inside the range, so the failure says what is in the way.
+        std::string culprit = "nothing found in the range (the reservation itself failed)";
+        for (u64 at = layout::kArenaBase; at < layout::kArenaEnd;) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info) == 0) break;
+            if (info.State != MEM_FREE) {
+                culprit = std::format("0x{:x}+0x{:x} is {} memory ({})", reinterpret_cast<u64>(info.BaseAddress), static_cast<u64>(info.RegionSize),
+                                      info.Type == MEM_IMAGE ? "image" : info.Type == MEM_MAPPED ? "mapped" : "private", info.State == MEM_RESERVE ? "reserved" : "committed");
+                break;
+            }
+            at = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+        }
+        fail("cannot reserve the guest arena at 0x{:x} ({} GiB): the address range is taken or unavailable (Windows error {}); {}",
+             layout::kArenaBase, layout::kArenaSize >> 30, error, culprit);
+    }
+#else
+    void* p = mmap(reinterpret_cast<void*>(layout::kArenaBase), layout::kArenaSize, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p != reinterpret_cast<void*>(layout::kArenaBase)) {
+        if (p != MAP_FAILED) munmap(p, layout::kArenaSize);
+        fail("cannot reserve the guest arena at 0x{:x} ({} GiB): the address range is taken or unavailable", layout::kArenaBase,
+             layout::kArenaSize >> 30);
+    }
+#endif
+    g_reserved = true;
+}
+
+void arena_reserve_or_restart() {
+    const char* attempt_text = std::getenv("TTYD_ARENA_ATTEMPT");
+    const int attempt_now = attempt_text ? std::atoi(attempt_text) : 0;
+    try {
+        // Test hook for the restart path: TTYD_ARENA_TEST_TAKEN=n makes the first n attempts fail as if the range were taken.
+        if (const char* test = std::getenv("TTYD_ARENA_TEST_TAKEN"); test && attempt_now < std::atoi(test)) fail("simulated: the address range is taken");
+        arena_reserve();
+        return;
+    } catch (const Failure& failure) {
+        const char* text = std::getenv("TTYD_ARENA_ATTEMPT");
+        const int attempt = text ? std::atoi(text) : 0;
+        if (attempt >= 16) throw;
+        const std::string next = std::to_string(attempt + 1);
+        std::println(stderr, "arena: {}; starting the command again (restart {} of 16)", failure.what(), attempt + 1);
+        std::fflush(stderr);
+#ifdef _WIN32
+        SetEnvironmentVariableA("TTYD_ARENA_ATTEMPT", next.c_str());
+        std::wstring command = GetCommandLineW();
+        // This executable by its full path, so the search for the program name in the command line cannot
+        // pick up another program.
+        std::wstring self(32768, L'\0');
+        self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
+        if (self.empty()) throw;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof startup;
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) throw;
+        WaitForSingleObject(process.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hProcess);
+        CloseHandle(process.hThread);
+        std::fflush(stdout);
+        std::_Exit(static_cast<int>(code));
+#else
+        setenv("TTYD_ARENA_ATTEMPT", next.c_str(), 1);
+        std::vector<std::string> args;
+        if (std::FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+            std::string all;
+            for (int ch; (ch = std::fgetc(f)) != EOF;) all += static_cast<char>(ch);
+            std::fclose(f);
+            for (size_t at = 0; at < all.size();) {
+                args.emplace_back(all.c_str() + at);
+                at += args.back().size() + 1;
+            }
+        }
+        if (args.empty()) throw;
+        std::vector<char*> argv;
+        for (std::string& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        execv("/proc/self/exe", argv.data());
+        throw;
+#endif
+    }
+}
+
+void arena_commit(u64 address, u64 size) {
+    check_inside(address, size, "arena_commit");
+    if (!g_reserved) fail("arena_commit: the guest arena is not reserved");
+    const u64 begin = page_down(address), end = page_up(address + size);
+#ifdef _WIN32
+    if (!VirtualAlloc(reinterpret_cast<void*>(begin), end - begin, MEM_COMMIT, PAGE_READWRITE))
+        fail("cannot commit guest memory 0x{:x}+0x{:x} (Windows error {})", begin, end - begin, GetLastError());
+#else
+    if (mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_READ | PROT_WRITE) != 0)
+        fail("cannot commit guest memory 0x{:x}+0x{:x}", begin, end - begin);
+#endif
+}
+
+void arena_protect(u64 address, u64 size, ArenaAccess access) {
+    check_inside(address, size, "arena_protect");
+    const u64 begin = page_down(address), end = page_up(address + size);
+#ifdef _WIN32
+    const DWORD protection = access == ArenaAccess::None ? PAGE_NOACCESS : access == ArenaAccess::ReadOnly ? PAGE_READONLY : PAGE_READWRITE;
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(begin), end - begin, protection, &old))
+        fail("cannot change the access of guest memory 0x{:x}+0x{:x} (Windows error {})", begin, end - begin, GetLastError());
+#else
+    const int protection = access == ArenaAccess::None ? PROT_NONE : access == ArenaAccess::ReadOnly ? PROT_READ : PROT_READ | PROT_WRITE;
+    if (mprotect(reinterpret_cast<void*>(begin), end - begin, protection) != 0)
+        fail("cannot change the access of guest memory 0x{:x}+0x{:x}", begin, end - begin);
+#endif
+}
+
+void arena_map_images(const GuestTables& tables, const fs::path& image_dir) {
+    arena_reserve();
+    for (size_t i = 0; i < tables.module_count; ++i) {
+        const GuestModuleInfo& m = tables.modules[i];
+        const fs::path file = image_dir / m.image_file;
+        if (!fs::exists(file)) fail("{} not found; run ttyd-tool recompile --stage link first", display(file));
+        const std::vector<u8> image = read_file(file);
+        if (image.size() != m.image_bytes)
+            fail("{} has {} bytes, the generated code expects {}; regenerate with ttyd-tool recompile --stage all", display(file), image.size(), m.image_bytes);
+        if (hex(Sha256::of(image)) != m.image_sha256)
+            fail("{} does not match the image the code was generated from (SHA-256 differs); regenerate with ttyd-tool recompile --stage all", display(file));
+        const u64 memory_size = m.data_offset + m.data_size + m.bss_size;
+        arena_commit(m.base, memory_size);
+        std::memcpy(reinterpret_cast<void*>(m.base), image.data(), image.size());  // .bss stays zero
+        arena_protect(m.base, m.rodata_offset + m.rodata_size, ArenaAccess::ReadOnly);
+    }
+    if (g_carve_next == 0) g_carve_next = layout::align_up(tables.bindings_end, layout::kModuleAlignment);
+}
+
+u64 arena_carve(u64 size, u64 alignment) {
+    if (g_carve_next == 0) fail("arena_carve: no modules are mapped yet");
+    if (alignment < kPageSize) alignment = kPageSize;
+    const u64 address = layout::align_up(g_carve_next, alignment);
+    arena_commit(address, size);
+    g_carve_next = address + page_up(size);
+    return address;
+}
+
+namespace {
+
+[[noreturn]] void fault_stop(u64 fault_address, u64 host_ip, bool write) {
+    static Context fallback{};
+    Context* c = stop_current_context();
+    guest_stop(c ? *c : fallback, StopReason::MemoryFault, fault_address, host_ip, write ? "write" : "read");
+}
+
+#ifdef _WIN32
+LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    fault_stop(info->ExceptionRecord->ExceptionInformation[1], reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress),
+               info->ExceptionRecord->ExceptionInformation[0] == 1);
+}
+#else
+void signal_handler(int, siginfo_t* info, void* context) {
+    (void)context;
+    fault_stop(reinterpret_cast<u64>(info->si_addr), 0, false);
+}
+#endif
+
+}  // namespace
+
+void arena_install_fault_handler() {
+    if (g_handler_installed) return;
+    g_handler_installed = true;
+#ifdef _WIN32
+    AddVectoredExceptionHandler(1, vectored_handler);
+#else
+    struct sigaction action {};
+    action.sa_sigaction = signal_handler;
+    action.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, nullptr);
+    sigaction(SIGBUS, &action, nullptr);
+#endif
+}
+
+}  // namespace ttyd

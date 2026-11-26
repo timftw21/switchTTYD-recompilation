@@ -101,9 +101,12 @@ Preserve guest addresses, memory layouts and CPU behaviour:
 
 - Memory: reserve one guest arena inside the 39-bit address space Horizon gives
   applications. Modules, heap, stacks, TLS and GPU memory pools all live there,
-  so a guest pointer is the host pointer. Both sides are little-endian. Loads
-  and stores are plain host accesses. Faults become structured guest crash
-  reports. Generated code builds with -fwrapv and -fno-strict-aliasing.
+  so a guest pointer is the host pointer. The arena has a fixed base
+  (src/cpu/layout.h), so Windows builds link without high-entropy ASLR, which
+  would otherwise put stacks and heaps inside it. Both sides are
+  little-endian. Loads and stores are plain host accesses. Faults become
+  structured guest crash reports. Generated code builds with -fwrapv and
+  -fno-strict-aliasing.
 - Registers: X0-X30, SP, NZCV, V0-V31, FPCR/FPSR and the thread registers live
   in a per-thread context. Each function promotes them to locals and computes
   flags only where they are consumed.

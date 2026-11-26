@@ -18,6 +18,7 @@
 #include "recompiler/decode_check.h"
 #include "recompiler/lz4.h"
 #include "recompiler/nso.h"
+#include "cpu/cpu_command.h"
 #include "recompiler/recompile.h"
 
 using namespace ttyd;
@@ -33,7 +34,11 @@ commands:
   census     count instructions, assets and shaders in the extracted files
   decode-check  verify the A64 decoder against LLVM for every word of every module
   recompile  link main and sdk, then find and analyse every function
-               --stage link | analysis   (default: analysis)
+               --stage link | analysis | generate | all   (default: analysis; all = link, analysis, generate)
+               --shard-kib <n>  generate: kibibytes of module text per generated shard (default: 32)
+               --annotate 1     generate: comment every instruction with its address and disassembly
+  cpu        checks of the translated CPU code
+               --smoke          call translated sdk C-library exports and compare them with the host C library
   inspect <module> <offset-hex | symbol>
              the function around an address: seeds, instructions (ours and LLVM's), bytes, symbols
                <module> is rtld, main, subsdk0 or sdk; the offset is relative to the module base
@@ -177,11 +182,17 @@ int main(int argc, char** argv) {
     std::string stage = "analysis";
     std::string only_module;
     int window = 16;
+    GenerateSettings generate_settings;
+    bool smoke = false;
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (!arg.starts_with("--")) {
             positional.emplace_back(arg);
+            continue;
+        }
+        if (arg == "--smoke") {
+            smoke = true;
             continue;
         }
         if (i + 1 >= argc) {
@@ -196,6 +207,8 @@ int main(int argc, char** argv) {
         else if (arg == "--stage") stage = display(value);
         else if (arg == "--module") only_module = display(value);
         else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
+        else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
+        else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else {
             std::print(stderr, "unknown option {}\n{}", arg, kUsage);
             return 2;
@@ -216,7 +229,8 @@ int main(int argc, char** argv) {
         else if (command == "extract") code = command_extract(paths, result);
         else if (command == "census") code = command_census(paths, result);
         else if (command == "decode-check") code = command_decode_check(paths, result);
-        else if (command == "recompile") code = command_recompile(paths, stage, only_module, result);
+        else if (command == "recompile") code = command_recompile(paths, stage, only_module, result, generate_settings);
+        else if (command == "cpu") code = command_cpu(paths, smoke, result);
         else if (command == "inspect") code = command_inspect(paths, positional[0], positional[1], window, result);
         else {
             std::print(stderr, "unknown command {}\n{}", command, kUsage);
