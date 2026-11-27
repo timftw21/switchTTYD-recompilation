@@ -15,6 +15,7 @@
 //   audio    opens a renderer through the SDK's own audio API, plays a voice through a device sink and a circular buffer sink and checks
 //            the quanta, the events, the voice's progress and the output; then AudioOut (audio_checks.cpp); ends with ExitProcess
 //   graphics the NVN front end through its entries (nvn_checks.cpp); ends with the fourth present (frames_done)
+//   vulkan   the Vulkan back end through the same entries (vk_checks.cpp): pools, deswizzle, write watch, clears and copies, timelines, PNG; ends with ExitProcess
 //
 // A test passes when the run ends the way it names. The report carries the individual checks.
 
@@ -34,6 +35,7 @@
 #include "system/kernel.h"
 #include "system/platform_state.h"
 #include "graphics/nvn_selftest.h"
+#include "graphics/vk_checks.h"
 #include "system/selftest.h"
 
 namespace ttyd {
@@ -742,6 +744,16 @@ void selftest_main(Context& c) {
     } else if (g_test == "graphics") {
         check("SetHeapSize", svc(c, 0x01, 0, 0x100'0000) == 0);
         nvn_selftest(c, c.x[1], 0x100'0000, [](const std::string& name, bool ok, const std::string& detail) { check(name, ok, detail); });
+    } else if (g_test == "vulkan") {
+        check("SetHeapSize", svc(c, 0x01, 0, 0x100'0000) == 0);
+        const u64 heap = c.x[1];
+        try {
+            vk_selftest(c, heap, 0x100'0000, [](const std::string& name, bool ok, const std::string& detail) { check(name, ok, detail); });
+        } catch (const std::exception& error) {
+            check("the Vulkan self-test ran to its end", false, error.what());
+        }
+        process_exit_state().code.store(g_failures.load() == 0 ? 0 : 1);
+        svc(c, 0x07);
     } else if (g_test == "hang") {
         test_hang(c);
     } else if (g_test == "threads") {
@@ -757,10 +769,10 @@ void selftest_main(Context& c) {
 
 }  // namespace
 
-bool selftest_known(const std::string& name) { return name == "graphics" || name == "sync" || name == "platform" || name == "audio" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
+bool selftest_known(const std::string& name) { return name == "graphics" || name == "vulkan" || name == "sync" || name == "platform" || name == "audio" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
 
 std::string selftest_expected_end(const std::string& name) {
-    if (name == "sync" || name == "platform" || name == "audio") return "process_exit";
+    if (name == "sync" || name == "platform" || name == "audio" || name == "vulkan") return "process_exit";
     if (name == "graphics") return "frames_done";
     if (name == "hang") return "hang";
     if (name == "threads") return "thread_limit";

@@ -332,7 +332,7 @@ struct Ending {
     json.end_object();
 
     platform_report(json);
-    if (g_run.options.selftest.empty() || g_run.options.selftest == "graphics") nvn_report(json);
+    if (g_run.options.selftest.empty() || g_run.options.selftest == "graphics" || g_run.options.selftest == "vulkan") nvn_report(json);
 
     json.key("memory").begin_object();
     json.field("peak_private_bytes", memory.peak_private_bytes).field("private_bytes", memory.private_bytes).field("peak_working_set_bytes", memory.peak_working_set);
@@ -451,7 +451,7 @@ void on_stop(const std::string&) {
 int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter& result) {
     if (!options.headless) fail("run needs --headless (windowed play is ttyd's job)");
     (void)result;  // the report is written by finish(), which ends the process
-    if (!options.selftest.empty() && !selftest_known(options.selftest)) fail("unknown self-test {}: use sync, platform, hang, threads, memory, cpu or graphics", options.selftest);
+    if (!options.selftest.empty() && !selftest_known(options.selftest)) fail("unknown self-test {}: use sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan", options.selftest);
     g_run.paths = paths;
     g_run.options = options;
     if (options.selftest.empty() || options.selftest == "platform") configure_platform(paths, options);
@@ -477,7 +477,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     runtime_entry_set(kEntryEnableExceptions, rtld_enable_exceptions, "rtld: enable user exception handler");
     runtime_entry_set(kEntryRunInitializers, rtld_run_initializers, "rtld: run initializers");
     runtime_entry_set(kEntryRunFinalizers, rtld_run_finalizers, "rtld: run finalizers");
-    if (options.selftest.empty() || options.selftest == "graphics") {  // the graphics layer: the entries the game finds by name, and the captures of the frames it presents
+    if (options.selftest.empty() || options.selftest == "graphics" || options.selftest == "vulkan") {  // the graphics layer: the entries the game finds by name, and the captures of the frames it presents
         NvnOptions nvn;
         nvn.frames = options.selftest.empty() ? options.frames : 4;  // the graphics self-test ends with its fourth present
         nvn.capture = options.capture_full ? CaptureMode::Full : CaptureMode::Summary;
@@ -485,6 +485,11 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.capture_dir = paths.local / "captures" / "latest";
         nvn.shader_files = paths.knowledge / "shader_files.tsv";
         nvn.romfs_root = paths.local / "romfs";
+        nvn.vk_validation = options.vk_validation;
+        nvn.screenshots = options.screenshots;
+        std::sort(nvn.screenshots.begin(), nvn.screenshots.end());
+        nvn.screenshot_every = options.screenshot_every;
+        nvn.screenshot_dir = paths.local / "runs" / "latest" / "frames";
         nvn_start(nvn);
     }
 

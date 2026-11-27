@@ -1,0 +1,122 @@
+#pragma once
+// NVN textures as Vulkan images (DESIGN.txt section 4, step 4 M2).
+//
+// An NVN texture is storage in a memory pool, laid out for the Switch's GPU (block-linear, nvn_texture.cpp). Here it is a VkImage made when the
+// texture is first used (a game makes thousands of textures and the first scenes use a few of them) in VK_IMAGE_LAYOUT_GENERAL for good.
+//
+//  - Textures at the same GPU address with the same shape share one VkImage, so a render target that is later sampled through another texture
+//    object sees what was rendered (the registry is keyed by pool, offset, target, size, levels and samples). Views with another format of the
+//    same size class work through the image's mutable format. Anything the registry cannot serve (the same address with another shape, or a
+//    format of another class) is counted and reported as aliasing_not_served and gets an image of its own.
+//  - The contents come from the pool's memory on first use and whenever the memory changed since: a deswizzle compute shader reads the block-linear
+//    storage through the pool's buffer address into a device-local linear buffer, and vkCmdCopyBufferToImage moves that into the image, every
+//    level, layer and 3D slice. Linear textures copy straight from the pool's buffer. CPU writes to a CPU-visible pool are found with the OS's write
+//    watch (vk_resources.h); GPU writes into a pool through buffers bump a counter that makes the pool's textures upload again. A texture that was
+//    rendered into or copied into takes no upload from memory unless the CPU wrote that memory.
+//  - ASTC (a block that is not 4x4 BC, ids above the BC range in the driver's format table) is made but left marked astc_pending and counted: the GPU
+//    has no ASTC here and the decode is M4's. Its contents are never faked.
+//  - Render targets (the compressible flag, depth and stencil formats) take no upload from memory. A new image that nothing uploaded is cleared to
+//    zero once, so what a first read shows is defined.
+//
+// The NVN format to VkFormat table is built from the NVN enum as the driver's format table orders it, and every entry is checked against the driver's
+// own table (bytes per block, bits per channel, sRGB and normalized flags): a mismatch stops the run naming the format.
+
+#include <array>
+#include <map>
+#include <vector>
+
+#include "graphics/nvn_objects.h"
+#include "graphics/vk_device.h"
+#include "graphics/vk_queue.h"
+#include "graphics/vk_resources.h"
+
+namespace ttyd {
+
+struct VkFormatInfo {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    u32 block_width = 1, block_height = 1, bytes = 0;
+    bool depth = false, stencil = false, compressed = false, astc = false, srgb = false;
+};
+// The Vulkan format of an NVN format. False with the reason when the format has no mapping (ASTC answers true with astc set and format undefined).
+bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why);
+
+// Every row of the NVN-format table against the driver's own entry: the ids that disagree, each with a reason (the vulkan self-test asserts none do).
+std::vector<std::pair<u32, std::string>> vk_format_table_problems();
+
+// The geometry of one level in the guest's block-linear storage and in the linear staging buffer.
+struct VkLevelGeometry {
+    u32 width = 0, height = 0, depth = 1;  // texels (depth: slices of a 3D texture)
+    u32 width_blocks = 0, height_blocks = 0;
+    u64 gob_columns = 0, blocks_down = 0;
+    u32 gobs_tall = 1, gobs_deep = 1;
+    u64 source_offset = 0, source_bytes = 0;  // in the texture's storage, layer 0
+    u64 staging_offset = 0;                   // in the staging buffer
+    u32 pitch_words = 0, row_words = 0;       // linear row, in 32-bit words
+    u64 staging_bytes = 0;                    // every layer of the level
+};
+struct VkTextureLayout {
+    std::vector<VkLevelGeometry> levels;
+    u32 layers = 1;
+    u64 layer_stride = 0;  // bytes between layers in the guest's storage
+    u64 source_bytes = 0;  // layers * layer_stride
+    u64 staging_bytes = 0;
+};
+// Computes the layout of a texture's storage; false (with a reason) for a format without a size in the driver's table.
+bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels, VkTextureLayout& out, std::string& why);
+// How many array layers a target has (cube maps have 6; arrays use the builder's depth).
+u32 vk_target_layers(u32 target, u32 depth);
+
+// A view of part of a texture. Zero counts mean "all".
+struct VkViewInfo {
+    u32 base_level = 0, level_count = 0;
+    u32 base_layer = 0, layer_count = 0;
+    u32 format = 0;  // an NVN format that overrides the texture's (0: its own)
+    bool attachment = false;  // a view to render into: 2D or 2D array whatever the texture's target
+};
+
+struct VkImageRec {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkFormatInfo info;
+    u32 nvn_format = 0;
+    VkImageType type = VK_IMAGE_TYPE_2D;
+    u32 width = 1, height = 1, depth = 1, levels = 1, layers = 1;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    bool cube = false;
+    bool initialized = false;       // layout set and contents defined (cleared or uploaded)
+    bool uploaded = false, rendered = false, astc_pending = false;
+    u64 uploaded_version = 0;       // the write version the last upload was taken at
+    u64 seen_gpu_writes = 0;        // the pool's GPU-write counter at the last upload
+    VkTextureLayout layout;
+    GpuUse use;
+    std::mutex view_lock;
+    std::map<std::array<u32, 6>, VkImageView> views;  // by base level, level count, base layer, layer count, view type and format
+    std::vector<NvnTexture*> users;
+    std::string key_text;
+};
+
+struct VkTexData {
+    NvnTexture* texture = nullptr;
+    VkImageRec* image = nullptr;  // made on first use
+};
+
+void vk_texture_init();  // the deswizzle pipeline
+VkTexData* vk_texture_attach(NvnTexture& texture);
+void vk_texture_detach(NvnTexture& texture);
+
+enum class VkTexUse { Source, Dest, RenderTarget };
+// The texture's image, made now when it does not exist yet (stops the run for a texture it cannot represent).
+VkImageRec& vk_texture_image(NvnTexture& texture);
+// Records into the queue's open command buffer (rendering must not be active): the layout, the zero fill and the upload the use needs. `overwrites_all`
+// says the use replaces the whole image, so nothing needs to be uploaded first.
+void vk_texture_prepare(Context& c, VkQueueData& queue, NvnTexture& texture, VkTexUse use, bool overwrites_all);
+VkImageView vk_texture_view(NvnTexture& texture, const VkViewInfo& view);
+VkImageSubresourceRange vk_texture_range(NvnTexture& texture, const VkViewInfo& view);
+
+void vk_texture_report(JsonWriter& json);
+// A measurement the self-test took (the cost of a write-watch check, VRAM in use), kept for the run report: a passed check prints no detail.
+void vk_measurement(const std::string& text);
+
+}  // namespace ttyd

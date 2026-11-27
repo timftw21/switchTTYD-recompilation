@@ -193,8 +193,10 @@ provoking vertex and external host memory, with checked fallbacks. Use volk
 and the Vulkan Memory Allocator. The game draws through NintendoSDK gfx and G3d,
 which main links statically and which call NVN, so NVN stays the boundary.
 
-- Memory pools: CPU-visible pools are guest-arena memory imported into Vulkan,
-  with no copies. GPU-only pools get device-local memory.
+- Memory pools: CPU-visible pools are guest-arena memory imported into Vulkan
+  (VK_EXT_external_memory_host, host-coherent), with no copies. GPU-only pools
+  get device-local memory, which starts with the guest memory's contents, as
+  the GPU's view of that memory does on the console.
 - Textures: deswizzle Maxwell block-linear data with compute shaders on upload,
   and upload only changed data. Explicit NVN uploads and copies are tracked;
   page write-watch catches direct CPU writes to texture memory. Render targets
@@ -214,9 +216,12 @@ which main links statically and which call NVN, so NVN stays the boundary.
   on a worker thread, the affected draws are reported, and the next install
   includes it.
 - Commands: record NVN command buffers into compact native lists and translate
-  them at queue submission. Preserve draw order, barriers, sync objects and
-  query semantics. Match NVN conventions for window origin, depth mode,
-  provoking vertex, sRGB, samplers and border colours.
+  them at queue submission, on the submitting thread. Preserve draw order,
+  barriers, sync objects and query semantics. Each NVN queue has a timeline
+  semaphore and a completion thread, which signals syncs and writes reports
+  (with the guest clock for timestamps) once the GPU has passed them. Match NVN
+  conventions for window origin, depth mode, provoking vertex, sRGB, samplers
+  and border colours.
 - Presentation: present the NVN window textures to the SDL3 swapchain. The
   reference is 1x native resolution; higher scales are optional.
 - Function table: the 534 names of the console driver's own sorted table, each
@@ -224,11 +229,11 @@ which main links statically and which call NVN, so NVN stays the boundary.
   the run when called, not when looked up. Functions that are pure state
   (builders, state objects, texture size and alignment) run the driver's own
   translated code, so the game lays out its memory exactly as on the console.
-- Before Vulkan (step 3), a capture back end stands behind the same front end:
-  commands are recorded in our own encoding in the game's command memory,
-  syncs signal at submit, frames follow the virtual vblank, and each present
-  writes a frame summary (run --capture full adds the command streams and the
-  memory they reference).
+- Commands are recorded in our own encoding in the game's command memory, and
+  frames follow the virtual vblank. Step 3 had a capture back end with no GPU;
+  from step 4 Vulkan is the only back end, and the capture stays as an
+  observer: each present writes a frame summary (run --capture full adds the
+  command streams and the memory they reference).
 
 5. Audio
 
@@ -341,7 +346,9 @@ JSON results and failure exit codes:
   audio            render and analyse audio offline
   run              headless game runs: offscreen Vulkan, muted audio, virtual
                    clock, input scripts, save import, frame counts (--frames),
-                   frame captures (--capture) and screenshot checkpoints
+                   frame captures (--capture), screenshot checkpoints
+                   (--screenshots, PNGs of the presented window texture) and
+                   the Vulkan validation layer (--vk-validation)
   bench            benchmark scenarios
   batch            run a manifest of the above in parallel
 

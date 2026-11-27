@@ -248,3 +248,25 @@ Addresses are sdk offsets unless they name main.
     game creates an ASTC 6x6 texture by present 106.
   - Everything else is uncompressed, mostly R11G11B10F and R16F, many of them
     3D.
+- **Pools without CPU access:** `nvnMemoryPoolInitialize` (0x456340) maps the
+  game's memory into the GPU service and copies nothing, so the GPU first sees
+  whatever that memory holds. The game fills it with texture data before it
+  creates the pool. In 1,800 presents the game makes 153 such pools (697 MB) and
+  never writes their memory afterwards, so the device-local copy made at
+  creation stays current. It also makes 216 CPU-visible pools (140 MB) and 234
+  shader-code pools.
+- **Format table:** the driver's 48-byte format entries (reached through sdk
+  0xd18b60) hold the block size in texels at +8 and +9, bits per channel at +10
+  to +15, bytes per block at +16, an sRGB flag at +18 and a normalized flag at
+  +19. The normalized flag is set for UNORM formats only, not for the ten SNORM
+  ones. NVN formats 65–80 are BC1–BC7; formats above 80 with blocks larger than
+  one texel are ASTC.
+- **Texture copies:** `CopyTextureToTexture` (0x44e430) takes flags: 0x1
+  linear filter, 0x4 and 0x8 mirror the source in x and y, 0x10 in depth. The
+  game uses 0x8.
+- **The window:** the game presents 1920×1080 `R8G8B8A8_UNORM` textures (NVN
+  format 37), so a screenshot's bytes are the texture's own values.
+- **Memory on the GPU:** by present 1,800 the game holds 823 MB of VRAM. On
+  Windows, device-local allocations count towards the process's private bytes
+  (not its working set), so a run's private bytes are about 1.2 GB higher than
+  without Vulkan.

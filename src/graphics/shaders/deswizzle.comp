@@ -1,0 +1,58 @@
+#version 450
+// Block-linear to linear: one level of a texture (all its layers) from guest memory into a linear staging buffer (vk_texture.cpp).
+//
+// The source is the texture's storage as the guest laid it out for the Switch's GPU (GM20B block-linear: 64 x 8-byte GOBs of 512 bytes, blocks of
+// 1 to 16 GOBs down and, for 3D, 1 to 16 slices deep; see src/graphics/nvn_texture.cpp, whose BlockLinear::offset this follows). It is read through
+// the buffer address of the memory pool that holds it (a push constant: nothing is bound). The destination is tightly packed: layer, slice, row,
+// with rows padded to whole 32-bit words, ready for vkCmdCopyBufferToImage.
+//
+// One invocation moves one 32-bit word of the output, so formats of 1 and 2 bytes per texel need no sub-word writes. A word of four row bytes
+// starting at a multiple of four is one aligned word of the source (the 16-byte pieces of a GOB row keep the low four bits of the byte index), so a
+// read is one 32-bit load. Bytes past the end of a row come from the GOB's own padding, which is inside the storage.
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Source { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Destination { uint words[]; };
+
+layout(push_constant) uniform Parameters {
+    Source source;             // the level's first byte in guest memory (layer 0)
+    Destination destination;   // the level's first byte in the staging buffer
+    uint pitch_words;          // output words per row
+    uint row_words;            // words per row that come from the source (ceil(row bytes / 4)); a pitch beyond them is written as zero
+    uint height;               // rows (in blocks) per slice
+    uint depth;                // slices per layer
+    uint gob_columns;          // GOBs across the level
+    uint blocks_down;          // blocks down one slice
+    uint gobs_tall;            // GOBs a block is tall
+    uint gobs_deep;            // slices a block is deep
+    uint source_layer_words;   // words between the first words of two layers in the source
+    uint destination_layer_words;
+} p;
+
+void main() {
+    const uint slice_words = p.pitch_words * p.height;
+    const uint layer_words = slice_words * p.depth;
+    const uint index = gl_GlobalInvocationID.x;
+    const uint layer = gl_GlobalInvocationID.y;
+    if (index >= layer_words) return;
+    const uint z = index / slice_words;
+    const uint in_slice = index - z * slice_words;
+    const uint y = in_slice / p.pitch_words;
+    const uint column = in_slice - y * p.pitch_words;
+    uint value = 0u;
+    if (column < p.row_words) {
+        const uint x = column * 4u;
+        const uint gob_x = x / 64u, gob_y = y / 8u;
+        const uint block_index = ((z / p.gobs_deep) * p.blocks_down + gob_y / p.gobs_tall) * p.gob_columns + gob_x;
+        const uint gob_in_block = (z % p.gobs_deep) * p.gobs_tall + gob_y % p.gobs_tall;
+        const uint gx = x % 64u, gy = y % 8u;
+        const uint in_gob = (gx / 32u) * 256u + (gy / 2u) * 64u + ((gx % 32u) / 16u) * 32u + (gy % 2u) * 16u + gx % 16u;
+        const uint byte_offset = block_index * (512u * p.gobs_tall * p.gobs_deep) + gob_in_block * 512u + in_gob;
+        value = p.source.words[layer * p.source_layer_words + byte_offset / 4u];
+    }
+    p.destination.words[layer * p.destination_layer_words + index] = value;
+}

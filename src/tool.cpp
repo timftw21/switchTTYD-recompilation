@@ -50,7 +50,10 @@ commands:
                --cases <n>      inputs per encoding (or function) instead of the defaults (96 or 400; 12)
   run        start the game on the translated code and report where it stops
                --headless       no window, muted (required; windowed play is ttyd)
-               --selftest <n>   run a check instead of the game: sync, platform, audio, hang, threads, memory, cpu or graphics (exit 0 when it ends as named)
+               --selftest <n>   run a check instead of the game: sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan (exit 0 when it ends as named)
+               --vk-validation  load the Khronos validation layer; its messages are counted in the run report (needs the layer installed)
+               --screenshots <list>  present numbers (1,60,246) whose window texture is written as a PNG to data/local/runs/latest/frames
+               --screenshot-every <k>  also every k-th present
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
                --language <c>   the system language code the console reports (default en-US; ja, en-GB, fr-CA, es-419, ...)
                --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)
@@ -261,6 +264,10 @@ int main(int argc, char** argv) {
             run_options.random = true;
             continue;
         }
+        if (arg == "--vk-validation") {
+            run_options.vk_validation = true;
+            continue;
+        }
         if (arg == "--plan") {
             boot_options.plan = true;
             continue;
@@ -297,6 +304,20 @@ int main(int argc, char** argv) {
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full")) run_options.capture_full = display(value) == "full";
         else if (arg == "--counters" && display(value) == "zero") run_options.zero_counters = true;
+        else if (arg == "--screenshots") {  // 1,60,246: a comma list of present numbers
+            const std::string list = display(value);
+            for (size_t at = 0; at < list.size();) {
+                size_t end = list.find(',', at);
+                if (end == std::string::npos) end = list.size();
+                const long number = std::atol(list.substr(at, end - at).c_str());
+                if (number < 1) {
+                    std::print(stderr, "--screenshots takes present numbers from 1, separated by commas (got {})\n{}", list, kUsage);
+                    return 2;
+                }
+                run_options.screenshots.push_back(static_cast<u32>(number));
+                at = end + 1;
+            }
+        } else if (arg == "--screenshot-every") run_options.screenshot_every = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else {

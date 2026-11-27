@@ -1,0 +1,90 @@
+#pragma once
+// Vulkan memory for NVN memory pools (DESIGN.txt section 4, step 4 M2): zero-copy where the CPU may see the pool, device-local where it may not.
+//
+// A pool the CPU may access is the guest's own memory, imported into Vulkan with VK_EXT_external_memory_host as ONE VkBuffer over the whole
+// pool (every buffer usage, with a device address): the guest's writes are what the GPU reads and the GPU's writes are what the guest reads, no copy
+// either way. The guest heap is demand-committed (cpu/arena.cpp), so the pool's range is committed before the import (the pages are pinned).
+//
+// A CPU_NO_ACCESS pool gets device-local memory through VMA. The driver does not copy a pool's contents when it initializes the pool (nvnMemoryPoolInitialize,
+// sdk 0x456340: it records the builder's memory and size and maps that memory into the GPU service, 0x456620 and what it reaches), so what the GPU
+// sees at the start is whatever the guest's memory holds: the game loads texture data into memory and then makes a pool over it. The device-local buffer
+// therefore starts with the guest's bytes: zero-filled, then the committed non-zero 64 KiB blocks of the guest's range uploaded.
+//
+// Shader-code pools (flag 0x40, CPU no access) get a buffer only when something uses them as data. Physical and virtual pools stop the run when used.
+//
+// A buffer or texture address of the game is our own GPU address (nvn_memory.cpp); vk_resolve turns it into the VkBuffer of its pool and an offset
+// (the lookup is nvn_pool_at_gpu's sorted interval search).
+
+#include <functional>
+
+#include "graphics/nvn_objects.h"
+#include "graphics/vk_device.h"
+#include "graphics/vk_queue.h"
+
+namespace ttyd {
+
+// Counters of what the back end did, for the run report and the frame summaries (vk_queue_report, vk_frame_report).
+enum VkCounterId : u32 {
+    kVcPoolsImported, kVcPoolBytesImported, kVcPoolsDevice, kVcPoolBytesDevice, kVcPoolsShaderCodeDeferred, kVcPoolInitialBytes,
+    kVcSubmits, kVcSplits, kVcClears, kVcFills, kVcCopiesBufferBuffer, kVcCopiesBufferTexture, kVcCopiesTextureBuffer, kVcCopiesTextureTexture,
+    kVcUniformUpdates, kVcBarriers, kVcRenderPasses, kVcDrawsNotRendered, kVcDispatchesNotRendered, kVcStateCommands,
+    kVcImagesCreated, kVcImagesShared, kVcAliasUnserved, kVcAstcPending, kVcUploads, kVcUploadBytes, kVcUploadsSkippedClean,
+    kVcWriteWatchChecks, kVcWriteWatchDirtyPages, kVcScreenshots, kVcReports, kVcFences, kVcGpuWaits,
+    kVcCount
+};
+void vk_count(VkCounterId id, u64 n = 1);
+u64 vk_counter(VkCounterId id);
+const char* vk_counter_name(VkCounterId id);
+
+struct VkPoolData {
+    NvnPool* pool = nullptr;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;     // device-local pools
+    VkDeviceMemory imported = VK_NULL_HANDLE;  // imported host memory
+    VkDeviceAddress address = 0;
+    u64 size = 0;
+    bool host_visible = false;              // imported guest memory (CPU-visible pools)
+    GpuUse use;
+    // Write watch (CPU-visible pools): the version of each 4 KiB page's last write the watch reported.
+    std::vector<u64> page_version;
+    std::atomic<u64> gpu_writes{0};         // incremented by every GPU write into the pool's memory through a buffer (copies, fills, updates)
+};
+
+// The pool's Vulkan data, created now for a pool that has none yet (shader-code pools); stops the run for a virtual or physical pool.
+VkPoolData& vk_pool_data(NvnPool& pool);
+// nvnMemoryPoolInitialize and Finalize. Initialize stops the run when the memory cannot be imported or allocated.
+void vk_pool_create(NvnPool& pool);
+void vk_pool_destroy(NvnPool& pool);
+
+struct VkBufferRange {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    u64 offset = 0;
+    VkPoolData* pool = nullptr;
+};
+// The VkBuffer and offset of `size` bytes at a GPU address of the game's; stops the run (naming `what`) when the range is in no pool or crosses one's end.
+VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what);
+
+// Reads the write watch of a CPU-visible pool (resetting it) into the page versions; returns the global version afterwards.
+u64 vk_pool_sync_writes(VkPoolData& data);
+// True when any page of [offset, offset + size) of the pool was written after `version`.
+bool vk_pool_written_since(const VkPoolData& data, u64 offset, u64 size, u64 version);
+u64 vk_write_version();
+u64 vk_write_watch_ns();  // the total time the write-watch queries have taken (the report's cost of the watch)
+void vk_pools_write_report(JsonWriter& json);  // the report member that counts CPU writes behind device-local pools since their contents were taken
+
+// A buffer the back end owns (staging, readback): created through VMA.
+struct VkOwnedBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    VkDeviceAddress address = 0;
+    void* mapped = nullptr;
+    u64 size = 0;
+};
+enum class VkBufferKind { Staging /* host, mapped, written by the CPU */, Readback /* host, mapped, read by the CPU */, DeviceScratch /* device-local, storage and transfer */ };
+VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind);
+void vk_destroy_buffer(VkOwnedBuffer& buffer);
+
+// Runs `record` in a command buffer of its own and waits for it (setup work: pool contents, self-tests). Thread-safe.
+void vk_immediate(const std::function<void(VkCommandBuffer)>& record);
+
+}  // namespace ttyd

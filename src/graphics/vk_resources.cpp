@@ -1,0 +1,411 @@
+// Memory pools in Vulkan (vk_resources.h).
+
+#include "graphics/vk_resources.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <format>
+#include <mutex>
+
+#include "cpu/arena.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace ttyd {
+
+namespace {
+
+constexpr u32 kPoolShaderCode = 0x40, kPoolPhysical = 0x100;
+constexpr u64 kPage = 0x1000;
+constexpr u64 kBlock = 64 * 1024;  // the unit the initial contents are scanned and uploaded in
+constexpr u64 kStagingChunk = 64ull << 20;
+
+std::atomic<u64> g_counters[kVcCount];
+const char* const kCounterNames[kVcCount] = {
+    "pools_imported", "pool_bytes_imported", "pools_device_local", "pool_bytes_device_local", "pools_shader_code_not_created", "pool_initial_bytes_copied",
+    "submits", "splits", "clears", "buffer_fills", "copies_buffer_to_buffer", "copies_buffer_to_texture", "copies_texture_to_buffer", "copies_texture_to_texture",
+    "uniform_updates", "barriers", "render_passes", "draws_not_rendered", "dispatches_not_rendered", "state_commands_recorded",
+    "images_created", "images_shared_by_address", "aliasing_not_served", "astc_pending_textures", "texture_uploads", "texture_upload_bytes", "texture_uploads_skipped_clean",
+    "write_watch_checks", "write_watch_dirty_pages", "screenshots", "reports_written", "fences_signalled", "gpu_waits_recorded",
+};
+static_assert(std::size(kCounterNames) == kVcCount);
+
+std::mutex g_pool_lock;
+std::atomic<u64> g_write_version{0};
+std::atomic<u64> g_write_watch_ns{0};  // the time spent in write-watch queries (GetWriteWatch and the page versions), for the report
+
+VkBufferUsageFlags pool_usage() {
+    return VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+           VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+}
+
+// Imports the guest's memory of a CPU-visible pool as one buffer.
+void import_pool(VkPoolData& d) {
+    VkContext& v = vk();
+    NvnPool& pool = *d.pool;
+    if (pool.memory % v.host_pointer_alignment != 0 || pool.size % v.host_pointer_alignment != 0)
+        vk_stop("memory pool", std::format("the pool at 0x{:x}+0x{:x} is not aligned to the host-pointer import alignment 0x{:x}", pool.memory, pool.size, v.host_pointer_alignment));
+    arena_demand_touch(pool.memory, pool.size);  // the guest heap is committed on demand; the import pins every page, so they must exist
+    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.pNext = &external;
+    info.size = pool.size;
+    info.usage = pool_usage();
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    vk_check(vkCreateBuffer(v.device, &info, nullptr, &d.buffer), "vkCreateBuffer (imported pool)");
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(v.device, d.buffer, &requirements);
+    VkMemoryHostPointerPropertiesEXT host{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    vk_check(vkGetMemoryHostPointerPropertiesEXT(v.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, reinterpret_cast<void*>(pool.memory), &host), "vkGetMemoryHostPointerPropertiesEXT");
+    const u32 allowed = host.memoryTypeBits & requirements.memoryTypeBits;
+    if (allowed == 0) vk_stop("memory pool", std::format("no memory type can hold the imported host memory of the pool at 0x{:x} (host 0x{:x}, buffer 0x{:x})", pool.memory, host.memoryTypeBits, requirements.memoryTypeBits));
+    u32 type = 0;
+    while (!(allowed & (1u << type))) ++type;
+    if (!(v.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        vk_stop("memory pool", "the memory type for imported host memory is not host-coherent: the guest and the GPU would not see each other's writes");
+    if (requirements.size > pool.size) vk_stop("memory pool", std::format("the buffer over the pool needs {} bytes of memory, the pool has {}", requirements.size, pool.size));
+    VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    import.pHostPointer = reinterpret_cast<void*>(pool.memory);
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    flags.pNext = &import;
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate.pNext = &flags;
+    allocate.allocationSize = pool.size;
+    allocate.memoryTypeIndex = type;
+    vk_check(vkAllocateMemory(v.device, &allocate, nullptr, &d.imported), "vkAllocateMemory (host import)");
+    vk_check(vkBindBufferMemory(v.device, d.buffer, d.imported, 0), "vkBindBufferMemory (host import)");
+    d.host_visible = true;
+    d.page_version.assign(pool.size / kPage, 0);
+    vk_count(kVcPoolsImported);
+    vk_count(kVcPoolBytesImported, pool.size);
+}
+
+// The committed, non-zero 64 KiB blocks of the guest's memory for the pool, as (offset, size) runs.
+std::vector<std::pair<u64, u64>> nonzero_blocks(const NvnPool& pool) {
+    std::vector<std::pair<u64, u64>> runs;
+    const u64 begin = pool.memory, end = pool.memory + pool.size;
+    auto scan = [&](u64 from, u64 to) {
+        for (u64 at = from; at < to; at += kBlock) {
+            const u64 n = std::min<u64>(kBlock, to - at);
+            const u64* words = reinterpret_cast<const u64*>(at);
+            bool zero = true;
+            for (u64 i = 0; i < n / 8 && zero; ++i) zero = words[i] == 0;
+            if (zero) continue;
+            const u64 offset = at - begin;
+            if (!runs.empty() && runs.back().first + runs.back().second == offset) runs.back().second += n;
+            else runs.emplace_back(offset, n);
+        }
+    };
+#ifdef _WIN32
+    for (u64 at = begin; at < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info) == 0) break;
+        const u64 region_end = std::min<u64>(reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize, end);
+        const bool readable = info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+        if (readable) scan(at, region_end);
+        at = region_end;
+    }
+#else
+    scan(begin, end);
+#endif
+    return runs;
+}
+
+// From here on, a CPU write to the pool's guest memory is one the device-local copy does not have: the watch is reset, and the report counts the pages written
+// since (vk_pools_write_report). Called when the pool's contents have been taken.
+void watch_device_pool(const NvnPool& pool) {
+#ifdef _WIN32
+    ResetWriteWatch(reinterpret_cast<PVOID>(pool.memory), pool.size);
+#else
+    (void)pool;
+#endif
+}
+
+// The device-local buffer of a CPU_NO_ACCESS pool and the guest's initial contents in it.
+void create_device_pool(VkPoolData& d) {
+    VkContext& v = vk();
+    NvnPool& pool = *d.pool;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = pool.size;
+    info.usage = pool_usage();
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo allocation{};
+    allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    allocation.flags = pool.size >= (1u << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+    vk_check(vmaCreateBuffer(v.vma, &info, &allocation, &d.buffer, &d.allocation, nullptr), "vmaCreateBuffer (device-local pool)");
+    vk_count(kVcPoolsDevice);
+    vk_count(kVcPoolBytesDevice, pool.size);
+    const std::vector<std::pair<u64, u64>> runs = nonzero_blocks(pool);
+    vk_immediate([&](VkCommandBuffer cb) { vkCmdFillBuffer(cb, d.buffer, 0, VK_WHOLE_SIZE, 0); });
+    u64 total = 0;
+    for (const auto& r : runs) total += r.second;
+    if (total == 0) {
+        watch_device_pool(pool);
+        return;
+    }
+    VkOwnedBuffer staging = vk_create_buffer(std::min<u64>(total, kStagingChunk), VkBufferKind::Staging);
+    size_t next = 0;
+    u64 done_in_run = 0;
+    while (next < runs.size()) {
+        std::vector<VkBufferCopy> copies;
+        u64 filled = 0;
+        while (next < runs.size() && filled < staging.size) {
+            const u64 offset = runs[next].first + done_in_run, size = std::min(runs[next].second - done_in_run, staging.size - filled);
+            std::memcpy(static_cast<u8*>(staging.mapped) + filled, reinterpret_cast<const void*>(pool.memory + offset), size);
+            copies.push_back({filled, offset, size});
+            filled += size;
+            done_in_run += size;
+            if (done_in_run == runs[next].second) {
+                ++next;
+                done_in_run = 0;
+            }
+        }
+        vk_immediate([&](VkCommandBuffer cb) { vkCmdCopyBuffer(cb, staging.buffer, d.buffer, static_cast<u32>(copies.size()), copies.data()); });
+    }
+    vk_destroy_buffer(staging);
+    vk_count(kVcPoolInitialBytes, total);
+    watch_device_pool(pool);
+}
+
+VkPoolData* make_pool_data(NvnPool& pool) {
+    auto* d = new VkPoolData();
+    d->pool = &pool;
+    d->size = pool.size;
+    if (pool.cpu_visible) import_pool(*d);
+    else create_device_pool(*d);
+    VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    address.buffer = d->buffer;
+    d->address = vkGetBufferDeviceAddress(vk().device, &address);
+    return d;
+}
+
+}  // namespace
+
+void vk_count(VkCounterId id, u64 n) { g_counters[id].fetch_add(n, std::memory_order_relaxed); }
+u64 vk_counter(VkCounterId id) { return g_counters[id].load(std::memory_order_relaxed); }
+const char* vk_counter_name(VkCounterId id) { return kCounterNames[id]; }
+
+VkPoolData& vk_pool_data(NvnPool& pool) {
+    std::lock_guard lock(g_pool_lock);
+    if (pool.vk) return *pool.vk;
+    if (pool.virtual_pool) vk_stop("memory pool", "a virtual pool (sparse mappings) is used by a command: they are not implemented");
+    if (pool.flags & kPoolPhysical) vk_stop("memory pool", "a physical pool is used by a command: they are not implemented");
+    pool.vk = make_pool_data(pool);
+    return *pool.vk;
+}
+
+void vk_pool_create(NvnPool& pool) {
+    if (pool.virtual_pool || (pool.flags & kPoolPhysical)) return;  // used by nothing, or stops the run when a command names it
+    if (!pool.cpu_visible && (pool.flags & kPoolShaderCode)) {
+        vk_count(kVcPoolsShaderCodeDeferred);  // shader code: a buffer only if something reads it as data
+        return;
+    }
+    std::lock_guard lock(g_pool_lock);
+    if (!pool.vk) pool.vk = make_pool_data(pool);
+}
+
+void vk_pool_destroy(NvnPool& pool) {
+    VkPoolData* d;
+    {
+        std::lock_guard lock(g_pool_lock);
+        d = pool.vk;
+        pool.vk = nullptr;
+    }
+    if (!d) return;
+    vk_defer_destroy(d->use, [d] {
+        VkContext& v = vk();
+        if (d->allocation) vmaDestroyBuffer(v.vma, d->buffer, d->allocation);
+        else {
+            vkDestroyBuffer(v.device, d->buffer, nullptr);
+            if (d->imported) vkFreeMemory(v.device, d->imported, nullptr);
+        }
+        delete d;
+    });
+}
+
+VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what) {
+    NvnPool* pool = nvn_pool_at_gpu(gpu_address);
+    if (!pool) vk_stop(what, std::format("the GPU address 0x{:x} is in no memory pool", gpu_address));
+    const u64 offset = gpu_address - pool->gpu_base;
+    if (offset + size > pool->size) vk_stop(what, std::format("the range 0x{:x}+0x{:x} runs past the end of its memory pool", gpu_address, size));
+    VkPoolData& d = vk_pool_data(*pool);
+    return {d.buffer, offset, &d};
+}
+
+u64 vk_write_version() { return g_write_version.load(std::memory_order_acquire); }
+
+u64 vk_write_watch_ns() { return g_write_watch_ns.load(std::memory_order_relaxed); }
+
+// The CPU writes into the guest memory behind device-local pools since each pool's contents were taken: pages the device-local copies do not have.
+void vk_pools_write_report(JsonWriter& json) {
+    u64 pools = 0, bytes = 0, written_pools = 0, written_pages = 0;
+    std::vector<std::string> samples;
+    nvn_pools_for_each([&](const NvnPool& pool) {
+        const VkPoolData* d = pool.vk;
+        if (!d || d->host_visible) return;
+        ++pools;
+        bytes += pool.size;
+#ifdef _WIN32
+        u64 pages = 0, start = pool.memory;
+        const u64 end = pool.memory + pool.size;
+        for (;;) {
+            PVOID addresses[1024];
+            ULONG_PTR count = 1024;
+            DWORD granularity = 0;
+            if (GetWriteWatch(0, reinterpret_cast<PVOID>(start), end - start, addresses, &count, &granularity) != 0) break;
+            pages += count;
+            if (count < 1024) break;
+            start = reinterpret_cast<u64>(addresses[count - 1]) + kPage;
+            if (start >= end) break;
+        }
+        if (pages) {
+            ++written_pools;
+            written_pages += pages;
+            if (samples.size() < 8) samples.push_back(std::format("memory pool {} ({} KiB, flags 0x{:x}): {} pages", pool.id, pool.size >> 10, pool.flags, pages));
+        }
+#endif
+    });
+    json.key("device_local_pools_written_after_creation").begin_object().field("device_local_pools", pools).field("bytes", bytes).field("pools_with_cpu_writes", written_pools);
+    json.field("pages_written", written_pages).field("note", "CPU writes to the guest memory behind a CPU_NO_ACCESS pool after its contents were copied to the device-local buffer: the copy does not have them");
+    json.key("first_pools").begin_array();
+    for (const std::string& s : samples) json.value(s);
+    json.end_array().end_object();
+}
+
+u64 vk_pool_sync_writes(VkPoolData& d) {
+#ifdef _WIN32
+    if (!d.host_visible) return vk_write_version();
+    std::lock_guard lock(g_pool_lock);
+    const auto started = std::chrono::steady_clock::now();
+    struct Timer {
+        std::chrono::steady_clock::time_point started;
+        ~Timer() { g_write_watch_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed); }
+    } timer{started};
+    vk_count(kVcWriteWatchChecks);
+    const u64 base = d.pool->memory, end = base + d.size;
+    const u64 version = g_write_version.fetch_add(1, std::memory_order_acq_rel) + 1;
+    u64 start = base;
+    for (;;) {
+        PVOID addresses[1024];
+        ULONG_PTR count = 1024;
+        DWORD granularity = 0;
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<PVOID>(start), end - start, addresses, &count, &granularity) != 0)
+            vk_stop("write watch", std::format("GetWriteWatch failed for the pool at 0x{:x} (error {}): is the guest arena reserved with MEM_WRITE_WATCH?", base, GetLastError()));
+        for (ULONG_PTR i = 0; i < count; ++i) d.page_version[(reinterpret_cast<u64>(addresses[i]) - base) / kPage] = version;
+        vk_count(kVcWriteWatchDirtyPages, count);
+        if (count < 1024) break;
+        start = reinterpret_cast<u64>(addresses[count - 1]) + kPage;
+        if (start >= end) break;
+    }
+    return version;
+#else
+    (void)d;
+    return vk_write_version();
+#endif
+}
+
+bool vk_pool_written_since(const VkPoolData& d, u64 offset, u64 size, u64 version) {
+    if (!d.host_visible) return false;
+    for (u64 page = offset / kPage, last = (offset + size + kPage - 1) / kPage; page < last && page < d.page_version.size(); ++page)
+        if (d.page_version[page] > version) return true;
+    return false;
+}
+
+VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind) {
+    VkContext& v = vk();
+    VkOwnedBuffer out;
+    out.size = size;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo allocation{};
+    switch (kind) {
+        case VkBufferKind::Staging:
+            info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            break;
+        case VkBufferKind::Readback:
+            info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            break;
+        case VkBufferKind::DeviceScratch:
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            allocation.flags = size >= (32u << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+            break;
+    }
+    VmaAllocationInfo result{};
+    vk_check(vmaCreateBuffer(v.vma, &info, &allocation, &out.buffer, &out.allocation, &result), "vmaCreateBuffer");
+    out.mapped = result.pMappedData;
+    if (kind == VkBufferKind::DeviceScratch) {
+        VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        address.buffer = out.buffer;
+        out.address = vkGetBufferDeviceAddress(v.device, &address);
+    }
+    return out;
+}
+
+void vk_destroy_buffer(VkOwnedBuffer& buffer) {
+    if (buffer.buffer) vmaDestroyBuffer(vk().vma, buffer.buffer, buffer.allocation);
+    buffer = {};
+}
+
+void vk_immediate(const std::function<void(VkCommandBuffer)>& record) {
+    static std::mutex lock;
+    static VkCommandPool pool = VK_NULL_HANDLE;
+    static VkFence fence = VK_NULL_HANDLE;
+    static VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkContext& v = vk();
+    std::lock_guard guard(lock);
+    if (!pool) {
+        VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pool_info.queueFamilyIndex = v.queue_family;
+        vk_check(vkCreateCommandPool(v.device, &pool_info, nullptr, &pool), "vkCreateCommandPool (immediate)");
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        vk_check(vkAllocateCommandBuffers(v.device, &allocate, &cb), "vkAllocateCommandBuffers (immediate)");
+        VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        vk_check(vkCreateFence(v.device, &fence_info, nullptr, &fence), "vkCreateFence (immediate)");
+    }
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(cb, &begin), "vkBeginCommandBuffer (immediate)");
+    record(cb);
+    // the transfers are visible to everything after (the next submits are on the same queue, so a memory barrier at the end is all it takes)
+    VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cb, &dependency);
+    vk_check(vkEndCommandBuffer(cb), "vkEndCommandBuffer (immediate)");
+    VkCommandBufferSubmitInfo cb_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cb_info.commandBuffer = cb;
+    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    submit.commandBufferInfoCount = 1;
+    submit.pCommandBufferInfos = &cb_info;
+    {
+        std::lock_guard queue_guard(v.queue_lock);
+        vk_check(vkQueueSubmit2(v.queue, 1, &submit, fence), "vkQueueSubmit2 (immediate)");
+    }
+    vk_check(vkWaitForFences(v.device, 1, &fence, VK_TRUE, ~u64{0}), "vkWaitForFences (immediate)");
+    vk_check(vkResetFences(v.device, 1, &fence), "vkResetFences (immediate)");
+    vk_check(vkResetCommandBuffer(cb, 0), "vkResetCommandBuffer (immediate)");
+}
+
+}  // namespace ttyd

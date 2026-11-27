@@ -7,6 +7,8 @@
 //                                   clean ExitProcess; 1 for any other end; 2 usage; 3 internal error.
 //   boot --plan                     static analysis only: what the boot path reaches and which nn:: functions lead to IPC.
 
+#include <vector>
+
 #include "install/install.h"
 
 namespace ttyd {
@@ -27,6 +29,9 @@ struct RunOptions {
     bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references
     bool zero_counters = false; // --counters zero: a report of a counter that counts rendering (samples passed, ...) writes 0 instead of stopping the run.
                                 // A diagnostic for surveying frames before step 4 renders; the run report says it was on.
+    bool vk_validation = false; // --vk-validation: the Khronos validation layer, its messages counted in the run report
+    std::vector<u32> screenshots;  // --screenshots 1,60,246: presents whose window texture is written to data/local/runs/latest/frames
+    u32 screenshot_every = 0;   // --screenshot-every <k>: every k-th present too
 };
 
 struct BootOptions {

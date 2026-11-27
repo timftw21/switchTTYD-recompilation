@@ -18,10 +18,12 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     set(TTYD_WARNINGS /W4)
     set(TTYD_THIRD_PARTY_WARNINGS /W0)
+    set(TTYD_VULKAN_STRUCT_WARNINGS /clang:-Wno-missing-field-initializers)
 else()
     add_compile_options(-march=x86-64-v3)
     set(TTYD_WARNINGS -Wall -Wextra)
     set(TTYD_THIRD_PARTY_WARNINGS -w)
+    set(TTYD_VULKAN_STRUCT_WARNINGS -Wno-missing-field-initializers)
 endif()
 
 # zstd 1.5.7, decompression only (third_party/zstd/VERSION.txt), for ttyd-tool's asset work.
@@ -30,6 +32,37 @@ add_library(zstd_decompress STATIC ${TTYD_ZSTD_SOURCES})
 target_include_directories(zstd_decompress PUBLIC third_party/zstd/lib)
 target_compile_definitions(zstd_decompress PRIVATE ZSTD_DISABLE_ASM=1 ZSTD_LEGACY_SUPPORT=0)
 target_compile_options(zstd_decompress PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
+
+# Vulkan (DESIGN.txt section 4). volk loads the Vulkan loader at run time (VK_NO_PROTOTYPES everywhere, so nothing links vulkan-1); VMA is
+# header only, its implementation is src/graphics/vk_vma.cpp; stb_image and stb_image_write (src/graphics/vk_png.cpp) write and read the
+# screenshots. The runtime's own compute shaders (src/graphics/shaders/*.comp) are GLSL compiled to SPIR-V at build time by the Vulkan SDK's
+# glslc and embedded as C arrays.
+add_library(volk STATIC third_party/volk/volk.c)
+target_include_directories(volk SYSTEM PUBLIC third_party/volk third_party/vulkan/include)
+target_compile_definitions(volk PUBLIC VK_NO_PROTOTYPES)
+target_compile_options(volk PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
+
+if(DEFINED ENV{VULKAN_SDK})
+    find_program(TTYD_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin" NO_DEFAULT_PATH)
+endif()
+if(NOT TTYD_GLSLC)
+    message(FATAL_ERROR "glslc was not found. Install the Vulkan SDK (1.4 or newer) and set VULKAN_SDK (its Bin folder holds glslc): ttyd compiles its compute shaders with it at build time.")
+endif()
+set(TTYD_SHADER_DIR "${CMAKE_BINARY_DIR}/generated/shaders")
+file(GLOB TTYD_COMPUTE_SHADERS CONFIGURE_DEPENDS src/graphics/shaders/*.comp)
+set(TTYD_SHADER_HEADERS "")
+foreach(shader ${TTYD_COMPUTE_SHADERS})
+    get_filename_component(shader_name "${shader}" NAME)
+    set(shader_out "${TTYD_SHADER_DIR}/${shader_name}.spv.inc")
+    add_custom_command(OUTPUT "${shader_out}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${TTYD_SHADER_DIR}"
+        COMMAND "${TTYD_GLSLC}" --target-env=vulkan1.3 -O -mfmt=c -o "${shader_out}" "${shader}"
+        DEPENDS "${shader}"
+        COMMENT "glslc ${shader_name}"
+        VERBATIM)
+    list(APPEND TTYD_SHADER_HEADERS "${shader_out}")
+endforeach()
+add_custom_target(ttyd_shaders DEPENDS ${TTYD_SHADER_HEADERS})
 
 # Shared core: everything both executables use.
 add_library(ttyd_core STATIC
@@ -95,6 +128,13 @@ add_library(ttyd_core STATIC
     src/graphics/nvn_texture.cpp
     src/graphics/nvn_window.cpp
     src/graphics/shader_census.cpp
+    src/graphics/vk_checks.cpp
+    src/graphics/vk_device.cpp
+    src/graphics/vk_png.cpp
+    src/graphics/vk_queue.cpp
+    src/graphics/vk_resources.cpp
+    src/graphics/vk_texture.cpp
+    src/graphics/vk_vma.cpp
     src/recompiler/recompile.cpp
     src/system/audio_checks.cpp
     src/system/bindings.cpp
@@ -124,8 +164,18 @@ add_library(ttyd_core STATIC
     src/system/threads.cpp
 )
 target_include_directories(ttyd_core PUBLIC src)
+target_include_directories(ttyd_core SYSTEM PUBLIC third_party/vma third_party/stb)
+target_include_directories(ttyd_core PRIVATE "${TTYD_SHADER_DIR}")
+target_compile_definitions(ttyd_core PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS})
 target_link_libraries(ttyd_core PRIVATE zstd_decompress)
+target_link_libraries(ttyd_core PUBLIC volk)
+add_dependencies(ttyd_core ttyd_shaders)
+# The library code of other people's headers (VMA's implementation, stb) is built without our warnings.
+set_source_files_properties(src/graphics/vk_vma.cpp src/graphics/vk_png.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_THIRD_PARTY_WARNINGS}")
+# Vulkan's C structs are written VkFoo info{VK_STRUCTURE_TYPE_FOO}: the rest zero, as the API intends; the files that fill them do not warn about it.
+set_source_files_properties(src/graphics/vk_checks.cpp src/graphics/vk_device.cpp src/graphics/vk_queue.cpp src/graphics/vk_resources.cpp src/graphics/vk_texture.cpp
+                            PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")
 if(NOT WIN32)
     target_link_libraries(ttyd_core PUBLIC ${CMAKE_DL_LIBS} pthread)
 endif()

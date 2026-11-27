@@ -14,6 +14,7 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_programs.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_queue.h"
 
 namespace ttyd {
 
@@ -181,6 +182,7 @@ u64 write_frame(u64 frame, bool presented, u64 window_storage, u32 texture_index
     json.end_array().end_object();
 
     json.key("syncs").begin_object().field("fences", stats.fences).field("waits", stats.waits).field("signalled", stats.syncs_signalled).end_object();
+    if (vk_ready()) vk_frame_report(json);  // what the Vulkan back end executed since the last frame (draws and dispatches are counted, not rendered)
     json.end_object();
 
     const std::string text = json.text();

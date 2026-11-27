@@ -20,6 +20,7 @@
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_queue.h"
 
 namespace ttyd {
 
@@ -171,13 +172,14 @@ NVN_FN(WindowFinalize) {
 }
 
 // NVNwindowAcquireTextureResult nvnWindowAcquireTexture(NVNwindow*, NVNsync* textureAvailableSync, int* textureIndex): 0 is success.
-// The texture is free when this returns, so the sync is signalled at once.
+// The index is chosen by the swap chain's own pacing (nvn_window_acquire); the sync signals when the GPU work that drew into that texture last has completed
+// (at once for a texture nothing was drawn into).
 NVN_FN(WindowAcquireTexture) {
     NvnWindow* window = nvn_object_at<NvnWindow>(arg(c, 0));
     const u64 sync_storage = arg(c, 1);
     const u32 index = nvn_window_acquire(*window);
     *arg_ptr<s32>(c, 2) = static_cast<s32>(index);
-    if (sync_storage) nvn_sync_signal(*nvn_object_at<NvnSync>(sync_storage));
+    if (sync_storage) vk_window_acquire(*window, index, nvn_object_at<NvnSync>(sync_storage));
     set_result(c, 0);
 }
 

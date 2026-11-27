@@ -9,10 +9,11 @@ keys, unpack the game and record what is inside. All of the game's code
 translates to C++, compiles and matches a reference CPU in over a million
 tests. The translated game now starts without a window, sets up its files,
 controller, graphics and (muted) audio, and submits its first frames. Nothing
-is drawn on screen yet: that is step 4, which has begun. The game now gets
-through its first 8 seconds of frames, about 250, without drawing them. Every
-instruction in its 10,675 distinct shaders is decoded. Nothing is playable
-yet.
+is drawn on screen yet: that is step 4, which has begun. The game's first 8
+seconds of frames, about 250, now go through Vulkan on the graphics card, and
+can be saved as images, but only their clears and copies run so far, so the
+images are black. Every instruction in the game's 10,675 distinct shaders is
+decoded; translating them is next. Nothing is playable yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 
 ## What you need
@@ -22,6 +23,11 @@ yet.
   update 1.0.1.
 - Windows 11 x64 with Visual Studio 2026 C++ build tools, Clang/LLVM 23 or newer
   and CMake 3.30 or newer.
+- The Vulkan SDK 1.4 or newer, with `VULKAN_SDK` set (the installer does
+  this). The build uses its `glslc` to compile the project's own GPU shaders.
+- A graphics card and driver with Vulkan 1.3 and shader objects
+  (`VK_EXT_shader_object`), for example a recent NVIDIA GeForce. If something
+  is missing, the run names it.
 
 ## Install
 

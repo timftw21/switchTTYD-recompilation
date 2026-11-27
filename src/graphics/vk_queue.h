@@ -1,0 +1,113 @@
+#pragma once
+// Vulkan queues behind NVN queues (DESIGN.txt sections 3 and 4, step 4 M2): command translation at submit, syncs, reports, present.
+//
+// One VkQueue serves every NVN queue; each NVN queue has its own timeline semaphore and a completion thread. A queue's submit walks the recorded NVN
+// commands on the submitting thread and translates them into one VkCommandBuffer taken from a ring of the queue's own (nothing is allocated in the
+// steady state). A fence, a report or a wait on another queue's work ends the command buffer there and submits it, so each of them has a timeline
+// value of its own; the completion thread waits for the queue's timeline to reach those values, in order, and then runs what was registered for
+// them: it signals the NvnSync (and its kernel event, which wakes the guest threads waiting in nvnSyncWait), writes a report's value and
+// timestamp into the guest's memory (the GPU does not write it: the completion thread does, with the guest clock nvn_gpu_time_ns, so a report's
+// timestamp is consistent with the time the game reads), hands a screenshot to the PNG writer, and destroys what a finalized object left behind.
+//
+// Images are always in VK_IMAGE_LAYOUT_GENERAL, so only memory and execution barriers are needed between commands. Every command that reads or
+// writes memory is surrounded by a full memory barrier (conservative: M4 narrows it where a draw's hazards are known).
+
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <thread>
+
+#include "graphics/nvn_objects.h"
+#include "graphics/vk_device.h"
+
+namespace ttyd {
+
+inline constexpr u32 kMaxVkQueues = 4;
+inline constexpr u32 kCommandRing = 16;
+
+struct VkQueueData;
+
+// The newest timeline value, per queue, of a submit (or the recording in progress) that uses a resource. A resource is destroyed once every queue's
+// timeline is past its value.
+struct GpuUse {
+    std::atomic<u64> value[kMaxVkQueues];
+    GpuUse() {
+        for (auto& v : value) v.store(0);
+    }
+};
+void gpu_use_note(GpuUse& use, const VkQueueData& queue, u64 value);
+// Runs `destroy` when no queue uses the resource any more: at once when none ever did, else on a completion thread after the last use.
+void vk_defer_destroy(GpuUse& use, std::function<void()> destroy);
+
+struct RecordState;  // vk_queue.cpp: the render targets, scissors and viewports the commands in a submit set
+
+struct VkQueueData {
+    u32 index = 0;
+    NvnQueue* nvn = nullptr;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    std::atomic<u64> submitted{0};  // the highest timeline value of a command buffer handed to the GPU
+    u64 last_value = 0;             // the last value handed out (under record_lock)
+    u64 open_value = 0;             // the value the command buffer being recorded will signal (0: none open)
+    std::mutex record_lock;         // one recording at a time
+    VkCommandPool pool = VK_NULL_HANDLE;
+    struct Slot {
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        u64 value = 0;  // the timeline value that signals this buffer's last use
+    } ring[kCommandRing];
+    u32 ring_next = 0;
+    VkCommandBuffer cb = VK_NULL_HANDLE;  // the open recording
+    std::vector<VkSemaphoreSubmitInfo> waits;  // GPU waits that the next submit carries
+    u32 open_slot = 0;                         // the ring slot of the open command buffer
+    RecordState* record = nullptr;
+    u32 running = 0;                           // completion actions being run (under action_lock)
+    // completion
+    std::mutex action_lock;
+    std::multimap<u64, std::function<void()>> actions;  // by timeline value
+    std::condition_variable action_cv;
+    std::condition_variable done_cv;
+    std::atomic<u64> done_value{0};  // the highest value whose actions have all run
+    std::atomic<bool> stop{false};
+    std::thread completion;
+};
+
+// Creates and destroys the queue behind an NVN queue.
+void vk_queue_create(NvnQueue& queue);
+void vk_queue_destroy(NvnQueue& queue);
+u64 vk_queue_completed(VkQueueData& queue);  // the timeline's counter now
+// Runs `fn` on the completion thread once the queue's timeline has reached `value`.
+void vk_queue_after(VkQueueData& queue, u64 value, std::function<void()> fn);
+// The open command buffer and the value it signals (opens one if none is open).
+VkCommandBuffer vk_queue_cb(VkQueueData& queue);
+u64 vk_queue_open_value(VkQueueData& queue);
+// Ends the open command buffer and submits it (signalling its value); the next vk_queue_cb opens a new one. Returns the value signalled.
+u64 vk_queue_flush(VkQueueData& queue);
+// Waits until everything submitted has completed and its actions have run.
+void vk_queue_finish(VkQueueData& queue, u64 timeout_ns = ~u64{0});
+VkQueueData* vk_queue_registry(u32 index);
+u32 vk_queue_count();
+
+// ---- called by the NVN front end --------------------------------------------------------------------------------------------------------
+
+// A submit (nvnQueueSubmitCommands): vk_submit_begin before the walk of the handles, vk_submit_end after (the caller holds the submit lock).
+void vk_submit_begin(Context& c, NvnQueue& queue);
+void vk_submit_end(Context& c, NvnQueue& queue);
+// One recorded command, during the walk: `name` is the NVN function's name without "nvnCommandBuffer", `at` its words.
+void vk_command(Context& c, NvnQueue& queue, u32 opcode, std::string_view name, const u32* at, u32 words);
+// nvnQueueFenceSync: the sync signals when everything submitted so far has completed.
+void vk_queue_fence_sync(NvnQueue& queue, NvnSync& sync);
+void vk_queue_wait_sync(Context& c, NvnQueue& queue, NvnSync& sync);  // nvnQueueWaitSync
+// nvnQueuePresentTexture and nvnWindowAcquireTexture: the texture is ready for a new frame when the work that drew it has completed.
+void vk_present(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u64 frame);
+void vk_window_acquire(NvnWindow& window, u32 index, NvnSync* available);
+
+// Signals a sync, now or when `queue`'s timeline reaches `value`; the sync counts as fenced there (a wait on it is a GPU wait).
+void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value);
+
+// The report section: counters of what the back end did.
+void vk_queue_report(JsonWriter& json);
+// The per-frame object of the frame summaries: what the back end executed since the last frame.
+void vk_frame_report(JsonWriter& json);
+// Ends every queue's work (waits for it) and flushes the PNG writer; called before the final report.
+void vk_drain();
+
+}  // namespace ttyd

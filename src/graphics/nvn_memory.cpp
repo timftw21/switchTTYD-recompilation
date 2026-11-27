@@ -1,8 +1,9 @@
 // NVN memory: pools, buffers and the GPU's address space.
 //
 // A pool is the game's own guest memory, page aligned. A CPU-visible pool is never copied: its guest address stays what the game gave and
-// becomes zero-copy Vulkan memory in step 4 (DESIGN.txt section 4). The pool also gets a range of GPU virtual addresses in an address
-// space of our own, which is what buffer and texture addresses are made from.
+// is imported into Vulkan as one buffer (vk_resources.cpp, DESIGN.txt section 4); a CPU_NO_ACCESS pool gets device-local memory holding the guest's
+// bytes as they were when the pool was made. The pool also gets a range of GPU virtual addresses in an address space of our own, which is what
+// buffer and texture addresses are made from.
 //
 // Layout facts, all from the driver (sdk, translated):
 //   memory pool flags (builder word at +4, default 0x21; MemoryPoolInitialize 0x456340 decodes them):
@@ -20,6 +21,7 @@
 
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
+#include "graphics/vk_resources.h"
 
 namespace ttyd {
 
@@ -92,6 +94,8 @@ NVN_FN(MemoryPoolInitialize) {
         g_space.pools[pool->gpu_base] = pool;
     }
     nvn_register_object(*pool, storage);
+    // The Vulkan side: the guest's own memory imported as one buffer (CPU-visible), or device-local memory seeded with the guest's bytes (CPU no access).
+    vk_pool_create(*pool);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, pool);
     set_result(c, 1);
@@ -105,6 +109,7 @@ NVN_FN(MemoryPoolFinalize) {
         std::lock_guard lock(g_space.lock);
         g_space.pools.erase(pool->gpu_base);
     }
+    vk_pool_destroy(*pool);  // when no queue uses it any more
     nvn_unregister_object(*pool);
     nvn_set_object<NvnPool>(storage, nullptr);
     delete pool;

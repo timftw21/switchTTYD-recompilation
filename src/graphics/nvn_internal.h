@@ -51,8 +51,8 @@ u64 nvn_driver_call(Context& c, u64 offset, std::initializer_list<u64> args);
 std::string nvn_table_difference(const NvnFunctionName* table, u32 count);
 
 void nvn_install_entries();
-// Signals a sync (nvn_queue.cpp): its work is complete, which for the capture back end is the moment the fence is queued.
-void nvn_sync_signal(NvnSync& sync);
+// Signals a sync (nvn_queue.cpp): its work is complete. The Vulkan back end calls it from a completion thread when the fence's timeline value is reached.
+void nvn_sync_signal(NvnSyncState& state);
 // Writes the GPU description the driver's translated sizing code reads into the game's device storage (nvn_texture.cpp).
 void nvn_fill_gpu_record(u64 device_storage);
 void nvn_gpu_record_report(JsonWriter& json);  // each field of it with its value and whether the binary establishes it or it is assumed
@@ -98,6 +98,19 @@ void nvn_zeroed_counter_report(JsonWriter& json);  // the same by counter type, 
 void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* words, u32 count);
 // The storage one level of a texture needs by the block-linear rule (nvn_texture.cpp), for nvn_checks.cpp to compare with the driver's answer.
 u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 depth);
+// The geometry of one level of a block-linear texture by the rule above (the same code the CPU texel access uses), for the Vulkan upload and its checks.
+struct NvnBlockLinearLevel {
+    u32 width_blocks = 0, height_blocks = 0, depth = 1;
+    u64 gob_columns = 0, blocks_down = 0;
+    u32 gobs_tall = 1, gobs_deep = 1;
+    u64 storage_bytes = 0;
+};
+bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, NvnBlockLinearLevel* out);  // false: the format has no size in the driver's table
+// The byte offset of byte `x_bytes` of block row `y` in slice `z` of a level (the CPU reference the GPU deswizzle is checked against).
+u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u64 x_bytes, u64 y, u64 z);
+// The driver's own 48-byte entry for a format (sdk GOT 0xd18b60; byte +8 and +9 the block's size in texels, +10 to +15 the bits of R, G, B, A, depth and
+// stencil, +16 the bytes of a block, +18 set for sRGB, +19 set for normalized types), or null past the table.
+const u8* nvn_format_entry(u32 format);
 // A format's block in the driver's table: texels across and down, bytes (0 bytes: the table has no such format).
 void nvn_format_block(u32 format, u32* block_width, u32* block_height, u32* bytes);
 // The block shape of that rule as log2 of the GOBs a block is tall and slices deep, for a level `n` texel blocks high (2D) or `n` slices deep (3D).

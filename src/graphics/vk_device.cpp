@@ -1,0 +1,391 @@
+// The Vulkan instance, device and allocator (vk_device.h).
+
+#include "graphics/vk_device.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <format>
+#include <set>
+
+#include "cpu/stop.h"
+
+namespace ttyd {
+
+namespace {
+
+VkContext g_context;
+std::atomic<bool> g_ready{false};
+std::mutex g_validation_lock;
+VkValidationCounts g_validation;
+std::atomic<u64> g_vram_peak{0};
+std::string g_device_name, g_driver_text;
+u32 g_api_version = 0;
+
+constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+constexpr size_t kFirstErrors = 12;
+
+VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
+    std::lock_guard lock(g_validation_lock);
+    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+        ++g_validation.errors;
+        if (g_validation.first_errors.size() < kFirstErrors) g_validation.first_errors.push_back(data && data->pMessage ? data->pMessage : "(no text)");
+    } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
+        ++g_validation.warnings;
+    } else {
+        ++g_validation.infos;
+    }
+    return VK_FALSE;
+}
+
+// What a candidate device lacks, in words.
+struct Requirements {
+    std::vector<std::string> missing;
+    void need(bool have, const char* name) {
+        if (!have) missing.emplace_back(name);
+    }
+};
+
+struct FeatureChain {
+    VkPhysicalDeviceFeatures2 core{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceShaderObjectFeaturesEXT shader_object{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vertex_input{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    VkPhysicalDeviceDepthClipControlFeaturesEXT clip_control{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
+    VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    FeatureChain() {
+        // each struct points at the next one; the chain starts at `core`
+        core.pNext = &v11;
+        v11.pNext = &v12;
+        v12.pNext = &v13;
+        v13.pNext = &shader_object;
+        shader_object.pNext = &eds3;
+        eds3.pNext = &vertex_input;
+        vertex_input.pNext = &border;
+        border.pNext = &clip_control;
+        clip_control.pNext = &clip_enable;
+        clip_enable.pNext = &provoking;
+        provoking.pNext = &maintenance5;
+    }
+    FeatureChain(const FeatureChain&) = delete;
+    FeatureChain& operator=(const FeatureChain&) = delete;
+};
+
+constexpr const char* kDeviceExtensions[] = {
+    VK_EXT_SHADER_OBJECT_EXTENSION_NAME,          VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
+    VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,     VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,        VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,      VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+    VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+};
+
+// Checks one physical device against everything required, naming what is missing.
+Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
+    Requirements r;
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(physical, &properties);
+    r.need(properties.apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3 on the device");
+    u32 count = 0;
+    vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> available(count);
+    vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, available.data());
+    std::set<std::string> names;
+    for (const VkExtensionProperties& e : available) names.insert(e.extensionName);
+    for (const char* name : kDeviceExtensions) r.need(names.contains(name), name);
+    vkGetPhysicalDeviceFeatures2(physical, &f.core);
+    const VkPhysicalDeviceFeatures& c = f.core.features;
+    r.need(c.textureCompressionBC, "feature textureCompressionBC");
+    r.need(c.samplerAnisotropy, "feature samplerAnisotropy");
+    r.need(c.independentBlend, "feature independentBlend");
+    r.need(c.depthClamp, "feature depthClamp");
+    r.need(c.depthBiasClamp, "feature depthBiasClamp");
+    r.need(c.fillModeNonSolid, "feature fillModeNonSolid");
+    r.need(c.geometryShader, "feature geometryShader");
+    r.need(c.tessellationShader, "feature tessellationShader");
+    r.need(c.imageCubeArray, "feature imageCubeArray");
+    r.need(c.shaderStorageImageReadWithoutFormat, "feature shaderStorageImageReadWithoutFormat");
+    r.need(c.shaderStorageImageWriteWithoutFormat, "feature shaderStorageImageWriteWithoutFormat");
+    r.need(c.fragmentStoresAndAtomics, "feature fragmentStoresAndAtomics");
+    r.need(c.vertexPipelineStoresAndAtomics, "feature vertexPipelineStoresAndAtomics");
+    r.need(c.logicOp, "feature logicOp");
+    r.need(c.dualSrcBlend, "feature dualSrcBlend");
+    r.need(c.multiViewport, "feature multiViewport");
+    r.need(c.shaderClipDistance, "feature shaderClipDistance");
+    r.need(c.shaderCullDistance, "feature shaderCullDistance");
+    r.need(c.sampleRateShading, "feature sampleRateShading");
+    r.need(c.shaderInt64, "feature shaderInt64");
+    r.need(c.wideLines, "feature wideLines");
+    r.need(f.v12.timelineSemaphore, "feature timelineSemaphore");
+    r.need(f.v12.bufferDeviceAddress, "feature bufferDeviceAddress");
+    r.need(f.v12.descriptorIndexing, "feature descriptorIndexing");
+    r.need(f.v12.runtimeDescriptorArray, "feature runtimeDescriptorArray");
+    r.need(f.v12.descriptorBindingPartiallyBound, "feature descriptorBindingPartiallyBound");
+    r.need(f.v12.descriptorBindingSampledImageUpdateAfterBind, "feature descriptorBindingSampledImageUpdateAfterBind");
+    r.need(f.v12.descriptorBindingStorageImageUpdateAfterBind, "feature descriptorBindingStorageImageUpdateAfterBind");
+    r.need(f.v12.shaderSampledImageArrayNonUniformIndexing, "feature shaderSampledImageArrayNonUniformIndexing");
+    r.need(f.v12.shaderStorageImageArrayNonUniformIndexing, "feature shaderStorageImageArrayNonUniformIndexing");
+    r.need(f.v12.storageBuffer8BitAccess, "feature storageBuffer8BitAccess");
+    r.need(f.v13.dynamicRendering, "feature dynamicRendering");
+    r.need(f.v13.synchronization2, "feature synchronization2");
+    r.need(f.shader_object.shaderObject, "feature shaderObject");
+    r.need(f.eds3.extendedDynamicState3PolygonMode && f.eds3.extendedDynamicState3ColorBlendEnable && f.eds3.extendedDynamicState3ColorBlendEquation &&
+               f.eds3.extendedDynamicState3ColorWriteMask && f.eds3.extendedDynamicState3DepthClipEnable && f.eds3.extendedDynamicState3ProvokingVertexMode &&
+               f.eds3.extendedDynamicState3RasterizationSamples && f.eds3.extendedDynamicState3SampleMask && f.eds3.extendedDynamicState3AlphaToCoverageEnable &&
+               f.eds3.extendedDynamicState3LogicOpEnable && f.eds3.extendedDynamicState3DepthClampEnable,
+           "features extendedDynamicState3 (polygon mode, blend, write mask, depth clip and clamp, provoking vertex, samples, sample mask, alpha to coverage, logic op)");
+    r.need(f.vertex_input.vertexInputDynamicState, "feature vertexInputDynamicState");
+    r.need(f.border.customBorderColors && f.border.customBorderColorWithoutFormat, "features customBorderColors and customBorderColorWithoutFormat");
+    r.need(f.clip_control.depthClipControl, "feature depthClipControl");
+    r.need(f.clip_enable.depthClipEnable, "feature depthClipEnable");
+    r.need(f.provoking.provokingVertexLast, "feature provokingVertexLast");
+    r.need(f.maintenance5.maintenance5, "feature maintenance5");
+    return r;
+}
+
+std::string join(const std::vector<std::string>& items) {
+    std::string out;
+    for (const std::string& s : items) out += (out.empty() ? "" : ", ") + s;
+    return out;
+}
+
+std::string driver_text(const VkPhysicalDeviceProperties& p) {
+    const u32 v = p.driverVersion;
+    if (p.vendorID == 0x10DE) return std::format("{}.{}.{}.{}", (v >> 22) & 0x3FF, (v >> 14) & 0xFF, (v >> 6) & 0xFF, v & 0x3F);  // NVIDIA's packing
+    return std::format("{}.{}.{}", VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
+}
+
+}  // namespace
+
+VkContext& vk() { return g_context; }
+bool vk_ready() { return g_ready.load(std::memory_order_acquire); }
+
+void vk_init(const NvnOptions& options) {
+    if (vk_ready()) return;
+    VkContext& v = g_context;
+    v.validation = options.vk_validation;
+    if (v.validation && !std::getenv("VK_ADD_LAYER_PATH")) {
+        // The SDK registers its layers with the loader; the path is the fallback when it does not (before the loader starts).
+        if (const char* sdk = std::getenv("VULKAN_SDK")) {
+#ifdef _WIN32
+            _putenv_s("VK_ADD_LAYER_PATH", (std::string(sdk) + "\\Bin").c_str());
+#else
+            setenv("VK_ADD_LAYER_PATH", (std::string(sdk) + "/lib").c_str(), 1);
+#endif
+        }
+    }
+    if (volkInitialize() != VK_SUCCESS) fail("Vulkan: the Vulkan loader (vulkan-1.dll) was not found; install a GPU driver with Vulkan 1.3 support");
+    if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
+        fail("Vulkan: the loader supports Vulkan {}.{} only; 1.3 is required", VK_API_VERSION_MAJOR(volkGetInstanceVersion()), VK_API_VERSION_MINOR(volkGetInstanceVersion()));
+
+    std::vector<const char*> layers, instance_extensions;
+    if (v.validation) {
+        u32 count = 0;
+        vkEnumerateInstanceLayerProperties(&count, nullptr);
+        std::vector<VkLayerProperties> available(count);
+        vkEnumerateInstanceLayerProperties(&count, available.data());
+        const bool found = std::any_of(available.begin(), available.end(), [](const VkLayerProperties& l) { return std::strcmp(l.layerName, kValidationLayer) == 0; });
+        if (!found) fail("Vulkan: --vk-validation needs {} (the Vulkan SDK ships it; VULKAN_SDK is {})", kValidationLayer, std::getenv("VULKAN_SDK") ? std::getenv("VULKAN_SDK") : "not set");
+        layers.push_back(kValidationLayer);
+        instance_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    }
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "ttyd";
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    instance_info.pApplicationInfo = &app;
+    instance_info.enabledLayerCount = static_cast<u32>(layers.size());
+    instance_info.ppEnabledLayerNames = layers.data();
+    instance_info.enabledExtensionCount = static_cast<u32>(instance_extensions.size());
+    instance_info.ppEnabledExtensionNames = instance_extensions.data();
+    if (const VkResult r = vkCreateInstance(&instance_info, nullptr, &v.instance); r != VK_SUCCESS) fail("Vulkan: vkCreateInstance failed ({})", static_cast<int>(r));
+    volkLoadInstance(v.instance);
+    if (v.validation) {
+        VkDebugUtilsMessengerCreateInfoEXT messenger{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        messenger.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
+        messenger.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        messenger.pfnUserCallback = debug_callback;
+        vk_check(vkCreateDebugUtilsMessengerEXT(v.instance, &messenger, nullptr, &v.messenger), "vkCreateDebugUtilsMessengerEXT");
+    }
+
+    // The discrete GPU that has everything; failing that, the first discrete one's list of what is missing (or any device's).
+    u32 device_count = 0;
+    vkEnumeratePhysicalDevices(v.instance, &device_count, nullptr);
+    std::vector<VkPhysicalDevice> devices(device_count);
+    vkEnumeratePhysicalDevices(v.instance, &device_count, devices.data());
+    if (devices.empty()) fail("Vulkan: no Vulkan device was found");
+    auto chain = std::make_unique<FeatureChain>();
+    std::vector<std::pair<std::string, Requirements>> reports;
+    VkPhysicalDevice chosen = VK_NULL_HANDLE;
+    for (const int pass : {0, 1}) {  // discrete devices first, then the rest
+        for (VkPhysicalDevice d : devices) {
+            VkPhysicalDeviceProperties p;
+            vkGetPhysicalDeviceProperties(d, &p);
+            if ((p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) != (pass == 0)) continue;
+            Requirements r = check_device(d, *chain);
+            if (r.missing.empty()) {
+                chosen = d;
+                break;
+            }
+            reports.emplace_back(p.deviceName, std::move(r));
+        }
+        if (chosen) break;
+    }
+    if (!chosen) {
+        std::string text;
+        bool shader_object_missing = false;
+        for (const auto& [name, r] : reports) {
+            text += std::format("{}{}: {}", text.empty() ? "" : "; ", name, join(r.missing));
+            for (const std::string& m : r.missing) shader_object_missing |= m.find("shaderObject") != std::string::npos || m.find(VK_EXT_SHADER_OBJECT_EXTENSION_NAME) != std::string::npos;
+        }
+        fail("Vulkan: no device has everything the renderer needs. Missing: {}{}", text,
+             shader_object_missing ? ". VK_EXT_shader_object is missing: install the Khronos shader-object layer (VK_LAYER_KHRONOS_shader_object, in the Vulkan SDK) as the fallback" : "");
+    }
+    v.physical = chosen;
+    check_device(chosen, *chain);  // the feature structs hold this device's answers
+    vkGetPhysicalDeviceProperties(chosen, &v.properties);
+    vkGetPhysicalDeviceMemoryProperties(chosen, &v.memory);
+    {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &host;
+        vkGetPhysicalDeviceProperties2(chosen, &p2);
+        v.host_pointer_alignment = host.minImportedHostPointerAlignment;
+    }
+    g_device_name = v.properties.deviceName;
+    g_driver_text = driver_text(v.properties);
+    g_api_version = v.properties.apiVersion;
+
+    // One queue family with graphics, compute and transfer; its first queue.
+    u32 family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(chosen, &family_count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(family_count);
+    vkGetPhysicalDeviceQueueFamilyProperties(chosen, &family_count, families.data());
+    bool family_found = false;
+    for (u32 i = 0; i < family_count && !family_found; ++i) {
+        const VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+        if ((families[i].queueFlags & need) == need) {
+            v.queue_family = i;
+            family_found = true;
+        }
+    }
+    if (!family_found) fail("Vulkan: {} has no queue family with graphics, compute and transfer", g_device_name);
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    queue_info.queueFamilyIndex = v.queue_family;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &priority;
+
+    // Everything the device supports of the required structs is enabled, except the robust accesses (they cost speed and hide bugs).
+    chain->core.features.robustBufferAccess = VK_FALSE;
+    chain->v13.robustImageAccess = VK_FALSE;
+    VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    device_info.pNext = &chain->core;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queue_info;
+    std::vector<const char*> extensions(std::begin(kDeviceExtensions), std::end(kDeviceExtensions));
+    device_info.enabledExtensionCount = static_cast<u32>(extensions.size());
+    device_info.ppEnabledExtensionNames = extensions.data();
+    vk_check(vkCreateDevice(chosen, &device_info, nullptr, &v.device), "vkCreateDevice");
+    volkLoadDevice(v.device);
+    vkGetDeviceQueue(v.device, v.queue_family, 0, &v.queue);
+    for (const char* e : extensions) v.extensions.emplace_back(e);
+    for (const char* f : {"timelineSemaphore", "bufferDeviceAddress", "descriptorIndexing", "runtimeDescriptorArray", "descriptorBindingPartiallyBound", "descriptorBindingSampledImageUpdateAfterBind",
+                          "descriptorBindingStorageImageUpdateAfterBind", "shaderSampledImageArrayNonUniformIndexing", "shaderStorageImageArrayNonUniformIndexing", "dynamicRendering", "synchronization2",
+                          "shaderObject", "extendedDynamicState3 (11 listed)", "vertexInputDynamicState", "customBorderColors", "depthClipControl", "depthClipEnable", "provokingVertexLast", "maintenance5",
+                          "textureCompressionBC", "samplerAnisotropy", "independentBlend", "depthClamp", "geometryShader", "tessellationShader", "shaderInt64", "shaderStorageImageWriteWithoutFormat"})
+        v.features.emplace_back(f);
+
+    VmaVulkanFunctions functions{};
+    functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+    VmaAllocatorCreateInfo allocator_info{};
+    allocator_info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    allocator_info.physicalDevice = chosen;
+    allocator_info.device = v.device;
+    allocator_info.instance = v.instance;
+    allocator_info.vulkanApiVersion = VK_API_VERSION_1_3;
+    allocator_info.pVulkanFunctions = &functions;
+    vk_check(vmaCreateAllocator(&allocator_info, &v.vma), "vmaCreateAllocator");
+    g_ready.store(true, std::memory_order_release);
+}
+
+VkValidationCounts vk_validation_counts() {
+    std::lock_guard lock(g_validation_lock);
+    return g_validation;
+}
+
+void vk_check(VkResult result, const char* call) {
+    if (result == VK_SUCCESS) return;
+    vk_stop(call, std::format("returned VkResult {}", static_cast<int>(result)));
+}
+
+void vk_stop(const char* what, const std::string& detail) {
+    static thread_local char text[320];
+    std::snprintf(text, sizeof text, "Vulkan %s: %s", what, detail.c_str());
+    static Context fallback{};
+    Context* c = stop_current_context();
+    guest_stop(c ? *c : fallback, StopReason::UnimplementedBinding, c ? c->x[30] : 0, 0, text);
+}
+
+VkVramUse vk_vram_use() {
+    VkVramUse use;
+    if (!vk_ready()) return use;
+    VkContext& v = g_context;
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+    vmaGetHeapBudgets(v.vma, budgets);
+    for (u32 i = 0; i < v.memory.memoryHeapCount; ++i) {
+        if (!(v.memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        if (budgets[i].budget > use.budget) {
+            use.budget = budgets[i].budget;
+            use.used = budgets[i].usage;
+        }
+    }
+    return use;
+}
+
+void vk_vram_sample() {
+    const u64 used = vk_vram_use().used;
+    u64 peak = g_vram_peak.load(std::memory_order_relaxed);
+    while (used > peak && !g_vram_peak.compare_exchange_weak(peak, used, std::memory_order_relaxed)) {}
+}
+
+void vk_report(JsonWriter& json) {
+    json.key("vulkan").begin_object();
+    if (!vk_ready()) {
+        json.field("initialized", false).end_object();
+        return;
+    }
+    VkContext& v = g_context;
+    vk_vram_sample();
+    json.field("initialized", true).field("device_name", g_device_name).field("driver_version", g_driver_text).field("vendor_id", std::format("0x{:04x}", v.properties.vendorID));
+    json.field("api_version", std::format("{}.{}.{}", VK_API_VERSION_MAJOR(g_api_version), VK_API_VERSION_MINOR(g_api_version), VK_API_VERSION_PATCH(g_api_version)));
+    json.field("device_type", v.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "discrete" : "other").field("queue_family", v.queue_family);
+    json.field("validation_layer", v.validation).field("min_imported_host_pointer_alignment", v.host_pointer_alignment);
+    json.field("max_storage_buffer_range", v.properties.limits.maxStorageBufferRange).field("max_push_constants_size", v.properties.limits.maxPushConstantsSize);
+    json.key("extensions").begin_array();
+    for (const std::string& e : v.extensions) json.value(e);
+    json.end_array().key("features_enabled").begin_array();
+    for (const std::string& f : v.features) json.value(f);
+    json.end_array();
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+    vmaGetHeapBudgets(v.vma, budgets);
+    json.key("memory_heaps").begin_array();
+    for (u32 i = 0; i < v.memory.memoryHeapCount; ++i)
+        json.begin_object().field("size", v.memory.memoryHeaps[i].size).field("device_local", (v.memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+            .field("budget", budgets[i].budget).field("used_now", budgets[i].usage).field("allocation_bytes_now", budgets[i].statistics.allocationBytes).end_object();
+    json.end_array();
+    const VkVramUse use = vk_vram_use();
+    json.field("vram_used_bytes", use.used).field("vram_budget_bytes", use.budget).field("vram_peak_sampled_bytes", g_vram_peak.load());
+    const VkValidationCounts counts = vk_validation_counts();
+    json.key("validation").begin_object().field("enabled", v.validation).field("errors", counts.errors).field("warnings", counts.warnings).field("infos", counts.infos);
+    json.key("first_errors").begin_array();
+    for (const std::string& e : counts.first_errors) json.value(e);
+    json.end_array().end_object();
+    json.end_object();
+}
+
+}  // namespace ttyd

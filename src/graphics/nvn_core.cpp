@@ -8,6 +8,10 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_programs.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_device.h"
+#include "graphics/vk_png.h"
+#include "graphics/vk_queue.h"
+#include "graphics/vk_texture.h"
 
 namespace ttyd {
 
@@ -62,6 +66,14 @@ void nvn_start(const NvnOptions& options) {
     nvn_install_entries();
     nvn_display_start(options.paced);
     capture_start(options);
+    // The one back end: Vulkan 1.3 on the discrete GPU, headless. A machine that lacks anything it needs stops here, with one message that lists it all.
+    vk_init(options);
+    vk_texture_init();
+    if (!options.screenshots.empty() || options.screenshot_every) {
+        std::error_code ignored;
+        fs::remove_all(options.screenshot_dir, ignored);  // the files of an earlier run would be mistaken for this one's
+        vk_png_start(options.screenshot_dir);
+    }
 }
 
 
@@ -77,6 +89,7 @@ void nvn_objects_report(JsonWriter& json) {
     json.end_object();
 }
 void nvn_report(JsonWriter& json) {
+    if (vk_ready()) vk_drain();  // everything submitted has completed and its screenshots are written before the report lists them
     json.key("nvn").begin_object();
     capture_snapshot();
     json.field("frames_presented", capture_frames()).field("flips", nvn_display_flips());
@@ -88,7 +101,9 @@ void nvn_report(JsonWriter& json) {
     nvn_objects_report(json);
     capture_report(json);
     nvn_shader_matches_report(json);
+    if (vk_ready()) vk_queue_report(json);
     json.end_object();
+    if (vk_ready()) vk_report(json);
 }
 
 u64 nvn_present_count() { return capture_frames(); }

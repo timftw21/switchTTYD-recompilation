@@ -20,6 +20,10 @@
 namespace ttyd {
 
 struct KEvent;  // system/kernel.h: the kernel's event, which a guest thread can wait on (nvnSyncWait)
+// The Vulkan back end's records, hung off the objects they belong to (vk_resources.h, vk_texture.h, vk_queue.h).
+struct VkPoolData;
+struct VkTexData;
+struct VkQueueData;
 
 // The object kinds the report counts.
 enum class NvnKind : u8 { Device, Queue, MemoryPool, Buffer, Texture, TexturePool, Sampler, SamplerPool, Program, Sync, Event, Window, CommandBuffer, Count };
@@ -43,6 +47,7 @@ struct NvnPool : NvnHeader {
     bool cpu_visible = false;
     bool virtual_pool = false;
     u64 device = 0;   // the game's device storage
+    VkPoolData* vk = nullptr;  // the pool's Vulkan buffer (vk_resources.cpp); null until it is needed for a pool without one
 };
 
 struct NvnBuffer : NvnHeader {
@@ -62,16 +67,29 @@ struct NvnTexture : NvnHeader {
     u64 offset = 0;
     u64 size = 0, alignment = 0;  // what the driver's own layout code said for this builder (nvnTextureGetStorageSize)
     u64 gpu_address = 0;
+    VkTexData* vk = nullptr;      // the texture's image, made when it is first used (vk_texture.cpp)
 };
 
 // ---- the display: windows, syncs, events ---------------------------------------------------------------------------------------
 
-struct NvnSync : NvnHeader {
-    NvnSync() : NvnHeader(NvnKind::Sync) {}
+// A sync's state is shared with the actions the completion threads run for it, so a sync that is finalized while its fence is pending is not a dangling
+// pointer.
+struct NvnSyncState {
     std::atomic<bool> signaled{false};
-    u64 signal_order = 0;  // which signal this was (1 for the first sync signalled in the run), 0 while unsignalled
+    std::atomic<u64> signal_order{0};  // which signal this was (1 for the first sync signalled in the run), 0 while unsignalled
     // What nvnSyncWait waits on: signalled together with `signaled`, so a waiting thread shows as blocked (the watchdog sees it) and wakes at once.
     std::shared_ptr<KEvent> event;
+    // Where it is fenced: the queue and the timeline value at which it signals (null while it has no fence; a signal with no queue, such as the one a
+    // window's texture gets when nothing was drawn into it, leaves the queue null). A wait on it from another queue is a GPU wait on that value.
+    std::atomic<VkQueueData*> fence_queue{nullptr};
+    std::atomic<u64> fence_value{0};
+    // A sync can be fenced again once it has signalled (the game reuses them): each fence takes a new epoch, and a signal that belongs to an older one is dropped.
+    std::atomic<u64> epoch{0};
+};
+
+struct NvnSync : NvnHeader {
+    NvnSync() : NvnHeader(NvnKind::Sync) {}
+    std::shared_ptr<NvnSyncState> state;
 };
 
 struct NvnEvent : NvnHeader {
@@ -93,6 +111,9 @@ struct NvnWindow : NvnHeader {
     u32 queued_mask = 0;    // bit i: texture i is presented and waiting for its flip
     u32 acquired_mask = 0;  // bit i: texture i is handed out and not yet presented
     u64 presents = 0;
+    // The GPU work that drew into texture i: the texture is free to draw into again once that queue's timeline reaches the value (vk_queue.cpp).
+    VkQueueData* ready_queue[4] = {};
+    u64 ready_value[4] = {};
 };
 
 // ---- descriptor pools, programs, queues, command buffers ---------------------------------------------------------------------------
@@ -135,6 +156,7 @@ struct NvnQueue : NvnHeader {
     u32 flags = 0;
     u64 command_memory_used = 0, control_memory_used = 0;
     u64 submits = 0;
+    VkQueueData* vk = nullptr;  // the Vulkan side of the queue (vk_queue.cpp)
 };
 
 struct NvnCommandBuffer : NvnHeader {

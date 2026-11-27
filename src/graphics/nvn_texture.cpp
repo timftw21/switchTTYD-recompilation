@@ -17,6 +17,7 @@
 
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
+#include "graphics/vk_texture.h"
 #include "system/bindings.h"
 
 namespace ttyd {
@@ -136,6 +137,7 @@ NVN_FN(TextureInitialize) {
     }
     texture->gpu_address = pool->gpu_base + texture->offset;
     nvn_register_object(*texture, storage);
+    vk_texture_attach(*texture);  // its image is made when a command first uses it
     {
         std::lock_guard lock(g_texture_lock);
         g_textures.insert(texture);
@@ -152,6 +154,7 @@ NVN_FN(TextureFinalize) {
         std::lock_guard lock(g_texture_lock);
         g_textures.erase(texture);
     }
+    vk_texture_detach(*texture);  // the image goes when no queue uses it any more (and no other texture shares it)
     nvn_unregister_object(*texture);
     nvn_set_object<NvnTexture>(storage, nullptr);
     delete texture;
@@ -302,6 +305,10 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
     }
     const NvnPool* pool = texture->pool;
     if (!pool || !pool->cpu_visible || pool->virtual_pool) nvn_unsupported(c, function, "texel access to a texture in memory the CPU cannot see");
+    // A texture the GPU has rendered or copied into lives in its image; the memory still holds what was there before. Reading it back needs a readback and a
+    // reswizzle (not built: no read of such a texture has been seen), so it stops by name instead of returning stale bytes.
+    if (!write && texture->vk && texture->vk->image && texture->vk->image->rendered)
+        nvn_unsupported(c, function, "a CPU read of texels of a texture the GPU rendered or copied into: the image would have to be read back and reswizzled");
     const FormatBlock format = format_block(texture->format);
     if (format.bytes == 0 || format.width == 0 || format.height == 0) nvn_unsupported(c, function, "texel access to a format without a texel size in the driver's table");
     const BlockLinear layout(texture->target, texture->width, texture->height, texture->depth, format);
@@ -361,6 +368,28 @@ u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 dep
     const FormatBlock block = format_block(format);
     if (block.bytes == 0 || block.width == 0 || block.height == 0) return 0;
     return BlockLinear(target, width, height, depth, block).storage_bytes();
+}
+const u8* nvn_format_entry(u32 format) {
+    if (format >= kFormatTableEntries) return nullptr;
+    return *reinterpret_cast<const u8* const*>(nvn_sdk_base() + kFormatTableGotSlot) + 48ull * format;
+}
+bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, NvnBlockLinearLevel* out) {
+    const FormatBlock block = format_block(format);
+    if (block.bytes == 0 || block.width == 0 || block.height == 0) return false;
+    const BlockLinear layout(target, width, height, depth, block);
+    out->width_blocks = layout.width_blocks;
+    out->height_blocks = layout.height_blocks;
+    out->depth = layout.depth;
+    out->gob_columns = layout.gob_columns;
+    out->blocks_down = layout.blocks_down;
+    out->gobs_tall = layout.gobs_tall;
+    out->gobs_deep = layout.gobs_deep;
+    out->storage_bytes = layout.storage_bytes();
+    return true;
+}
+u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u64 x_bytes, u64 y, u64 z) {
+    const FormatBlock block = format_block(format);
+    return BlockLinear(target, width, height, depth, block).offset(x_bytes, y, z);
 }
 }  // namespace ttyd
 

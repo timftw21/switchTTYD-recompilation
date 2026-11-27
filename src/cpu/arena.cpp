@@ -42,7 +42,8 @@ bool arena_reserved() { return g_reserved; }
 void arena_reserve() {
     if (g_reserved) return;
 #ifdef _WIN32
-    void* p = VirtualAlloc(reinterpret_cast<void*>(layout::kArenaBase), layout::kArenaSize, MEM_RESERVE, PAGE_NOACCESS);
+    // MEM_WRITE_WATCH: the OS records which pages the CPU writes, which is how the Vulkan back end finds texture memory that changed (vk_resources.cpp).
+    void* p = VirtualAlloc(reinterpret_cast<void*>(layout::kArenaBase), layout::kArenaSize, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
     if (p != reinterpret_cast<void*>(layout::kArenaBase)) {
         const DWORD error = GetLastError();
         if (p) VirtualFree(p, 0, MEM_RELEASE);

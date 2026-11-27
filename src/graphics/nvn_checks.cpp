@@ -488,7 +488,9 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         call(c, "QueueSubmitCommands", {queue, 1, handles});
         check("queue: a submit walks the stream (6 draws counted, 1 command buffer)", stats.draws == draws_before + 6 && stats.command_buffers >= 1);
         call(c, "QueueFenceSync", {queue, sync, 0, 0});
-        check("queue: a fence signals its sync at once (the work is complete at submit)", call(c, "SyncWait", {sync, 0}) == 0);
+        // The sync signals from the queue's completion thread when the timeline reaches the fence: a wait of a few seconds ends with 0 (already signalled) or 1.
+        const u64 fence_wait = call(c, "SyncWait", {sync, 5'000'000'000ull});
+        check("queue: a fence signals its sync when the queue's work has completed", fence_wait == 0 || fence_wait == 1, std::format("SyncWait answered {}", fence_wait));
 
         // nvnSyncWait waits for the signal (the driver's codes, sdk 0x45dcc0): 2 when its time runs out, 1 when a signal comes during the wait,
         // 0 when the sync is signalled at the call. A timeout of ~0 has no limit.
@@ -503,7 +505,7 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             check("sync: SyncWait on a sync nobody signals waits its time (20 ms) and answers 2", timed_out == 2 && waited.count() >= 15 && waited.count() < 1000, std::format("{} ms", waited.count()));
             std::thread signaller([&] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
-                nvn_sync_signal(*nvn_object_at<NvnSync>(waiting));
+                nvn_sync_signal(*nvn_object_at<NvnSync>(waiting)->state);
             });
             started = Clock::now();
             const u64 woken = call(c, "SyncWait", {waiting, 5'000'000'000ull});
@@ -513,7 +515,7 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             check("sync: SyncWait on a signalled sync answers 0 at once", call(c, "SyncWait", {waiting, 5'000'000'000ull}) == 0);
             std::thread late_signaller([&] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
-                nvn_sync_signal(*nvn_object_at<NvnSync>(unlimited));
+                nvn_sync_signal(*nvn_object_at<NvnSync>(unlimited)->state);
             });
             started = Clock::now();
             const u64 never_ending = call(c, "SyncWait", {unlimited, ~u64{0}});
@@ -546,6 +548,7 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         const u64 draws_mid = stats.draws;
         call(c, "QueueSubmitCommands", {queue, 1, handles});
         check("queue: a stream that jumps between chunks executes completely (40 draws)", stats.draws == draws_mid + 40);
+        call(c, "QueueFinish", {queue});  // the report is written by the completion thread once the GPU has passed it
         const u32* report = reinterpret_cast<const u32*>(memory_a + 0x3000);
         check("queue: ReportValue wrote its value and a timestamp from the GPU clock", report[0] == 0xBEEF && *reinterpret_cast<const u64*>(report + 2) > 0);
 

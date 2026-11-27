@@ -20,6 +20,7 @@
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
+#include "graphics/vk_queue.h"
 
 namespace ttyd {
 
@@ -78,6 +79,7 @@ const char* nvn_command_name(u32 opcode) {
 //   aN an array of N-word elements, as many as the last i said
 //   d  a block of bytes the pointer points at, as many as the last q said, rounded up to whole words with zeros (UpdateUniformBuffer's data)
 //   T  the SetRenderTargets block (colour textures, their views, the depth texture and its view; see below)
+//   S  the command buffer's copy row stride and image stride (nvnCommandBufferSetCopyRowStride and SetCopyImageStride), two words, no register
 // Two passes over the spec: the first counts the words (so one check makes room), the second writes.
 void record_command(Context& c, u32 opcode, const char* spec) {
     NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
@@ -97,6 +99,7 @@ void record_command(Context& c, u32 opcode, const char* spec) {
             case 'n': ++next_int; total_words += n + 1; break;
             case 'a': ++next_int; total_words += n * last_int; break;
             case 'T': last_int = arg32(c, next_int); total_words += 1 + last_int * (2 + 5) + 2 + 5; next_int += 5; break;  // count, then per target: texture, view; depth: texture, view
+            case 'S': total_words += 2; break;  // takes no register: the copy strides the command buffer holds now
             default: break;
         }
     }
@@ -158,6 +161,7 @@ void record_command(Context& c, u32 opcode, const char* spec) {
                 copy_nullable(depth_view, 4);
                 break;
             }
+            case 'S': *out++ = cmd.copy_row_stride; *out++ = cmd.copy_image_stride; break;  // the strides are the command buffer's state when the copy is recorded
             default: break;
         }
     }
@@ -439,10 +443,10 @@ void nvn_zeroed_counter_report(JsonWriter& json) {
     json.end_object().end_object();
 }
 
-// What one command does when its queue submits it. Draws, clears, dispatches and copies are counted (and attributed to the render pass
-// they happen in); the results a GPU writes for the CPU without drawing are produced here (fences). The rest only needs counting.
+// What one command does when its queue submits it. Draws, clears, dispatches and copies are counted for the frame summary (and attributed to the render
+// pass they happen in), the rendering counters are answered or stopped on (run --counters zero), and every command is handed to the Vulkan back end, which
+// executes it (vk_queue.cpp: fences, reports and waits are the timelines' business there).
 void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at, u32 words) {
-    (void)queue;
     FrameStats& stats = capture_stats();
     if (stats.by_opcode.empty()) stats.by_opcode.assign(kOpMax, 0);
     ++stats.by_opcode[opcode];
@@ -476,15 +480,15 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
         next.depth_texture = depth ? nvn_object_at<NvnTexture>(depth)->id : 0;
         stats.passes.push_back(std::move(next));
     } else if (name == "FenceSync") {
-        // The sync signals when the stream reaches the fence; the work before it has completed by definition.
-        nvn_sync_signal(*nvn_object_at<NvnSync>(u64_at(1)));
+        // The Vulkan back end signals the sync when its queue's timeline reaches the fence (vk_queue.cpp); counted here as the capture always did.
         ++stats.fences;
         ++stats.syncs_signalled;
     } else if (name == "ReportValue" || name == "ReportCounter") {
         // The GPU writes a 16-byte report for the CPU: { u32 value; u32 0; u64 timestamp } for ReportValue, { u64 counter; u64 timestamp }
-        // for ReportCounter. The timestamp is the virtual GPU clock (nanoseconds). The driver gives the timestamp counter a command of
-        // its own (type 16 is a plain semaphore release, sdk 0x47ba74); every other type selects a hardware counter (samples passed and
-        // so on), which counts what rendering did, so it stops the run until step 4 renders.
+        // for ReportCounter, written by the Vulkan back end's completion thread once the GPU has passed the command (vk_queue.cpp), with the virtual
+        // GPU clock (nanoseconds) as the timestamp. The driver gives the timestamp counter a command of its own (type 16 is a plain semaphore
+        // release, sdk 0x47ba74); every other type selects a hardware counter (samples passed and so on), which counts what rendering did, so it
+        // stops the run until draws render (step 4 M4 answers it with Vulkan occlusion queries).
         const bool value_form = name == "ReportValue";
         const u32 first = at[1];
         const u64 address = u64_at(2);
@@ -499,15 +503,10 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
             g_zeroed_counter_reports.fetch_add(1, std::memory_order_relaxed);
             g_zeroed_by_type[std::min<u32>(first, 31)].fetch_add(1, std::memory_order_relaxed);
         }
-        u64 report[2] = {value_form ? u64{first} : 0, nvn_gpu_time_ns()};
-        void* host = nvn_gpu_memory(address, sizeof report);
-        if (!host) nvn_unsupported(c, "nvnQueueSubmitCommands", "a report address that is not in any memory pool");
-        std::memcpy(host, report, sizeof report);
+        if (!nvn_gpu_memory(address, 16)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a report address that is not in any memory pool");
         ++stats.reports;
-        if (capture_full()) capture_reference(address, sizeof report);
+        if (capture_full()) capture_reference(address, 16);
     } else if (name == "WaitSync") {
-        const NvnSync* sync = nvn_object_at<NvnSync>(u64_at(1));
-        if (!sync->signaled.load(std::memory_order_acquire)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a stream waits on a sync that was never fenced");
         ++stats.waits;
     }
     if (capture_full()) {
@@ -525,7 +524,7 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
             capture_reference(u64_at(4), u64{at[3]} * index_bytes);
         }
     }
-    (void)words;
+    vk_command(c, queue, opcode, name, at, words);  // the one back end: translated into Vulkan commands (the capture above only observes)
 }
 
 void nvn_link_commands() {}

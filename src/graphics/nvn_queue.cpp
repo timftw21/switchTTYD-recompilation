@@ -1,9 +1,9 @@
-// NVN queues, syncs and events: the capture back end's side of submission.
+// NVN queues, syncs and events: the front end's side of submission.
 //
-// The back end executes nothing on a GPU, so the work a queue is given is complete the moment it is submitted: a fence's sync signals when
-// the fence is queued, nvnQueueFinish and Flush return at once, and a wait on a sync that was signalled passes. What a GPU would write for
-// the CPU without drawing (fences, semaphore releases, report values, timestamps from the virtual GPU clock) is done by the submit that walks the
-// stream (nvn_commands.cpp). Step 4 replaces the immediate completion with timeline semaphores.
+// A submit walks the recorded stream and the Vulkan back end translates it into one command buffer per submit (vk_queue.cpp). Each NVN queue has a
+// timeline semaphore; a fence's sync signals, from the queue's completion thread, when the timeline reaches the fence's value; nvnQueueFinish waits
+// for the timeline and for what the completion thread had to do; a wait on a sync that another queue fenced is a GPU wait on that queue's value.
+// The reports (values and timestamps) are written there too, in order, once the GPU has passed them.
 //
 // Facts from the driver (sdk, translated):
 //   nvnSyncInitialize (0x45d8b0) keeps the device and returns true; nvnSyncWait (0x45dcc0) returns NVNsyncWaitResult: 0 when the sync is
@@ -20,6 +20,7 @@
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_queue.h"
 #include "system/kernel.h"
 
 namespace ttyd {
@@ -27,14 +28,14 @@ namespace ttyd {
 namespace {
 
 std::atomic<u64> g_signal_order{0};
-std::mutex g_submit_lock;  // one submit at a time: the walk fills the frame's counters
+std::mutex g_submit_lock;  // one submit at a time: the walk fills the frame's counters and records into the queue's command buffer
 
 }  // namespace
 
-void nvn_sync_signal(NvnSync& sync) {
-    if (sync.signaled.exchange(true, std::memory_order_acq_rel)) return;
-    sync.signal_order = ++g_signal_order;
-    event_signal(*sync.event);  // wakes every thread waiting in nvnSyncWait
+void nvn_sync_signal(NvnSyncState& state) {
+    if (state.signaled.exchange(true, std::memory_order_acq_rel)) return;
+    state.signal_order = ++g_signal_order;
+    event_signal(*state.event);  // wakes every thread waiting in nvnSyncWait
 }
 
 }  // namespace ttyd
@@ -47,6 +48,7 @@ NVN_FN(QueueInitialize) {
     auto* queue = new NvnQueue();
     queue->flags = static_cast<u32>(nvn_driver_value(c, "QueueBuilderGetFlags", {builder}));
     nvn_register_object(*queue, storage);
+    vk_queue_create(*queue);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, queue);
     set_result(c, 1);
@@ -55,14 +57,30 @@ NVN_FN(QueueInitialize) {
 NVN_FN(QueueFinalize) {
     const u64 storage = arg(c, 0);
     NvnQueue* queue = nvn_object_at<NvnQueue>(storage);
+    {
+        std::lock_guard lock(g_submit_lock);
+        vk_queue_destroy(*queue);  // submits what is open and waits for everything the queue was given
+    }
     nvn_unregister_object(*queue);
     nvn_set_object<NvnQueue>(storage, nullptr);
     delete queue;
 }
 
-// void nvnQueueFinish(NVNqueue*) and nvnQueueFlush: everything submitted has completed already (rows in knowledge/platform-bindings.tsv)
-NVN_FN(QueueFinish) { (void)c; }
-NVN_FN(QueueFlush) { (void)c; }
+// void nvnQueueFinish(NVNqueue*): returns when everything submitted has completed (the timeline has passed it and the completion thread has done what it
+// owed: syncs signalled, reports written). nvnQueueFlush: the work goes to the GPU now (it always does at the end of a submit here).
+NVN_FN(QueueFinish) {
+    NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
+    {
+        std::lock_guard lock(g_submit_lock);
+        vk_queue_flush(*queue->vk);
+    }
+    vk_queue_finish(*queue->vk);
+}
+NVN_FN(QueueFlush) {
+    NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
+    std::lock_guard lock(g_submit_lock);
+    vk_queue_flush(*queue->vk);
+}
 
 // NVNqueueGetErrorResult nvnQueueGetError(NVNqueue*, NVNqueueErrorInfo*): none
 NVN_FN(QueueGetError) { set_result(c, 0); }
@@ -75,20 +93,24 @@ NVN_FN(QueueResetMemoryUsageCounts) {
     queue->command_memory_used = queue->control_memory_used = 0;
 }
 
-// void nvnQueueFenceSync(NVNqueue*, NVNsync*, NVNsyncCondition, int flags): the work before it is complete, so the sync signals now
+// void nvnQueueFenceSync(NVNqueue*, NVNsync*, NVNsyncCondition, int flags): the sync signals when the work submitted so far has completed (a queue with
+// nothing in flight signals it at once)
 NVN_FN(QueueFenceSync) {
-    nvn_sync_signal(*nvn_object_at<NvnSync>(arg(c, 1)));
+    NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
+    NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 1));
     std::lock_guard lock(g_submit_lock);
+    vk_queue_fence_sync(*queue, *sync);
     ++capture_stats().fences;
     ++capture_stats().syncs_signalled;
 }
 
-// void nvnQueueWaitSync(NVNqueue*, const NVNsync*): the GPU waits for the sync. A sync that nothing fenced can never signal on a queue
-// that executes at submit, so a wait on one is where the capture would hang: it stops the run.
+// void nvnQueueWaitSync(NVNqueue*, const NVNsync*): the GPU waits for the sync, so the queue's later work waits on the timeline value the sync was fenced at.
+// A sync that nothing fenced can never signal, so a wait on one is where the game would hang: it stops the run.
 NVN_FN(QueueWaitSync) {
-    const NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 1));
-    if (!sync->signaled.load(std::memory_order_acquire)) nvn_unsupported(c, __func__, "a wait on a sync that was never fenced: the queue would never go on");
+    NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
+    NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 1));
     std::lock_guard lock(g_submit_lock);
+    vk_queue_wait_sync(c, *queue, *sync);
     ++capture_stats().waits;
 }
 
@@ -100,14 +122,17 @@ NVN_FN(QueueSubmitCommands) {
     std::lock_guard lock(g_submit_lock);
     ++queue->submits;
     ++capture_stats().submits;
+    vk_submit_begin(c, *queue);
     for (s32 i = 0; i < count; ++i) nvn_commands_submit(c, *queue, handles[i]);
+    vk_submit_end(c, *queue);
 }
 
 // bool nvnSyncInitialize(NVNsync*, NVNdevice*)
 NVN_FN(SyncInitialize) {
     const u64 storage = arg(c, 0);
     auto* sync = new NvnSync();
-    sync->event = std::make_shared<KEvent>();
+    sync->state = std::make_shared<NvnSyncState>();
+    sync->state->event = std::make_shared<KEvent>();
     nvn_register_object(*sync, storage);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, sync);
@@ -127,11 +152,12 @@ NVN_FN(SyncFinalize) {
 // ever fence waits for its whole time, or for ever with ~0 (the run's hang watchdog ends such a run, as it would on a GPU that never gets there).
 NVN_FN(SyncWait) {
     NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 0));
-    if (sync->signaled.load(std::memory_order_acquire)) return set_result(c, 0);
+    const std::shared_ptr<NvnSyncState> state = sync->state;
+    if (state->signaled.load(std::memory_order_acquire)) return set_result(c, 0);
     const u64 timeout = arg(c, 1);
     constexpr u64 kLongest = u64{1} << 60;  // ~0 is no limit; so is anything longer than this (36 years: the host clock cannot add it to now)
     const s64 wait_ns = timeout >= kLongest ? -1 : static_cast<s64>(timeout);
-    const bool signalled = event_wait(*sync->event, wait_ns, false) == result::kSuccess;
+    const bool signalled = event_wait(*state->event, wait_ns, false) == result::kSuccess;
     set_result(c, signalled ? 1 : 2);
 }
 
@@ -176,9 +202,14 @@ NVN_FN(QueuePresentTexture) {
     NvnWindow* window = nvn_object_at<NvnWindow>(arg(c, 1));
     const u32 index = arg32(c, 2);
     if (index >= window->texture_count) nvn_unsupported(c, __func__, "a texture index the window does not have");
+    NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
     nvn_window_present(*window, index);
     const NvnTexture* texture = window->textures[index];
     const u64 frame = capture_present(window->storage, index, window->present_interval, texture ? texture->id : 0);
+    {
+        std::lock_guard lock(g_submit_lock);
+        vk_present(c, *queue, *window, index, frame);  // the texture is free again when the GPU work so far completes; a screenshot of it, when one is asked for
+    }
     if (frame >= nvn_options().frames) run_end_frames_done(frame);
 }
 
