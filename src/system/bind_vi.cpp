@@ -4,7 +4,8 @@
 // knowledge/symbols.tsv): Initialize, OpenDefaultDisplay, CreateLayer(layer, display) and GetNativeWindow(window, layer), in that
 // order, from its platform set-up (main 0x30a0bc), and passes the results on to NVN (the window builder takes the native window).
 // It never looks inside a Display, a Layer or the window handle, so each is a distinct object here with an address of its own.
-// All four functions return nn::Result in w0 in the SDK (0 is success).
+// All four functions return nn::Result in w0 in the SDK (0 is success). Initialize only notes that it ran (for the report), so its row is
+// IntentionallyEmpty (knowledge/platform-bindings.tsv); the other three return objects the game passes on, so they are Implemented.
 //
 // The display is what the console's display would be: 1920x1080 docked, 1280x720 handheld (platform_config.h); the game's own
 // 1600x900 for the layer it asks for is only its default before it reads the mode (main 0x30a154).

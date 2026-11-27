@@ -10,6 +10,8 @@
 #include <format>
 #include <functional>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "cpu/dispatch.h"
 #include "cpu/service_entries.h"
@@ -102,6 +104,18 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         }
         check("proc table: all 534 names have an entry at service_entry_address(index)", all);
         check("proc table: the names are sorted (the driver's binary search needs it)", sorted);
+        // nvn_names.cpp against the loaded image: strings 0xb34373, their offsets 0xb37cdc, function pointers 0xd03428 (nvn_install_entries
+        // refuses to start on a difference; here a changed copy shows the difference is found and named).
+        const std::string difference = nvn_table_difference(kNvnFunctionNames, kNvnFunctionCount);
+        check("proc table: the 534 names, their order and their driver offsets are the loaded sdk image's own table", difference.empty(), difference);
+        std::vector<NvnFunctionName> altered(kNvnFunctionNames, kNvnFunctionNames + kNvnFunctionCount);
+        altered[9].driver += 16;
+        const std::string offset_difference = nvn_table_difference(altered.data(), kNvnFunctionCount);
+        altered[9].driver = kNvnFunctionNames[9].driver;
+        altered[3].name = "NotTheDriversName";
+        const std::string name_difference = nvn_table_difference(altered.data(), kNvnFunctionCount);
+        check("proc table: a changed driver offset is found and named (name 9)", offset_difference.find("name 9 (") == 0, offset_difference);
+        check("proc table: a changed name is found and named (name 3)", name_difference.find("name 3:") == 0, name_difference);
         check("proc table: a name the console's table does not hold has no entry", nvn_proc_address("nvnNotAnNvnFunction") == 0 && nvn_proc_address("DeviceGetProcAddress") == 0 && nvn_proc_address("nvnPrivate0") == 0);
         const u64 name_text = storage(64);
         std::memcpy(reinterpret_cast<void*>(name_text), "nvnDeviceGetProcAddress", 24);
@@ -295,6 +309,38 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         check("queue: a submit walks the stream (6 draws counted, 1 command buffer)", stats.draws == draws_before + 6 && stats.command_buffers >= 1);
         call(c, "QueueFenceSync", {queue, sync, 0, 0});
         check("queue: a fence signals its sync at once (the work is complete at submit)", call(c, "SyncWait", {sync, 0}) == 0);
+
+        // nvnSyncWait waits for the signal (the driver's codes, sdk 0x45dcc0): 2 when its time runs out, 1 when a signal comes during the wait,
+        // 0 when the sync is signalled at the call. A timeout of ~0 has no limit.
+        {
+            using Clock = std::chrono::steady_clock;
+            const u64 waiting = storage(128), unlimited = storage(128);
+            call(c, "SyncInitialize", {waiting, device});
+            call(c, "SyncInitialize", {unlimited, device});
+            auto started = Clock::now();
+            const u64 timed_out = call(c, "SyncWait", {waiting, 20'000'000});
+            auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+            check("sync: SyncWait on a sync nobody signals waits its time (20 ms) and answers 2", timed_out == 2 && waited.count() >= 15 && waited.count() < 1000, std::format("{} ms", waited.count()));
+            std::thread signaller([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                nvn_sync_signal(*nvn_object_at<NvnSync>(waiting));
+            });
+            started = Clock::now();
+            const u64 woken = call(c, "SyncWait", {waiting, 5'000'000'000ull});
+            waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+            signaller.join();
+            check("sync: a signal during SyncWait ends it at once (not at its 5 s) and the answer is 1", woken == 1 && waited.count() >= 20 && waited.count() < 1000, std::format("{} ms", waited.count()));
+            check("sync: SyncWait on a signalled sync answers 0 at once", call(c, "SyncWait", {waiting, 5'000'000'000ull}) == 0);
+            std::thread late_signaller([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                nvn_sync_signal(*nvn_object_at<NvnSync>(unlimited));
+            });
+            started = Clock::now();
+            const u64 never_ending = call(c, "SyncWait", {unlimited, ~u64{0}});
+            waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+            late_signaller.join();
+            check("sync: a timeout of ~0 has no limit: it waits for the signal and answers 1", never_ending == 1 && waited.count() >= 20 && waited.count() < 1000, std::format("{} ms", waited.count()));
+        }
 
         // The callback: a small chunk fills, the game's callback adds the next, the recording goes on through a jump.
         const u64 big_memory = pools + 0x1D0000;

@@ -7,8 +7,10 @@
 // The address of a name can always be asked for: only calling a missing entry stops the run.
 
 #include <algorithm>
+#include <format>
 #include <map>
 #include <print>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,6 +45,15 @@ Slot g_slots[kNvnFunctionCount];
 const char* g_entry_names[kNvnFunctionCount];
 GuestFn g_entry_functions[kNvnFunctionCount];
 u64 g_sdk_base = 0;
+
+// The sdk module's guest base (0 before the tables are installed).
+u64 sdk_base() {
+    const GuestTables* tables = tables_installed();
+    if (!tables) return 0;
+    for (size_t i = 0; i < tables->module_count; ++i)
+        if (std::strcmp(tables->modules[i].name, "sdk") == 0) return tables->modules[i].base;
+    return 0;
+}
 
 [[noreturn]] void missing(Context& c, u32 index) {
     static thread_local char text[160];
@@ -88,17 +99,53 @@ void nvn_call_driver(Context& c, u32 index) {
     fn(c);
 }
 
-u64 nvn_driver_value(Context& c, std::string_view name, std::initializer_list<u64> args) {
-    const int index = nvn_find(name);
-    if (index < 0) guest_stop(c, StopReason::DispatchMiss, c.x[30], 0, "nvn_driver_value: not an NVN name");
-    const GuestFn fn = dispatch_find(nvn_driver_address(static_cast<u32>(index)));
-    if (!fn) guest_stop(c, StopReason::DispatchMiss, c.x[30], nvn_driver_address(static_cast<u32>(index)), "an NVN driver function is not translated");
-    // The caller's own registers: only the caller-saved ones change, which any callee may do (the same as guest_call).
+u64 nvn_driver_call(Context& c, u64 offset, std::initializer_list<u64> args) {
+    const u64 address = g_sdk_base + offset;
+    const GuestFn fn = dispatch_find(address);
+    if (!fn) guest_stop(c, StopReason::DispatchMiss, c.x[30], address, "a driver function is not translated");
+    // The caller's own registers: only the caller-saved ones change, which any callee may do (the same as guest_call). The return address
+    // is the caller's own: it is put back, so a stop after the call reports who called the NVN function, not the call made here.
+    const u64 caller = c.x[30];
     unsigned i = 0;
     for (const u64 a : args) c.x[i++] = a;
     c.x[30] = runtime_entry_address(0);
     fn(c);
+    c.x[30] = caller;
     return c.x[0];
+}
+
+u64 nvn_driver_value(Context& c, std::string_view name, std::initializer_list<u64> args) {
+    const int index = nvn_find(name);
+    if (index < 0) guest_stop(c, StopReason::DispatchMiss, c.x[30], 0, "nvn_driver_value: not an NVN name");
+    return nvn_driver_call(c, kNvnFunctionNames[index].driver, args);
+}
+
+std::string nvn_table_difference(const NvnFunctionName* table, u32 count) {
+    // Where the driver keeps its table in the sdk module (the lookup at sdk 0x455010 reads them): the names as one blob of NUL-ended
+    // strings, a u32 offset of each name in the blob, and the pointer of each name's function (a relocated value in the loaded image).
+    constexpr u64 kNameBlob = 0xb34373, kNameOffsets = 0xb37cdc, kFunctionPointers = 0xd03428;
+    const u64 base = sdk_base();
+    if (base == 0) return "the sdk module is not loaded";
+    const char* blob = reinterpret_cast<const char*>(base + kNameBlob);
+    const u32* offsets = reinterpret_cast<const u32*>(base + kNameOffsets);
+    const u64* pointers = reinterpret_cast<const u64*>(base + kFunctionPointers);
+    const u64 blob_size = kNameOffsets - kNameBlob;
+    u64 expected_start = 0;  // the names follow each other in the blob
+    for (u32 i = 0; i < count; ++i) {
+        if (i > 0 && std::strcmp(table[i - 1].name, table[i].name) >= 0)
+            return std::format("name {} (\"{}\") does not sort after name {} (\"{}\"): the lookup is a binary search", i, table[i].name, i - 1, table[i - 1].name);
+        if (offsets[i] >= blob_size) return std::format("name {}: the driver's offset 0x{:x} is outside its string blob", i, offsets[i]);
+        const char* driver_name = blob + offsets[i];
+        if (std::strcmp(driver_name, table[i].name) != 0) return std::format("name {}: the driver's table has \"{}\", nvn_names.cpp has \"{}\"", i, driver_name, table[i].name);
+        if (offsets[i] != expected_start) return std::format("name {} (\"{}\"): the driver's blob has it at 0x{:x}, after name {} it would be at 0x{:x}", i, table[i].name, offsets[i], i - 1, expected_start);
+        expected_start = offsets[i] + std::strlen(driver_name) + 1;
+        if (pointers[i] - base != table[i].driver)
+            return std::format("name {} (\"{}\"): the driver's table points at sdk 0x{:x}, nvn_names.cpp has 0x{:x}", i, table[i].name, pointers[i] - base, table[i].driver);
+    }
+    // No name beyond the last: only zero padding is left between the blob's last string and the u32 offsets (they are 8-byte aligned).
+    for (u64 at = expected_start; at < blob_size; ++at)
+        if (blob[at] != 0 || blob_size - expected_start >= 8) return std::format("the driver's string blob holds more after name {}: {} bytes before its offsets", count - 1, blob_size - expected_start);
+    return {};
 }
 
 void nvn_unsupported(Context& c, const char* function, const char* reason) {
@@ -115,9 +162,10 @@ u64 nvn_proc_address(const char* name) {
 }
 
 void nvn_install_entries() {
-    const GuestTables& tables = *tables_installed();
-    for (size_t i = 0; i < tables.module_count; ++i)
-        if (std::strcmp(tables.modules[i].name, "sdk") == 0) g_sdk_base = tables.modules[i].base;
+    g_sdk_base = sdk_base();
+    // The names and offsets of nvn_names.cpp were read from the driver's table once; the loaded image must still say the same.
+    const std::string difference = nvn_table_difference(kNvnFunctionNames, kNvnFunctionCount);
+    if (!difference.empty()) throw std::runtime_error("nvn_names.cpp does not match the loaded sdk image's NVN table: " + difference);
     for (u32 i = 0; i < kNvnFunctionCount; ++i) {
         g_entry_names[i] = kNvnFunctionNames[i].name;
         g_entry_functions[i] = kEntries[i];

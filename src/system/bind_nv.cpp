@@ -8,6 +8,7 @@
 // Evidence (main 0x30a0bc, the game's platform set-up): nv::SetGraphicsAllocator(alloc, free, realloc, user data) is called first,
 // then 25 MiB (0x1900000) at a 4 KiB alignment are allocated from the game's own heap and handed to nv::InitializeGraphics(address,
 // size). Both functions return nothing the game reads (the sdk's nv::SetGraphicsAllocator, 0x3f8d10 and InitializeGraphics are void).
+// The game sees no effect, so both are IntentionallyEmpty rows (knowledge/platform-bindings.tsv has the evidence); what they record is for the report.
 
 #include <atomic>
 

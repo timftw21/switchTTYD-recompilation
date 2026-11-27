@@ -259,7 +259,7 @@ NVN_FN(CommandBufferIsRecording) { set_result(c, nvn_command_buffer_at(arg(c, 0)
 
 // The debug annotations (nvnCommandBufferInsertDebugMarker, PushDebugGroup and their Static, Dynamic and Pop forms) label a stream for the
 // GPU debuggers (the driver writes the label into the stream, sdk 0x471770 and after). They change nothing a GPU draws or writes, and the
-// strings they carry belong to the game, so they are not recorded.
+// strings they carry belong to the game, so they are not recorded. Each has a row in knowledge/platform-bindings.tsv.
 NVN_FN(CommandBufferInsertDebugMarker) {}
 NVN_FN(CommandBufferInsertDebugMarkerStatic) {}
 NVN_FN(CommandBufferInsertDebugMarkerDynamic) {}

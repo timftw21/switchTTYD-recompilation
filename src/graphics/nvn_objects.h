@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -17,6 +18,8 @@
 #include "cpu/context.h"
 
 namespace ttyd {
+
+struct KEvent;  // system/kernel.h: the kernel's event, which a guest thread can wait on (nvnSyncWait)
 
 // The object kinds the report counts.
 enum class NvnKind : u8 { Device, Queue, MemoryPool, Buffer, Texture, TexturePool, Sampler, SamplerPool, Program, Sync, Event, Window, CommandBuffer, Count };
@@ -67,6 +70,8 @@ struct NvnSync : NvnHeader {
     NvnSync() : NvnHeader(NvnKind::Sync) {}
     std::atomic<bool> signaled{false};
     u64 signal_order = 0;  // which signal this was (1 for the first sync signalled in the run), 0 while unsignalled
+    // What nvnSyncWait waits on: signalled together with `signaled`, so a waiting thread shows as blocked (the watchdog sees it) and wakes at once.
+    std::shared_ptr<KEvent> event;
 };
 
 struct NvnEvent : NvnHeader {

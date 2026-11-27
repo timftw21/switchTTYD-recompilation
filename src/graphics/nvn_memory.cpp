@@ -127,7 +127,8 @@ NVN_FN(MemoryPoolGetBufferAddress) { set_result(c, nvn_object_at<NvnPool>(arg(c,
 
 // void nvnMemoryPoolFlushMappedRange(const NVNmemoryPool*, ptrdiff_t offset, size_t size) and InvalidateMappedRange: the driver cleans or
 // invalidates the CPU cache over the range so the GPU and the CPU see the same bytes. The CPU and the capture back end share the
-// guest's memory directly, so there is nothing to clean; step 4's zero-copy memory is host-coherent (or flushed there).
+// guest's memory directly, so there is nothing to clean; step 4's zero-copy memory is host-coherent (or flushed there). The four entries
+// (these two and the buffer forms) have rows in knowledge/platform-bindings.tsv.
 NVN_FN(MemoryPoolFlushMappedRange) { (void)c; }
 NVN_FN(MemoryPoolInvalidateMappedRange) { (void)c; }
 

@@ -6,9 +6,10 @@
 // the BNSH files hold the rest): in this game it is the same 288 bytes for every stage of a type, so it does not tell shaders apart.
 //
 // Identity: the control section's hash and the hash of the first 128 bytes of the code (the shader program header, 0x50 bytes, and the first
-// instructions). The code's own length is not in the control section, and the driver never needs it (the GPU runs from the address), so the
-// identity does not use one. nvn_shader_matches_report matches the identities against the BNSH files of knowledge/shader_files.tsv by
-// looking for the same 128 bytes in the unpacked files, once, when the run ends.
+// instructions). The code's own length is not in the control section (it is the same 288 bytes for every stage here), and the driver never
+// needs it (the GPU runs from the address), so the identity the game's calls give does not use one. nvn_shader_matches_report matches the
+// identities against the BNSH files of knowledge/shader_files.tsv by looking for the same 128 bytes in the unpacked files, once, when the run
+// ends; the BNSH's own record of each code blob gives its size, which tells apart a head that several variations share with different code.
 
 #include <algorithm>
 #include <cstring>
@@ -88,6 +89,62 @@ std::vector<u8> unpack_shader_file(const fs::path& path) {
     return out;
 }
 
+constexpr u32 kControlMagic = 0x98761234;
+constexpr size_t kOccurrenceCap = 16;  // occurrences kept for the report of one stage (all of them are counted)
+
+// The BNSH's own record of a stage's code, found in the data of every variation: {u64 control section offset, u64 code offset, u32 code
+// size}, 8-byte aligned, all offsets in the BNSH. The control offset names a section that opens with kControlMagic; the code offset is
+// where the code's blob begins (16-byte aligned) and the size is the blob's whole size. Evidence: every head the game's stages matched
+// had one such record (the report counts those that have not).
+struct BnshRecord {
+    u64 control = 0;
+    u32 code_size = 0;
+};
+
+std::unordered_map<u64, BnshRecord> find_records(const u8* begin, u64 size, u64& conflicts) {
+    std::unordered_map<u64, BnshRecord> records;
+    for (u64 at = 8; at + 12 <= size; at += 8) {
+        u64 control, code;
+        u32 code_size;
+        std::memcpy(&control, begin + at - 8, 8);
+        std::memcpy(&code, begin + at, 8);
+        std::memcpy(&code_size, begin + at + 8, 4);
+        if (code_size < kIdentityBytes || (code & 15) != 0 || code > size || code_size > size - code) continue;
+        if (control > size || size - control < 16) continue;
+        u32 magic;
+        std::memcpy(&magic, begin + control, 4);
+        if (magic != kControlMagic) continue;
+        const auto [entry, added] = records.emplace(code, BnshRecord{control, code_size});
+        if (!added && entry->second.code_size != code_size) ++conflicts;
+    }
+    return records;
+}
+
+// Where the head of a stage was found: the code blob of one variation of a BNSH.
+struct Occurrence {
+    std::string file;
+    u64 bnsh_offset = 0, code_offset = 0;  // the BNSH in the file, and the code's first byte in the file
+    u32 code_size = 0;                     // from the BNSH's record of this code; 0 when no record names it
+    u64 code_hash = 0;                     // FNV-1a of the whole code (code_size bytes); 0 when the size is unknown
+    bool control_found = false;            // the control section the record names is the one the game passed
+};
+
+// What the BNSH files say about one stage the game set.
+struct Match {
+    std::vector<Occurrence> occurrences;  // the first kOccurrenceCap
+    u64 occurrence_count = 0;
+    u64 unsized = 0;                      // occurrences without a record
+    std::set<std::pair<u32, u64>> codes;  // the distinct (size, hash) of the occurrences with a size
+    // The game's own memory settles which code is the stage's: the whole code at the address the game gave, as long as the record's size,
+    // equals the BNSH's bytes. The first such occurrence is kept; equal_count counts all of them (variations that share the same code).
+    bool resolved = false;
+    Occurrence settled;
+    u64 equal_count = 0;
+    bool found() const { return occurrence_count != 0; }
+    bool ambiguous() const { return codes.size() > 1; }  // the same head, different code after it
+    const Occurrence& best() const { return resolved ? settled : occurrences.front(); }
+};
+
 }  // namespace
 
 void nvn_programs_report(JsonWriter& json) {
@@ -112,8 +169,10 @@ u64 nvn_programs_live() {
 }
 
 // Looks for each shader the game set in the BNSH files of knowledge/shader_files.tsv, where step 1 found them: the first 128 bytes of the
-// code must appear in a BNSH of the file (16-byte aligned: the search keys on the first 32 bytes, then compares all 128), and the stage's
-// control section must be the one of the same BNSH: the 288 bytes, found 4-byte aligned. The full list goes to
+// code must appear in a BNSH of the file (16-byte aligned: the search keys on the first 32 bytes, then compares all 128). Every place the
+// head is found counts (an occurrence: one variation's code blob). The BNSH's own record of the blob gives its size, so the whole code is
+// hashed, and the record's control section must be the 288 bytes the game passed. A head that occurs where the code after it differs is
+// ambiguous: the game's memory (the whole code at the address it set) then says which occurrence is the stage's. The full list goes to
 // data/local/captures/latest/shader-matches.json; the report keeps the counts and the first few.
 void nvn_shader_matches_report(JsonWriter& json) {
     std::vector<SeenStage> seen;
@@ -121,13 +180,8 @@ void nvn_shader_matches_report(JsonWriter& json) {
         std::lock_guard lock(g_program_lock);
         seen = g_seen;
     }
-    struct Match {
-        std::string file;
-        u64 bnsh_offset = 0, code_offset = 0;
-        bool code_found = false, control_found = false;
-    };
     std::vector<Match> matches(seen.size());
-    u64 files_read = 0, bnsh_regions = 0;
+    u64 files_read = 0, bnsh_regions = 0, records_seen = 0, records_conflicting = 0;
     std::string error;
     const NvnOptions& options = nvn_options();
     if (!seen.empty() && fs::exists(options.shader_files)) {
@@ -161,28 +215,42 @@ void nvn_shader_matches_report(JsonWriter& json) {
                     ++bnsh_regions;
                     if (offset + size > data.size()) continue;
                     const u8* begin = data.data() + offset;
+                    const std::unordered_map<u64, BnshRecord> records = find_records(begin, size, records_conflicting);
+                    records_seen += records.size();
                     for (u64 at = 0; at + kIdentityBytes <= size; at += 16) {
                         const auto candidates = by_prefix.find(fnv1a(begin + at, kPrefixBytes));
                         if (candidates == by_prefix.end()) continue;
                         for (const u32 index : candidates->second) {
-                            if (matches[index].code_found || std::memcmp(begin + at, seen[index].identity, kIdentityBytes) != 0) continue;
-                            matches[index].file = path;
-                            matches[index].bnsh_offset = offset;
-                            matches[index].code_offset = offset + at;
-                            matches[index].code_found = true;
+                            if (std::memcmp(begin + at, seen[index].identity, kIdentityBytes) != 0) continue;
+                            Occurrence found;
+                            found.file = path;
+                            found.bnsh_offset = offset;
+                            found.code_offset = offset + at;
+                            Match& match = matches[index];
+                            ++match.occurrence_count;
+                            if (const auto record = records.find(at); record != records.end()) {
+                                found.code_size = record->second.code_size;
+                                found.code_hash = fnv1a(begin + at, found.code_size);
+                                match.codes.emplace(found.code_size, found.code_hash);
+                                // The control section the record names: the 288 bytes (its own size word, +12) the game passed.
+                                u32 control_size;
+                                std::memcpy(&control_size, begin + record->second.control + 12, 4);
+                                found.control_found = control_size >= 24 && control_size <= 0x1000 && record->second.control + control_size <= size &&
+                                                      fnv1a(begin + record->second.control, control_size) == seen[index].meta.control_hash;
+                                // The game's memory: the whole code at the address it set, for this occurrence's size.
+                                const void* game = nvn_gpu_memory(seen[index].meta.code_address, found.code_size);
+                                if (game && std::memcmp(game, begin + at, found.code_size) == 0) {
+                                    ++match.equal_count;
+                                    if (!match.resolved) {
+                                        match.settled = found;
+                                        match.resolved = true;
+                                    }
+                                }
+                            } else {
+                                ++match.unsized;
+                            }
+                            if (match.occurrences.size() < kOccurrenceCap) match.occurrences.push_back(std::move(found));
                         }
-                    }
-                    // The control section: the stage's 288 bytes in the same BNSH.
-                    for (u64 at = 0; at + 16 <= size; at += 4) {
-                        u32 magic;
-                        std::memcpy(&magic, begin + at, 4);
-                        if (magic != 0x98761234) continue;
-                        u32 control_size;
-                        std::memcpy(&control_size, begin + at + 12, 4);
-                        if (control_size < 24 || control_size > 0x1000 || at + control_size > size) continue;
-                        const u64 hash = fnv1a(begin + at, control_size);
-                        for (size_t i = 0; i < seen.size(); ++i)
-                            if (matches[i].code_found && matches[i].bnsh_offset == offset && matches[i].file == path && seen[i].meta.control_hash == hash) matches[i].control_found = true;
                     }
                 }
             }
@@ -190,24 +258,43 @@ void nvn_shader_matches_report(JsonWriter& json) {
             error = e.what();
         }
     }
-    u64 code_matched = 0, both = 0;
+    // A head that occurs with different code after it is ambiguous; the whole code of the game's memory settles it (see Match).
+    std::vector<size_t> ambiguous;
+    u64 ambiguous_resolved = 0, whole_code_matched = 0, shared_code = 0;
+    u64 code_matched = 0, both = 0, several = 0, unsized_heads = 0;
     std::set<std::string> files;
-    for (const Match& m : matches) {
-        code_matched += m.code_found;
-        both += m.code_found && m.control_found;
-        if (m.code_found) files.insert(m.file);
+    for (size_t i = 0; i < seen.size(); ++i) {
+        const Match& m = matches[i];
+        if (m.ambiguous()) {
+            ambiguous.push_back(i);
+            ambiguous_resolved += m.resolved;
+        }
+        if (!m.found()) continue;
+        ++code_matched;
+        both += m.best().control_found;
+        several += m.occurrence_count > 1;
+        unsized_heads += m.unsized != 0;
+        whole_code_matched += m.resolved;
+        shared_code += m.equal_count > 1;
+        files.insert(m.best().file);
     }
 
     // The full list: its own file.
     JsonWriter list;
-    list.begin_object().field("shaders_set", seen.size()).field("code_matched", code_matched).field("code_and_control_matched", both).key("shaders").begin_array();
+    list.begin_object().field("shaders_set", seen.size()).field("code_matched", code_matched).field("code_and_control_matched", both);
+    list.field("ambiguous", ambiguous.size()).key("shaders").begin_array();
     for (size_t i = 0; i < seen.size(); ++i) {
         const NvnShaderStage& s = seen[i].meta;
+        const Match& m = matches[i];
         list.begin_object().field("type", s.stage).field("control_hash", std::format("{:016x}", s.control_hash)).field("code_head_hash", std::format("{:016x}", s.code_hash));
-        if (matches[i].code_found)
-            list.key("bnsh").begin_object().field("file", matches[i].file).field("bnsh_offset", matches[i].bnsh_offset).field("code_offset", matches[i].code_offset).field("control_in_bnsh", matches[i].control_found).end_object();
-        else
+        if (m.found()) {
+            const Occurrence& o = m.best();
+            list.key("bnsh").begin_object().field("file", o.file).field("bnsh_offset", o.bnsh_offset).field("code_offset", o.code_offset).field("code_size", o.code_size);
+            list.field("control_in_bnsh", o.control_found).field("occurrences", m.occurrence_count).field("distinct_codes", m.codes.size()).field("ambiguous", m.ambiguous());
+            list.field("whole_code_equal", m.equal_count).end_object();
+        } else {
             list.key("bnsh").null();
+        }
         list.end_object();
     }
     list.end_array().end_object();
@@ -221,12 +308,32 @@ void nvn_shader_matches_report(JsonWriter& json) {
     json.field("programs_created", nvn_registry().created[static_cast<size_t>(NvnKind::Program)]).field("distinct_shader_stages", seen.size());
     json.field("matched_by_code_head", code_matched).field("matched_and_control_found", both).field("unmatched", seen.size() - code_matched);
     json.field("files_with_matches", files.size()).field("shader_files_read", files_read).field("bnsh_regions_searched", bnsh_regions);
-    json.field("identity", "FNV-1a of the first 128 bytes of the code and of the 288-byte control section").field("full_list", display(list_path));
+    json.field("bnsh_code_records", records_seen).field("records_with_two_sizes", records_conflicting).field("stages_whose_head_has_no_record", unsized_heads);
+    json.field("stages_found_in_several_places", several).field("ambiguous", ambiguous.size()).field("ambiguous_settled_by_whole_code", ambiguous_resolved);
+    json.field("stages_whose_whole_code_equals_a_bnsh_code", whole_code_matched).field("stages_whose_code_is_in_several_variations", shared_code);
+    json.field("identity", "FNV-1a of the first 128 bytes of the code and of the 288-byte control section; the whole code (the BNSH record's size) tells apart a head that repeats").field("full_list", display(list_path));
     if (!error.empty()) json.field("error", error);
+    json.key("ambiguous_first").begin_array();  // a head with several different codes after it
+    for (size_t k = 0; k < ambiguous.size() && k < 5; ++k) {
+        const size_t i = ambiguous[k];
+        json.begin_object().field("type", seen[i].meta.stage).field("code_head_hash", std::format("{:016x}", seen[i].meta.code_hash)).field("occurrences", matches[i].occurrence_count);
+        json.field("distinct_codes", matches[i].codes.size()).field("settled_by_whole_code", matches[i].resolved).field("variations_with_that_code", matches[i].equal_count).key("places").begin_array();
+        for (size_t p = 0; p < matches[i].occurrences.size() && p < 4; ++p) {
+            const Occurrence& o = matches[i].occurrences[p];
+            json.begin_object().field("file", o.file).field("code_offset", o.code_offset).field("code_size", o.code_size).field("code_hash", std::format("{:016x}", o.code_hash)).end_object();
+        }
+        json.end_array();
+        if (matches[i].resolved) {
+            const Occurrence& o = matches[i].settled;
+            json.key("settled_place").begin_object().field("file", o.file).field("code_offset", o.code_offset).field("code_size", o.code_size).field("code_hash", std::format("{:016x}", o.code_hash)).end_object();
+        }
+        json.end_object();
+    }
+    json.end_array();
     json.key("first").begin_array();
     for (size_t i = 0; i < seen.size() && i < 12; ++i) {
         json.begin_object().field("type", seen[i].meta.stage).field("code_head_hash", std::format("{:016x}", seen[i].meta.code_hash));
-        if (matches[i].code_found) json.field("file", matches[i].file).field("code_offset", matches[i].code_offset);
+        if (matches[i].found()) json.field("file", matches[i].best().file).field("code_offset", matches[i].best().code_offset);
         else json.key("file").null();
         json.end_object();
     }
@@ -288,8 +395,14 @@ NVN_FN(ProgramSetShadersExt) {
     set_result(c, 1);
 }
 
-// int nvnProgramGetSubtileSize(const NVNprogram*): the driver returns the first byte of the program, which nothing sets here
-NVN_FN(ProgramGetSubtileSize) { set_result(c, 0); }
+// int nvnProgramGetSubtileSize(const NVNprogram*): the driver returns the first byte of the program (sdk 0x459020). Its own SetShaders
+// (0x458620) clears that byte (0x458798) and the function it ends with (0x4792b0) stores it again (0x479aac): the high byte of the device
+// record's word at +6728 held to 24 when the stage's flag byte +168 is set, 6 when +169 is set, and nothing (so 0) when neither is. The flags
+// come from the driver's analysis of the shader stage objects (virtual calls at 0x45891c and 0x458930) and the record word is a hardware field
+// like the ones nvn_texture.cpp lists as assumed, so no value is established here. Zero is not returned for it: the call stops the run.
+NVN_FN(ProgramGetSubtileSize) {
+    nvn_unsupported(c, __func__, "the subtile size is the driver's per-program analysis of its shader stages (sdk 0x479aac) and a GPU record word that no source here gives");
+}
 
 namespace ttyd {
 void nvn_link_program() {}

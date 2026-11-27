@@ -6,21 +6,21 @@
 // stream (nvn_commands.cpp). Step 4 replaces the immediate completion with timeline semaphores.
 //
 // Facts from the driver (sdk, translated):
-//   nvnSyncInitialize (0x45d8b0) keeps the device and returns true; nvnSyncWait returns NVNsyncWaitResult: 0 already signalled,
-//   1 condition satisfied, 2 timeout expired, 3 failed
+//   nvnSyncInitialize (0x45d8b0) keeps the device and returns true; nvnSyncWait (0x45dcc0) returns NVNsyncWaitResult: 0 when the sync is
+//   signalled at the call (0x45dd7c), 1 when it became signalled during the wait (0x45decc and 0x45dedc), 2 when the time ran out (0x45de68,
+//   0x45de9c), 3 on an error (the value it starts with). Its timeout is in nanoseconds, converted to microseconds against the driver's clock
+//   (0x45dd94 to 0x45ddb0); ~0 means no limit (adds x20, #1 tests for it, 0x45ddb4), and a timeout of 0 answers 2 after the one check.
 //   nvnEventInitialize (0x4553f0): the event is a 32-bit word at the pool's CPU address plus the builder's offset (the pool must be
 //   CPU-visible); nvnEventGetValue reads it, nvnEventSignal (0x455480) adds the value for mode 1 and stores it otherwise
 //   a command handle has bit 0 set, its length above bit 48 and its address in between (nvnQueueSubmitCommands, 0x45c0d0)
 //   nvnQueueGetError returns 0 (no error) when the GPU raised none, which it cannot here
-
-#include <chrono>
-#include <thread>
 
 #include "graphics/capture.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
+#include "system/kernel.h"
 
 namespace ttyd {
 
@@ -32,7 +32,9 @@ std::mutex g_submit_lock;  // one submit at a time: the walk fills the frame's c
 }  // namespace
 
 void nvn_sync_signal(NvnSync& sync) {
-    if (!sync.signaled.exchange(true, std::memory_order_acq_rel)) sync.signal_order = ++g_signal_order;
+    if (sync.signaled.exchange(true, std::memory_order_acq_rel)) return;
+    sync.signal_order = ++g_signal_order;
+    event_signal(*sync.event);  // wakes every thread waiting in nvnSyncWait
 }
 
 }  // namespace ttyd
@@ -58,7 +60,7 @@ NVN_FN(QueueFinalize) {
     delete queue;
 }
 
-// void nvnQueueFinish(NVNqueue*) and nvnQueueFlush: everything submitted has completed already
+// void nvnQueueFinish(NVNqueue*) and nvnQueueFlush: everything submitted has completed already (rows in knowledge/platform-bindings.tsv)
 NVN_FN(QueueFinish) { (void)c; }
 NVN_FN(QueueFlush) { (void)c; }
 
@@ -105,6 +107,7 @@ NVN_FN(QueueSubmitCommands) {
 NVN_FN(SyncInitialize) {
     const u64 storage = arg(c, 0);
     auto* sync = new NvnSync();
+    sync->event = std::make_shared<KEvent>();
     nvn_register_object(*sync, storage);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, sync);
@@ -119,14 +122,17 @@ NVN_FN(SyncFinalize) {
     delete sync;
 }
 
-// NVNsyncWaitResult nvnSyncWait(const NVNsync*, uint64_t timeoutNs): 0 already signalled, 2 timeout expired
+// NVNsyncWaitResult nvnSyncWait(const NVNsync*, uint64_t timeoutNs): 0 already signalled at the call, 1 signalled during the wait, 2 the
+// time ran out (the driver's codes, see the top). The thread waits on the sync's event, so a signal wakes it at once; a sync nothing will
+// ever fence waits for its whole time, or for ever with ~0 (the run's hang watchdog ends such a run, as it would on a GPU that never gets there).
 NVN_FN(SyncWait) {
-    const NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 0));
+    NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 0));
     if (sync->signaled.load(std::memory_order_acquire)) return set_result(c, 0);
-    // Nothing signals it later (the work completed at submit): the wait runs out its time, as it would on a GPU that never reaches it.
     const u64 timeout = arg(c, 1);
-    if (timeout != 0) std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<u64>(timeout, 1'000'000'000ull)));
-    set_result(c, 2);
+    constexpr u64 kLongest = u64{1} << 60;  // ~0 is no limit; so is anything longer than this (36 years: the host clock cannot add it to now)
+    const s64 wait_ns = timeout >= kLongest ? -1 : static_cast<s64>(timeout);
+    const bool signalled = event_wait(*sync->event, wait_ns, false) == result::kSuccess;
+    set_result(c, signalled ? 1 : 2);
 }
 
 // bool nvnEventInitialize(NVNevent*, const NVNeventBuilder*)

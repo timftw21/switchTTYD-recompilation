@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 #include "common/bytes.h"
@@ -38,7 +39,14 @@ void nvn_call_driver(Context& c, u32 index);
 // The entry address for a guest C string such as "nvnDeviceInitialize", or 0 when the console's table has no such name.
 u64 nvn_proc_address(const char* name);
 // Calls the driver's translated function for a name with integer arguments and returns x0 (for reading builders the game filled in).
+// The caller's x30 is kept, so a stop after the call still reports the real caller.
 u64 nvn_driver_value(Context& c, std::string_view name, std::initializer_list<u64> args);
+// The same for a function of the driver that has no NVN name (a helper some entries share): `offset` is its place in the sdk module.
+u64 nvn_driver_call(Context& c, u64 offset, std::initializer_list<u64> args);
+// Compares `count` names and driver offsets (the layout of kNvnFunctionNames) with the loaded sdk image's own table: the strings at sdk
+// 0xb34373 with their offsets at 0xb37cdc, and the function pointers at 0xd03428. Returns a sentence that names the first difference,
+// or an empty string when the table is the driver's.
+std::string nvn_table_difference(const NvnFunctionName* table, u32 count);
 
 void nvn_install_entries();
 // Signals a sync (nvn_queue.cpp): its work is complete, which for the capture back end is the moment the fence is queued.

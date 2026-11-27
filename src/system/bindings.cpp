@@ -142,7 +142,7 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb, Implemented),
     TTYD_ROW(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb, Implemented),
     TTYD_ROW(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb, Implemented),
-    TTYD_ROW(_ZN2nn2vi10InitializeEv, Implemented),
+    TTYD_ROW(_ZN2nn2vi10InitializeEv, IntentionallyEmpty),
     TTYD_ROW(_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE, Implemented),
     TTYD_ROW(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE, Implemented),
     TTYD_ROW(_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE, Implemented),
@@ -169,8 +169,8 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE, Implemented),
     TTYD_ROW(_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE, Implemented),
     TTYD_ROW(_ZN2nn8settings25GetAvailableLanguageCodesEPNS0_12LanguageCodeEi, Implemented),
-    TTYD_ROW(_ZN2nv18InitializeGraphicsEPvm, Implemented),
-    TTYD_ROW(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, Implemented),
+    TTYD_ROW(_ZN2nv18InitializeGraphicsEPvm, IntentionallyEmpty),
+    TTYD_ROW(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, IntentionallyEmpty),
     TTYD_ROW(nvnBootstrapLoader, Implemented),
     {nullptr, nullptr, BindingStatus::Implemented, nullptr, false},  // end marker
 };

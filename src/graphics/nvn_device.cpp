@@ -34,23 +34,11 @@ struct InfoRecord {
 constexpr u32 kInfoCases = 100;
 InfoRecord g_info[kInfoCases];  // what nvnDeviceGetInteger answered, by case: the report lists them
 
-// The static answers: the helper at sdk 0x442660 maps a case to a limit of the driver (14 uniform buffers per stage, 256-byte alignments, and so
-// on). `which` 2 to 104 index a byte table (sdk 0xb33de8, 103 bytes): the byte times 4 is the offset of one of 23 blocks of code, each loading one
-// constant (sdk 0x442690 to 0x442740, 8 bytes a block); byte 45 is the 14 loaded before the jump, byte 47 the `ret` that answers "none".
-constexpr u8 kStaticIndex[103] = {
-    45, 14, 6,  12, 0,  2,  0,  4,  0,  2,  2,  2,  0,  4,  4,  6,  6,  2,  12, 28, 6,  47, 47, 8,  30, 0,  18, 20, 32, 18, 10, 10, 10, 12, 34, 8,  0,  8,  47, 47, 47, 22, 36, 38, 47, 47, 47,
-    47, 47, 12, 12, 2,  4,  47, 4,  24, 47, 47, 2,  47, 47, 47, 47, 47, 47, 47, 47, 16, 40, 16, 47, 47, 47, 47, 47, 0,  20, 4,  8,  14, 14, 6,  26, 22, 8,  47, 2,  42, 47, 8,  26, 8,  24, 4,
-    10, 16, 4,  6,  0,  10, 10, 6,  44};
-constexpr s32 kStaticBlocks[23] = {16, 4, 32, 256, 4096, 65535, 8, 65536, 1, 1536, 1024, 262144, 128, 16384, 512, 131072, 64, 1048576, 15, 2048, 5, 2, 16383};
-
-// The value the helper gives `which`, or none.
-bool static_info(u32 which, s32& value) {
-    if (which < 2 || which > 104) return false;
-    const u32 index = kStaticIndex[which - 2];
-    if (index == 47) return false;
-    value = index == 45 ? 14 : kStaticBlocks[index / 2];
-    return true;
-}
+// The static answers come from the driver's own helper at sdk 0x442660, bool helper(u32 which, s32* out): it maps a case (w0, 2 to 104) to a
+// limit of the driver (14 uniform buffers per stage, 256-byte alignments, and so on), stores it through x1 and returns 1 (0x442744 to 0x44274c),
+// or returns 0 and stores nothing for a case it has no limit for (0x442664). It reads only its arguments and its own tables (sdk 0xb33de8), so
+// the translated function is called as it is (nvn_driver_call).
+constexpr u64 kStaticLimitsHelper = 0x442660;
 
 // The cases of DeviceGetInteger's jump table that answer with the helper's value (jump table byte 50, sdk 0x454664).
 bool answers_from_static_table(u32 which) {
@@ -112,8 +100,10 @@ NVN_FN(DeviceGetInteger) {
         default:
             if (which > 98) break;
             if (answers_from_static_table(which)) {
-                if (static_info(which, value)) source = "driver static table (sdk 0xb33de8)";
-                else source = "driver static table: none, 0";
+                s32 limit = 0;
+                const bool has_limit = (nvn_driver_call(c, kStaticLimitsHelper, {which, reinterpret_cast<u64>(&limit)}) & 0xff) != 0;
+                value = has_limit ? limit : 0;
+                source = has_limit ? "the driver's limits helper (sdk 0x442660)" : "the driver's limits helper (sdk 0x442660): no limit for the case, 0";
                 break;
             }
             bool known = false;

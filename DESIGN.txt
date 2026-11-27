@@ -230,12 +230,18 @@ which main links statically and which call NVN, so NVN stays the boundary.
 5. Audio
 
 The game's sound engine, NintendoWare Atk, is translated with main. Its 223
-nn::audio imports drive the AudioRenderer, which is bound natively. Implement
-nn::audio's AudioRenderer natively for the revision the game requests. That covers voices (PCM, DSP-ADPCM), mixes, splitters, biquads and
-effects, at the game's sample rate and update quantum (normally 48 kHz,
-240 samples). Mix on a dedicated thread into an SDL3 audio stream and detect
-underruns. Automated runs mix normally and mute the output. Compare against
-hardware recordings where available.
+nn::audio imports drive the AudioRenderer. The sdk module carries Nintendo's
+own in-process renderer, the one its manual execution mode uses
+(nn::audio::server and the software DSP in nn::audio::dsp: voices, PCM and
+DSP-ADPCM decoding, mixes, splitters, biquads and effects). It is translated
+like the rest of the SDK and stands in for the console's audio service: the
+binding is at the nn:: function that would open the IPC service, and IPC is
+still never emulated. A native driver renders each update quantum at the
+game's sample rate (normally 48 kHz, 240 samples) on the guest clock and
+signals the renderer's event, as the console's audio processor would. The
+device sink's output goes to an SDL3 audio stream; underruns are detected.
+Automated runs render normally and mute the output. Compare against hardware
+recordings where available.
 
 6. Accuracy
 
