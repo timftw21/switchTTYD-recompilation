@@ -30,6 +30,10 @@ inline constexpr u64 kBindingRangeSize = 0x20'0000;  // 2 MiB: 131072 bindings
 inline constexpr u64 kBindingCapacity = kBindingRangeSize / kBindingStride;
 // The last slots of the bindings range are not imports: the runtime hands them to guest code (cpu/dispatch.h, kRuntimeEntryCount).
 inline constexpr u64 kRuntimeEntrySlots = 64;
+// Below the runtime entries sit the service entries: native functions guest code finds by name at run time and calls through
+// a function pointer (NVN's nvnDeviceGetProcAddress table, cpu/service_entries.h). Their addresses are fixed, so they do not
+// move when imports are added or removed.
+inline constexpr u64 kServiceEntrySlots = 1024;
 
 constexpr u64 align_up(u64 value, u64 alignment) { return (value + alignment - 1) & ~(alignment - 1); }
 

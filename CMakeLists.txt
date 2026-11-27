@@ -78,6 +78,20 @@ add_library(ttyd_core STATIC
     src/recompiler/lz4.cpp
     src/recompiler/nso.cpp
     src/recompiler/plt.cpp
+    src/graphics/capture.cpp
+    src/graphics/nvn_checks.cpp
+    src/graphics/nvn_command_defs.cpp
+    src/graphics/nvn_commands.cpp
+    src/graphics/nvn_core.cpp
+    src/graphics/nvn_device.cpp
+    src/graphics/nvn_memory.cpp
+    src/graphics/nvn_names.cpp
+    src/graphics/nvn_proc_table.cpp
+    src/graphics/nvn_program.cpp
+    src/graphics/nvn_queue.cpp
+    src/graphics/nvn_state.cpp
+    src/graphics/nvn_texture.cpp
+    src/graphics/nvn_window.cpp
     src/recompiler/recompile.cpp
     src/system/bindings.cpp
     src/system/bind_account.cpp
@@ -87,10 +101,12 @@ add_library(ttyd_core STATIC
     src/system/bind_fs.cpp
     src/system/bind_hid.cpp
     src/system/bind_lm.cpp
+    src/system/bind_nv.cpp
     src/system/bind_oe.cpp
     src/system/bind_pctl.cpp
     src/system/bind_settings.cpp
     src/system/bind_time.cpp
+    src/system/bind_vi.cpp
     src/system/boot_plan.cpp
     src/system/host.cpp
     src/system/kernel.cpp

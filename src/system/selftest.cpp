@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
@@ -28,6 +29,7 @@
 #include "system/bindings.h"
 #include "system/kernel.h"
 #include "system/platform_state.h"
+#include "graphics/nvn_selftest.h"
 #include "system/selftest.h"
 
 namespace ttyd {
@@ -502,6 +504,24 @@ void test_platform(Context& c) {
         check("hid: the state is connected with nothing pressed", sampling >= 1 && attributes == 1 && *reinterpret_cast<u64*>(state + 8) == 0 && *reinterpret_cast<u64*>(state + 16) == 0);
         native(c, "_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", {heap + kOut + 64, heap + kOut});
         check("hid: a Handheld state for the Pro Controller is the empty state", *reinterpret_cast<u64*>(state) == 0 && *reinterpret_cast<u32*>(state + 32) == 0);
+        // The sampling number follows the guest's clock at one sample every 5 ms: reads inside one period agree, and a read 25 ms later is
+        // 5 samples on (give or take the sleep's own error).
+        auto sample = [&] {
+            native(c, "_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", {heap + kOut + 64, heap + kOut});
+            s64 value;
+            std::memcpy(&value, state, 8);
+            return value;
+        };
+        const s64 first = sample();
+        const double t0 = now_ms();
+        for (;;) {  // wait out the rest of the sampling period so the next read has a number of its own
+            if (sample() != first) break;
+            if (now_ms() - t0 > 100) break;
+        }
+        const s64 base = sample();
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        const s64 later = sample();
+        check("hid: the sampling number advances with the clock, one per 5 ms (not once per read)", base > first && later - base >= 4 && later - base <= 9, std::format("{} -> {} after 25 ms", base, later));
     }
     *reinterpret_cast<u32*>(heap + kOut + 128) = 0x10001;  // the right device's handle
     native(c, "_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", {heap + kOut + 132, heap + kOut + 128});
@@ -510,7 +530,48 @@ void test_platform(Context& c) {
     // fs: the RomFS.
     native(c, "_ZN2nn2fs8MountRomEPKcPvm", {put(0x400, "contents"), 0, 0});
     check("fs: QueryMountRomCacheSize is a multiple of 8", native(c, "_ZN2nn2fs22QueryMountRomCacheSizeEPm", {heap + kOut}) == 0 && *reinterpret_cast<u64*>(heap + kOut) > 32 && *reinterpret_cast<u64*>(heap + kOut) % 8 == 0);
+    {
+        // The SDK's formula over the image header's four table sizes extract recorded: their sum rounded up to 8.
+        const std::vector<u8> target = read_file(config.supported_target);
+        const std::string_view json(reinterpret_cast<const char*>(target.data()), target.size());
+        auto number = [&](std::string_view key) {
+            size_t at = json.find("\"" + std::string(key) + "\"");
+            at = at == std::string_view::npos ? at : json.find(':', at);
+            u64 value = 0;
+            for (++at; at < json.size() && json[at] == ' '; ++at) {}
+            for (; at < json.size() && json[at] >= '0' && json[at] <= '9'; ++at) value = value * 10 + static_cast<u64>(json[at] - '0');
+            return value;
+        };
+        const u64 expected = (number("directory_hash_table_size") + number("directory_meta_table_size") + number("file_hash_table_size") + number("file_meta_table_size") + 7) & ~u64{7};
+        native(c, "_ZN2nn2fs22QueryMountRomCacheSizeEPm", {heap + kOut});
+        check("fs: QueryMountRomCacheSize is the SDK's sum of the image header's four table sizes, rounded up to 8", expected > 0 && *reinterpret_cast<u64*>(heap + kOut) == expected,
+              std::format("{} against {}", *reinterpret_cast<u64*>(heap + kOut), expected));
+    }
     check("fs: MountRom twice fails", native(c, "_ZN2nn2fs8MountRomEPKcPvm", {put(0x400, "contents"), 0, 0}) != 0);
+    {
+        // The root listing follows the image's own sibling lists (extract recorded each entry's place in romfs_index.tsv: kind and order).
+        const std::vector<u8> index = read_file(config.romfs_index);
+        const std::string_view text(reinterpret_cast<const char*>(index.data()), index.size());
+        std::vector<std::pair<u64, std::string>> root;
+        for (size_t start = text.find('\n') + 1; start < text.size();) {
+            size_t end = text.find('\n', start);
+            if (end == std::string_view::npos) end = text.size();
+            const std::string_view line = text.substr(start, end - start);
+            start = end + 1;
+            const size_t tab = line.find('\t');
+            if (tab == std::string_view::npos || line.substr(0, tab).find('/') != std::string_view::npos) continue;
+            const size_t last_tab = line.rfind('\t');
+            root.emplace_back(std::strtoull(std::string(line.substr(last_tab + 1)).c_str(), nullptr, 10), std::string(line.substr(0, tab)));
+        }
+        std::sort(root.begin(), root.end());
+        const u64 handle = heap + kOut + 16, count = heap + kOut + 24, entries = heap + kBig;
+        native(c, "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", {handle, put(0x500, "contents:/"), 3});
+        native(c, "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", {count, entries, *reinterpret_cast<u64*>(handle), 64});
+        bool same = !root.empty() && *reinterpret_cast<s64*>(count) == static_cast<s64>(root.size());
+        for (size_t i = 0; same && i < root.size(); ++i) same = text_at(entries + i * 0x310, 64) == root[i].second;
+        check("fs: the root of the RomFS lists its entries in the image's own order (child directories, then files)", same, std::format("{} entries read, {} in the index", *reinterpret_cast<s64*>(count), root.size()));
+        native(c, "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", {*reinterpret_cast<u64*>(handle)});
+    }
     const u64 type = heap + kOut;
     check("fs: a RomFS directory is a directory", native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {type, put(0x500, "contents:/ui/icon")}) == 0 && *reinterpret_cast<s32*>(type) == 0);
     check("fs: a RomFS file is a file", native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {type, put(0x500, "contents:/ui/icon/icon.bntx.zst")}) == 0 && *reinterpret_cast<s32*>(type) == 1);
@@ -605,6 +666,9 @@ void selftest_main(Context& c) {
         test_platform(c);
         process_exit_state().code.store(g_failures.load() == 0 ? 0 : 1);
         svc(c, 0x07);
+    } else if (g_test == "graphics") {
+        check("SetHeapSize", svc(c, 0x01, 0, 0x100'0000) == 0);
+        nvn_selftest(c, c.x[1], 0x100'0000, [](const std::string& name, bool ok, const std::string& detail) { check(name, ok, detail); });
     } else if (g_test == "hang") {
         test_hang(c);
     } else if (g_test == "threads") {
@@ -620,10 +684,11 @@ void selftest_main(Context& c) {
 
 }  // namespace
 
-bool selftest_known(const std::string& name) { return name == "sync" || name == "platform" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
+bool selftest_known(const std::string& name) { return name == "graphics" || name == "sync" || name == "platform" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
 
 std::string selftest_expected_end(const std::string& name) {
     if (name == "sync" || name == "platform") return "process_exit";
+    if (name == "graphics") return "frames_done";
     if (name == "hang") return "hang";
     if (name == "threads") return "thread_limit";
     if (name == "memory") return "memory_limit";

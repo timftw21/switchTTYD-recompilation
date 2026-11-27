@@ -835,12 +835,22 @@
     "directories": 454,
     "bytes": 5426293765,
     "ivfc_block_size": 16384,
+    "directory_hash_table_size": 1828,
+    "directory_meta_table_size": 14060,
+    "file_hash_table_size": 39836,
+    "file_meta_table_size": 541572,
+    "child_order": {
+      "directories_checked": 455,
+      "directory_lists_in_byte_order": 455,
+      "file_lists_in_byte_order": 455,
+      "equals_byte_order": true
+    },
     "files_served_by_update": 75,
     "files_added_by_update": 0,
     "update_patch_bytes": 10167536,
     "relocation_entries": 119,
     "files_removed_by_update": [],
     "index": "romfs_index.tsv",
-    "index_sha256": "aef4d5d8b9b3791d52746a1c598648143f9319e2a839cce24432a7a57b8de698"
+    "index_sha256": "ecb8118f44a1eff607a6865dd028e4290915d5750bb8167022b7c3719bfeb00b"
   }
 }

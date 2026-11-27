@@ -112,5 +112,37 @@ derive, such as trap words and data inside `.text`) and
   user's id) and `cache`, an SDK-side RAM disk on a buffer the game supplies
   (`cache:/%08zx` paths). The game never calls CreateSaveData or
   EnsureSaveData, so the save's size and journal (4 MiB each) are the NACP's.
+- **RomFS order and cache:** the image header's table sizes are 1,828
+  (directory hash), 14,060 (directory entries), 39,836 (file hash) and 541,572
+  (file entries), so `QueryMountRomCacheSize` is 597,296. In all 455
+  directories the sibling lists are in byte order, and the SDK lists child
+  directories before files (sdk 0xe4ac0).
+- **Input sampling:** the binary holds no input sampling period. The run
+  assumes 5 ms, the SDK's vibration sample interval; the game never reads the
+  sampling number.
+- **NVN function table:** the driver's lookup (sdk 0x455010, behind both
+  `nvnBootstrapLoader` and `nvnDeviceGetProcAddress`) binary-searches a sorted
+  table of 534 names (strings at sdk 0xb34373, offsets at 0xb37cdc, function
+  pointers at 0xd03428). main asks for exactly these names (main 0x200240).
+  The driver reports API version 55.15, and most `nvnDeviceGetInteger`
+  answers come from a static limits table (sdk 0xb33de8).
+- **Texture layout:** sizes and alignments come from the driver's own pure
+  code. It asks the GPU service one thing, the page kind for a format
+  (`NvRmGpuDeviceChooseKind`), and reads a few device fields the GPU service
+  fills in. Five of those are GM20B hardware facts the binary does not hold
+  and are assumed (2 multiprocessors, 64 warps each, a 64 KiB big page, a
+  4 KiB queue-memory alignment, compressible kinds available); the run report
+  lists each with its basis.
+- **Before the first frame:** the game creates 1 device, 1 queue, 231 memory
+  pools, 16 textures, 27,402 programs and 2 command buffers. Its 1,765
+  distinct shader stages are all found in the RomFS shader files (code and
+  control section). The control section is 288 bytes and the same for every
+  stage of a type.
+- **Audio comes first:** the game opens its AudioRenderer before its first
+  present (main 0x3bf3f0, through `GetAudioRendererWorkBufferSize`). The SDK
+  picks the IPC service when the renderer parameter's execution mode (+44) is
+  0 (automatic) and its own in-process renderer
+  (`nn::audio::server::AudioRendererManagerImpl`) when it is 1 (manual).
 - **Generated code:** 574 files, 238 MB of C++. A clean build takes about 5
-  minutes on 3 workers, at most 340 MB per compiler process.
+  minutes on 3 workers, at most 340 MB per compiler process. A headless run to
+  the audio set-up takes 0.8 s and peaks at 377 MB.

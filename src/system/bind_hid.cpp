@@ -30,7 +30,18 @@
 
 namespace ttyd {
 
+u64 guest_cntpct();  // cpu/runtime.cpp: CNTPCT_EL0, 19.2 MHz from the host clock
+
 namespace {
+
+// The sampling number. On the console the HID service takes a new sample of every controller once per sampling period, and a state's
+// number is the count of samples taken so far, so two reads inside one period see the same number and a read after n periods sees
+// n more. Here the clock is the guest's own (CNTPCT_EL0, 19.2 MHz) and counting starts when the application calls InitializeNpad.
+// ASSUMPTION: the period is 5 ms. No input sampling period is in the binary: the only period the SDK's hid code carries is the
+// vibration sample interval, nn::hid::VibrationNode::DefaultVibrationSampleInterval = 5,000,000 ns (sdk 0xb3a7a8, a TimeSpan), and the
+// vibration and input paths share the HID service's tick. The game never reads the number (its polling function, main 0x3119ec, takes
+// the buttons and sticks and ignores the first field), so nothing depends on this value; it only has to move with time.
+constexpr u64 kSamplePeriodTicks = 19'200'000ull * 5 / 1000;  // 5 ms of CNTPCT ticks = 96000
 
 constexpr u32 kIdNo1 = 0, kIdHandheld = 0x20;
 constexpr u32 kStyleFullKey = 1u << 0, kStyleHandheld = 1u << 1, kStyleJoyDual = 1u << 2;
@@ -44,7 +55,7 @@ struct Hid {
     u32 supported_id_count = 0;
     u32 joy_hold_type = 0;
     NpadValues values;
-    std::atomic<s64> sampling{0};
+    u64 start_tick = 0;  // CNTPCT when InitializeNpad ran
     std::atomic<u64> state_reads{0}, vibration_devices_initialized{0}, vibration_sends{0}, vibration_values{0};
     float last_vibration[4] = {};
 } g_hid;
@@ -72,7 +83,7 @@ void fill_state(u8* out, u32 id, u32 style) {
     std::memset(out, 0, 40);
     std::lock_guard lock(g_hid.lock);
     if (!(visible_style(id) & style)) return;
-    const s64 sampling = ++g_hid.sampling;
+    const s64 sampling = static_cast<s64>((guest_cntpct() - g_hid.start_tick) / kSamplePeriodTicks + 1);
     const u32 attributes = style == kStyleHandheld ? kAttrHandheld : kAttrConnected;
     std::memcpy(out + 0, &sampling, 8);
     std::memcpy(out + 8, &g_hid.values.buttons, 8);
@@ -107,6 +118,7 @@ using namespace ttyd;
 TTYD_NATIVE(_ZN2nn3hid14InitializeNpadEv) {
     (void)c;
     std::lock_guard lock(g_hid.lock);
+    if (!g_hid.npad_initialized) g_hid.start_tick = guest_cntpct();
     g_hid.npad_initialized = true;
 }
 

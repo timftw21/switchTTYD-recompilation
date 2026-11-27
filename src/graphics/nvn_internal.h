@@ -1,0 +1,99 @@
+#pragma once
+// The inside of the NVN front end: the function table, how a native NVN function is written and registered, and the helpers every
+// nvn_*.cpp shares. Not included outside src/graphics.
+
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <string_view>
+
+#include "common/bytes.h"
+#include "cpu/context.h"
+#include "cpu/stop.h"
+#include "graphics/nvn.h"
+#include "graphics/nvn_objects.h"
+#include "system/native.h"
+
+namespace ttyd {
+
+// ---- the function table ------------------------------------------------------------------------------------------------------
+
+inline constexpr u32 kNvnFunctionCount = 534;  // the console's names (nvn_names.cpp)
+
+struct NvnFunctionName {
+    const char* name;  // without the "nvn" prefix, as the driver's table holds it
+    u32 driver;        // offset in the sdk module of the driver's function for it
+};
+extern const NvnFunctionName kNvnFunctionNames[kNvnFunctionCount];  // sorted: the driver finds a name by binary search
+
+using NvnImpl = void (*)(Context&);
+
+// Index of a name (without "nvn"), or -1.
+int nvn_find(std::string_view name);
+const char* nvn_name(u32 index);
+// The guest address of the translated driver function behind a name (needs the table installed).
+u64 nvn_driver_address(u32 index);
+// Runs the driver's translated function for `index` with the registers as they are (a tail call, as call_original does).
+void nvn_call_driver(Context& c, u32 index);
+// The entry address for a guest C string such as "nvnDeviceInitialize", or 0 when the console's table has no such name.
+u64 nvn_proc_address(const char* name);
+// Calls the driver's translated function for a name with integer arguments and returns x0 (for reading builders the game filled in).
+u64 nvn_driver_value(Context& c, std::string_view name, std::initializer_list<u64> args);
+
+void nvn_install_entries();
+// Signals a sync (nvn_queue.cpp): its work is complete, which for the capture back end is the moment the fence is queued.
+void nvn_sync_signal(NvnSync& sync);
+// Writes the GPU description the driver's translated sizing code reads into the game's device storage (nvn_texture.cpp).
+void nvn_fill_gpu_record(u64 device_storage);
+void nvn_gpu_record_report(JsonWriter& json);  // each field of it with its value and whether the binary establishes it or it is assumed
+void nvn_device_report(JsonWriter& json);       // the device section of the report: the queries the game made and where each answer came from
+u64 nvn_function_calls(u32 index);
+
+struct NvnTableStats {
+    u32 total = 0, native = 0, driver_original = 0, called = 0, called_implemented = 0;
+};
+NvnTableStats nvn_table_stats();
+const NvnOptions& nvn_options();
+void nvn_table_report(JsonWriter& json);
+void nvn_objects_report(JsonWriter& json);
+
+// Registration. NVN_FN(DeviceInitialize) { ... } defines the native function nvn_DeviceInitialize and registers it under the name
+// "DeviceInitialize" before main. Each nvn_*.cpp has a link function (nvn_link_<file>) that nvn_start calls, so the static library
+// keeps the file and its registrars.
+struct NvnRegistrar {
+    NvnRegistrar(const char* name, NvnImpl fn);
+};
+// The names the driver's own translated function serves (see nvn_proc_table.cpp): pure state that reads and writes only the object
+// it is given. One registrar lists a family.
+struct NvnDriverRegistrar {
+    NvnDriverRegistrar(std::initializer_list<const char*> names);
+};
+
+#define NVN_FN(name)                                                       \
+    static void nvn_##name(::ttyd::Context& c);                            \
+    static const ::ttyd::NvnRegistrar nvn_registrar_##name(#name, &nvn_##name); \
+    static void nvn_##name([[maybe_unused]] ::ttyd::Context& c)
+
+
+// Commands (nvn_commands.cpp, nvn_command_defs.cpp).
+NvnCommandBuffer* nvn_command_buffer_at(u64 storage);
+u32 nvn_command_register(const char* name, const char* spec);  // the opcode of a command: the order they register in
+const char* nvn_command_name(u32 opcode);
+void record_command(Context& c, u32 opcode, const char* spec);
+void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle);
+void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* words, u32 count);
+void nvn_link_device();
+void nvn_link_memory();
+void nvn_link_texture();
+void nvn_link_commands();
+void nvn_link_queue();
+void nvn_link_window();
+void nvn_link_program();
+void nvn_link_state();
+void nvn_link_command_defs();
+
+// Stops the run: this NVN function needs something the headless back end cannot do until step 4 (rendering), or an input it has no
+// behaviour for. Reports the function, the reason and the caller. Call it as nvn_unsupported(c, __func__, "reason").
+[[noreturn]] void nvn_unsupported(Context& c, const char* function, const char* reason);
+
+}  // namespace ttyd

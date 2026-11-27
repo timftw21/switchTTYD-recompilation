@@ -144,7 +144,8 @@ LinkedProgram link_program(std::vector<LinkInput> inputs, const std::set<std::st
     // Binding addresses: one per symbol, in name order.
     for (auto& [name, b] : bindings) {
         b.index = program.bindings.size();
-        if (b.index >= layout::kBindingCapacity - layout::kRuntimeEntrySlots) fail("more than {} bindings", layout::kBindingCapacity - layout::kRuntimeEntrySlots);
+        constexpr u64 kImportSlots = layout::kBindingCapacity - layout::kRuntimeEntrySlots - layout::kServiceEntrySlots;
+        if (b.index >= kImportSlots) fail("more than {} bindings", kImportSlots);
         b.address = program.layout.binding_address(b.index);
         program.bindings.push_back(b);
     }

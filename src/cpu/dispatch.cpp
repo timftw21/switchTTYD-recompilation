@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "cpu/service_entries.h"
 #include "cpu/stop.h"
 
 namespace ttyd {
@@ -16,6 +17,11 @@ struct RuntimeEntry {
 };
 RuntimeEntry g_runtime[kRuntimeEntryCount];
 u64 g_runtime_lo = ~u64{0}, g_runtime_hi = 0;  // the address range of the runtime entries once any is set
+
+// The service entries: set once before the guest starts, read by every guest thread afterwards.
+const GuestFn* g_service_fns = nullptr;
+const char* const* g_service_names = nullptr;
+u64 g_service_lo = 0, g_service_size = 0;  // the byte range of the installed entries
 
 // The entry with the greatest address not above `address`, or null.
 const DispatchEntry* floor_entry(u64 address) {
@@ -40,7 +46,21 @@ const DispatchEntry* floor_entry(u64 address) {
 void tables_install(const GuestTables* tables) { g_tables = tables; }
 const GuestTables* tables_installed() { return g_tables; }
 
+u64 service_entry_address(u32 index) {
+    const GuestTables* t = g_tables;
+    return t ? runtime_entry_address(0) - u64{kServiceEntryCapacity} * 16 + u64{index} * 16 : 0;
+}
+
+void service_entries_set(const GuestFn* functions, const char* const* names, u32 count) {
+    if (!g_tables || count > kServiceEntryCapacity) return;
+    g_service_fns = functions;
+    g_service_names = names;
+    g_service_lo = service_entry_address(0);
+    g_service_size = u64{count} * 16;
+}
+
 GuestFn dispatch_find(u64 address) {
+    if (address - g_service_lo < g_service_size) return (address - g_service_lo) % 16 == 0 ? g_service_fns[(address - g_service_lo) / 16] : nullptr;
     if (address >= g_runtime_lo && address < g_runtime_hi) {
         const u64 slot = (address - g_runtime_lo) / 16;
         return (address - g_runtime_lo) % 16 == 0 ? g_runtime[slot].fn : nullptr;
@@ -96,6 +116,10 @@ u64 function_start_at(u64 address) {
 const char* symbol_at(u64 address, u64* offset) {
     const GuestTables* t = g_tables;
     if (!t) return nullptr;
+    if (address - g_service_lo < g_service_size) {
+        if (offset) *offset = 0;
+        return g_service_names[(address - g_service_lo) / 16];
+    }
     if (address >= g_runtime_lo && address < g_runtime_hi) {
         if (offset) *offset = 0;
         return g_runtime[(address - g_runtime_lo) / 16].name;

@@ -1,0 +1,428 @@
+// NVN command buffers: recording into the game's command memory in our own encoding (nvn_commands.h), and the walk a queue's submit makes
+// over what was recorded.
+//
+// The game gives a command buffer memory in two kinds (the driver's own, sdk 0x444160 and 0x444340):
+//   command memory  a range of a CPU-visible pool (AddCommandMemory(pool, offset, size)); the commands go here
+//   control memory  plain memory (AddControlMemory(memory, size)); the driver keeps its bookkeeping here. Ours is one 16-byte record per
+//                   chunk of command memory (the chunk's address and size), so the control memory the game sees consumed is real too
+// When a command does not fit, the driver calls the game's callback (set with SetMemoryCallback) with event 0 (out of command memory)
+// and a minimum of at least 512 bytes, or event 1 (out of control memory) and 256 bytes, and goes on once the game added memory
+// (sdk 0x444774, 0x4444f0); a callback that adds too little, or none set, is fatal there. The same here, with nvn_unsupported as the end.
+// The last 16 bytes of every chunk are kept for the jump to the next one.
+//
+// Recording is hot (thousands of calls per frame): no allocation, no logging and no lock. A command buffer is used by one thread at a time.
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+
+#include "graphics/capture.h"
+#include "graphics/nvn_commands.h"
+#include "graphics/nvn_internal.h"
+#include "graphics/nvn_objects.h"
+
+namespace ttyd {
+
+namespace {
+
+constexpr u64 kJumpReserveBytes = 16;
+constexpr u64 kControlRecordBytes = 16;
+constexpr u64 kMinCommandMemoryEvent = 512, kMinControlMemoryEvent = 256;
+
+// ---- the command table: name, opcode ------------------------------------------------------------------------------------------
+
+struct CommandInfo {
+    const char* name;
+    const char* spec;
+};
+std::vector<CommandInfo>& command_table() {
+    static std::vector<CommandInfo> table;
+    return table;
+}
+
+// ---- memory ----------------------------------------------------------------------------------------------------------------------
+
+// Calls the game's callback so it adds memory; true when `needed` bytes of the kind are available afterwards.
+void call_memory_callback(Context& c, NvnCommandBuffer& cmd, u32 event, u64 minimum) {
+    if (!cmd.callback || !(event == 0 ? cmd.command_callback_enabled : cmd.control_callback_enabled))
+        nvn_unsupported(c, "nvnCommandBuffer", event == 0 ? "out of command memory and no callback to add more" : "out of control memory and no callback to add more");
+    guest_call(c, cmd.callback, {cmd.storage, event, minimum, cmd.callback_data});
+}
+
+// Makes room for `words` more 32-bit words in the command memory, calling the game's callback when the chunk is full.
+void ensure_command_space(Context& c, NvnCommandBuffer& cmd, u32 words) {
+    if (cmd.cursor + words <= cmd.soft_end) return;
+    const u64 needed = u64{words} * 4;
+    call_memory_callback(c, cmd, 0, std::max(needed + kJumpReserveBytes, kMinCommandMemoryEvent));
+    if (cmd.cursor + words > cmd.soft_end) nvn_unsupported(c, "nvnCommandBuffer", "the memory callback did not add enough command memory");
+}
+
+}  // namespace
+
+NvnCommandBuffer* nvn_command_buffer_at(u64 storage) { return nvn_object_at<NvnCommandBuffer>(storage); }
+
+// The 32-bit header and arguments of a command are written by record_command (below); the opcode table is shared with the walk.
+u32 nvn_command_register(const char* name, const char* spec) {
+    command_table().push_back({name, spec});
+    return static_cast<u32>(command_table().size() - 1);
+}
+const char* nvn_command_name(u32 opcode) {
+    if (opcode == kOpJump) return "Jump";
+    if (opcode == kOpEnd) return "End";
+    return opcode < command_table().size() ? command_table()[opcode].name : "?";
+}
+
+// Writes one command. `spec` says how the registers become the command's words:
+//   i  a 32-bit integer (from x1, x2, ... in order)    q  a 64-bit integer or pointer, kept as a value    f  a float (from v0, v1, ...)
+//   pN a pointer whose N words are copied in           nN the same when it may be null: a presence word, then N words (zeros when null)
+//   aN an array of N-word elements, as many as the last i said
+//   T  the SetRenderTargets block (colour textures, their views, the depth texture and its view; see below)
+// Two passes over the spec: the first counts the words (so one check makes room), the second writes.
+void record_command(Context& c, u32 opcode, const char* spec) {
+    NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    unsigned next_int = 1, next_fp = 0;
+    u32 total_words = 1, last_int = 0;
+    for (const char* s = spec; *s;) {
+        const char kind = *s++;
+        u32 n = 0;
+        while (*s >= '0' && *s <= '9') n = n * 10 + static_cast<u32>(*s++ - '0');
+        switch (kind) {
+            case 'i': last_int = arg32(c, next_int++); total_words += 1; break;
+            case 'q': ++next_int; total_words += 2; break;
+            case 'f': ++next_fp; total_words += 1; break;
+            case 'p': ++next_int; total_words += n; break;
+            case 'n': ++next_int; total_words += n + 1; break;
+            case 'a': ++next_int; total_words += n * last_int; break;
+            case 'T': last_int = arg32(c, next_int); total_words += 1 + last_int * (2 + 5) + 2 + 5; next_int += 5; break;  // count, then per target: texture, view; depth: texture, view
+            default: break;
+        }
+    }
+    ensure_command_space(c, cmd, total_words);
+    u32* out = cmd.cursor;
+    *out++ = command_header(total_words, opcode);
+    next_int = 1;
+    next_fp = 0;
+    last_int = 0;
+    auto copy_words = [&](u64 address, u32 words) {
+        std::memcpy(out, reinterpret_cast<const void*>(address), u64{words} * 4);
+        out += words;
+    };
+    auto copy_nullable = [&](u64 address, u32 words) {
+        *out++ = address ? 1 : 0;
+        if (address) copy_words(address, words);
+        else {
+            std::memset(out, 0, u64{words} * 4);
+            out += words;
+        }
+    };
+    for (const char* s = spec; *s;) {
+        const char kind = *s++;
+        u32 n = 0;
+        while (*s >= '0' && *s <= '9') n = n * 10 + static_cast<u32>(*s++ - '0');
+        switch (kind) {
+            case 'i': last_int = arg32(c, next_int++); *out++ = last_int; break;
+            case 'q': { const u64 v = arg(c, next_int++); *out++ = static_cast<u32>(v); *out++ = static_cast<u32>(v >> 32); break; }
+            case 'f': *out++ = static_cast<u32>(c.v[next_fp++][0]); break;
+            case 'p': copy_words(arg(c, next_int++), n); break;
+            case 'n': copy_nullable(arg(c, next_int++), n); break;
+            case 'a': copy_words(arg(c, next_int++), n * last_int); break;
+            case 'T': {
+                // SetRenderTargets(count, textures**, views**, depth, depthView): the texture pointers are kept as values, a view is 4 words
+                // (its 16 bytes of state); views may be null as a whole or one by one.
+                const u32 count = arg32(c, next_int++);
+                const u64* textures = arg_ptr<const u64>(c, next_int++);
+                const u64* views = arg_ptr<const u64>(c, next_int++);
+                const u64 depth = arg(c, next_int++), depth_view = arg(c, next_int++);
+                *out++ = count;
+                for (u32 i = 0; i < count; ++i) {
+                    *out++ = static_cast<u32>(textures[i]);
+                    *out++ = static_cast<u32>(textures[i] >> 32);
+                    copy_nullable(views ? views[i] : 0, 4);
+                }
+                *out++ = static_cast<u32>(depth);
+                *out++ = static_cast<u32>(depth >> 32);
+                copy_nullable(depth_view, 4);
+                break;
+            }
+            default: break;
+        }
+    }
+    cmd.cursor = out;
+    ++cmd.commands_recorded;
+}
+
+
+}  // namespace ttyd
+
+using namespace ttyd;
+
+// bool nvnCommandBufferInitialize(NVNcommandBuffer*, NVNdevice*)
+NVN_FN(CommandBufferInitialize) {
+    const u64 storage = arg(c, 0);
+    auto* cmd = new NvnCommandBuffer();
+    cmd->device = arg(c, 1);
+    nvn_register_object(*cmd, storage);
+    std::memset(reinterpret_cast<void*>(storage), 0, 16);
+    nvn_set_object(storage, cmd);
+    set_result(c, 1);
+}
+
+NVN_FN(CommandBufferFinalize) {
+    const u64 storage = arg(c, 0);
+    NvnCommandBuffer* cmd = nvn_command_buffer_at(storage);
+    nvn_unregister_object(*cmd);
+    nvn_set_object<NvnCommandBuffer>(storage, nullptr);
+    delete cmd;
+}
+
+// Makes sure control memory has room for one 16-byte record, asking the game's callback for more when it has not (sdk 0x444388).
+static void ensure_control_space(Context& c, NvnCommandBuffer& cmd, const char* function) {
+    if (cmd.control_cursor + kControlRecordBytes <= cmd.control_end) return;
+    call_memory_callback(c, cmd, 1, kMinControlMemoryEvent);
+    if (cmd.control_cursor + kControlRecordBytes > cmd.control_end) nvn_unsupported(c, function, "no control memory for a record");
+}
+
+// Notes the commands written since the last boundary (a range of the current chunk) in control memory: one record, the range's address and size.
+static void write_control_record(NvnCommandBuffer& cmd) {
+    const u64 begin = reinterpret_cast<u64>(cmd.registered), size = reinterpret_cast<u64>(cmd.cursor) - begin;
+    std::memcpy(cmd.control_cursor, &begin, 8);
+    std::memcpy(cmd.control_cursor + 8, &size, 8);
+    cmd.control_cursor += kControlRecordBytes;
+}
+
+// void nvnCommandBufferAddCommandMemory(NVNcommandBuffer*, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
+// The new chunk follows the current one. Commands written to the current chunk since its last boundary are noted in control memory and the
+// chunk ends with a jump to the new one (the driver does the same, sdk 0x444190: with nothing written it just replaces the chunk).
+NVN_FN(CommandBufferAddCommandMemory) {
+    NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    const NvnPool* pool = nvn_object_at<NvnPool>(arg(c, 1));
+    const u64 offset = arg(c, 2), size = arg(c, 3);
+    if (!pool->cpu_visible || pool->virtual_pool || offset + size > pool->size || size < 2 * kJumpReserveBytes || ((pool->memory + offset) & 3) != 0)
+        nvn_unsupported(c, __func__, "command memory must be a 4-byte aligned range of a CPU-visible pool, at least 32 bytes");
+    u32* begin = reinterpret_cast<u32*>(pool->memory + offset);
+    if (cmd.cursor && cmd.cursor != cmd.registered) {
+        ensure_control_space(c, cmd, __func__);
+        if (cmd.recording) {  // mid-recording: the chunk ends with a jump to the new one
+            cmd.cursor[0] = command_header(3, kOpJump);
+            *reinterpret_cast<u64*>(cmd.cursor + 1) = reinterpret_cast<u64>(begin);
+            cmd.cursor += 3;
+            cmd.chunk_changed = true;
+        }
+        write_control_record(cmd);
+    }
+    cmd.chunk_begin = cmd.cursor = cmd.registered = begin;
+    cmd.hard_end = reinterpret_cast<u32*>(reinterpret_cast<u8*>(begin) + size);
+    cmd.soft_end = reinterpret_cast<u32*>(reinterpret_cast<u8*>(cmd.hard_end) - kJumpReserveBytes);
+}
+
+// void nvnCommandBufferAddControlMemory(NVNcommandBuffer*, void* memory, size_t size)
+NVN_FN(CommandBufferAddControlMemory) {
+    NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    u8* memory = arg_ptr<u8>(c, 1);
+    const u64 size = arg(c, 2);
+    if (size < 2 * kControlRecordBytes) nvn_unsupported(c, __func__, "control memory needs at least 32 bytes");
+    if (!cmd.control_begin) cmd.control_begin = memory;
+    cmd.control_cursor = memory;
+    cmd.control_end = memory + size;
+}
+
+// void nvnCommandBufferBeginRecording(NVNcommandBuffer*): needs control memory for the recording's record and command memory to write in
+NVN_FN(CommandBufferBeginRecording) {
+    NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    if (cmd.recording) nvn_unsupported(c, __func__, "a command buffer that is already recording");
+    ensure_control_space(c, cmd, __func__);
+    if (!cmd.cursor || cmd.cursor + 4 > cmd.soft_end) call_memory_callback(c, cmd, 0, kMinCommandMemoryEvent);
+    if (!cmd.cursor) nvn_unsupported(c, __func__, "no command memory");
+    cmd.recording = true;
+    cmd.recording_start = cmd.registered = cmd.cursor;
+    cmd.chunk_changed = false;
+}
+
+// NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer*): the handle of what was recorded
+NVN_FN(CommandBufferEndRecording) {
+    NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    if (!cmd.recording) nvn_unsupported(c, __func__, "a command buffer that is not recording");
+    ensure_command_space(c, cmd, 1);
+    *cmd.cursor++ = command_header(1, kOpEnd);
+    ensure_control_space(c, cmd, __func__);
+    write_control_record(cmd);
+    cmd.registered = cmd.cursor;
+    cmd.recording = false;
+    // The handle names the first command; its length is the first chunk's part of the recording (as far as the field holds), the rest is followed by jumps.
+    const u64 start = reinterpret_cast<u64>(cmd.recording_start);
+    u64 first_chunk_words = cmd.chunk_changed ? 0xFFFF : static_cast<u64>(cmd.cursor - cmd.recording_start);
+    first_chunk_words = std::min<u64>(first_chunk_words, 0xFFFF);
+    set_result(c, (first_chunk_words << 48) | start | 1);
+}
+
+NVN_FN(CommandBufferIsRecording) { set_result(c, nvn_command_buffer_at(arg(c, 0))->recording ? 1 : 0); }
+
+// The debug annotations (nvnCommandBufferInsertDebugMarker, PushDebugGroup and their Static, Dynamic and Pop forms) label a stream for the
+// GPU debuggers (the driver writes the label into the stream, sdk 0x471770 and after). They change nothing a GPU draws or writes, and the
+// strings they carry belong to the game, so they are not recorded.
+NVN_FN(CommandBufferInsertDebugMarker) {}
+NVN_FN(CommandBufferInsertDebugMarkerStatic) {}
+NVN_FN(CommandBufferInsertDebugMarkerDynamic) {}
+NVN_FN(CommandBufferPushDebugGroup) {}
+NVN_FN(CommandBufferPushDebugGroupStatic) {}
+NVN_FN(CommandBufferPushDebugGroupDynamic) {}
+NVN_FN(CommandBufferPopDebugGroup) {}
+NVN_FN(CommandBufferPopDebugGroupId) {}
+
+// size_t counts of the current chunk, as the driver's are (sdk 0x444430 to 0x444490): used = written, free = to the hard end, size = whole
+NVN_FN(CommandBufferGetCommandMemoryUsed) {
+    const NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    set_result(c, static_cast<u64>(reinterpret_cast<u8*>(cmd.cursor) - reinterpret_cast<u8*>(cmd.chunk_begin)));
+}
+NVN_FN(CommandBufferGetCommandMemoryFree) {
+    const NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    set_result(c, static_cast<u64>(reinterpret_cast<u8*>(cmd.hard_end) - reinterpret_cast<u8*>(cmd.cursor)));
+}
+NVN_FN(CommandBufferGetCommandMemorySize) {
+    const NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    set_result(c, static_cast<u64>(reinterpret_cast<u8*>(cmd.hard_end) - reinterpret_cast<u8*>(cmd.chunk_begin)));
+}
+NVN_FN(CommandBufferGetControlMemoryUsed) {
+    const NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    set_result(c, static_cast<u64>(cmd.control_cursor - cmd.control_begin));
+}
+NVN_FN(CommandBufferGetControlMemoryFree) {
+    const NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    set_result(c, static_cast<u64>(cmd.control_end - cmd.control_cursor));
+}
+NVN_FN(CommandBufferGetControlMemorySize) {
+    const NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    set_result(c, static_cast<u64>(cmd.control_end - cmd.control_begin));
+}
+
+// void nvnCommandBufferSetMemoryCallback(NVNcommandBuffer*, PFNNVNCOMMANDBUFFERMEMORYCALLBACK) and the data, the getters, and the enables
+NVN_FN(CommandBufferSetMemoryCallback) { nvn_command_buffer_at(arg(c, 0))->callback = arg(c, 1); }
+NVN_FN(CommandBufferSetMemoryCallbackData) { nvn_command_buffer_at(arg(c, 0))->callback_data = arg(c, 1); }
+NVN_FN(CommandBufferGetMemoryCallback) { set_result(c, nvn_command_buffer_at(arg(c, 0))->callback); }
+NVN_FN(CommandBufferGetMemoryCallbackData) { set_result(c, nvn_command_buffer_at(arg(c, 0))->callback_data); }
+NVN_FN(CommandBufferSetCommandMemoryCallbackEnabled) { nvn_command_buffer_at(arg(c, 0))->command_callback_enabled = (arg32(c, 1) & 0xFF) != 0; }
+NVN_FN(CommandBufferSetControlMemoryCallbackEnabled) { nvn_command_buffer_at(arg(c, 0))->control_callback_enabled = (arg32(c, 1) & 0xFF) != 0; }
+NVN_FN(CommandBufferSetCopyRowStride) { nvn_command_buffer_at(arg(c, 0))->copy_row_stride = arg32(c, 1); }
+NVN_FN(CommandBufferSetCopyImageStride) { nvn_command_buffer_at(arg(c, 0))->copy_image_stride = arg32(c, 1); }
+NVN_FN(CommandBufferGetCopyRowStride) { set_result(c, nvn_command_buffer_at(arg(c, 0))->copy_row_stride); }
+NVN_FN(CommandBufferGetCopyImageStride) { set_result(c, nvn_command_buffer_at(arg(c, 0))->copy_image_stride); }
+
+// The commands themselves are in nvn_command_defs.cpp. The submit's walk over a recording:
+namespace ttyd {
+
+void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle) {
+    if (!(handle & 1)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a command handle without its low bit");
+    FrameStats& stats = capture_stats();
+    ++stats.command_buffers;
+    const u32* at = reinterpret_cast<const u32*>(handle & 0x0000'FFFF'FFFF'FFFEull);
+    const u32* part = at;  // the part of the stream (up to a jump or the end) not yet handed to the full capture
+    auto flush_part = [&](const u32* end) {
+        if (capture_full() && end > part) capture_stream(queue.id, part, static_cast<u64>(end - part));
+    };
+    for (;;) {
+        const u32 header = *at;
+        const u32 opcode = command_opcode(header), words = command_words(header);
+        if (words == 0) nvn_unsupported(c, "nvnQueueSubmitCommands", "a zero-length command in a command stream");
+        ++stats.command_words;
+        queue.command_memory_used += u64{words} * 4;
+        if (opcode == kOpEnd) {
+            flush_part(at + 1);
+            return;
+        }
+        if (opcode == kOpJump) {
+            flush_part(at + words);
+            at = reinterpret_cast<const u32*>(*reinterpret_cast<const u64*>(at + 1));
+            part = at;
+            continue;
+        }
+        nvn_command_execute(c, queue, opcode, at, words);
+        at += words;
+    }
+}
+
+// What one command does when its queue submits it. Draws, clears, dispatches and copies are counted (and attributed to the render pass
+// they happen in); the results a GPU writes for the CPU without drawing are produced here (fences). The rest only needs counting.
+void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at, u32 words) {
+    (void)queue;
+    FrameStats& stats = capture_stats();
+    if (stats.by_opcode.empty()) stats.by_opcode.assign(kOpMax, 0);
+    ++stats.by_opcode[opcode];
+    const std::string_view name = nvn_command_name(opcode);
+    auto pass = [&]() -> CapturePass& {
+        if (stats.passes.empty()) stats.passes.emplace_back();
+        return stats.passes.back();
+    };
+    auto u64_at = [&](u32 index) { return u64{at[index]} | (u64{at[index + 1]} << 32); };
+    if (name.starts_with("Draw")) {
+        ++stats.draws;
+        ++pass().draws;
+    } else if (name.starts_with("Clear")) {
+        ++stats.clears;
+        ++pass().clears;
+    } else if (name.starts_with("Dispatch")) {
+        ++stats.dispatches;
+        ++pass().dispatches;
+    } else if (name.starts_with("Copy")) {
+        ++stats.copies;
+        ++pass().copies;
+    } else if (name == "SetRenderTargets") {
+        CapturePass next;
+        const u32 count = at[1];
+        u32 index = 2;
+        for (u32 i = 0; i < count; ++i, index += 7) {
+            const u64 storage = u64_at(index);
+            next.color_textures.push_back(storage ? nvn_object_at<NvnTexture>(storage)->id : 0);
+        }
+        const u64 depth = u64_at(index);
+        next.depth_texture = depth ? nvn_object_at<NvnTexture>(depth)->id : 0;
+        stats.passes.push_back(std::move(next));
+    } else if (name == "FenceSync") {
+        // The sync signals when the stream reaches the fence; the work before it has completed by definition.
+        nvn_sync_signal(*nvn_object_at<NvnSync>(u64_at(1)));
+        ++stats.fences;
+        ++stats.syncs_signalled;
+    } else if (name == "ReportValue" || name == "ReportCounter") {
+        // The GPU writes a 16-byte report for the CPU: { u32 value; u32 0; u64 timestamp } for ReportValue, { u64 counter; u64 timestamp }
+        // for ReportCounter. The timestamp is the virtual GPU clock (nanoseconds). The driver gives the timestamp counter a command of
+        // its own (type 16 is a plain semaphore release, sdk 0x47ba74); every other type selects a hardware counter (samples passed and
+        // so on), which counts what rendering did, so it stops the run until step 4 renders.
+        const bool value_form = name == "ReportValue";
+        const u32 first = at[1];
+        const u64 address = u64_at(2);
+        if (!value_form && first != 16) {
+            static thread_local char text[128];
+            std::snprintf(text, sizeof text, "nvnCommandBufferReportCounter(type %u) reports a hardware counter that counts rendering", first);
+            nvn_unsupported(c, "nvnQueueSubmitCommands", text);
+        }
+        u64 report[2] = {value_form ? u64{first} : 0, nvn_gpu_time_ns()};
+        void* host = nvn_gpu_memory(address, sizeof report);
+        if (!host) nvn_unsupported(c, "nvnQueueSubmitCommands", "a report address that is not in any memory pool");
+        std::memcpy(host, report, sizeof report);
+        ++stats.reports;
+        if (capture_full()) capture_reference(address, sizeof report);
+    } else if (name == "WaitSync") {
+        const NvnSync* sync = nvn_object_at<NvnSync>(u64_at(1));
+        if (!sync->signaled.load(std::memory_order_acquire)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a stream waits on a sync that was never fenced");
+        ++stats.waits;
+    }
+    if (capture_full()) {
+        // The memory a stream names: the buffers it binds and the indices it draws with. (Textures are named by handles in descriptor
+        // pools, not by address here.)
+        if (name == "BindVertexBuffer") capture_reference(u64_at(2), u64_at(4));
+        else if (name == "BindUniformBuffer") capture_reference(u64_at(3), u64_at(5));
+        else if (name == "BindVertexBuffers" || name == "BindUniformBuffers") {
+            const bool uniform = name == "BindUniformBuffers";
+            const u32 count = at[uniform ? 3 : 2];
+            const u32* ranges = at + (uniform ? 4 : 3);
+            for (u32 i = 0; i < count; ++i) capture_reference(u64{ranges[4 * i]} | (u64{ranges[4 * i + 1]} << 32), u64{ranges[4 * i + 2]} | (u64{ranges[4 * i + 3]} << 32));
+        } else if (name.starts_with("DrawElements") && name != "DrawElementsIndirect") {
+            const u32 index_bytes = at[2] == 0 ? 1 : at[2] == 1 ? 2 : 4;  // NVNindexType: unsigned byte, short, int
+            capture_reference(u64_at(4), u64{at[3]} * index_bytes);
+        }
+    }
+    (void)words;
+}
+
+void nvn_link_commands() {}
+
+}  // namespace ttyd

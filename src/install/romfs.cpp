@@ -30,6 +30,7 @@ RomFsTree read_romfs_tree(const Storage& romfs) {
     const u64 data_offset = load<u64>(header, 0x48);
 
     RomFsTree tree;
+    tree.tables = {load<u64>(header, 0x10), load<u64>(header, 0x20), load<u64>(header, 0x30), load<u64>(header, 0x40)};
     struct Pending {
         u32 dir;
         std::string path;
@@ -41,11 +42,13 @@ RomFsTree read_romfs_tree(const Storage& romfs) {
         Pending p = std::move(stack.back());
         stack.pop_back();
         if (!p.path.empty()) tree.directories.push_back(p.path);
+        RomFsChildren& children = tree.children[p.path];
         for (u32 f = load<u32>(dirs, u64{p.dir} + 0xC); f != kNone; f = load<u32>(files, u64{f} + 4)) {
             if (++visited > limit) fail("RomFS file table has a cycle");
             const u32 name_size = load<u32>(files, u64{f} + 0x1C);
             const std::string_view name = c_string(slice(files, u64{f} + 0x20, name_size));
             check_name(name);
+            children.files.emplace_back(name);
             tree.files.push_back({join(p.path, name), data_offset + load<u64>(files, u64{f} + 8), load<u64>(files, u64{f} + 0x10)});
         }
         for (u32 d = load<u32>(dirs, u64{p.dir} + 8); d != kNone; d = load<u32>(dirs, u64{d} + 4)) {
@@ -53,6 +56,7 @@ RomFsTree read_romfs_tree(const Storage& romfs) {
             const u32 name_size = load<u32>(dirs, u64{d} + 0x14);
             const std::string_view name = c_string(slice(dirs, u64{d} + 0x18, name_size));
             check_name(name);
+            children.directories.emplace_back(name);
             stack.push_back({d, join(p.path, name)});
         }
     }

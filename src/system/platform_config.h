@@ -48,6 +48,7 @@ struct PlatformConfig {
     // Files.
     fs::path romfs_root;       // data/local/romfs
     fs::path romfs_index;      // knowledge/romfs_index.tsv
+    fs::path supported_target; // knowledge/supported_target.json (the RomFS summary)
     fs::path control_nacp;     // data/local/control/control.nacp
     fs::path save_dir;         // the run's save data (committed state); the working tree sits beside it
     fs::path save_import;      // a console save to copy into save_dir at the start (empty: keep or create)

@@ -48,13 +48,16 @@ commands:
                --cases <n>      inputs per encoding (or function) instead of the defaults (96 or 400; 12)
   run        start the game on the translated code and report where it stops
                --headless       no window, muted (required; windowed play is ttyd)
-               --selftest <n>   run a check instead of the game: sync, platform, hang, threads, memory or cpu (exit 0 when it ends as named)
+               --selftest <n>   run a check instead of the game: sync, platform, hang, threads, memory, cpu or graphics (exit 0 when it ends as named)
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
                --language <c>   the system language code the console reports (default en-US; ja, en-GB, fr-CA, es-419, ...)
                --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)
                --clock <time>   freeze the wall clock at an ISO time (2026-01-02T03:04:05Z or with an offset such as +09:00)
                --random         host cryptographic random for the console's CSRNG (default: a fixed seed, so runs repeat)
                --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
+               --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
+               --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
+                                full: also each submitted command stream and the memory it references (src/graphics/capture.h)
                --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
                                 ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
   boot       --plan: what the boot path reaches, which nn:: functions lead to IPC and where to bind them (static; no game run)
@@ -255,6 +258,9 @@ int main(int argc, char** argv) {
         else if (arg == "--language") run_options.language = display(value);
         else if (arg == "--clock") run_options.clock = display(value);
         else if (arg == "--save") run_options.save = display(value);
+        else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
+        else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full")) run_options.capture_full = display(value) == "full";
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else {

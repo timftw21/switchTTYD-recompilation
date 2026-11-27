@@ -23,6 +23,8 @@ struct RunOptions {
     std::string clock;       // --clock <ISO time>: freezes the wall clock, e.g. 2026-01-02T03:04:05Z or ...+09:00
     bool random = false;     // --random: host cryptographic random instead of the fixed seed
     std::string save;        // --save <dir>: a console save to copy into the run's save directory first
+    u32 frames = 1;          // --frames <n>: stop after n presents (exit 0, reason frames_done); --until first-present is --frames 1
+    bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references
 };
 
 struct BootOptions {

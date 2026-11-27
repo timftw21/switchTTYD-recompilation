@@ -424,7 +424,23 @@ int command_extract(const InstallPaths& paths, JsonWriter& result) {
     std::set<std::string> patched_paths;
     for (const auto& f : files) patched_paths.insert(f.path);
 
-    std::string index = "path\tsize\tsha256\tsource\n";
+    // Each entry's place among its directory's children, in the order the image's sibling lists give (child directories, then files).
+    // The SDK's directory listing follows that order, so it is recorded; byte order is only checked against it.
+    std::map<std::string, u32> child_order;
+    u64 directories_in_byte_order = 0, file_lists_in_byte_order = 0;
+    std::string first_difference;
+    for (const auto& [directory, children] : tree.children) {
+        u32 position = 0;
+        for (const auto& name : children.directories) child_order[directory.empty() ? name : directory + "/" + name] = position++;
+        for (const auto& name : children.files) child_order[directory.empty() ? name : directory + "/" + name] = position++;
+        const bool directories_sorted = std::is_sorted(children.directories.begin(), children.directories.end());
+        const bool files_sorted = std::is_sorted(children.files.begin(), children.files.end());
+        directories_in_byte_order += directories_sorted;
+        file_lists_in_byte_order += files_sorted;
+        if (first_difference.empty() && !(directories_sorted && files_sorted)) first_difference = directory.empty() ? "(root)" : directory;
+    }
+
+    std::string index = "path\tsize\tsha256\tsource\tkind\torder\n";
     u64 total_bytes = 0, from_update = 0, added = 0;
     for (const auto& f : files) {
         const bool updated = touches_update(patched.relocations, ivfc.levels[5].offset + f.offset, f.size);
@@ -432,8 +448,9 @@ int command_extract(const InstallPaths& paths, JsonWriter& result) {
         from_update += updated;
         added += is_new;
         total_bytes += f.size;
-        index += std::format("{}\t{}\t{}\t{}\n", f.path, f.size, hex(f.sha256), is_new ? "update (new)" : updated ? "update" : "base");
+        index += std::format("{}\t{}\t{}\t{}\tfile\t{}\n", f.path, f.size, hex(f.sha256), is_new ? "update (new)" : updated ? "update" : "base", child_order.at(f.path));
     }
+    for (const auto& directory : tree.directories) index += std::format("{}\t-\t-\t-\tdirectory\t{}\n", directory, child_order.at(directory));
     std::vector<std::string> removed;
     for (const auto& p : base_paths)
         if (!patched_paths.contains(p)) removed.push_back(p);
@@ -519,6 +536,14 @@ int command_extract(const InstallPaths& paths, JsonWriter& result) {
     k.key("romfs").begin_object();
     k.field("files", files.size()).field("directories", tree.directories.size()).field("bytes", total_bytes);
     k.field("ivfc_block_size", u64{1} << ivfc.levels[5].block_order);
+    // The image header's metadata table sizes (what nn::fs::QueryMountRomCacheSize adds up) and the order of each directory's children.
+    k.field("directory_hash_table_size", tree.tables.directory_hash).field("directory_meta_table_size", tree.tables.directory_meta);
+    k.field("file_hash_table_size", tree.tables.file_hash).field("file_meta_table_size", tree.tables.file_meta);
+    k.key("child_order").begin_object().field("directories_checked", tree.children.size());
+    k.field("directory_lists_in_byte_order", directories_in_byte_order).field("file_lists_in_byte_order", file_lists_in_byte_order);
+    k.field("equals_byte_order", directories_in_byte_order == tree.children.size() && file_lists_in_byte_order == tree.children.size());
+    if (!first_difference.empty()) k.field("first_directory_out_of_byte_order", first_difference);
+    k.end_object();
     k.field("files_served_by_update", from_update).field("files_added_by_update", added);
     k.field("update_patch_bytes", patched.patch_bytes).field("relocation_entries", patched.relocations.size());
     k.key("files_removed_by_update").begin_array();

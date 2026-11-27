@@ -22,6 +22,23 @@ struct NpadValues {
 };
 void hid_set_npad_values(const NpadValues& values);
 
+// nv:: (bind_nv.cpp): the allocator and the memory the game gave the graphics driver (recorded, never used: NVN is native).
+struct GraphicsAllocation {
+    bool allocator_set = false;
+    u64 allocate = 0, release = 0, reallocate = 0, user_data = 0;  // guest function pointers and the user data
+    bool initialized = false;
+    u64 memory = 0, memory_size = 0;  // the transfer memory given to nv::InitializeGraphics
+};
+const GraphicsAllocation& graphics_allocation();
+
+// nn::vi (bind_vi.cpp): the display the game opened, its layer and the native window handle NVN builds its window on.
+struct ViState {
+    bool initialized = false;
+    u64 display = 0, layer = 0, native_window = 0;  // the opaque handles the game holds (0: not yet)
+    u32 width = 0, height = 0;                       // the display's size: 1920x1080 docked, 1280x720 handheld
+};
+const ViState& vi_state();
+
 // The report sections, one per family; platform_report writes all of them under "platform".
 void oe_report(JsonWriter& json);
 void time_report(JsonWriter& json);
@@ -29,6 +46,8 @@ void csrng_report(JsonWriter& json);
 void hid_report(JsonWriter& json);
 void fs_report(JsonWriter& json);
 void account_report(JsonWriter& json);
+void nv_report(JsonWriter& json);
+void vi_report(JsonWriter& json);
 void platform_report(JsonWriter& json);
 
 // Called once before the guest starts (run --headless): opens what the fs binding serves (the RomFS index, the save directory).

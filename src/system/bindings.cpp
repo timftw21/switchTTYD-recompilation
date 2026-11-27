@@ -10,6 +10,7 @@
 
 // Every native function the table registers, declared at global scope like the generated functions that call them.
 // (Add `TTYD_NATIVE_DECLARE(symbol);` here, the definition in a src/system/bind_<family>.cpp, and a row below.)
+TTYD_NATIVE_DECLARE(NvRmGpuDeviceChooseKind);
 TTYD_NATIVE_DECLARE(_ZN2nn2fs10CreateFileEPKcl);
 TTYD_NATIVE_DECLARE(_ZN2nn2fs10DeleteFileEPKc);
 TTYD_NATIVE_DECLARE(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE);
@@ -53,6 +54,10 @@ TTYD_NATIVE_DECLARE(_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb);
+TTYD_NATIVE_DECLARE(_ZN2nn2vi10InitializeEv);
+TTYD_NATIVE_DECLARE(_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE);
+TTYD_NATIVE_DECLARE(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE);
+TTYD_NATIVE_DECLARE(_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE);
 TTYD_NATIVE_DECLARE(_ZN2nn3aoc10InitializeEv);
 TTYD_NATIVE_DECLARE(_ZN2nn3err26InitializeContextWriterApiEv);
 TTYD_NATIVE_DECLARE(_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj);
@@ -76,6 +81,9 @@ TTYD_NATIVE_DECLARE(_ZN2nn7account10InitializeEv);
 TTYD_NATIVE_DECLARE(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE);
 TTYD_NATIVE_DECLARE(_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE);
 TTYD_NATIVE_DECLARE(_ZN2nn8settings25GetAvailableLanguageCodesEPNS0_12LanguageCodeEi);
+TTYD_NATIVE_DECLARE(_ZN2nv18InitializeGraphicsEPvm);
+TTYD_NATIVE_DECLARE(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_);
+TTYD_NATIVE_DECLARE(nvnBootstrapLoader);
 
 namespace ttyd {
 
@@ -90,6 +98,7 @@ constexpr int kFirstCounter = __COUNTER__ + 1;
 #define TTYD_ROW(symbol, status) {#symbol, &bind_##symbol, BindingStatus::status, &g_counts[__COUNTER__ - kFirstCounter], false}
 #define TTYD_WRAP(symbol) {#symbol, &bind_##symbol, BindingStatus::Implemented, &g_counts[__COUNTER__ - kFirstCounter], true}
 const NativeBinding kBindings[] = {
+    TTYD_ROW(NvRmGpuDeviceChooseKind, Implemented),
     TTYD_WRAP(_ZN2nn2fs10CreateFileEPKcl),
     TTYD_WRAP(_ZN2nn2fs10DeleteFileEPKc),
     TTYD_WRAP(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE),
@@ -133,6 +142,10 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb, Implemented),
     TTYD_ROW(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb, Implemented),
     TTYD_ROW(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb, Implemented),
+    TTYD_ROW(_ZN2nn2vi10InitializeEv, Implemented),
+    TTYD_ROW(_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE, Implemented),
+    TTYD_ROW(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE, Implemented),
+    TTYD_ROW(_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE, Implemented),
     TTYD_ROW(_ZN2nn3aoc10InitializeEv, IntentionallyEmpty),
     TTYD_ROW(_ZN2nn3err26InitializeContextWriterApiEv, Implemented),
     TTYD_ROW(_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj, Implemented),
@@ -156,6 +169,9 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE, Implemented),
     TTYD_ROW(_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE, Implemented),
     TTYD_ROW(_ZN2nn8settings25GetAvailableLanguageCodesEPNS0_12LanguageCodeEi, Implemented),
+    TTYD_ROW(_ZN2nv18InitializeGraphicsEPvm, Implemented),
+    TTYD_ROW(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, Implemented),
+    TTYD_ROW(nvnBootstrapLoader, Implemented),
     {nullptr, nullptr, BindingStatus::Implemented, nullptr, false},  // end marker
 };
 constexpr size_t kBindingCount = sizeof(kBindings) / sizeof(kBindings[0]) - 1;
@@ -192,6 +208,8 @@ void platform_report(JsonWriter& json) {
     time_report(json);
     csrng_report(json);
     account_report(json);
+    nv_report(json);
+    vi_report(json);
     hid_report(json);
     fs_report(json);
     json.end_object();

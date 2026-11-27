@@ -216,6 +216,16 @@ which main links statically and which call NVN, so NVN stays the boundary.
   provoking vertex, sRGB, samplers and border colours.
 - Presentation: present the NVN window textures to the SDL3 swapchain. The
   reference is 1x native resolution; higher scales are optional.
+- Function table: the 534 names of the console driver's own sorted table, each
+  with a native entry at a fixed address. An entry not yet implemented stops
+  the run when called, not when looked up. Functions that are pure state
+  (builders, state objects, texture size and alignment) run the driver's own
+  translated code, so the game lays out its memory exactly as on the console.
+- Before Vulkan (step 3), a capture back end stands behind the same front end:
+  commands are recorded in our own encoding in the game's command memory,
+  syncs signal at submit, frames follow the virtual vblank, and each present
+  writes a frame summary (run --capture full adds the command streams and the
+  memory they reference).
 
 5. Audio
 
@@ -316,7 +326,8 @@ JSON results and failure exit codes:
   compare          image comparison with masks and tolerances
   audio            render and analyse audio offline
   run              headless game runs: offscreen Vulkan, muted audio, virtual
-                   clock, input scripts, save import and screenshot checkpoints
+                   clock, input scripts, save import, frame counts (--frames),
+                   frame captures (--capture) and screenshot checkpoints
   bench            benchmark scenarios
   batch            run a manifest of the above in parallel
 
@@ -439,7 +450,8 @@ Implementation order
    instruction census, and shader and asset censuses in knowledge/.
 2. Generate and build every module. Prove CPU cases against the reference.
 3. Boot headless with system bindings until the first frame is submitted,
-   with no unbound export left on that path.
+   with no unbound export left on that path. The game opens its
+   AudioRenderer before its first frame, so this step includes muted audio.
 4. Bring up NVN on Vulkan with ahead-of-time shaders, until the first
    reference set matches offscreen.
 5. Add input, audio, saves and settings. Play on Windows, then Linux.

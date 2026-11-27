@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/sha256.h"
+#include "cpu/service_entries.h"
 #include "cpu/stop.h"
 
 #ifdef _WIN32
@@ -185,6 +186,7 @@ u64 arena_carve(u64 size, u64 alignment) {
 }
 
 static_assert(layout::kRuntimeEntrySlots == kRuntimeEntryCount, "layout.h and dispatch.h must agree on the runtime entries");
+static_assert(layout::kServiceEntrySlots == kServiceEntryCapacity, "layout.h and service_entries.h must agree on the service entries");
 
 namespace {
 

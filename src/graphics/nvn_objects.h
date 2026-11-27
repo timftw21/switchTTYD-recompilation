@@ -1,0 +1,213 @@
+#pragma once
+// The host side of NVN's objects. The game owns the storage of every NVN object (the device, a queue, a memory pool, a texture, ...)
+// and calls Initialize on it; here Initialize makes one of the structures below and keeps a pointer to it inside the game's storage, so
+// the object is still the game's to place and to copy where the console allows (only builders and state objects are copied, and those
+// stay plain state, nvn_state.cpp). Finalize frees the structure.
+//
+// Where the pointer sits: the first 8 bytes of the storage, except for the device. The device's storage begins with two words the
+// driver's own pure functions read and write (the window origin mode at +0 and the depth mode at +4, sdk 0x44f4c0 to 0x44f614), so its
+// pointer is at +8.
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <vector>
+
+#include "common/bytes.h"
+#include "cpu/context.h"
+
+namespace ttyd {
+
+// The object kinds the report counts.
+enum class NvnKind : u8 { Device, Queue, MemoryPool, Buffer, Texture, TexturePool, Sampler, SamplerPool, Program, Sync, Event, Window, CommandBuffer, Count };
+const char* nvn_kind_name(NvnKind kind);
+
+struct NvnHeader {
+    explicit NvnHeader(NvnKind k) : kind(k) {}
+    NvnKind kind;
+    u32 id = 0;       // creation order within the kind, starting at 1: the debug id the game can ask for
+    u64 storage = 0;  // the game's storage address
+};
+
+// ---- the GPU's view of memory ---------------------------------------------------------------------------------------------------
+
+struct NvnPool : NvnHeader {
+    NvnPool() : NvnHeader(NvnKind::MemoryPool) {}
+    u64 memory = 0;   // the guest address of the pool's memory (page aligned): CPU-visible pools stay where the game put them
+    u64 size = 0;
+    u32 flags = 0;    // NVNmemoryPoolFlags as the game set them in the builder
+    u64 gpu_base = 0; // the GPU virtual address of byte 0 of the pool, in the address space of our own (nvn_memory.cpp)
+    bool cpu_visible = false;
+    bool virtual_pool = false;
+    u64 device = 0;   // the game's device storage
+};
+
+struct NvnBuffer : NvnHeader {
+    NvnBuffer() : NvnHeader(NvnKind::Buffer) {}
+    NvnPool* pool = nullptr;
+    u64 offset = 0, size = 0;
+};
+
+// ---- textures and samplers ---------------------------------------------------------------------------------------------------------
+
+struct NvnTexture : NvnHeader {
+    NvnTexture() : NvnHeader(NvnKind::Texture) {}
+    u32 target = 0, format = 0, flags = 0, samples = 0, depth_stencil_mode = 0;
+    u32 width = 0, height = 0, depth = 0, levels = 0, stride = 0;
+    u32 swizzle[4] = {};
+    NvnPool* pool = nullptr;
+    u64 offset = 0;
+    u64 size = 0, alignment = 0;  // what the driver's own layout code said for this builder (nvnTextureGetStorageSize)
+    u64 gpu_address = 0;
+};
+
+// ---- the display: windows, syncs, events ---------------------------------------------------------------------------------------
+
+struct NvnSync : NvnHeader {
+    NvnSync() : NvnHeader(NvnKind::Sync) {}
+    std::atomic<bool> signaled{false};
+    u64 signal_order = 0;  // which signal this was (1 for the first sync signalled in the run), 0 while unsignalled
+};
+
+struct NvnEvent : NvnHeader {
+    NvnEvent() : NvnHeader(NvnKind::Event) {}
+    NvnPool* pool = nullptr;
+    u64 offset = 0;
+    u32* value = nullptr;  // the 32-bit word the event lives in (the pool's CPU memory)
+};
+
+struct NvnWindow : NvnHeader {
+    NvnWindow() : NvnHeader(NvnKind::Window) {}
+    u64 device = 0, native_window = 0;
+    u32 texture_count = 0, active_count = 0, present_interval = 1;
+    u64 texture_storage[4] = {};  // the game's NVNtexture storages, in swap-chain order
+    NvnTexture* textures[4] = {};
+    u32 crop[4] = {};
+    // Swap chain state (nvn_window.cpp): the texture on screen, the textures queued for the next flips, the last one handed out.
+    s32 front = -1, last_acquired = -1;
+    u32 queued_mask = 0;    // bit i: texture i is presented and waiting for its flip
+    u32 acquired_mask = 0;  // bit i: texture i is handed out and not yet presented
+    u64 presents = 0;
+};
+
+// ---- descriptor pools, programs, queues, command buffers ---------------------------------------------------------------------------
+
+// A texture or sampler descriptor pool: which texture (and a copy of its view state) or sampler (a copy of its 48 bytes of state) the
+// game registered under each id. The console's driver writes hardware descriptors into the pool's memory for this; the capture
+// back end keeps the registration instead.
+struct NvnDescriptorPool : NvnHeader {
+    explicit NvnDescriptorPool(NvnKind kind) : NvnHeader(kind) {}
+    NvnPool* pool = nullptr;
+    u64 offset = 0;
+    u32 count = 0;                    // descriptors the pool holds
+    struct Entry {
+        u64 object = 0;               // the game's NVNtexture or NVNsampler storage
+        u8 state[48] = {};            // the texture view (32 bytes of driver-layout state) or the sampler's 48 bytes at registration
+    };
+    std::vector<Entry> entries;       // by id, sized on first use
+};
+
+// One shader stage of a program: the code the game gave and a hash of it and of its control section (the identity step 1's BNSH
+// variations are matched by).
+struct NvnShaderStage {
+    u32 stage = 0;                    // NVNshaderStage as the control section says (vertex 0, tessellation control 1, ..., fragment 4, compute 5)
+    u64 code_address = 0;             // the GPU address of the code
+    u64 control = 0;                  // the guest address of the control section
+    u64 code_size = 0, control_size = 0;
+    u64 extra = 0;                    // the extra 64-bit value of nvnProgramSetShadersExt, 0 for nvnProgramSetShaders
+    u64 code_hash = 0, control_hash = 0;
+};
+
+struct NvnProgram : NvnHeader {
+    NvnProgram() : NvnHeader(NvnKind::Program) {}
+    std::vector<NvnShaderStage> stages;
+};
+
+struct NvnQueue : NvnHeader {
+    NvnQueue() : NvnHeader(NvnKind::Queue) {}
+    u32 flags = 0;
+    u64 command_memory_used = 0, control_memory_used = 0;
+    u64 submits = 0;
+};
+
+struct NvnCommandBuffer : NvnHeader {
+    NvnCommandBuffer() : NvnHeader(NvnKind::CommandBuffer) {}
+    u64 device = 0;
+    // Command memory: the chunk being written (words), its soft limit (the last 16 bytes are kept for the jump to the next chunk), and
+    // its hard end. The numbers the game can read are the current chunk's (as the driver's are, sdk 0x444440).
+    u32* chunk_begin = nullptr;
+    u32* cursor = nullptr;
+    u32* soft_end = nullptr;
+    u32* hard_end = nullptr;
+    u32* recording_start = nullptr;   // where this recording's first command is
+    u32* registered = nullptr;        // the start of the commands written since the last boundary (the last record in control memory)
+    u32* first_chunk_end = nullptr;   // where the first chunk's part of this recording ends (for the handle's length)
+    bool chunk_changed = false;       // the recording moved to another chunk
+    // Control memory: the game's memory for the driver's own bookkeeping; here a record per command chunk (the chunk's start and size).
+    u8* control_begin = nullptr;
+    u8* control_cursor = nullptr;
+    u8* control_end = nullptr;
+    // The out-of-memory callback: void (*)(NVNcommandBuffer*, event, size_t minimum, void* data); event 0 command memory, 1 control.
+    u64 callback = 0, callback_data = 0;
+    bool command_callback_enabled = true, control_callback_enabled = true;
+    bool recording = false;
+    u32 copy_row_stride = 0, copy_image_stride = 0;
+    u64 commands_recorded = 0;
+};
+
+// ---- the device -----------------------------------------------------------------------------------------------------------------
+
+// What the device reports about the GPU (nvnDeviceGetInteger). The Switch's GPU is a GM20B: two streaming multiprocessors, each holding
+// up to 64 warps. The numbers here are the ones nvn_device.cpp documents with their evidence.
+struct NvnDevice : NvnHeader {
+    NvnDevice() : NvnHeader(NvnKind::Device) {}
+    u32 flags = 0;
+    u32 sm_count = 2;
+    u32 warps_per_sm = 64;
+    std::atomic<u64> fast_clears{0};  // clear values the game registered
+};
+
+NvnDevice* nvn_device();  // the one device, null before nvnDeviceInitialize
+
+// Every live texture, in creation order (the frame summary and the full capture list them).
+void nvn_textures_for_each(const std::function<void(const NvnTexture&)>& visit);
+// The GPU's clock, nanoseconds since the run began: the guest's own CNTPCT clock (19.2 MHz), so timestamps a queue writes agree with the time the game reads.
+u64 nvn_gpu_time_ns();
+
+// ---- the GPU virtual address space (nvn_memory.cpp) ----------------------------------------------------------------------------
+
+// The GPU addresses are ours: a bump allocator from kGpuBase, 64 KiB aligned like the GPU's big pages, never reused, so the address of a
+// buffer or texture depends only on the order the game created its pools in. They are what nvnBufferGetAddress and
+// nvnTextureGetTextureAddress return and what command streams carry.
+inline constexpr u64 kGpuBase = 0x0000'0001'0000'0000ull;
+inline constexpr u64 kGpuPageSize = 0x1'0000;
+NvnPool* nvn_pool_at_gpu(u64 gpu_address);         // the pool whose range holds the address, or null
+void* nvn_gpu_to_host(u64 gpu_address, u64 size);  // the guest memory behind [address, address + size): null unless one CPU-visible pool holds all of it
+// The same for the host's own use (hashing shader code, capturing memory): any non-virtual pool, whatever its CPU access flags say (they bind the game, not us).
+void* nvn_gpu_memory(u64 gpu_address, u64 size);
+void nvn_pools_for_each(const std::function<void(const NvnPool&)>& visit);
+
+// ---- the registry the report reads -----------------------------------------------------------------------------------------------
+
+// Every object that was created, in order, with whether it is still alive. Created and finalized from guest threads.
+struct NvnRegistry {
+    std::mutex lock;
+    u64 created[static_cast<size_t>(NvnKind::Count)] = {};
+    u64 finalized[static_cast<size_t>(NvnKind::Count)] = {};
+};
+NvnRegistry& nvn_registry();
+// Notes a new object: sets its id and storage and counts it. The storage is the game's.
+void nvn_register_object(NvnHeader& object, u64 storage);
+void nvn_unregister_object(NvnHeader& object);
+
+// The game's storage of an object and our structure behind it.
+template <class T>
+T* nvn_object_at(u64 storage, size_t handle_offset = 0) {
+    return *reinterpret_cast<T**>(storage + handle_offset);
+}
+template <class T>
+void nvn_set_object(u64 storage, T* object, size_t handle_offset = 0) {
+    *reinterpret_cast<T**>(storage + handle_offset) = object;
+}
+
+}  // namespace ttyd

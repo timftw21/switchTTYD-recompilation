@@ -2,7 +2,8 @@
 //
 //   contents  the game's RomFS, read-only, from the verified files in data/local/romfs (knowledge/romfs_index.tsv is the index).
 //             Files are read positionally from the host file; nothing is loaded whole. The names, sizes and error codes are the
-//             console's: paths are "contents:/dir/name", directories list their sub-directories and then their files, each by name.
+//             console's: paths are "contents:/dir/name", directories list their sub-directories and then their files, in the order of the
+//             image's own sibling lists (extract recorded it in romfs_index.tsv).
 //   save      the user's save data in a per-run directory, in the console's layout (the files the game writes, as files). Writes
 //             go to a working tree; Commit builds a new tree and swaps it in with renames, so a crash leaves the old or the new save,
 //             never half of one. The size and the journal size are the control data's (4 MiB each); a write that would not fit
@@ -43,6 +44,7 @@
 #include <unistd.h>
 #endif
 
+#include "cpu/arena.h"
 #include "system/bindings.h"
 #include "system/kernel.h"
 #include "system/native.h"
@@ -183,58 +185,71 @@ struct Rom {
     u64 cache_size = 0;                          // nn::fs::QueryMountRomCacheSize
 } g_rom;
 
-// A RomFS image's four metadata tables, sized as the standard builders lay them out: a hash table of u32 buckets for the directories
-// and one for the files, then the entries (24 bytes plus the name rounded up to 4 for a directory, 32 for a file). The SDK's answer
-// is the sum of the four table sizes in the image header, rounded up to 8 (RomFsFileSystem::GetRequiredWorkingMemorySize, sdk 0xe3f68).
-u64 hash_buckets(u64 entries) {
-    if (entries < 3) return 3;
-    if (entries < 19) return entries | 1;
-    u64 count = entries;
-    while (count % 2 == 0 || count % 3 == 0 || count % 5 == 0 || count % 7 == 0 || count % 11 == 0 || count % 13 == 0 || count % 17 == 0) ++count;
-    return count;
+// The number after "key": in the JSON text (the files knowledge/ holds are written by our own JsonWriter, one key per line).
+u64 json_number(std::string_view text, std::string_view key, const fs::path& file) {
+    const std::string quoted = "\"" + std::string(key) + "\"";
+    const size_t at = text.find(quoted);
+    if (at == std::string_view::npos) fail("{} has no {}: run ttyd-tool extract again", display(file), key);
+    size_t i = text.find(':', at) + 1;
+    while (i < text.size() && text[i] == ' ') ++i;
+    u64 value = 0;
+    for (; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) value = value * 10 + static_cast<u64>(text[i] - '0');
+    return value;
 }
 
+// Reads the index (knowledge/romfs_index.tsv: path, size, sha256, source, kind, order). Each directory's listing is the order
+// column's: the order of the image's own sibling lists, child directories first, then files (ttyd-tool extract recorded it).
+// The size nn::fs::QueryMountRomCacheSize reports is the SDK's formula over the image header's four table sizes
+// (RomFsFileSystem::GetRequiredWorkingMemorySize, sdk 0xe3f68: the sizes at header offsets 0x10, 0x20, 0x30 and 0x40 added up and
+// rounded up to 8), which extract recorded in knowledge/supported_target.json (romfs summary).
 void load_rom(const PlatformConfig& config) {
     const std::vector<u8> bytes = read_file(config.romfs_index);
     const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     g_rom.root = config.romfs_root;
     g_rom.dirs[""];
-    size_t start = text.find('\n') + 1;  // the header row
+    struct Child {
+        u64 order;
+        std::string name;
+        bool directory;
+    };
+    std::map<std::string, std::vector<Child>> children;  // directory path -> its children, in file order
+    size_t start = text.find('\n') + 1;                    // the header row
     while (start < text.size()) {
         size_t end = text.find('\n', start);
         if (end == std::string_view::npos) end = text.size();
         const std::string_view line = text.substr(start, end - start);
         start = end + 1;
         if (line.empty()) continue;
-        const size_t a = line.find('\t'), b = line.find('\t', a + 1);
-        if (a == std::string_view::npos || b == std::string_view::npos) fail("{}: a row without a size", display(config.romfs_index));
-        const std::string path(line.substr(0, a));
-        u64 size = 0;
-        for (const char ch : line.substr(a + 1, b - a - 1)) size = size * 10 + static_cast<u64>(ch - '0');
-        g_rom.files[path] = size;
-        // Every directory on the way, and each one's children.
-        std::string dir;
-        size_t at = 0;
-        for (size_t slash; (slash = path.find('/', at)) != std::string::npos; at = slash + 1) {
-            const std::string name = path.substr(at, slash - at);
-            g_rom.dirs[dir].dirs.push_back(name);
-            dir += (dir.empty() ? "" : "/") + name;
-            g_rom.dirs[dir];
+        std::string_view column[6];
+        size_t from = 0;
+        for (std::string_view& field : column) {
+            const size_t tab = line.find('\t', from);
+            field = line.substr(from, tab == std::string_view::npos ? std::string_view::npos : tab - from);
+            from = tab == std::string_view::npos ? line.size() : tab + 1;
         }
-        g_rom.dirs[dir].files.push_back(path.substr(at));
-    }
-    u64 dir_meta = 0, file_meta = 0;
-    for (auto& [path, node] : g_rom.dirs) {
-        std::sort(node.dirs.begin(), node.dirs.end());
-        node.dirs.erase(std::unique(node.dirs.begin(), node.dirs.end()), node.dirs.end());
-        std::sort(node.files.begin(), node.files.end());
+        if (column[0].empty() || column[4].empty() || column[5].empty()) fail("{}: a row without its kind and order: run ttyd-tool extract again", display(config.romfs_index));
+        const std::string path(column[0]);
+        const bool directory = column[4] == "directory";
+        u64 order = 0, size = 0;
+        for (const char ch : column[5]) order = order * 10 + static_cast<u64>(ch - '0');
+        if (!directory)
+            for (const char ch : column[1]) size = size * 10 + static_cast<u64>(ch - '0');
         const size_t slash = path.rfind('/');
-        const size_t name = path.empty() ? 0 : path.size() - (slash == std::string::npos ? 0 : slash + 1);
-        dir_meta += 0x18 + ((name + 3) & ~size_t{3});
-        for (const std::string& f : node.files) file_meta += 0x20 + ((f.size() + 3) & ~size_t{3});
+        const std::string parent = slash == std::string::npos ? "" : path.substr(0, slash);
+        children[parent].push_back({order, slash == std::string::npos ? path : path.substr(slash + 1), directory});
+        if (directory) g_rom.dirs[path];
+        else g_rom.files[path] = size;
     }
-    const u64 total = hash_buckets(g_rom.dirs.size()) * 4 + dir_meta + hash_buckets(g_rom.files.size()) * 4 + file_meta;
-    g_rom.cache_size = std::max<u64>((total + 7) & ~u64{7}, 32);
+    for (auto& [path, list] : children) {
+        std::sort(list.begin(), list.end(), [](const Child& a, const Child& b) { return a.order < b.order; });
+        RomDir& node = g_rom.dirs.at(path);
+        for (const Child& child : list) (child.directory ? node.dirs : node.files).push_back(child.name);
+    }
+    const std::vector<u8> target = read_file(config.supported_target);
+    const std::string_view json(reinterpret_cast<const char*>(target.data()), target.size());
+    const u64 total = json_number(json, "directory_hash_table_size", config.supported_target) + json_number(json, "directory_meta_table_size", config.supported_target) +
+                      json_number(json, "file_hash_table_size", config.supported_target) + json_number(json, "file_meta_table_size", config.supported_target);
+    g_rom.cache_size = (total + 7) & ~u64{7};
     g_rom.loaded = true;
 }
 
@@ -718,6 +733,9 @@ u32 read_native(const File& file, s64 offset, u8* out, u64 size, bool exact, u64
     if (exact && (start > length || size > length - start)) return kOutOfRange;
     const u64 count = start >= length ? 0 : std::min(size, length - start);
     if (count) {
+        // The operating system fills the guest's buffer, and a heap page the guest has not touched yet is still uncommitted (it commits
+        // on the first access by guest code, which a kernel write is not): commit the pages first.
+        arena_demand_touch(reinterpret_cast<u64>(out), count);
         if (file.rom) {
             try {
                 file.rom->read(start, {out, count});
