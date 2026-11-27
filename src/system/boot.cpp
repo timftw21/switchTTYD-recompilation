@@ -1,0 +1,438 @@
+// ttyd-tool run --headless (DESIGN.txt sections 3 and 8): the process start and the run report.
+//
+// The console's loader maps rtld, main, subsdk0 and sdk and starts the main thread at rtld's entry, which relocates the
+// modules, links them in a list and calls nn::init::Start. This loader has already linked the modules (src/recompiler/link.cpp),
+// so the start below does what rtld does after that, from rtld's own code (nnrtld, read with ttyd-tool inspect rtld):
+//
+//   at entry          x0 = 0, x1 = the main thread's handle; sp = top of the main thread's stack (the NPDM asks for 1 MiB);
+//                     TPIDRRO_EL0 = the thread's TLS block (zero), TPIDR_EL0 = 0, FPCR = 0, every other register 0
+//   rtld calls        nn::init::Start(x0 = main thread handle, x1 = the base of the module that follows rtld in memory (main),
+//                     x2 = rtld+0x13b0, x3 = rtld+0x860, x4 = rtld+0x8b0)
+//     x2 sets a flag in rtld's data that lets a user exception reach nn::os::detail::UserExceptionHandler (nothing here raises one)
+//     x3 runs every module's DT_INIT in list order: sdk, subsdk0, main, rtld (modules are pushed at the front of the list as
+//        they are found in address order). DT_INIT runs the module's init_array. subsdk0 is not loaded, rtld's own init is its own.
+//     x4 runs DT_FINI in the reverse order: rtld, subsdk0, main, sdk.
+//   after Start      rtld spins on `b .`: Start must not return.
+//
+// The three function pointers are runtime entries (cpu/dispatch.h): addresses in the bindings range that dispatch to the
+// native functions below, so guest code can call them like any function pointer.
+
+#include "system/boot.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <print>
+#include <thread>
+
+#include "common/memory.h"
+#include "cpu/arena.h"
+#include "cpu/dispatch.h"
+#include "cpu/stop.h"
+#include "system/bindings.h"
+#include "system/kernel.h"
+#include "system/log.h"
+#include "system/selftest.h"
+#include "system/native.h"
+
+namespace ttyd {
+
+#ifndef TTYD_HAVE_GUEST
+
+int command_run(const InstallPaths&, const RunOptions&, JsonWriter& result) {
+    result.field("ok", false);
+    result.field("error", "the generated code is not part of this build: run ttyd-tool recompile --stage all, then build again");
+    return 1;
+}
+
+#else
+
+const GuestTables& guest_tables();
+
+namespace {
+
+constexpr u32 kEntrySentinel = 0;  // x30 of guest_call and of thread entries (threads.cpp sets it)
+constexpr u32 kEntryStart = 1, kEntryEnableExceptions = 2, kEntryRunInitializers = 3, kEntryRunFinalizers = 4;
+constexpr const char* kStartSymbol = "_ZN2nn4init5StartEmmPFvvES2_S2_";
+
+struct RunState {
+    InstallPaths paths;
+    RunOptions options;
+    std::chrono::steady_clock::time_point started;
+    u64 start_function = 0;
+    double cpu_at_start = 0;  // process CPU seconds when the guest started (the arena mapping before it is not the guest's)
+    std::atomic<u64> calls[8]{};
+    std::atomic<bool> exceptions_enabled{false};
+} g_run;
+
+// ---- the stand-ins for rtld -----------------------------------------------------------------------------------------
+
+void rtld_start(Context& c) {
+    const GuestTables& tables = *tables_installed();
+    ++g_run.calls[kEntryStart];
+    const u64 handle = static_cast<u32>(c.x[1]);  // rtld: w19 = w1
+    guest_call(c, g_run.start_function,
+               {handle, tables.modules[0].base, runtime_entry_address(kEntryEnableExceptions), runtime_entry_address(kEntryRunInitializers),
+                runtime_entry_address(kEntryRunFinalizers)});
+    guest_stop(c, StopReason::NoReturnReturned, g_run.start_function, 0, "nn::init::Start returned (rtld spins forever after it)");
+}
+
+void rtld_enable_exceptions(Context&) {
+    ++g_run.calls[kEntryEnableExceptions];
+    g_run.exceptions_enabled.store(true);
+}
+
+void rtld_run_initializers(Context& c) {
+    ++g_run.calls[kEntryRunInitializers];
+    const GuestTables& tables = *tables_installed();
+    for (size_t i = tables.module_count; i-- > 0;)  // sdk, then main
+        if (tables.modules[i].init_function) guest_call(c, tables.modules[i].init_function, {tables.modules[i].init_function});
+}
+
+void rtld_run_finalizers(Context& c) {
+    ++g_run.calls[kEntryRunFinalizers];
+    const GuestTables& tables = *tables_installed();
+    for (size_t i = 0; i < tables.module_count; ++i)  // main, then sdk
+        if (tables.modules[i].fini_function) guest_call(c, tables.modules[i].fini_function, {tables.modules[i].fini_function});
+}
+
+// ---- reports -----------------------------------------------------------------------------------------------------------------
+
+
+std::string hex64(u64 v) { return std::format("0x{:016x}", v); }
+
+// An address as the reports name it: module and offset, the function it is in (an exported symbol when it has one).
+void write_address(JsonWriter& json, std::string_view key, u64 address) {
+    json.key(key).begin_object().field("address", hex64(address));
+    if (const GuestModuleInfo* m = module_at(address)) {
+        json.field("module", m->name).field("module_offset", std::format("0x{:08x}", address - m->base));
+        if (const u64 start = function_start_at(address)) {
+            json.field("function", std::format("{}_{:08x}", m->name, start - m->base)).field("function_offset", address - start);
+            u64 offset = 0;
+            if (const char* symbol = symbol_at(address, &offset)) json.field("symbol", symbol).field("readable", symbol_readable(symbol));
+        }
+    } else if (const GuestTables* t = tables_installed(); t && address >= t->bindings_base && address < t->bindings_end) {
+        json.field("module", "bindings");
+        u64 offset = 0;
+        if (const char* symbol = symbol_at(address, &offset)) json.field("symbol", symbol);
+    }
+    json.end_object();
+}
+
+std::string thread_name(const KThread& t) {
+    if (!t.tls || !host_readable(t.tls + 0x1F8, 8)) return {};
+    // nn::os::GetCurrentThread reads the ThreadType* at TLS+0x1F8, and GetThreadNamePointer the name pointer at ThreadType+0x1A0.
+    const u64 type = *reinterpret_cast<const u64*>(t.tls + 0x1F8);
+    if (!type || !host_readable(type + 0x1A0, 8)) return {};
+    const u64 name = *reinterpret_cast<const u64*>(type + 0x1A0);
+    std::string out;
+    for (u64 i = 0; name && i < 64 && host_readable(name + i, 1); ++i) {
+        const char ch = *reinterpret_cast<const char*>(name + i);
+        if (ch == 0) break;
+        out += ch;
+    }
+    return out;
+}
+
+// pc, the link register and then the frame-pointer chain (AAPCS64 frame records: [fp] = the caller's fp, [fp+8] = the return address).
+void write_backtrace(JsonWriter& json, std::string_view key, u64 pc, const Context& c) {
+    json.key(key).begin_array();
+    std::vector<u64> frames;
+    if (pc) frames.push_back(pc);
+    if (c.x[30]) frames.push_back(c.x[30]);
+    u64 fp = c.x[29];
+    for (int depth = 0; depth < 48 && fp != 0 && (fp & 7) == 0 && fp >= layout::kArenaBase && fp < layout::kArenaEnd && host_readable(fp, 16); ++depth) {
+        const u64 lr = *reinterpret_cast<const u64*>(fp + 8), next = *reinterpret_cast<const u64*>(fp);
+        if (lr == 0) break;
+        if (frames.empty() || frames.back() != lr) frames.push_back(lr);
+        if (next <= fp) break;  // frame records go up the stack
+        fp = next;
+    }
+    for (const u64 address : frames) {
+        json.begin_object().field("address", hex64(address));
+        if (const GuestModuleInfo* m = module_at(address)) {
+            json.field("module", m->name).field("module_offset", std::format("0x{:08x}", address - m->base));
+            if (const u64 start = function_start_at(address)) {
+                json.field("function", std::format("{}_{:08x}", m->name, start - m->base));
+                u64 offset = 0;
+                if (const char* symbol = symbol_at(address, &offset)) json.field("symbol", symbol).field("readable", symbol_readable(symbol));
+            }
+        } else {
+            u64 offset = 0;
+            if (const char* symbol = symbol_at(address, &offset)) json.field("symbol", symbol);
+        }
+        json.end_object();
+    }
+    json.end_array();
+}
+
+struct HostFunctionIndex {
+    std::vector<std::pair<u64, u64>> by_host;  // host function pointer -> guest address
+    void build(const GuestTables& tables) {
+        for (size_t p = 0; p < tables.part_count; ++p)
+            for (size_t i = 0; i < tables.parts[p].count; ++i)
+                by_host.emplace_back(reinterpret_cast<u64>(tables.parts[p].entries[i].fn), tables.parts[p].entries[i].address);
+        std::sort(by_host.begin(), by_host.end());
+    }
+    // The guest function whose host code starts at or before `ip` (the nearest one: close to right inside generated code).
+    u64 find(u64 ip) const {
+        auto it = std::upper_bound(by_host.begin(), by_host.end(), std::make_pair(ip, ~u64{0}));
+        return it == by_host.begin() ? 0 : std::prev(it)->second;
+    }
+};
+
+const char* wait_kind_name(WaitKind kind) {
+    switch (kind) {
+        case WaitKind::None: return "none";
+        case WaitKind::Lock: return "arbitrate_lock";
+        case WaitKind::ConditionVariable: return "process_wide_key";
+        case WaitKind::Address: return "wait_for_address";
+        case WaitKind::Synchronization: return "wait_synchronization";
+        case WaitKind::Sleep: return "sleep";
+    }
+    return "?";
+}
+
+const char* thread_state_name(ThreadState s) {
+    switch (s) {
+        case ThreadState::Created: return "created";
+        case ThreadState::Running: return "running";
+        case ThreadState::Blocked: return "blocked";
+        case ThreadState::Exited: return "exited";
+    }
+    return "?";
+}
+
+void write_threads(JsonWriter& json, bool sample_host) {
+    HostFunctionIndex index;
+    if (sample_host) index.build(*tables_installed());
+    json.key("threads").begin_array();
+    threads_for_each([&](KThread& t) {
+        const ThreadState state = t.state.load();
+        json.begin_object().field("id", t.id).field("state", thread_state_name(state));
+        const std::string name = thread_name(t);
+        if (!name.empty()) json.field("name", name);
+        json.field("priority", static_cast<s64>(t.priority.load())).field("core_mask", t.core_mask.load()).field("ideal_core", static_cast<s64>(t.ideal_core.load()));
+        write_address(json, "entry", t.entry);
+        json.field("stack_top", hex64(t.stack_top)).field("tls", hex64(t.tls));
+        if (state == ThreadState::Blocked) {
+            json.key("waiting").begin_object().field("kind", wait_kind_name(t.wait_kind));
+            if (t.wait_address) json.field("address", hex64(t.wait_address));
+            if (t.wait_key) json.field("key", hex64(t.wait_key));
+            json.end_object();
+        }
+        json.field("svc_count", t.svc_count.load());
+        const u32 last = t.last_svc.load();
+        if (t.svc_count.load()) {
+            json.key("last_svc").begin_object().field("number", last).field("name", svc_name(last));
+            write_address(json, "site", t.last_svc_site.load());
+            json.end_object();
+        }
+        json.field("cpu_seconds", host_thread_cpu_seconds(t.host));
+        if (sample_host && state != ThreadState::Exited) {
+            host_thread_suspend(t.host);
+            const u64 ip = host_thread_ip(t.host);
+            host_thread_resume(t.host);
+            if (ip) {
+                json.key("host_ip").begin_object().field("rip", hex64(ip));
+                json.field("in_translated_code_or_runtime", host_in_own_image(ip));
+                if (host_in_own_image(ip))
+                    if (const u64 guest = index.find(ip)) write_address(json, "nearest_guest_function", guest);
+                json.end_object();
+            }
+        }
+        if (state != ThreadState::Exited && state != ThreadState::Created) write_backtrace(json, "backtrace", t.last_svc_site.load(), t.ctx);
+        json.end_object();
+    });
+    json.end_array();
+}
+
+struct Ending {
+    std::string reason;   // stop reason name, or process_exit, timeout, hang, memory_limit, cpu_limit
+    std::string message;
+    bool expected = false;
+    const Context* context = nullptr;  // the stopping thread's registers, when a guest thread stopped
+    u64 address = 0, arg = 0;
+    std::string text;
+};
+
+[[noreturn]] void finish(const Ending& ending) {
+    Ending end = ending;
+    if (!g_run.options.selftest.empty()) end.expected = end.reason == selftest_expected_end(g_run.options.selftest) && selftest_failures() == 0;
+    const MemoryUse memory = memory_use();
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_run.started).count();
+    const double cpu = host_process_cpu_seconds() - g_run.cpu_at_start;
+    JsonWriter json;
+    json.begin_object().field("command", "run").field("mode", "headless");
+    json.field("ok", end.expected);
+    json.key("end").begin_object().field("reason", end.reason).field("message", end.message).field("expected", end.expected).end_object();
+    if (end.context) {
+        const Context& c = *end.context;
+        json.key("stop").begin_object().field("reason", end.reason).field("message", end.message);
+        write_address(json, "site", end.address);
+        json.field("arg", hex64(end.arg));
+        if (!end.text.empty()) json.field("text", end.text);
+        json.field("thread", c.thread_id);
+        write_address(json, "caller", c.x[30]);
+        json.key("x").begin_array();
+        for (const u64 r : c.x) json.value(hex64(r));
+        json.end_array();
+        json.field("sp", hex64(c.sp)).end_object();
+        write_backtrace(json, "backtrace", end.address, c);
+    }
+    write_threads(json, end.reason == "hang");
+
+    json.key("svcs").begin_array();
+    std::vector<std::pair<u32, u64>> svcs;
+    svc_counts(svcs);
+    for (const auto& [number, count] : svcs) json.begin_object().field("number", number).field("name", svc_name(number)).field("count", count).end_object();
+    json.end_array();
+
+    json.key("bindings").begin_object();
+    json.key("registered").begin_array();
+    for (const NativeBinding& b : native_bindings()) {
+        json.begin_object().field("symbol", b.symbol).field("status", b.status == BindingStatus::Implemented ? "implemented" : "intentionally_empty");
+        if (b.calls) json.field("calls", b.calls->load());
+        json.end_object();
+    }
+    json.end_array();
+    json.key("runtime_entries").begin_array();
+    const char* entries[] = {"thread entry returned (x30 marker)", "rtld: _start", "rtld: enable user exception handler", "rtld: run initializers", "rtld: run finalizers"};
+    for (u32 i = kEntrySentinel; i < 5; ++i) json.begin_object().field("name", entries[i]).field("address", hex64(runtime_entry_address(i))).field("calls", g_run.calls[i].load()).end_object();
+    json.end_array();
+    json.end_object();
+
+    json.key("memory").begin_object();
+    json.field("peak_private_bytes", memory.peak_private_bytes).field("private_bytes", memory.private_bytes).field("peak_working_set_bytes", memory.peak_working_set);
+    json.field("limit_bytes", kPrivateMemoryLimit).field("within_limit", memory.peak_private_bytes <= kPrivateMemoryLimit);
+    json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
+    json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu);
+    json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
+
+    log_flush();
+    json.key("guest_log").begin_object().field("file", display(g_run.paths.local / "reports" / "guest-log.txt"));
+    json.field("bytes", log_bytes_written()).field("dropped_bytes", log_bytes_dropped()).key("last_lines").begin_array();
+    for (const std::string& line : log_last_lines(40)) json.value(line);
+    json.end_array().end_object();
+
+    if (!g_run.options.selftest.empty()) selftest_report(json);
+    json.key("process_start").begin_object();
+    json.field("entry_x0", 0).field("entry_x1", "main thread handle").field("nn_init_Start_arguments", "x0 = main thread handle, x1 = main module base, x2 = rtld exception enable, x3 = run initializers, x4 = run finalizers");
+    json.field("exceptions_enabled", g_run.exceptions_enabled.load()).end_object();
+    json.end_object();
+
+    const std::string text = json.text();
+    try {
+        write_text(g_run.paths.local / "reports" / "run.json", text);
+    } catch (...) {
+    }
+    std::print("{}", text);
+    std::fflush(stdout);
+    std::_Exit(end.expected ? 0 : 1);
+}
+
+void on_stop(const std::string&) {
+    const StopInfo& info = stop_info();
+    Ending end;
+    end.reason = stop_reason_name(info.reason);
+    end.message = stop_reason_text(info.reason);
+    end.expected = info.reason == StopReason::IpcReached || info.reason == StopReason::UnimplementedBinding;
+    end.context = stop_current_context();
+    end.address = info.address;
+    end.arg = info.arg;
+    end.text = info.text;
+    finish(end);
+}
+
+}  // namespace
+
+int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter& result) {
+    if (!options.headless) fail("run needs --headless (windowed play is ttyd's job)");
+    (void)result;  // the report is written by finish(), which ends the process
+    if (!options.selftest.empty() && !selftest_known(options.selftest)) fail("unknown self-test {}: use sync, hang, threads, memory or cpu", options.selftest);
+    g_run.paths = paths;
+    g_run.options = options;
+    const GuestTables& tables = guest_tables();
+    tables_install(&tables);
+    for (size_t i = 0; i < tables.symbol_count; ++i)
+        if (std::strcmp(tables.symbols[i].name, kStartSymbol) == 0) g_run.start_function = tables.symbols[i].address;
+    if (!g_run.start_function) fail("{} is not exported by the translated modules", kStartSymbol);
+
+    stop_set_hook(on_stop);
+    std::println(stderr, "run: mapping the linked images into the guest arena");
+    arena_reserve_or_restart();
+    arena_map_images(tables, paths.local / "recompiler");
+    arena_install_fault_handler();
+    host_fine_timer();
+    log_start(paths.local / "reports" / "guest-log.txt");
+
+    KernelConfig config;  // the NPDM's values (knowledge/supported_target.json "npdm"): priority 44, core 0, 1 MiB stack
+    kernel_init(config);
+    kernel_set_trace(options.trace_svc);
+    memory_init(tables);
+    runtime_entry_set(kEntryStart, rtld_start, "rtld: _start");
+    runtime_entry_set(kEntryEnableExceptions, rtld_enable_exceptions, "rtld: enable user exception handler");
+    runtime_entry_set(kEntryRunInitializers, rtld_run_initializers, "rtld: run initializers");
+    runtime_entry_set(kEntryRunFinalizers, rtld_run_finalizers, "rtld: run finalizers");
+
+    g_run.started = std::chrono::steady_clock::now();
+    g_run.cpu_at_start = host_process_cpu_seconds();
+    const u64 stack_base = memory_alloc_main_stack(config.main_stack_size);
+    const u64 entry = options.selftest.empty() ? runtime_entry_address(kEntryStart) : selftest_install(options.selftest);
+    thread_create_main(entry, stack_base + config.main_stack_size);
+    std::println(stderr, "run: started the main thread; running up to {} s", options.seconds);
+
+    // The coordinator: the guest runs on its own threads; this one watches the clock, the guest's progress, memory and CPU use.
+    u64 last_progress = g_progress.load();
+    auto last_progress_time = g_run.started;
+    double cpu_before = host_process_cpu_seconds();
+    auto cpu_before_time = g_run.started;
+    int busy_windows = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto now = std::chrono::steady_clock::now();
+        Ending end;
+        if (process_exit_state().requested.load(std::memory_order_acquire)) {
+            end.reason = "process_exit";
+            end.message = "the guest called ExitProcess";
+            end.expected = process_exit_state().code.load() == 0;
+            finish(end);
+        }
+        if (now - g_run.started > std::chrono::seconds(options.seconds)) {
+            end.reason = "timeout";
+            end.message = std::format("the run reached its {} s limit without stopping", options.seconds);
+            finish(end);
+        }
+        const u64 progress = g_progress.load();
+        if (progress != last_progress) {
+            last_progress = progress;
+            last_progress_time = now;
+        } else if (now - last_progress_time > std::chrono::seconds(10)) {
+            end.reason = "hang";
+            end.message = "no guest thread made progress for 10 s (every thread is blocked or spinning)";
+            finish(end);
+        }
+        if (memory_use().private_bytes > kPrivateMemoryLimit) {
+            end.reason = "memory_limit";
+            end.message = "the run's private memory passed 4 GiB";
+            finish(end);
+        }
+        if (now - cpu_before_time >= std::chrono::seconds(1)) {
+            const double cpu = host_process_cpu_seconds();
+            const double cores = (cpu - cpu_before) / std::chrono::duration<double>(now - cpu_before_time).count();
+            busy_windows = cores > 4.0 ? busy_windows + 1 : 0;
+            cpu_before = cpu;
+            cpu_before_time = now;
+            if (busy_windows >= 3) {
+                end.reason = "cpu_limit";
+                end.message = std::format("the run kept more than 4 cores busy for 3 s (last second: {:.1f} cores)", cores);
+                finish(end);
+            }
+        }
+    }
+}
+
+#endif
+
+}  // namespace ttyd

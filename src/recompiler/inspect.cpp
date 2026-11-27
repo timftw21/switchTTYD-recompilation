@@ -312,6 +312,14 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
         for (u64 at = first; at + 8 <= last; at += 8) {
             result.begin_object().field("offset", hex8(at)).field("value", std::format("0x{:016x}", load<u64>(nso.image.data() + at)));
             if (offset >= at && offset < at + 8) result.field("here", true);
+            // The dynamic relocation that fills this place at load time, if any.
+            for (const Relocation& r : info.relocation_table) {
+                if (r.offset != at || r.type == R_AARCH64_NONE) continue;
+                result.key("relocation").begin_object().field("type", r.type == R_AARCH64_RELATIVE ? "RELATIVE" : r.type == R_AARCH64_ABS64 ? "ABS64" : r.type == R_AARCH64_GLOB_DAT ? "GLOB_DAT" : r.type == R_AARCH64_JUMP_SLOT ? "JUMP_SLOT" : "other");
+                if (r.symbol != 0 && r.symbol <= info.symbols.size()) result.field("symbol", info.symbols[r.symbol - 1].name);
+                result.field("addend", std::format("0x{:x}", static_cast<u64>(r.addend))).end_object();
+                break;
+            }
             result.end_object();
         }
         result.end_array();

@@ -208,7 +208,7 @@ bool generate_tests(const ProgramAnalysis& analysis, const Hints& hints, const G
             if (const auto word = h.number("word")) trap_words.insert(static_cast<u32>(*word));
     for (const ModuleAnalysis& m : analysis.modules)
         if (!m.analyzed) fail("the tests need the analysis of every module ({} was left out)", m.module->nso.name);
-    emit::Program program(analysis, trap_words);
+    emit::Program program(analysis, trap_words, options.native);
     emit::Stats stats;
     fs::create_directories(options.out_dir);
 

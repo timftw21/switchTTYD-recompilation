@@ -10,6 +10,7 @@
 #include "recompiler/emit.h"
 #include "recompiler/hints.h"
 #include "recompiler/link.h"
+#include "system/bindings.h"
 
 namespace ttyd {
 
@@ -90,6 +91,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         options.out_dir = paths.local / "generated";
         options.shard_window = settings.shard_window;
         options.annotate = settings.annotate;
+        options.native = native_binding_symbols();
         generated_ok = generate_program(analysis, hints, options, result);
         std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
     }
@@ -97,6 +99,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         std::println(stderr, "recompile: generating the CPU test sources in {:.1f} s", seconds_since(start));
         GenerateOptions options;
         options.out_dir = paths.local / "generated_tests";
+        options.native = native_binding_symbols();
         generated_ok = generate_tests(analysis, hints, options, result);
         std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
     }

@@ -37,6 +37,8 @@ struct GuestModuleInfo {
     u64 image_bytes;           // bytes stored in the image file (text, rodata and data)
     const char* image_file;    // file name inside the recompiler output folder
     const char* image_sha256;  // hex
+    u64 init_function;         // guest address of DT_INIT (0: none); it runs the module's static constructors
+    u64 fini_function;         // guest address of DT_FINI (0: none)
 };
 
 // A function entry that has a symbol name (exported functions); sorted by address.
@@ -74,6 +76,13 @@ const GuestTables* tables_installed();  // null until tables_install ran
 
 // The host function for a guest address, or null.
 GuestFn dispatch_find(u64 address);
+
+// Entries the runtime itself hands to guest code (the process start's stand-ins for rtld's callbacks, the return
+// marker of guest_call): the last kRuntimeEntryCount slots of the bindings range. They are not imports; the runtime
+// sets them before the guest starts, and dispatch_find, symbol_at and the stop reports know them.
+inline constexpr u32 kRuntimeEntryCount = 64;
+u64 runtime_entry_address(u32 index);  // needs tables_install
+void runtime_entry_set(u32 index, GuestFn fn, const char* name);
 
 // BLR: x30 is already set and the registers saved. Stops on a null target or a missing entry; `site` is the
 // guest address of the calling instruction.

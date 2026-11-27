@@ -144,9 +144,13 @@ thread. Document any binding that is intentionally empty, with the evidence,
 in knowledge/platform-bindings.tsv. Report binding coverage separately from
 translated code.
 
-- os: guest threads on host threads, with Horizon priorities and core masks
-  recorded. Mutexes, condition variables, events and semaphores use native
-  primitives. Also TLS, ticks, and heap and memory mapping in the guest arena.
+- os: the SDK's nn::os code stays translated, so its structure layouts and
+  lock fast paths are exact. Below it, the kernel calls for threads,
+  synchronisation, memory, time and debug output are native: guest threads on
+  host threads with Horizon priorities and core masks recorded, address
+  arbitration and waits on native primitives, and TLS, heap and memory mapping
+  in the guest arena. The IPC calls stop the run (IpcReached), because every
+  service above them is bound at its nn:: function instead.
 - fs: RomFS from the patched image through a prebuilt index and memory-mapped
   reads. Save data goes in data/user/save/ using the console save layout, so
   console saves can be imported and exported. Commits are atomic.
@@ -302,6 +306,8 @@ JSON results and failure exit codes:
   cpu              --smoke: translated C-library routines against the host;
                    --unicorn, --unicorn-functions: instruction and function
                    cases against Unicorn
+  boot             --plan: the static boot path, its supervisor calls and
+                   the IPC frontier ranked by nn:: family
   shader           translate, validate and compare shaders
   replay           re-render captured frames or single draws offscreen
   compare          image comparison with masks and tolerances
@@ -343,7 +349,7 @@ Install.sh and Play.sh.
   src/install/      NSP verification, decryption, extraction and asset census
   src/recompiler/   NSO loading, AArch64 analysis and C++ generation
   src/cpu/          guest context, memory arena, call tables, CPU helpers
-  src/system/       Switch OS and nn:: bindings
+  src/system/       Switch kernel calls, nn:: bindings and process start
   src/graphics/     NVN on Vulkan and the shader translator
   src/audio/        audio renderer
   src/ui/           SDL3 window, input and ImGui settings

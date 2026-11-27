@@ -29,6 +29,9 @@ enum class StopReason : u32 {
     ReturnToOtherRegister,   // RET through a register other than x30
     MemoryFault,             // the host faulted on a guest access
     UnsupportedFpMode,       // MSR FPCR selecting flush-to-zero or a rounding mode other than to nearest
+    Break,                   // svcBreak: the SDK or the game aborted (reason, argument and size are in the report)
+    IpcReached,              // an IPC supervisor call: the nn:: function that leads here has no native binding yet
+    ThreadLimit,             // the guest asked for more threads than the run allows
 };
 
 const char* stop_reason_name(StopReason reason);
@@ -41,8 +44,20 @@ const char* stop_reason_text(StopReason reason);  // one sentence
 
 inline constexpr int kStopExitCode = 1;
 
-// SVC entry. Stops for now; bindings implement the supervisor calls later and return.
+// SVC entry: hands the call to the kernel layer's handler (src/system/kernel.cpp) with the registers in the context
+// (x0..x7 in, x0..x7 out, as the Horizon ABI says). Without a handler it stops with reason Svc.
 void guest_svc(Context& c, u32 number, u64 address);
+using SvcHandler = void (*)(Context& c, u32 number, u64 address);
+void stop_set_svc_handler(SvcHandler handler);
+
+// What the last stop was, for the hook (filled in before the hook runs).
+struct StopInfo {
+    StopReason reason = StopReason::Trap;
+    u64 address = 0, arg = 0;
+    std::string text;
+    u64 thread = 0;
+};
+const StopInfo& stop_info();
 
 // The report as JSON, for tests and tools that want to see it without ending the process.
 std::string stop_report_json(const Context& c, StopReason reason, u64 address, u64 arg, const char* text);

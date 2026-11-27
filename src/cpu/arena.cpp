@@ -1,5 +1,6 @@
 #include "cpu/arena.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -183,7 +184,69 @@ u64 arena_carve(u64 size, u64 alignment) {
     return address;
 }
 
+static_assert(layout::kRuntimeEntrySlots == kRuntimeEntryCount, "layout.h and dispatch.h must agree on the runtime entries");
+
 namespace {
+
+// Demand ranges. The fault handler reads this table on any thread at any time, so a range is published with
+// atomics: its bitmaps first, then `capacity`. Two bitmaps per range: which 4 KiB pages the guest has mapped (`valid`,
+// set and cleared by the kernel layer under its lock) and which 64 KiB granules are committed (`committed`, set by the
+// handler). A fault commits the granule around a valid page and resumes; a fault on a page that is not valid is a real one.
+struct DemandRange {
+    std::atomic<u64> begin{0}, capacity{0};
+    std::atomic<std::atomic<u64>*> valid{nullptr};
+    std::atomic<std::atomic<u64>*> committed{nullptr};
+};
+constexpr int kDemandRanges = 8;
+DemandRange g_demand[kDemandRanges];
+std::atomic<u64> g_demand_bytes{0};
+constexpr u64 kPagesPerGranule = kDemandGranule / kPageSize;
+
+DemandRange* demand_range(u64 address) {
+    for (DemandRange& r : g_demand)
+        if (r.capacity.load(std::memory_order_acquire) != 0 && address >= r.begin.load(std::memory_order_relaxed) && address < r.begin.load(std::memory_order_relaxed) + r.capacity.load(std::memory_order_relaxed)) return &r;
+    return nullptr;
+}
+
+bool page_valid(const DemandRange& r, u64 page) {
+    return r.valid.load(std::memory_order_acquire)[page / 64].load(std::memory_order_acquire) & (u64{1} << (page % 64));
+}
+
+// Commits granule `granule` of `r`. True when it is committed afterwards (by this call or another thread's).
+bool commit_granule(DemandRange& r, u64 granule) {
+    std::atomic<u64>& word = r.committed.load(std::memory_order_acquire)[granule / 64];
+    const u64 bit = u64{1} << (granule % 64);
+    if (word.load(std::memory_order_acquire) & bit) return true;
+    const u64 start = r.begin.load(std::memory_order_relaxed) + granule * kDemandGranule;
+#ifdef _WIN32
+    if (!VirtualAlloc(reinterpret_cast<void*>(start), kDemandGranule, MEM_COMMIT, PAGE_READWRITE)) return false;
+#else
+    if (mprotect(reinterpret_cast<void*>(start), kDemandGranule, PROT_READ | PROT_WRITE) != 0) return false;
+#endif
+    if (!(word.fetch_or(bit, std::memory_order_acq_rel) & bit)) g_demand_bytes.fetch_add(kDemandGranule, std::memory_order_relaxed);
+    return true;
+}
+
+// Commits the granule holding `address` when the page is one the guest has mapped. True when the access can be retried: the
+// granule is committed now, or another thread just committed it.
+bool demand_fault(u64 address) {
+    DemandRange* r = demand_range(address);
+    if (!r) return false;
+    const u64 offset = address - r->begin.load(std::memory_order_relaxed);
+    if (!page_valid(*r, offset / kPageSize)) return false;
+    const u64 granule = offset / kDemandGranule;
+    const bool was_committed = r->committed.load(std::memory_order_acquire)[granule / 64].load(std::memory_order_acquire) & (u64{1} << (granule % 64));
+    if (was_committed) {
+        // Committed already: another thread got there first, and a retry succeeds. A fault that keeps coming back at the same
+        // address has another cause (the guest removed access to the page), so it is a real fault.
+        thread_local u64 last_address = 0;
+        thread_local u32 repeats = 0;
+        repeats = address == last_address ? repeats + 1 : 0;
+        last_address = address;
+        return repeats < 1000;
+    }
+    return commit_granule(*r, granule);
+}
 
 [[noreturn]] void fault_stop(u64 fault_address, u64 host_ip, bool write) {
     static Context fallback{};
@@ -201,6 +264,8 @@ bool in_own_image(u64 ip) {
 
 LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    // First touch of demand memory: from generated code, or from the runtime and the C library copying into guest memory.
+    if (demand_fault(info->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
     // A fault raised by another module is not a guest fault: a library that commits memory on demand through its own
     // handler (Unicorn does that for its translated-code buffer) must reach it.
     if (!in_own_image(reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress))) return EXCEPTION_CONTINUE_SEARCH;
@@ -210,11 +275,77 @@ LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
 #else
 void signal_handler(int, siginfo_t* info, void* context) {
     (void)context;
+    if (demand_fault(reinterpret_cast<u64>(info->si_addr))) return;
     fault_stop(reinterpret_cast<u64>(info->si_addr), 0, false);
 }
 #endif
 
 }  // namespace
+
+void arena_decommit(u64 address, u64 size) {
+    check_inside(address, size, "arena_decommit");
+    const u64 begin = page_down(address), end = page_up(address + size);
+#ifdef _WIN32
+    VirtualFree(reinterpret_cast<void*>(begin), end - begin, MEM_DECOMMIT);  // pages that were never committed are fine
+#else
+    mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_NONE);
+    madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+#endif
+}
+
+void arena_demand_create(u64 address, u64 capacity) {
+    check_inside(address, capacity, "arena_demand_create");
+    if (address % kDemandGranule != 0 || capacity % kDemandGranule != 0) fail("a demand range must be aligned to 64 KiB");
+    for (DemandRange& r : g_demand) {
+        if (r.capacity.load() != 0) continue;
+        const u64 pages = capacity / kPageSize, granules = capacity / kDemandGranule;
+        r.valid.store(new std::atomic<u64>[(pages + 63) / 64](), std::memory_order_release);  // zero-initialised
+        r.committed.store(new std::atomic<u64>[(granules + 63) / 64](), std::memory_order_release);
+        r.begin.store(address, std::memory_order_release);
+        r.capacity.store(capacity, std::memory_order_release);
+        return;
+    }
+    fail("too many demand ranges");
+}
+
+void arena_demand_set_valid(u64 address, u64 size, bool valid) {
+    DemandRange* r = demand_range(address);
+    if (!r || address % kPageSize != 0 || size % kPageSize != 0 || address + size > r->begin.load() + r->capacity.load()) fail("arena_demand_set_valid: bad range 0x{:x}+0x{:x}", address, size);
+    const u64 begin = r->begin.load();
+    std::atomic<u64>* bits = r->valid.load();
+    for (u64 page = (address - begin) / kPageSize, end = page + size / kPageSize; page < end; ++page) {
+        if (valid) bits[page / 64].fetch_or(u64{1} << (page % 64), std::memory_order_release);
+        else bits[page / 64].fetch_and(~(u64{1} << (page % 64)), std::memory_order_release);
+    }
+    if (valid) return;
+    // Pages the guest unmapped give their memory back: whole granules with no valid page left are decommitted; in a granule that
+    // stays, the unmapped pages are cleared, so mapping them again later reads zero.
+    std::atomic<u64>* committed = r->committed.load();
+    for (u64 granule = (address - begin) / kDemandGranule, last = (address + size - 1 - begin) / kDemandGranule; granule <= last; ++granule) {
+        const u64 bit = u64{1} << (granule % 64);
+        if (!(committed[granule / 64].load() & bit)) continue;
+        bool any = false;
+        for (u64 p = granule * kPagesPerGranule; p < (granule + 1) * kPagesPerGranule && !any; ++p) any = bits[p / 64].load() & (u64{1} << (p % 64));
+        const u64 start = begin + granule * kDemandGranule;
+        if (!any) {
+            arena_decommit(start, kDemandGranule);
+            committed[granule / 64].fetch_and(~bit);
+            g_demand_bytes.fetch_sub(kDemandGranule);
+            continue;
+        }
+        for (u64 p = std::max(address, start); p < std::min(address + size, start + kDemandGranule); p += kPageSize) std::memset(reinterpret_cast<void*>(p), 0, kPageSize);
+    }
+}
+
+void arena_demand_touch(u64 address, u64 size) {
+    DemandRange* r = demand_range(address);
+    if (!r) return;
+    const u64 begin = r->begin.load();
+    for (u64 at = address & ~(kPageSize - 1); at < address + size; at += kPageSize)
+        if (page_valid(*r, (at - begin) / kPageSize)) commit_granule(*r, (at - begin) / kDemandGranule);
+}
+
+u64 arena_demand_committed() { return g_demand_bytes.load(std::memory_order_relaxed); }
 
 void arena_install_fault_handler() {
     if (g_handler_installed) return;

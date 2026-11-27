@@ -1,0 +1,429 @@
+// ttyd-tool run --headless --selftest <name>: checks of the kernel layer through its real entry, guest_svc.
+//
+// The boot path reaches only part of the kernel layer (threads and the address arbiter so far), and the SDK's mutexes,
+// condition variables and events lean on the rest. These tests run native functions as guest threads and drive the supervisor
+// calls exactly as the SDK does (libnx's mutex protocol, the SDK's wait calls), then check the results:
+//
+//   sync     the mutex handover, process-wide key, address arbiter, events, WaitSynchronization and priority order;
+//            ends with ExitProcess when every check passes (exit 0)
+//   hang     blocks the main thread forever: the watchdog must end the run with reason `hang` after 10 s (exit 0 when it does)
+//   threads  asks for 70 threads: the run must stop with reason `thread_limit`
+//   memory   maps and touches more than 4 GiB: the run must stop with reason `memory_limit`
+//   cpu      keeps 6 threads spinning: the run must stop with reason `cpu_limit`
+//
+// A test passes when the run ends the way it names. The report carries the individual checks.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+
+#include "cpu/arena.h"
+#include "cpu/dispatch.h"
+#include "cpu/stop.h"
+#include "system/kernel.h"
+#include "system/selftest.h"
+
+namespace ttyd {
+
+namespace {
+
+constexpr u64 kSite = 0xFFFF'0000'0000ull;  // the "guest address" the test's supervisor calls come from
+constexpr u32 kEntryMain = 5, kEntryMutexWorker = 6, kEntryProducer = 7, kEntryConsumer = 8, kEntryWaiter = 9, kEntrySleeper = 10, kEntrySpinner = 11, kEntryPriority = 12;
+
+std::mutex g_results_lock;
+std::vector<std::pair<std::string, std::string>> g_results;  // check name -> "ok" or what went wrong
+std::atomic<int> g_failures{0};
+std::string g_test;
+u32 g_main_handle = 0;  // the main thread's handle: x1 holds it at entry only, svc outputs overwrite it
+
+void check(const std::string& name, bool ok, const std::string& detail = {}) {
+    std::lock_guard lock(g_results_lock);
+    g_results.emplace_back(name, ok ? "ok" : (detail.empty() ? "FAILED" : "FAILED: " + detail));
+    if (!ok) ++g_failures;
+}
+
+u32 svc(Context& c, u32 number, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0, u64 a5 = 0) {
+    c.x[0] = a0;
+    c.x[1] = a1;
+    c.x[2] = a2;
+    c.x[3] = a3;
+    c.x[4] = a4;
+    c.x[5] = a5;
+    guest_svc(c, number, kSite);
+    return static_cast<u32>(c.x[0]);
+}
+
+double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// ---- libnx's mutex protocol over the kernel's ArbitrateLock/ArbitrateUnlock --------------------------------------------------
+
+bool cas(u32* word, u32 expected, u32 desired) { return __atomic_compare_exchange_n(word, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); }
+
+void mutex_lock(Context& c, u32* word, u32 self) {
+    for (;;) {
+        u32 cur = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+        if (cur == 0) {
+            if (cas(word, 0, self)) return;
+            continue;
+        }
+        if (!(cur & kHandleWaitMask)) {
+            if (!cas(word, cur, cur | kHandleWaitMask)) continue;
+            cur |= kHandleWaitMask;
+        }
+        svc(c, 0x1A, cur & ~kHandleWaitMask, reinterpret_cast<u64>(word), self);
+        if ((__atomic_load_n(word, __ATOMIC_ACQUIRE) & ~kHandleWaitMask) == self) return;  // the kernel handed the lock over
+    }
+}
+
+void mutex_unlock(Context& c, u32* word, u32 self) {
+    if (cas(word, self, 0)) return;  // nobody waited
+    svc(c, 0x1B, reinterpret_cast<u64>(word));
+}
+
+// ---- shared test state, in guest heap memory (so the first touch also exercises the demand commit) ----------------------------------
+
+struct Shared {
+    u32 mutex;
+    u32 pad0;
+    volatile u64 counter;
+    u32 cv_key;
+    u32 pad1;
+    volatile u64 slot;      // producer/consumer: the value in the slot, 0 when empty
+    volatile u64 consumed;  // checksum of consumed values
+    volatile u64 produced;
+    u32 arbiter_word;
+    u32 arbiter_woken;
+    u32 order_mutex;
+    u32 order_index;
+    u32 order[8];
+    u32 event_handle;
+    u32 ready;              // threads that reached their wait
+    u64 iterations;
+};
+
+struct Args {
+    Shared* shared;
+    u64 id;
+};
+
+u32 own_handle(const Context& c) { return static_cast<u32>(c.x[1]); }
+
+void exit_thread(Context& c) { svc(c, 0x0A); }
+
+void mutex_worker(Context& c) {
+    auto* args = reinterpret_cast<Args*>(c.x[0]);
+    const u32 self = own_handle(c);
+    Shared& s = *args->shared;
+    for (u64 i = 0; i < s.iterations; ++i) {
+        mutex_lock(c, &s.mutex, self);
+        s.counter = s.counter + 1;  // not atomic: only the lock keeps this exact
+        mutex_unlock(c, &s.mutex, self);
+    }
+    exit_thread(c);
+}
+
+// The SDK's condition-variable signal: the supervisor call only while the kernel's "someone may wait" word is set.
+void cv_broadcast(Context& c, u32* key) {
+    if (__atomic_load_n(key, __ATOMIC_ACQUIRE) != 0) svc(c, 0x1D, reinterpret_cast<u64>(key), static_cast<u64>(-1));
+}
+
+// A one-slot queue with a mutex and a condition variable (the process-wide key), as nn::os::ConditionVariable uses them.
+void producer(Context& c) {
+    auto* args = reinterpret_cast<Args*>(c.x[0]);
+    const u32 self = own_handle(c);
+    Shared& s = *args->shared;
+    for (u64 v = 1; v <= s.iterations; ++v) {
+        mutex_lock(c, &s.mutex, self);
+        while (s.slot != 0) {
+            const u32 r = svc(c, 0x1C, reinterpret_cast<u64>(&s.mutex), reinterpret_cast<u64>(&s.cv_key), self, static_cast<u64>(-1));
+            if (r != 0) mutex_lock(c, &s.mutex, self);  // a timeout leaves the mutex unowned
+        }
+        s.slot = v;
+        s.produced += v;
+        cv_broadcast(c, &s.cv_key);  // wake every waiter
+        mutex_unlock(c, &s.mutex, self);
+    }
+    exit_thread(c);
+}
+
+void consumer(Context& c) {
+    auto* args = reinterpret_cast<Args*>(c.x[0]);
+    const u32 self = own_handle(c);
+    Shared& s = *args->shared;
+    for (u64 n = 0; n < s.iterations; ++n) {
+        mutex_lock(c, &s.mutex, self);
+        while (s.slot == 0) {
+            const u32 r = svc(c, 0x1C, reinterpret_cast<u64>(&s.mutex), reinterpret_cast<u64>(&s.cv_key), self, static_cast<u64>(-1));
+            if (r != 0) mutex_lock(c, &s.mutex, self);
+        }
+        s.consumed += s.slot;
+        s.slot = 0;
+        cv_broadcast(c, &s.cv_key);
+        mutex_unlock(c, &s.mutex, self);
+    }
+    exit_thread(c);
+}
+
+// Waits on the address arbiter until the word is not 0, then records that it woke.
+void arbiter_waiter(Context& c) {
+    auto* args = reinterpret_cast<Args*>(c.x[0]);
+    Shared& s = *args->shared;
+    __atomic_fetch_add(&s.ready, 1, __ATOMIC_ACQ_REL);
+    const u32 r = svc(c, 0x34, reinterpret_cast<u64>(&s.arbiter_word), 2 /* WaitIfEqual */, 0, static_cast<u64>(-1));
+    if (r == 0 && s.arbiter_word != 0) __atomic_fetch_add(&s.arbiter_woken, 1, __ATOMIC_ACQ_REL);
+    exit_thread(c);
+}
+
+// Takes the order mutex (held by the test) and records the order the kernel hands it out in.
+void priority_waiter(Context& c) {
+    auto* args = reinterpret_cast<Args*>(c.x[0]);
+    const u32 self = own_handle(c);
+    Shared& s = *args->shared;
+    __atomic_fetch_add(&s.ready, 1, __ATOMIC_ACQ_REL);
+    mutex_lock(c, &s.order_mutex, self);
+    s.order[__atomic_fetch_add(&s.order_index, 1, __ATOMIC_ACQ_REL)] = static_cast<u32>(args->id);
+    mutex_unlock(c, &s.order_mutex, self);
+    exit_thread(c);
+}
+
+void sleeper(Context& c) {
+    for (;;) svc(c, 0x0B, 100'000'000);
+}
+
+void spinner(Context&) {
+    volatile u64 x = 0;
+    for (;;) {
+        x = x + 1;
+        _mm_pause();
+    }
+}
+
+// ---- helpers for the main test thread ---------------------------------------------------------------------------------------
+
+struct Threads {
+    Context& c;
+    u64 heap;         // guest memory for stacks and arguments
+    u64 next = 0x10000;
+    u32 create(u32 entry_slot, Args* args, int priority = 44) {
+        const u64 stack_top = heap + next + 0x4000;
+        next += 0x4000;
+        const u32 r = svc(c, 0x08, 0, runtime_entry_address(entry_slot), reinterpret_cast<u64>(args), stack_top, static_cast<u64>(priority), static_cast<u64>(-2));
+        if (r != 0) return 0;
+        const u32 handle = static_cast<u32>(c.x[1]);
+        if (svc(c, 0x09, handle) != 0) return 0;
+        return handle;
+    }
+};
+
+bool wait_all(Context& c, const std::vector<u32>& handles, double timeout_ms) {
+    for (const u32 h : handles) {
+        u32 list[1] = {h};
+        if (svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, static_cast<u64>(static_cast<s64>(timeout_ms * 1e6))) != 0) return false;
+    }
+    return true;
+}
+
+void test_sync(Context& c) {
+    // Heap: the kernel's own first-touch commit.
+    check("SetHeapSize returns the heap region", svc(c, 0x01, 0, 0x20'0000) == 0 && c.x[1] == address_space().heap_base);
+    const u64 heap = c.x[1];
+    check("a granule is committed only when touched", arena_demand_committed() == 0);
+    auto* shared = reinterpret_cast<Shared*>(heap);
+    std::memset(shared, 0, sizeof *shared);
+    shared->iterations = 3000;
+    check("heap memory is committed on the first touch", arena_demand_committed() == kDemandGranule);
+    Threads threads{c, heap};
+    Args args[8];
+    for (u64 i = 0; i < 8; ++i) args[i] = {shared, i};
+
+    // 1. mutex: four threads, one lock.
+    {
+        std::vector<u32> handles;
+        for (int i = 0; i < 4; ++i) handles.push_back(threads.create(kEntryMutexWorker, &args[i]));
+        check("four mutex workers started", std::none_of(handles.begin(), handles.end(), [](u32 h) { return h == 0; }));
+        check("the workers exit and WaitSynchronization sees it", wait_all(c, handles, 20'000));
+        check("the mutex keeps 4 x 3000 increments exact", shared->counter == 4 * 3000, std::format("counter {}", static_cast<u64>(shared->counter)));
+        check("the mutex word is free afterwards", shared->mutex == 0, std::format("word 0x{:x}", shared->mutex));
+    }
+    // 2. condition variable: producer and consumer with a one-slot queue.
+    {
+        shared->iterations = 2000;
+        const u32 p = threads.create(kEntryProducer, &args[0]), q = threads.create(kEntryConsumer, &args[1]);
+        check("producer and consumer finish", p && q && wait_all(c, {p, q}, 20'000));
+        check("every value arrived once", shared->consumed == shared->produced && shared->produced == 2000ull * 2001 / 2, std::format("{} of {}", static_cast<u64>(shared->consumed), static_cast<u64>(shared->produced)));
+        check("the mutex word is free after the queue test", shared->mutex == 0, std::format("word 0x{:x}", shared->mutex));
+        check("the condition variable's waiter word is clear once nobody waits", shared->cv_key == 0, std::format("word 0x{:x}", shared->cv_key));
+    }
+    // 3. address arbiter.
+    {
+        double t0 = now_ms();
+        u32 r = svc(c, 0x34, reinterpret_cast<u64>(&shared->arbiter_word), 2, 5, 15'000'000);  // word is 0, not 5: nothing to wait for
+        check("WaitForAddress(WaitIfEqual) returns InvalidState when the value differs", r == result::kInvalidState, std::format("0x{:x}", r));
+        t0 = now_ms();
+        r = svc(c, 0x34, reinterpret_cast<u64>(&shared->arbiter_word), 2, 0, 20'000'000);  // equal: waits 20 ms and times out
+        const double waited = now_ms() - t0;
+        check("WaitForAddress times out after the timeout", r == result::kTimedOut && waited >= 18, std::format("0x{:x} after {:.1f} ms", r, waited));
+        check("WaitIfLessThan with a zero timeout times out at once", svc(c, 0x34, reinterpret_cast<u64>(&shared->arbiter_word), 0, 1, 0) == result::kTimedOut);
+        shared->ready = 0;
+        const u32 a = threads.create(kEntryWaiter, &args[0]), b = threads.create(kEntryWaiter, &args[1]);
+        while (__atomic_load_n(&shared->ready, __ATOMIC_ACQUIRE) < 2) host_sleep_ns(200'000);
+        host_sleep_ns(20'000'000);  // let both reach the kernel
+        __atomic_store_n(&shared->arbiter_word, 1, __ATOMIC_RELEASE);
+        check("SignalToAddress wakes one waiter when asked for one", svc(c, 0x35, reinterpret_cast<u64>(&shared->arbiter_word), 0, 0, 1) == 0);
+        host_sleep_ns(50'000'000);
+        check("exactly one waiter woke", __atomic_load_n(&shared->arbiter_woken, __ATOMIC_ACQUIRE) == 1, std::format("{} woke", shared->arbiter_woken));
+        svc(c, 0x35, reinterpret_cast<u64>(&shared->arbiter_word), 0, 0, static_cast<u64>(-1));  // the rest
+        check("the other waiter wakes on the next signal", a && b && wait_all(c, {a, b}, 5'000) && shared->arbiter_woken == 2);
+        shared->arbiter_word = 4;
+        check("SignalAndIncrementIfEqual increments an equal word", svc(c, 0x35, reinterpret_cast<u64>(&shared->arbiter_word), 1, 4, 0) == 0 && shared->arbiter_word == 5);
+        check("SignalAndIncrementIfEqual fails on a different word", svc(c, 0x35, reinterpret_cast<u64>(&shared->arbiter_word), 1, 4, 0) == result::kInvalidState);
+        shared->arbiter_word = 3;
+        check("DecrementAndWaitIfLessThan decrements and waits", svc(c, 0x34, reinterpret_cast<u64>(&shared->arbiter_word), 1, 9, 10'000'000) == result::kTimedOut && shared->arbiter_word == 2);
+    }
+    // 4. events and WaitSynchronization.
+    {
+        auto event = std::make_shared<KEvent>();
+        const u32 handle = handle_create(event);
+        u32 list[1] = {handle};
+        check("an unsignalled event times out", svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 5'000'000) == result::kTimedOut);
+        check("SignalEvent signals it", svc(c, 0x11, handle) == 0 && svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 0) == 0 && c.x[1] == 0);
+        check("ResetSignal clears a signalled event", svc(c, 0x17, handle) == 0 && svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 0) == result::kTimedOut);
+        check("ResetSignal on a clear event is InvalidState", svc(c, 0x17, handle) == result::kInvalidState);
+        check("WaitSynchronization on a bad handle is InvalidHandle", svc(c, 0x18, 0, reinterpret_cast<u64>(std::array<u32, 1>{0x1234}.data()), 1, 0) == result::kInvalidHandle);
+        check("CancelSynchronization makes the next wait return Cancelled", svc(c, 0x19, kPseudoCurrentThread) == 0 && svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 1'000'000) == result::kCancelled);
+        check("the cancellation is used up", svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 1'000'000) == result::kTimedOut);
+        check("CloseHandle closes it", svc(c, 0x16, handle) == 0 && svc(c, 0x16, handle) == result::kInvalidHandle);
+    }
+    // 5. priority order: the lock goes to the waiting thread of highest priority (lowest number), oldest first among equals.
+    {
+        const u32 self = g_main_handle;
+        mutex_lock(c, &shared->order_mutex, self);
+        shared->ready = 0;
+        shared->order_index = 0;
+        const int priorities[4] = {50, 30, 44, 30};
+        std::vector<u32> handles;
+        for (u64 i = 0; i < 4; ++i) {
+            args[i].id = i;
+            handles.push_back(threads.create(kEntryPriority, &args[i], priorities[i]));
+            while (__atomic_load_n(&shared->ready, __ATOMIC_ACQUIRE) < i + 1) host_sleep_ns(200'000);
+            host_sleep_ns(15'000'000);  // thread i is waiting in the kernel before thread i + 1 starts
+        }
+        mutex_unlock(c, &shared->order_mutex, self);
+        check("the four waiters finish", wait_all(c, handles, 10'000));
+        // Priorities 30 (threads 1 and 3), 44 (2), 50 (0): handed over in that order, the older of the two 30s first.
+        const bool order_ok = shared->order[0] == 1 && shared->order[1] == 3 && shared->order[2] == 2 && shared->order[3] == 0;
+        check("the lock goes by priority, then arrival", order_ok, std::format("{} {} {} {}", shared->order[0], shared->order[1], shared->order[2], shared->order[3]));
+    }
+    // 6. thread bookkeeping.
+    {
+        check("GetThreadPriority reports the NPDM's main priority", svc(c, 0x0C, 0, kPseudoCurrentThread) == 0 && c.x[1] == 44);
+        check("SetThreadPriority rejects a priority the NPDM does not allow", svc(c, 0x0D, kPseudoCurrentThread, 10) == result::kInvalidPriority);
+        check("GetThreadId of the current thread is 1", svc(c, 0x25, 0, kPseudoCurrentThread) == 0 && c.x[1] == 1);
+        check("SetThreadCoreMask rejects a mask outside cores 0-2", svc(c, 0x0F, kPseudoCurrentThread, 0, 0x8) == result::kInvalidCoreId);
+        check("GetSystemTick runs at 19.2 MHz", [&] {
+            svc(c, 0x1E);
+            const u64 t0 = c.x[0];
+            host_sleep_ns(50'000'000);
+            svc(c, 0x1E);
+            const double ticks = static_cast<double>(c.x[0] - t0);
+            return ticks > 0.045 * 19.2e6 && ticks < 0.2 * 19.2e6;
+        }());
+    }
+    check("the heap committed only what the test touched", arena_demand_committed() <= 8 * kDemandGranule, std::format("{} bytes", arena_demand_committed()));
+}
+
+void test_hang(Context& c) {
+    // A wait nothing will end, with every other thread gone: the watchdog has to notice.
+    auto event = std::make_shared<KEvent>();
+    const u32 handle = handle_create(event);
+    u32 list[1] = {handle};
+    svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, static_cast<u64>(-1));
+}
+
+void test_threads(Context& c) {
+    svc(c, 0x01, 0, 0x20'0000);
+    const u64 heap = c.x[1];
+    Threads threads{c, heap};
+    for (int i = 0; i < 70; ++i) {
+        Args* args = reinterpret_cast<Args*>(heap + 0x100);
+        if (threads.create(kEntrySleeper, args) == 0) check("a thread could be created", false, std::format("thread {} failed", i));
+    }
+}
+
+void test_memory(Context& c) {
+    // 1 GiB at a time in the alias region, touched page by page: the run has to stop itself above 4 GiB private.
+    const u64 base = address_space().alias_base;
+    for (u64 chunk = 0; chunk < 8; ++chunk) {
+        const u64 at = base + chunk * (u64{1} << 30);
+        if (svc(c, 0x2C, at, u64{1} << 30) != 0) check("MapPhysicalMemory", false);
+        for (u64 offset = 0; offset < (u64{1} << 30); offset += kDemandGranule) *reinterpret_cast<volatile u8*>(at + offset) = 1;
+    }
+}
+
+void test_cpu(Context& c) {
+    svc(c, 0x01, 0, 0x20'0000);
+    const u64 heap = c.x[1];
+    Threads threads{c, heap};
+    Args* args = reinterpret_cast<Args*>(heap + 0x100);
+    for (int i = 0; i < 6; ++i) threads.create(kEntrySpinner, args);
+    for (;;) svc(c, 0x0B, 100'000'000);
+}
+
+void selftest_main(Context& c) {
+    g_main_handle = static_cast<u32>(c.x[1]);
+    if (g_test == "sync") {
+        test_sync(c);
+        process_exit_state().code.store(g_failures.load() == 0 ? 0 : 1);
+        svc(c, 0x07);
+    } else if (g_test == "hang") {
+        test_hang(c);
+    } else if (g_test == "threads") {
+        test_threads(c);
+    } else if (g_test == "memory") {
+        test_memory(c);
+    } else if (g_test == "cpu") {
+        test_cpu(c);
+    }
+    check("the run should have ended before the test did", false);
+    svc(c, 0x07);
+}
+
+}  // namespace
+
+bool selftest_known(const std::string& name) { return name == "sync" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
+
+std::string selftest_expected_end(const std::string& name) {
+    if (name == "sync") return "process_exit";
+    if (name == "hang") return "hang";
+    if (name == "threads") return "thread_limit";
+    if (name == "memory") return "memory_limit";
+    return "cpu_limit";
+}
+
+u64 selftest_install(const std::string& name) {
+    g_test = name;
+    runtime_entry_set(kEntryMain, selftest_main, "selftest: main");
+    runtime_entry_set(kEntryMutexWorker, mutex_worker, "selftest: mutex worker");
+    runtime_entry_set(kEntryProducer, producer, "selftest: producer");
+    runtime_entry_set(kEntryConsumer, consumer, "selftest: consumer");
+    runtime_entry_set(kEntryWaiter, arbiter_waiter, "selftest: arbiter waiter");
+    runtime_entry_set(kEntrySleeper, sleeper, "selftest: sleeper");
+    runtime_entry_set(kEntrySpinner, spinner, "selftest: spinner");
+    runtime_entry_set(kEntryPriority, priority_waiter, "selftest: priority waiter");
+    return runtime_entry_address(kEntryMain);
+}
+
+int selftest_failures() { return g_failures.load(); }
+
+void selftest_report(JsonWriter& json) {
+    std::lock_guard lock(g_results_lock);
+    json.key("selftest").begin_object().field("name", g_test).field("expected_end", selftest_expected_end(g_test));
+    json.key("checks").begin_array();
+    for (const auto& [name, outcome] : g_results) json.begin_object().field("check", name).field("result", outcome).end_object();
+    json.end_array().field("failed_checks", g_failures.load()).end_object();
+}
+
+}  // namespace ttyd

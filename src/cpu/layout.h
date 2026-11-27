@@ -28,6 +28,8 @@ inline constexpr u64 kModuleAlignment = 0x20'0000;  // 2 MiB
 inline constexpr u64 kBindingStride = 16;
 inline constexpr u64 kBindingRangeSize = 0x20'0000;  // 2 MiB: 131072 bindings
 inline constexpr u64 kBindingCapacity = kBindingRangeSize / kBindingStride;
+// The last slots of the bindings range are not imports: the runtime hands them to guest code (cpu/dispatch.h, kRuntimeEntryCount).
+inline constexpr u64 kRuntimeEntrySlots = 64;
 
 constexpr u64 align_up(u64 value, u64 alignment) { return (value + alignment - 1) & ~(alignment - 1); }
 

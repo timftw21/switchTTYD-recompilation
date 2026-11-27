@@ -10,6 +10,9 @@
 //   sources.cmake           the list of all sources, for the CMake build of the ttyd_guest library
 // A file is written only when its content changed, so Ninja rebuilds only the shards that differ.
 
+#include <set>
+#include <string>
+
 #include "common/json.h"
 #include "recompiler/analysis.h"
 
@@ -19,6 +22,9 @@ struct GenerateOptions {
     fs::path out_dir;
     u64 shard_window = 0x8000;  // bytes of module text per shard (by function start address)
     bool annotate = false;      // add the address and disassembly of every instruction as a comment (debugging)
+    // Exported functions that native code replaces (the registry of src/system/bindings.h): no body is generated for them, and
+    // every call, PLT stub and dispatch entry that reaches one goes to its native function (bind_<symbol>).
+    std::set<std::string> native;
 };
 
 // Generates every function of the analysed modules. Returns true when every reachable instruction was emitted with

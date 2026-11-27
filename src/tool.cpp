@@ -20,6 +20,7 @@
 #include "recompiler/nso.h"
 #include "cpu/cpu_command.h"
 #include "recompiler/recompile.h"
+#include "system/boot.h"
 
 using namespace ttyd;
 
@@ -45,6 +46,13 @@ commands:
                --unicorn-functions  a sample of whole functions against Unicorn
                --only <text>    --unicorn: only the forms whose text contains it; --unicorn-functions: only such functions
                --cases <n>      inputs per encoding (or function) instead of the defaults (96 or 400; 12)
+  run        start the game on the translated code and report where it stops
+               --headless       no window, muted (required; windowed play is ttyd)
+               --selftest <n>   run a kernel-layer check instead of the game: sync, hang, threads, memory or cpu (exit 0 when it ends as named)
+               --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
+               --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
+                                ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
+  boot       --plan: what the boot path reaches, which nn:: functions lead to IPC and where to bind them (static; no game run)
   inspect <module> <offset-hex | symbol>
              the function around an address: seeds, instructions (ours and LLVM's), bytes, symbols
                <module> is rtld, main, subsdk0 or sdk; the offset is relative to the module base
@@ -190,11 +198,25 @@ int main(int argc, char** argv) {
     int window = 16;
     GenerateSettings generate_settings;
     CpuOptions cpu_options;
+    RunOptions run_options;
+    BootOptions boot_options;
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (!arg.starts_with("--")) {
             positional.emplace_back(arg);
+            continue;
+        }
+        if (arg == "--headless") {
+            run_options.headless = true;
+            continue;
+        }
+        if (arg == "--trace-svc") {
+            run_options.trace_svc = true;
+            continue;
+        }
+        if (arg == "--plan") {
+            boot_options.plan = true;
             continue;
         }
         if (arg == "--smoke" || arg == "--unicorn" || arg == "--unicorn-functions") {
@@ -215,6 +237,8 @@ int main(int argc, char** argv) {
         else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
         else if (arg == "--only") cpu_options.only = display(value);
         else if (arg == "--cases") cpu_options.cases = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        else if (arg == "--seconds") run_options.seconds = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        else if (arg == "--selftest") run_options.selftest = display(value);
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else {
@@ -230,6 +254,10 @@ int main(int argc, char** argv) {
         std::print(stderr, "cpu needs a mode: --smoke, --unicorn or --unicorn-functions\n{}", kUsage);
         return 2;
     }
+    if ((command == "run" && !run_options.headless) || (command == "boot" && !boot_options.plan)) {
+        std::print(stderr, "{}\n{}", command == "run" ? "run needs --headless" : "boot needs --plan", kUsage);
+        return 2;
+    }
     if (paths.keys.empty()) paths.keys = paths.game / "Keys";
 
     JsonWriter result;
@@ -243,6 +271,8 @@ int main(int argc, char** argv) {
         else if (command == "decode-check") code = command_decode_check(paths, result);
         else if (command == "recompile") code = command_recompile(paths, stage, only_module, result, generate_settings);
         else if (command == "cpu") code = command_cpu(paths, cpu_options, result);
+        else if (command == "run") code = command_run(paths, run_options, result);
+        else if (command == "boot") code = command_boot(paths, boot_options, result);
         else if (command == "inspect") code = command_inspect(paths, positional[0], positional[1], window, result);
         else {
             std::print(stderr, "unknown command {}\n{}", command, kUsage);

@@ -59,12 +59,17 @@ struct Target {
     bool via_stub = false;
     u64 stub_slot = 0;    // guest address of the GOT slot, the x16 the last stub left
     u64 stub_target = 0;  // the value in the slot, the x17 it left
+    // Function and native targets: where the function is (the boot plan follows calls by it).
+    int module = -1;
+    u64 offset = 0;
 };
 
 // Lookups over the analysed program, shared by every function (read only).
 class Program {
 public:
-    Program(const ProgramAnalysis& analysis, std::set<u32> trap_words);
+    // `native` names the exported functions that native code replaces (src/system/bindings.h): they get no body, and every call,
+    // PLT stub and dispatch entry that leads to one goes to the native function instead.
+    Program(const ProgramAnalysis& analysis, std::set<u32> trap_words, const std::set<std::string>& native = {});
     const ProgramAnalysis& analysis;
 
     const std::string& module_name(size_t module) const { return analysis.modules[module].module->nso.name; }
@@ -83,9 +88,13 @@ public:
     bool annotate = false;  // add the address and disassembly of every instruction as a comment
     // Text word of a module image (module offset), for literal folding.
     u32 word(size_t module, u64 offset) const;
+    // The native function that replaces the function at `offset` ("" when it is translated), and the registry symbol.
+    const std::string& native_function(size_t module, u64 offset) const;
+    static std::string native_name(std::string_view symbol) { return "bind_" + std::string(symbol); }
 
 private:
     std::vector<std::map<u64, std::vector<std::string>>> symbols_;
+    std::vector<std::map<u64, std::string>> native_;  // per module: function offset -> registry symbol
     std::set<u32> trap_words_;
     std::string empty_;
 };

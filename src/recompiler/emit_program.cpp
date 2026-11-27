@@ -60,7 +60,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     for (const ModuleAnalysis& m : analysis.modules)
         if (!m.analyzed) fail("generate needs the analysis of every module ({} was left out)", m.module->nso.name);
 
-    emit::Program program(analysis, trap_words);
+    emit::Program program(analysis, trap_words, options.native);
     program.annotate = options.annotate;
     emit::Stats stats;
     Writer out;
@@ -68,7 +68,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     fs::create_directories(out.dir);
 
     struct ModuleCounts {
-        u64 functions = 0, plt_stubs = 0, instructions = 0, shards = 0, bytes = 0, analysis_words = 0;
+        u64 functions = 0, plt_stubs = 0, instructions = 0, shards = 0, bytes = 0, analysis_words = 0, native = 0;
     };
     std::vector<ModuleCounts> counts(analysis.modules.size());
     std::vector<Entry> dispatch;
@@ -99,6 +99,14 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
             if (key != window_key) {
                 flush();
                 window_key = key;
+            }
+            // A function that native code replaces gets no body: its dispatch entry names the native function, and the
+            // symbol stays in the table so reports still name it.
+            if (const std::string& native = program.native_function(m, f.start); !native.empty()) {
+                dispatch.push_back({program.base(m) + f.start, emit::Program::native_name(native)});
+                for (const std::string& sym : program.symbol_names(m, f.start)) symbols.push_back({program.base(m) + f.start, sym});
+                ++counts[m].native;
+                continue;
             }
             emit::FunctionOut fo;
             if (f.plt_stub) {
@@ -160,9 +168,14 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
         text += "};\n\nstatic const GuestModuleInfo kModules[] = {\n";
         for (size_t m = 0; m < analysis.modules.size(); ++m) {
             const LinkedModule& lm = *analysis.modules[m].module;
-            text += std::format("    {{\"{}\", 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, \"{}.image\", \"{}\"}},\n", lm.nso.name, lm.base,
+            // DT_INIT and DT_FINI as guest addresses: rtld's module list calls them (the process start does the same).
+            auto dynamic_function = [&](const char* tag) -> u64 {
+                const auto it = lm.info.dynamic_tags.find(tag);
+                return it == lm.info.dynamic_tags.end() || it->second >= lm.text_size() ? 0 : lm.base + it->second;
+            };
+            text += std::format("    {{\"{}\", 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, 0x{:x}ull, \"{}.image\", \"{}\", 0x{:x}ull, 0x{:x}ull}},\n", lm.nso.name, lm.base,
                                 lm.text_size(), lm.nso.rodata.memory_offset, lm.nso.rodata.size, lm.nso.data.memory_offset, lm.nso.data.size, lm.nso.bss_size, lm.nso.image.size(),
-                                lm.nso.name, hex(Sha256::of(lm.nso.image)));
+                                lm.nso.name, hex(Sha256::of(lm.nso.image)), dynamic_function("DT_INIT"), dynamic_function("DT_FINI"));
         }
         text += "};\n\nstatic const GuestSymbol kSymbols[] = {\n";
         for (const Entry& s : symbols) text += std::format("    {{0x{:x}ull, \"{}\"}},\n", s.address, escape(s.name));
@@ -200,6 +213,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     result.key("modules").begin_array();
     for (size_t m = 0; m < analysis.modules.size(); ++m) {
         result.begin_object().field("name", program.module_name(m)).field("functions", counts[m].functions).field("plt_stub_functions", counts[m].plt_stubs);
+        result.field("native_functions", counts[m].native);
         result.field("instructions_emitted", counts[m].instructions).field("instructions_in_analysis", counts[m].analysis_words);
         result.field("shards", counts[m].shards).field("shard_bytes", counts[m].bytes).end_object();
     }

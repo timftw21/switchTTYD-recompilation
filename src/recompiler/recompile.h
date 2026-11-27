@@ -10,6 +10,8 @@
 //   tests     link, analyse, then write the CPU test sources to data/local/generated_tests (for ttyd-tool cpu --unicorn)
 
 #include "install/install.h"
+#include "recompiler/hints.h"
+#include "recompiler/link.h"
 
 namespace ttyd {
 
@@ -20,6 +22,10 @@ struct GenerateSettings {
 
 // Writes the structured result into `result` and returns the process exit code.
 int command_recompile(const InstallPaths& paths, std::string_view stage, std::string_view only_module, JsonWriter& result, const GenerateSettings& settings = {});
+
+// What command_recompile does first: loads main, subsdk0 and sdk, checks them and links them (src/recompiler/link.h).
+LinkedProgram load_linked_program(const InstallPaths& paths, const Hints& hints);
+fs::path hints_path(const InstallPaths& paths);
 
 // ttyd-tool inspect <module> <offset | symbol>: the function around an address, its instructions
 // (our decoder next to LLVM's), raw bytes and nearby symbols.

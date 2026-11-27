@@ -26,8 +26,9 @@ void Stats::add_unsupported(const std::string& key, const std::string& where) {
     if (unsupported_examples.size() < 40) unsupported_examples.push_back(where);
 }
 
-Program::Program(const ProgramAnalysis& a, std::set<u32> trap_words) : analysis(a), trap_words_(std::move(trap_words)) {
+Program::Program(const ProgramAnalysis& a, std::set<u32> trap_words, const std::set<std::string>& native) : analysis(a), trap_words_(std::move(trap_words)) {
     symbols_.resize(a.modules.size());
+    native_.resize(a.modules.size());
     for (size_t m = 0; m < a.modules.size(); ++m) {
         if (!a.modules[m].analyzed) continue;
         const LinkedModule& lm = *a.modules[m].module;
@@ -37,6 +38,23 @@ Program::Program(const ProgramAnalysis& a, std::set<u32> trap_words) : analysis(
             symbols_[m][s.value].push_back(s.name);  // the first name in table order labels the function; all of them are kept
         }
     }
+    // Registered natives: the first module (in load order) that defines the symbol holds the replaced function, as in rtld's lookup.
+    std::set<std::string> found;
+    for (size_t m = 0; m < a.modules.size(); ++m)
+        for (const auto& [offset, names] : symbols_[m])
+            for (const std::string& name : names)
+                if (native.contains(name) && !found.contains(name)) {
+                    found.insert(name);
+                    native_[m].emplace(offset, name);
+                }
+    for (const std::string& name : native)
+        if (!found.contains(name)) fail("the native binding {} matches no function exported by main or sdk", name);
+}
+
+const std::string& Program::native_function(size_t module, u64 offset) const {
+    static const std::string none;
+    const auto it = native_[module].find(offset);
+    return it == native_[module].end() ? none : it->second;
 }
 
 std::string Program::fn_name(size_t module, u64 offset) const { return std::format("{}_{:08x}", module_name(module), offset); }
@@ -115,8 +133,18 @@ Target Program::resolve(u64 address) const {
                 found = false;
                 goto next;
             }
+            if (const std::string& native = native_function(m, off); !native.empty()) {
+                t.module = static_cast<int>(m);
+                t.offset = off;
+                t.kind = Target::Kind::Binding;  // native code stands in for the function
+                t.name = native_name(native);
+                t.text = native;
+                return t;
+            }
             t.kind = Target::Kind::Function;
             t.name = fn_name(m, off);
+            t.module = static_cast<int>(m);
+            t.offset = off;
             return t;
         }
         if (!found) {

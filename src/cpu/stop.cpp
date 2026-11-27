@@ -16,6 +16,8 @@ namespace {
 
 std::string g_report_file;
 StopHook g_hook = nullptr;
+SvcHandler g_svc_handler = nullptr;
+StopInfo g_info;
 std::atomic<bool> g_stopping{false};
 thread_local Context* t_current_context = nullptr;
 
@@ -25,6 +27,8 @@ std::string hex(u64 v) { return std::format("0x{:016x}", v); }
 
 void stop_set_report_file(const std::string& path) { g_report_file = path; }
 void stop_set_hook(StopHook hook) { g_hook = hook; }
+void stop_set_svc_handler(SvcHandler handler) { g_svc_handler = handler; }
+const StopInfo& stop_info() { return g_info; }
 void stop_set_current_context(Context* c) { t_current_context = c; }
 Context* stop_current_context() { return t_current_context; }
 
@@ -45,6 +49,9 @@ const char* stop_reason_name(StopReason reason) {
         case StopReason::ReturnToOtherRegister: return "return_to_other_register";
         case StopReason::MemoryFault: return "memory_fault";
         case StopReason::UnsupportedFpMode: return "unsupported_fp_mode";
+        case StopReason::Break: return "break";
+        case StopReason::IpcReached: return "ipc_reached";
+        case StopReason::ThreadLimit: return "thread_limit";
     }
     return "?";
 }
@@ -66,6 +73,9 @@ const char* stop_reason_text(StopReason reason) {
         case StopReason::ReturnToOtherRegister: return "RET through a register other than x30 cannot be translated to a host return";
         case StopReason::MemoryFault: return "the host faulted on a guest memory access";
         case StopReason::UnsupportedFpMode: return "the guest selected flush-to-zero or a directed rounding mode in FPCR, which the translated code does not reproduce exactly";
+        case StopReason::Break: return "the guest executed svcBreak (an SDK abort or an assertion)";
+        case StopReason::IpcReached: return "the guest reached an IPC supervisor call: the nn:: function that leads here needs a native binding (IPC is never emulated)";
+        case StopReason::ThreadLimit: return "the guest created more threads than the run allows";
     }
     return "";
 }
@@ -99,6 +109,7 @@ void guest_stop(Context& c, StopReason reason, u64 address, u64 arg, const char*
     if (g_stopping.exchange(true)) {
         for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
     }
+    g_info = {reason, address, arg, text ? text : "", c.thread_id};
     const std::string report = stop_report_json(c, reason, address, arg, text);
     std::fprintf(stderr, "%s\n", report.c_str());
     std::fflush(stderr);
@@ -115,7 +126,8 @@ void guest_stop(Context& c, StopReason reason, u64 address, u64 arg, const char*
 }
 
 void guest_svc(Context& c, u32 number, u64 address) {
-    guest_stop(c, StopReason::Svc, address, number);
+    if (g_svc_handler) g_svc_handler(c, number, address);
+    else guest_stop(c, StopReason::Svc, address, number);
 }
 
 }  // namespace ttyd

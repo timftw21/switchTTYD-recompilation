@@ -1,0 +1,370 @@
+// Synchronisation supervisor calls (DESIGN.txt section 3): the address arbiter, the process-wide key and the kernel
+// events that the SDK's nn::os mutexes, condition variables, semaphores and events are built from, plus
+// WaitSynchronization. The semantics follow Horizon's kernel (Atmosphere's Mesosphere is the written reference):
+//
+//   A user mutex is one 32-bit word: the owner's thread handle, with bit 30 set while someone waits for it. The kernel
+//   hands a contended lock to the waiting thread of highest priority (oldest first among equals) by writing that thread's
+//   tag into the word itself, so the woken thread owns the lock when it returns.
+//
+// Waiting threads sit in one list ordered by priority then arrival, whatever they wait for; each call scans it for its key.
+// The list holds at most one entry per guest thread, so it needs no allocation.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+
+#include "cpu/stop.h"
+#include "system/kernel.h"
+
+namespace ttyd {
+
+namespace {
+
+std::array<KThread*, kMaxGuestThreads + 1> g_waiting;  // priority order
+u32 g_waiting_count = 0;
+u64 g_sequence = 0;
+
+void wait_list_add(KThread& t) {
+    t.wait_sequence = ++g_sequence;
+    // After every entry of equal or better priority (a lower number is a higher priority).
+    u32 at = g_waiting_count;
+    while (at > 0 && g_waiting[at - 1]->priority.load(std::memory_order_relaxed) > t.priority.load(std::memory_order_relaxed)) --at;
+    for (u32 i = g_waiting_count; i > at; --i) g_waiting[i] = g_waiting[i - 1];
+    g_waiting[at] = &t;
+    ++g_waiting_count;
+}
+
+void wait_list_remove(KThread& t) {
+    for (u32 i = 0; i < g_waiting_count; ++i)
+        if (g_waiting[i] == &t) {
+            for (u32 j = i + 1; j < g_waiting_count; ++j) g_waiting[j - 1] = g_waiting[j];
+            --g_waiting_count;
+            return;
+        }
+}
+
+// The first waiter (in priority order) of `kind` on `key`; `after` counts the waiters of that kind and key behind it.
+KThread* first_waiter(WaitKind kind, u64 key, u32* after = nullptr) {
+    KThread* first = nullptr;
+    u32 more = 0;
+    for (u32 i = 0; i < g_waiting_count; ++i) {
+        KThread* t = g_waiting[i];
+        if (t->wait_kind != kind) continue;
+        if ((kind == WaitKind::ConditionVariable ? t->wait_key : t->wait_address) != key) continue;
+        if (!first) first = t;
+        else ++more;
+    }
+    if (after) *after = more;
+    return first;
+}
+
+u32 load32(u64 address) { return __atomic_load_n(reinterpret_cast<u32*>(address), __ATOMIC_ACQUIRE); }
+void store32(u64 address, u32 value) { __atomic_store_n(reinterpret_cast<u32*>(address), value, __ATOMIC_RELEASE); }
+
+// Hands the lock at `address` to its first waiter: the value the word takes, and the wake-up.
+void hand_over_lock(u64 address) {
+    u32 more = 0;
+    KThread* next = first_waiter(WaitKind::Lock, address, &more);
+    u32 value = 0;
+    if (next) {
+        value = next->wait_tag;
+        if (more > 0) value |= kHandleWaitMask;
+    }
+    store32(address, value);
+    if (next) thread_wake(*next, result::kSuccess);
+}
+
+bool wait_would_block(s64 timeout) { return timeout != 0; }
+
+// Condition variables and arbiters arm the calling thread's wait with these.
+void begin_wait(KThread& t, WaitKind kind, u64 address, u64 key, u32 tag) {
+    t.wait_kind = kind;
+    t.wait_address = address;
+    t.wait_key = key;
+    t.wait_tag = tag;
+    t.wait_result = result::kTimedOut;
+    wait_list_add(t);
+}
+
+u32 arbitrate_lock(u32 owner_handle, u64 address, u32 tag) {
+    if (address & 3) return result::kInvalidAddress;
+    KThread* self = current_thread();
+    std::unique_lock lock(kernel_lock());
+    if (!handle_get_thread(owner_handle)) return result::kInvalidHandle;
+    // The lock may have been released since the caller looked: then there is nothing to wait for.
+    if (load32(address) != (owner_handle | kHandleWaitMask)) return result::kSuccess;
+    begin_wait(*self, WaitKind::Lock, address, 0, tag);
+    return thread_block(lock, *self, -1);
+}
+
+u32 arbitrate_unlock(u64 address) {
+    if (address & 3) return result::kInvalidAddress;
+    std::lock_guard lock(kernel_lock());
+    hand_over_lock(address);
+    ++g_progress;
+    return result::kSuccess;
+}
+
+u32 wait_process_wide_key(u64 address, u64 key, u32 tag, s64 timeout) {
+    if (address & 3) return result::kInvalidAddress;
+    KThread* self = current_thread();
+    std::unique_lock lock(kernel_lock());
+    // The condition variable's word says "someone may wait": the SDK's Signal and Broadcast skip the supervisor call while it
+    // is 0 (nn::os InternalConditionVariableImplByHorizon), so the kernel sets it before the caller can be signalled.
+    store32(key, 1);
+    hand_over_lock(address);  // the call releases the mutex and waits, atomically
+    if (!wait_would_block(timeout)) return result::kTimedOut;
+    begin_wait(*self, WaitKind::ConditionVariable, address, key, tag);
+    return thread_block(lock, *self, timeout);
+}
+
+u32 signal_process_wide_key(u64 key, s32 count) {
+    std::lock_guard lock(kernel_lock());
+    s32 woken = 0;
+    while (count <= 0 || woken < count) {
+        KThread* t = first_waiter(WaitKind::ConditionVariable, key);
+        if (!t) break;
+        // The woken thread must own the mutex again: take it if it is free, else queue behind its owner. One atomic update,
+        // like the kernel's: the owner may release the lock in user space (a compare-exchange to 0) at the same moment.
+        const u64 address = t->wait_address;
+        u32 previous = load32(address);
+        while (!__atomic_compare_exchange_n(reinterpret_cast<u32*>(address), &previous, previous == 0 ? t->wait_tag : previous | kHandleWaitMask, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        if (previous == 0) {
+            thread_wake(*t, result::kSuccess);
+        } else {
+            wait_list_remove(*t);
+            if (!handle_get_thread(previous & ~kHandleWaitMask)) {
+                thread_wake(*t, result::kInvalidState);  // the lock names a thread that does not exist
+            } else {
+                t->wait_kind = WaitKind::Lock;
+                wait_list_add(*t);
+            }
+        }
+        ++woken;
+    }
+    // No waiter left on the key: clear its word, so the SDK skips the supervisor call until someone waits again.
+    if (!first_waiter(WaitKind::ConditionVariable, key)) store32(key, 0);
+    ++g_progress;
+    return result::kSuccess;
+}
+
+// ---- the address arbiter --------------------------------------------------------------------------------------------
+
+enum class ArbitrationType : u32 { WaitIfLessThan = 0, DecrementAndWaitIfLessThan = 1, WaitIfEqual = 2 };
+enum class SignalType : u32 { Signal = 0, SignalAndIncrementIfEqual = 1, SignalAndModifyByWaitingCountIfEqual = 2 };
+
+u32 wait_for_address(u64 address, u32 type, s32 value, s64 timeout) {
+    if (address & 3) return result::kInvalidAddress;
+    if (type > 2) return result::kInvalidEnumValue;
+    KThread* self = current_thread();
+    std::unique_lock lock(kernel_lock());
+    auto* word = reinterpret_cast<s32*>(address);
+    s32 user_value = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    if (type == static_cast<u32>(ArbitrationType::DecrementAndWaitIfLessThan)) {
+        // Atomically: if the word is below the value, decrement it; the value read decides whether to wait.
+        while (user_value < value && !__atomic_compare_exchange_n(word, &user_value, user_value - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    }
+    const bool wait = type == static_cast<u32>(ArbitrationType::WaitIfEqual) ? user_value == value : user_value < value;
+    if (!wait) return result::kInvalidState;
+    if (!wait_would_block(timeout)) return result::kTimedOut;
+    begin_wait(*self, WaitKind::Address, address, 0, 0);
+    return thread_block(lock, *self, timeout);
+}
+
+u32 wake_address_waiters(u64 address, s32 count) {
+    s32 woken = 0;
+    while (count <= 0 || woken < count) {
+        KThread* t = first_waiter(WaitKind::Address, address);
+        if (!t) break;
+        thread_wake(*t, result::kSuccess);
+        ++woken;
+    }
+    return woken;
+}
+
+u32 signal_to_address(u64 address, u32 type, s32 value, s32 count) {
+    if (address & 3) return result::kInvalidAddress;
+    if (type > 2) return result::kInvalidEnumValue;
+    std::lock_guard lock(kernel_lock());
+    auto* word = reinterpret_cast<s32*>(address);
+    if (type == static_cast<u32>(SignalType::SignalAndIncrementIfEqual)) {
+        s32 expected = value;
+        if (!__atomic_compare_exchange_n(word, &expected, value + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return result::kInvalidState;
+    } else if (type == static_cast<u32>(SignalType::SignalAndModifyByWaitingCountIfEqual)) {
+        u32 more = 0;
+        const bool any = first_waiter(WaitKind::Address, address, &more) != nullptr;
+        s32 new_value;
+        if (count <= 0) {
+            new_value = any ? value - 2 : value + 1;
+        } else if (any) {
+            // `more` waiters follow the first; the kernel counts them up to `count`.
+            const s32 counted = static_cast<s32>(std::min<u32>(more, static_cast<u32>(count) + 1));
+            new_value = counted < count ? value - 1 : value;
+        } else {
+            new_value = value + 1;
+        }
+        s32 expected = value;
+        if (!__atomic_compare_exchange_n(word, &expected, new_value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return result::kInvalidState;
+    }
+    wake_address_waiters(address, count);
+    ++g_progress;
+    return result::kSuccess;
+}
+
+// ---- events and WaitSynchronization -----------------------------------------------------------------------------------
+
+u32 signal_event(u32 handle) {
+    const auto object = handle_get(handle);
+    if (!object || object->type != KObject::Type::Event) return result::kInvalidHandle;
+    event_signal(static_cast<KEvent&>(*object));
+    return result::kSuccess;
+}
+
+u32 clear_event(u32 handle) {
+    const auto object = handle_get(handle);
+    if (!object || object->type != KObject::Type::Event) return result::kInvalidHandle;
+    event_clear(static_cast<KEvent&>(*object));
+    return result::kSuccess;
+}
+
+u32 reset_signal(u32 handle) {
+    const auto object = handle_get(handle);
+    if (!object || object->type != KObject::Type::Event) return result::kInvalidHandle;
+    std::lock_guard lock(kernel_lock());
+    KEvent& event = static_cast<KEvent&>(*object);
+    if (!event.signaled_flag) return result::kInvalidState;
+    event.signaled_flag = false;
+    return result::kSuccess;
+}
+
+u32 wait_synchronization(u64 handles_address, s32 count, s64 timeout, s32& index_out) {
+    if (count < 0 || count > 0x40) return result::kOutOfRange;
+    std::array<std::shared_ptr<KObject>, 0x40> objects;  // keeps every object alive for the duration of the wait
+    for (s32 i = 0; i < count; ++i) {
+        const u32 handle = reinterpret_cast<const u32*>(handles_address)[i];
+        if (handle == kPseudoCurrentThread || handle == kPseudoCurrentProcess) return result::kInvalidHandle;
+        objects[static_cast<size_t>(i)] = handle_get(handle);
+        if (!objects[static_cast<size_t>(i)]) return result::kInvalidHandle;
+    }
+    KThread* self = current_thread();
+    std::unique_lock lock(kernel_lock());
+    for (;;) {
+        if (self->cancel_pending) {
+            self->cancel_pending = false;
+            return result::kCancelled;
+        }
+        for (s32 i = 0; i < count; ++i)
+            if (objects[static_cast<size_t>(i)]->signaled()) {
+                index_out = i;
+                return result::kSuccess;
+            }
+        if (!wait_would_block(timeout)) return result::kTimedOut;
+        self->sync_count = count;
+        for (s32 i = 0; i < count; ++i) self->sync_objects[i] = objects[static_cast<size_t>(i)].get();
+        self->sync_index = -1;
+        begin_wait(*self, WaitKind::Synchronization, 0, 0, 0);
+        const u32 r = thread_block(lock, *self, timeout);
+        self->sync_count = 0;
+        if (r == result::kSuccess && self->sync_index >= 0) {
+            index_out = self->sync_index;
+            return r;
+        }
+        return r;  // TimedOut, or Cancelled
+    }
+}
+
+u32 cancel_synchronization(u32 handle) {
+    const auto thread = handle_get_thread(handle);
+    if (!thread) return result::kInvalidHandle;
+    std::lock_guard lock(kernel_lock());
+    if (thread->wait_kind == WaitKind::Synchronization && thread->state.load() == ThreadState::Blocked) thread_wake(*thread, result::kCancelled);
+    else thread->cancel_pending = true;  // the thread's next WaitSynchronization returns at once
+    return result::kSuccess;
+}
+
+}  // namespace
+
+u32 thread_block(std::unique_lock<std::mutex>& lock, KThread& t, s64 timeout_ns) {
+    t.wake.store(0, std::memory_order_relaxed);
+    t.state.store(ThreadState::Blocked, std::memory_order_release);
+    lock.unlock();
+    const auto deadline = timeout_ns >= 0 ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns) : std::chrono::steady_clock::time_point{};
+    while (t.wake.load(std::memory_order_acquire) == 0) {
+        if (timeout_ns < 0) {
+            host_park(t.wake, 0, -1);
+            continue;
+        }
+        const s64 left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        host_park(t.wake, 0, left);
+    }
+    lock.lock();
+    if (t.wake.load(std::memory_order_acquire) == 0) {  // nobody woke it: the wait timed out
+        wait_list_remove(t);
+        t.wait_result = result::kTimedOut;
+    }
+    t.state.store(ThreadState::Running, std::memory_order_release);
+    t.wait_kind = WaitKind::None;
+    return t.wait_result;
+}
+
+void thread_wake(KThread& t, u32 result_code) {
+    t.wait_result = result_code;
+    wait_list_remove(t);
+    t.wake.store(1, std::memory_order_release);
+    host_unpark(t.wake);
+}
+
+void sync_objects_changed() {
+    // Copy first: waking edits the list.
+    KThread* waiting[kMaxGuestThreads + 1];
+    u32 n = 0;
+    for (u32 i = 0; i < g_waiting_count; ++i)
+        if (g_waiting[i]->wait_kind == WaitKind::Synchronization) waiting[n++] = g_waiting[i];
+    for (u32 k = 0; k < n; ++k) {
+        KThread& t = *waiting[k];
+        for (s32 i = 0; i < t.sync_count; ++i)
+            if (t.sync_objects[i]->signaled()) {
+                t.sync_index = i;
+                thread_wake(t, result::kSuccess);
+                break;
+            }
+    }
+}
+
+void event_signal(KEvent& event) {
+    std::lock_guard lock(kernel_lock());
+    event.signaled_flag = true;
+    sync_objects_changed();
+    ++g_progress;
+}
+
+void event_clear(KEvent& event) {
+    std::lock_guard lock(kernel_lock());
+    event.signaled_flag = false;
+}
+
+void sync_svc(Context& c, u32 number, u64 site) {
+    switch (number) {
+        case 0x11: c.x[0] = signal_event(static_cast<u32>(c.x[0])); break;
+        case 0x12: c.x[0] = clear_event(static_cast<u32>(c.x[0])); break;
+        case 0x17: c.x[0] = reset_signal(static_cast<u32>(c.x[0])); break;
+        case 0x18: {  // WaitSynchronization(_, handles, count, timeout) -> result, index
+            s32 index = 0;
+            c.x[0] = wait_synchronization(c.x[1], static_cast<s32>(c.x[2]), static_cast<s64>(c.x[3]), index);
+            c.x[1] = static_cast<u64>(static_cast<u32>(index));
+            break;
+        }
+        case 0x19: c.x[0] = cancel_synchronization(static_cast<u32>(c.x[0])); break;
+        case 0x1A: c.x[0] = arbitrate_lock(static_cast<u32>(c.x[0]), c.x[1], static_cast<u32>(c.x[2])); break;
+        case 0x1B: c.x[0] = arbitrate_unlock(c.x[0]); break;
+        case 0x1C: c.x[0] = wait_process_wide_key(c.x[0], c.x[1], static_cast<u32>(c.x[2]), static_cast<s64>(c.x[3])); break;
+        case 0x1D: c.x[0] = signal_process_wide_key(c.x[0], static_cast<s32>(c.x[1])); break;
+        case 0x34: c.x[0] = wait_for_address(c.x[0], static_cast<u32>(c.x[1]), static_cast<s32>(c.x[2]), static_cast<s64>(c.x[3])); break;
+        case 0x35: c.x[0] = signal_to_address(c.x[0], static_cast<u32>(c.x[1]), static_cast<s32>(c.x[2]), static_cast<s32>(c.x[3])); break;
+        default: guest_stop(c, StopReason::Svc, site, number, "synchronisation supervisor call not implemented");
+    }
+}
+
+}  // namespace ttyd

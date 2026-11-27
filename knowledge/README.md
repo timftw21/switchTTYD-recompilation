@@ -2,10 +2,12 @@
 
 Facts about the supported build (Paper Mario: The Thousand-Year Door 1.0.1),
 read from the verified NSPs. `ttyd-tool extract` and `ttyd-tool census`
-regenerate every file here except this README and `hints/`; do not edit them by
-hand. The output is deterministic, so a diff shows exactly what changed.
-`hints/recompiler_hints.tsv` is written by hand: facts the recompiler cannot
-derive (trap words, data inside `.text`), each with its evidence.
+regenerate every file here except this README, `hints/` and
+`platform-bindings.tsv`; do not edit them by hand. The output is deterministic,
+so a diff shows exactly what changed. Two files are written by hand, each row
+with its evidence: `hints/recompiler_hints.tsv` (facts the recompiler cannot
+derive, such as trap words and data inside `.text`) and
+`platform-bindings.tsv` (native bindings that do nothing on purpose).
 
 | File | Contents |
 |---|---|
@@ -19,6 +21,8 @@ derive (trap words, data inside `.text`), each with its evidence.
 | `undecodable_words.tsv` | words in `.text` the A57 cannot decode, and what a later ISA makes of them |
 | `asset_extensions.tsv`, `asset_directories.tsv`, `asset_magics.tsv` | RomFS file types, stored and unpacked sizes, magic numbers, shader and texture containers |
 | `shader_files.tsv` | every nn::gfx shader file (BNSH) in the RomFS: file, offset, size, API, code type, variations |
+| `hints/recompiler_hints.tsv` | hand-written: trap words and data inside `.text`, with evidence |
+| `platform-bindings.tsv` | hand-written: native bindings that do nothing on purpose, with evidence |
 
 ## Findings from step 1 (2026-11-26)
 
@@ -76,5 +80,27 @@ derive (trap words, data inside `.text`), each with its evidence.
 - **CPU checks:** 21,154 of 64,075 functions have a call closure without SVCs,
   bindings, indirect calls or other system registers, so they can run whole
   against Unicorn.
+
+## Findings from step 3 so far (2026-11-26)
+
+- **Process entry:** the kernel enters rtld with x0 = 0, x1 = the main thread's
+  handle, sp at the top of the 1 MiB main stack and a zeroed TLS block. rtld
+  calls sdk's `nn::init::Start(handle, main module base, f, init, fini)`.
+  `init` runs each module's DT_INIT in the order sdk, subsdk0, main, rtld, and
+  `fini` the reverse. The loader replaces rtld and passes the same.
+- **Address space:** the game asks the SDK for a 62 GiB address region, so the
+  alias region must be the console's 64 GiB. The game keeps thread stacks in
+  `.bss` and maps them into the stack region with `svcMapMemory`.
+- **Threads:** TLS+0x1F8 holds the thread's `nn::os::ThreadType*`, and its
+  name pointer is at ThreadType+0x1A0. The SDK starts about a dozen named
+  threads during boot (`FS_Load0`-`3`, `SYS_Notification` and others).
+- **Condition variables:** the SDK's `Signal` and `Broadcast` skip the
+  supervisor call while the condition variable's word is 0, so the kernel must
+  set it while threads wait and clear it when the last one is woken.
+- **Boot path:** about 3,200 functions are statically reachable from
+  `nn::init::Start`. The first IPC is `nn::lm::Initialize`, then `nn::oe`,
+  `nn::aoc`, `nn::err`, `nn::pctl`, the CSRNG, `nn::apm`, `nn::applet`,
+  `nn::time`, `nn::settings`, `nn::fs`, `nn::hid`, `nn::vi`, `nn::account`
+  and `nv`.
 - **Generated code:** 574 files, 238 MB of C++. A clean build takes about 5
   minutes on 3 workers, at most 340 MB per compiler process.

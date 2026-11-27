@@ -79,6 +79,16 @@ add_library(ttyd_core STATIC
     src/recompiler/nso.cpp
     src/recompiler/plt.cpp
     src/recompiler/recompile.cpp
+    src/system/bindings.cpp
+    src/system/bind_lm.cpp
+    src/system/boot_plan.cpp
+    src/system/host.cpp
+    src/system/kernel.cpp
+    src/system/log.cpp
+    src/system/memory.cpp
+    src/system/selftest.cpp
+    src/system/sync.cpp
+    src/system/threads.cpp
 )
 target_include_directories(ttyd_core PUBLIC src)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS})
@@ -104,7 +114,8 @@ set(TTYD_GUEST_SOURCES_FILE "${CMAKE_SOURCE_DIR}/data/local/generated/sources.cm
 # The CPU checks (cpu --smoke, --unicorn, --unicorn-functions). Unicorn itself is never linked: src/cpu/unicorn_oracle.cpp
 # loads data/local/unicorn/unicorn.dll at run time (third_party/unicorn/build.cmd builds it).
 target_sources(ttyd-tool PRIVATE src/cpu/cpu_command.cpp src/cpu/cpu_cases.cpp src/cpu/cpu_function_checks.cpp
-    src/cpu/cpu_insn_checks.cpp src/cpu/unicorn_oracle.cpp)
+    src/cpu/cpu_insn_checks.cpp src/cpu/unicorn_oracle.cpp
+    src/system/boot.cpp)
 
 # Generated code is built with plain host memory accesses and exact arithmetic: wrapping signed overflow, no type-based
 # aliasing, no contraction of a*b+c into a fused multiply-add (FMADD is explicit), no errno from math builtins, no

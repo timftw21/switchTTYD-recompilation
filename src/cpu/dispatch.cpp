@@ -10,6 +10,13 @@ namespace {
 
 const GuestTables* g_tables = nullptr;
 
+struct RuntimeEntry {
+    GuestFn fn = nullptr;
+    const char* name = nullptr;
+};
+RuntimeEntry g_runtime[kRuntimeEntryCount];
+u64 g_runtime_lo = ~u64{0}, g_runtime_hi = 0;  // the address range of the runtime entries once any is set
+
 // The entry with the greatest address not above `address`, or null.
 const DispatchEntry* floor_entry(u64 address) {
     const GuestTables* t = g_tables;
@@ -34,8 +41,24 @@ void tables_install(const GuestTables* tables) { g_tables = tables; }
 const GuestTables* tables_installed() { return g_tables; }
 
 GuestFn dispatch_find(u64 address) {
+    if (address >= g_runtime_lo && address < g_runtime_hi) {
+        const u64 slot = (address - g_runtime_lo) / 16;
+        return (address - g_runtime_lo) % 16 == 0 ? g_runtime[slot].fn : nullptr;
+    }
     const DispatchEntry* e = floor_entry(address);
     return e && e->address == address ? e->fn : nullptr;
+}
+
+u64 runtime_entry_address(u32 index) {
+    const GuestTables* t = g_tables;
+    return t ? t->bindings_end - u64{kRuntimeEntryCount} * 16 + u64{index} * 16 : 0;
+}
+
+void runtime_entry_set(u32 index, GuestFn fn, const char* name) {
+    if (index >= kRuntimeEntryCount || !g_tables) return;
+    g_runtime_lo = runtime_entry_address(0);
+    g_runtime_hi = g_tables->bindings_end;
+    g_runtime[index] = {fn, name};
 }
 
 void dispatch_call(Context& c, u64 target, u64 site) {
@@ -73,6 +96,10 @@ u64 function_start_at(u64 address) {
 const char* symbol_at(u64 address, u64* offset) {
     const GuestTables* t = g_tables;
     if (!t) return nullptr;
+    if (address >= g_runtime_lo && address < g_runtime_hi) {
+        if (offset) *offset = 0;
+        return g_runtime[(address - g_runtime_lo) / 16].name;
+    }
     for (size_t i = 0; i < t->binding_count; ++i)
         if (t->bindings[i].address == address) {
             if (offset) *offset = 0;
