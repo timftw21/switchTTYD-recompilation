@@ -649,8 +649,72 @@ bool census_ok(const Census& c) {
 
 }  // namespace
 
+void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit) {
+    std::set<std::string> seen;
+    scan_stages(paths, [&](const StageVisit& v) {
+        const u8* blob = v.bnsh + v.stage.code_offset;
+        const std::string hash = hash_hex(blob, v.stage.code_size);
+        if (!seen.insert(hash).second) return true;
+        ShaderBlob b;
+        b.hash = hash;
+        b.slot = v.stage.slot;
+        b.file = v.file;
+        b.bnsh_offset = v.bnsh_offset;
+        b.bytes.assign(blob, blob + v.stage.code_size);
+        visit(b);
+        return true;
+    });
+}
+
+bool shader_blob_to_stage(const ShaderBlob& b, ShaderStage& out, std::string& problem) {
+    const u32 size = static_cast<u32>(b.bytes.size());
+    const BlobLayout layout = lay_out(b.bytes.data(), size, b.slot);
+    if (!layout.preamble_ok || !layout.size_ok) {
+        problem = "the blob's preamble or size does not check out";
+        return false;
+    }
+    if (b.slot != kComputeSlot && !layout.sph_ok) {
+        problem = "the program header does not check out";
+        return false;
+    }
+    StageCode sc = decode_stage(b.bytes.data(), size, layout);
+    out = ShaderStage{};
+    out.kind = static_cast<ShaderKind>(b.slot);
+    out.sph = layout.sph;
+    out.has_sph = b.slot != kComputeSlot;
+    out.code_start = layout.code_start;
+    // Code that only a BRX reaches can lie behind the last EXIT, where the census's extent rule (direct branches only) takes it for constant data. The constants then
+    // start later: the first 0x100 boundary at which every jump table, read from the data behind it, names instruction slots inside the code before it.
+    u32 tail = sc.tail_start;
+    bool has_brx = false;
+    for (const MxInst& i : sc.code.insts) has_brx |= i.op == MxOp::BRX;
+    if (has_brx) {
+        const MxCode full = mx_decode_code({b.bytes.data() + layout.code_start, layout.code_bytes});
+        ShaderStage probe = out;
+        for (u32 candidate = tail; candidate < size; candidate += 0x100) {
+            const size_t groups = (candidate - layout.code_start) / 32;
+            if (groups * 3 > full.insts.size()) break;
+            probe.code.insts.assign(full.insts.begin(), full.insts.begin() + static_cast<std::ptrdiff_t>(groups * 3));
+            probe.constants.assign(b.bytes.begin() + candidate, b.bytes.end());
+            if (shader_flow_builds(probe)) {
+                if (candidate != tail) {
+                    sc.code.insts = probe.code.insts;
+                    tail = candidate;
+                }
+                break;
+            }
+        }
+    }
+    out.code = std::move(sc.code);
+    if (tail < size) out.constants.assign(b.bytes.begin() + tail, b.bytes.end());
+    return true;
+}
+
 int command_shader(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result) {
-    if (!options.census) fail("shader needs a mode: --census");
+    if (options.translate) return command_shader_translate(paths, options, result);
+    if (options.survey) return command_shader_survey(paths, options, result);
+    if (options.check_alu) return command_shader_check_alu(paths, options, result);
+    if (!options.census) fail("shader needs a mode: --census, --translate, --check-alu or --survey");
     std::println(stderr, "shader census: reading the shader files");
     Census census;
     run_census(paths, census);

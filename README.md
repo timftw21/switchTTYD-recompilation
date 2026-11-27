@@ -13,7 +13,9 @@ is drawn on screen yet: that is step 4, which has begun. The game's first 8
 seconds of frames, about 250, now go through Vulkan on the graphics card, and
 can be saved as images, but only their clears and copies run so far, so the
 images are black. Every instruction in the game's 10,675 distinct shaders is
-decoded; translating them is next. Nothing is playable yet.
+decoded, and the 2,126 that need no textures or memory access already
+translate to Vulkan shaders the graphics driver accepts. Nothing is playable
+yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 
 ## What you need

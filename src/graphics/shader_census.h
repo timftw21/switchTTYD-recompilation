@@ -11,19 +11,44 @@
 // The report goes to data/local/reports/shader.json (it may hold stage hashes, offsets and instruction words, local only). The census command
 // also writes knowledge/shader_instructions.tsv: opcode, form, counts, nothing from the shaders themselves.
 
+#include <functional>
 #include <string>
+#include <vector>
 
 #include "common/file.h"
 #include "common/json.h"
+#include "graphics/shader_translate.h"
 #include "install/install.h"
 
 namespace ttyd {
 
 struct ShaderOptions {
-    bool census = false;  // shader --census
+    bool census = false;     // shader --census
+    bool translate = false;  // shader --translate: every distinct stage to SPIR-V (shader_tool.cpp)
+    bool create = false;     // shader --translate --create: also a VkShaderEXT per valid stage on the real driver
+    bool check_alu = false;  // shader --check-alu: the differential ALU test on the GPU (shader_alu_check.cpp)
+    bool survey = false;     // shader --survey: which instruction bits the game's shaders use (a development report, local only)
+    std::string only;        // --only <text>: with --translate, stages whose hash starts with it; with --check-alu, opcodes whose name contains it
 };
 
 int command_shader(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
+
+// The distinct stages of the game's shader files (one per code hash, first occurrence, in file order) for the translator tools.
+struct ShaderBlob {
+    std::string hash;      // SHA-256 of the blob
+    u32 slot = 0;          // vertex 0, tessellation control 1, tessellation evaluation 2, geometry 3, pixel 4, compute 5
+    std::string file;
+    u64 bnsh_offset = 0;
+    std::vector<u8> bytes;
+};
+void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit);
+// Decodes a blob into the translator's input; false (with the problem) when the blob's structure does not check out.
+bool shader_blob_to_stage(const ShaderBlob& blob, ShaderStage& out, std::string& problem);
+
+// The tool commands of shader_tool.cpp and shader_alu_check.cpp.
+int command_shader_translate(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
+int command_shader_survey(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
+int command_shader_check_alu(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
 
 // inspect --shader <hash>: one stage's SPH fields and disassembly, found by a prefix of its SHA-256 (as shader.json lists them).
 int command_inspect_shader(const InstallPaths& paths, const std::string& hash_prefix, JsonWriter& result);

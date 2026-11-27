@@ -20,6 +20,7 @@ std::mutex g_validation_lock;
 VkValidationCounts g_validation;
 std::atomic<u64> g_vram_peak{0};
 std::string g_device_name, g_driver_text;
+bool g_denorm_preserve_f32 = false, g_denorm_flush_f32 = false;  // shaderDenormPreserveFloat32 and shaderDenormFlushToZeroFloat32 of the last device checked (the report's)
 u32 g_api_version = 0;
 
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
@@ -59,6 +60,7 @@ struct FeatureChain {
     VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceRobustness2FeaturesEXT robustness2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     FeatureChain() {
         // each struct points at the next one; the chain starts at `core`
         core.pNext = &v11;
@@ -72,6 +74,7 @@ struct FeatureChain {
         clip_control.pNext = &clip_enable;
         clip_enable.pNext = &provoking;
         provoking.pNext = &maintenance5;
+        maintenance5.pNext = &robustness2;
     }
     FeatureChain(const FeatureChain&) = delete;
     FeatureChain& operator=(const FeatureChain&) = delete;
@@ -80,7 +83,7 @@ struct FeatureChain {
 constexpr const char* kDeviceExtensions[] = {
     VK_EXT_SHADER_OBJECT_EXTENSION_NAME,          VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
     VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,     VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,        VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,      VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
-    VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+    VK_KHR_MAINTENANCE_5_EXTENSION_NAME,      VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
 };
 
 // Checks one physical device against everything required, naming what is missing.
@@ -143,6 +146,20 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     r.need(f.clip_enable.depthClipEnable, "feature depthClipEnable");
     r.need(f.provoking.provokingVertexLast, "feature provokingVertexLast");
     r.need(f.maintenance5.maintenance5, "feature maintenance5");
+    // Maxwell reads 0 from a constant bank that is not bound and from an offset past a bank's end: robustBufferAccess2 and nullDescriptor give the same on a uniform buffer.
+    r.need(f.robustness2.robustBufferAccess2, "feature robustBufferAccess2 (VK_EXT_robustness2)");
+    r.need(f.robustness2.nullDescriptor, "feature nullDescriptor (VK_EXT_robustness2)");
+    r.need(c.robustBufferAccess, "feature robustBufferAccess");
+    r.need(f.v12.scalarBlockLayout, "feature scalarBlockLayout (constant banks are 64 KiB blocks of 32-bit words)");
+    // The translator's modules ask for Maxwell's signed zeros, infinities and NaNs with the SignedZeroInfNanPreserve execution mode. Denormals: Maxwell's .FTZ is written
+    // out in the modules (this device offers neither the flush nor the preserve mode for 32-bit floats, and what its arithmetic does with a denormal is its own).
+    VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &p12;
+    vkGetPhysicalDeviceProperties2(physical, &p2);
+    r.need(p12.shaderSignedZeroInfNanPreserveFloat32, "shaderSignedZeroInfNanPreserveFloat32 (Maxwell's signed zeros, infinities and NaNs)");
+    g_denorm_flush_f32 = p12.shaderDenormFlushToZeroFloat32 != VK_FALSE;
+    g_denorm_preserve_f32 = p12.shaderDenormPreserveFloat32 != VK_FALSE;
     return r;
 }
 
@@ -273,20 +290,35 @@ void vk_init(const NvnOptions& options) {
         }
     }
     if (!family_found) fail("Vulkan: {} has no queue family with graphics, compute and transfer", g_device_name);
+    bool memory_budget = false;
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = v.queue_family;
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
 
-    // Everything the device supports of the required structs is enabled, except the robust accesses (they cost speed and hide bugs).
-    chain->core.features.robustBufferAccess = VK_FALSE;
+    // Everything the device supports of the required structs is enabled. Buffer robustness is on for the constant banks (robustBufferAccess2 needs
+    // robustBufferAccess); image robustness stays off (it costs speed and hides bugs).
+    chain->core.features.robustBufferAccess = VK_TRUE;
+    chain->robustness2.robustBufferAccess2 = VK_TRUE;
+    chain->robustness2.nullDescriptor = VK_TRUE;
+    chain->robustness2.robustImageAccess2 = VK_FALSE;
     chain->v13.robustImageAccess = VK_FALSE;
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.pNext = &chain->core;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
     std::vector<const char*> extensions(std::begin(kDeviceExtensions), std::end(kDeviceExtensions));
+    {
+        // VK_EXT_memory_budget, when the driver has it: the heap usage VMA then reports is the process's own, which is what the run's VRAM budget measures.
+        u32 count = 0;
+        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> available(count);
+        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, available.data());
+        for (const VkExtensionProperties& e : available)
+            if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) memory_budget = true;
+        if (memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    }
     device_info.enabledExtensionCount = static_cast<u32>(extensions.size());
     device_info.ppEnabledExtensionNames = extensions.data();
     vk_check(vkCreateDevice(chosen, &device_info, nullptr, &v.device), "vkCreateDevice");
@@ -296,14 +328,15 @@ void vk_init(const NvnOptions& options) {
     for (const char* f : {"timelineSemaphore", "bufferDeviceAddress", "descriptorIndexing", "runtimeDescriptorArray", "descriptorBindingPartiallyBound", "descriptorBindingSampledImageUpdateAfterBind",
                           "descriptorBindingStorageImageUpdateAfterBind", "shaderSampledImageArrayNonUniformIndexing", "shaderStorageImageArrayNonUniformIndexing", "dynamicRendering", "synchronization2",
                           "shaderObject", "extendedDynamicState3 (11 listed)", "vertexInputDynamicState", "customBorderColors", "depthClipControl", "depthClipEnable", "provokingVertexLast", "maintenance5",
-                          "textureCompressionBC", "samplerAnisotropy", "independentBlend", "depthClamp", "geometryShader", "tessellationShader", "shaderInt64", "shaderStorageImageWriteWithoutFormat"})
+                          "textureCompressionBC", "samplerAnisotropy", "independentBlend", "depthClamp", "geometryShader", "tessellationShader", "shaderInt64", "shaderStorageImageWriteWithoutFormat",
+                          "robustBufferAccess", "robustBufferAccess2 (VK_EXT_robustness2)", "nullDescriptor (VK_EXT_robustness2)", "scalarBlockLayout", "shaderSignedZeroInfNanPreserveFloat32 (property)"})
         v.features.emplace_back(f);
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
     functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
     VmaAllocatorCreateInfo allocator_info{};
-    allocator_info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    allocator_info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT | (memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
     allocator_info.physicalDevice = chosen;
     allocator_info.device = v.device;
     allocator_info.instance = v.instance;
@@ -366,6 +399,7 @@ void vk_report(JsonWriter& json) {
     json.field("device_type", v.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "discrete" : "other").field("queue_family", v.queue_family);
     json.field("validation_layer", v.validation).field("min_imported_host_pointer_alignment", v.host_pointer_alignment);
     json.field("max_storage_buffer_range", v.properties.limits.maxStorageBufferRange).field("max_push_constants_size", v.properties.limits.maxPushConstantsSize);
+    json.key("float_controls_f32").begin_object().field("denorm_flush_to_zero", g_denorm_flush_f32).field("denorm_preserve", g_denorm_preserve_f32).field("signed_zero_inf_nan_preserve", true).end_object();
     json.key("extensions").begin_array();
     for (const std::string& e : v.extensions) json.value(e);
     json.end_array().key("features_enabled").begin_array();
@@ -380,6 +414,7 @@ void vk_report(JsonWriter& json) {
     json.end_array();
     const VkVramUse use = vk_vram_use();
     json.field("vram_used_bytes", use.used).field("vram_budget_bytes", use.budget).field("vram_peak_sampled_bytes", g_vram_peak.load());
+    json.field("vram_usage_is_process_wide", std::find(v.extensions.begin(), v.extensions.end(), std::string(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) != v.extensions.end());
     const VkValidationCounts counts = vk_validation_counts();
     json.key("validation").begin_object().field("enabled", v.validation).field("errors", counts.errors).field("warnings", counts.warnings).field("infos", counts.infos);
     json.key("first_errors").begin_array();

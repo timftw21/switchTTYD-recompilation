@@ -1,0 +1,557 @@
+// The Maxwell to SPIR-V translator: the module, constant banks, stage I/O and the control flow (shader_translate.h). The arithmetic is in
+// shader_translate_alu.cpp.
+
+#include "graphics/shader_translate.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <format>
+#include <functional>
+#include <set>
+#include <unordered_map>
+
+#include "graphics/shader_translate_internal.h"
+
+namespace ttyd {
+
+const char* shader_kind_name(ShaderKind kind) {
+    static const char* const names[] = {"vertex", "tess_control", "tess_eval", "geometry", "pixel", "compute"};
+    return names[static_cast<u32>(kind)];
+}
+
+const char* flow_tier_name(FlowTier tier) {
+    switch (tier) {
+        case FlowTier::Straight: return "straight";
+        case FlowTier::Structured: return "structured";
+        case FlowTier::Dispatcher: return "dispatcher";
+    }
+    return "?";
+}
+
+std::string shader_op_name(const MxInst& inst) { return std::format("{}.{}", mx_name(inst.op), mx_form_name(inst.form)); }
+
+// ---- Tx: types, constants, registers ----------------------------------------------------------------------------------------------------------
+
+void Tx::init_types() {
+    t_void = m.type_void();
+    t_bool = m.type_bool();
+    t_u32 = m.type_int(32, false);
+    t_s32 = m.type_int(32, true);
+    t_f32 = m.type_float(32);
+    t_v2u32 = m.type_vector(t_u32, 2);
+    t_v2f32 = m.type_vector(t_f32, 2);
+    t_v4f32 = m.type_vector(t_f32, 4);
+    t_v4u32 = m.type_vector(t_u32, 4);
+    p_func_u32 = m.type_pointer(spv::StorageClass::Function, t_u32);
+    p_func_bool = m.type_pointer(spv::StorageClass::Function, t_bool);
+    glsl = m.ext_inst_import("GLSL.std.450");
+    c0 = cu(0);
+    c1 = cu(1);
+    c2 = cu(2);
+    c31 = cu(31);
+    c0xFFFF = cu(0xFFFF);
+    c0xFFFF0000 = cu(0xFFFF0000u);
+    c0x80000000 = cu(0x80000000u);
+    c0x7FFFFFFF = cu(0x7FFFFFFFu);
+    cffff_ffff = cu(0xFFFFFFFFu);
+    f_zero = cf(0.0f);
+    f_one = cf(1.0f);
+    f_half = cf(0.5f);
+    c_true = m.constant_bool(true);
+    c_false = m.constant_bool(false);
+}
+
+u32 Tx::cf(float v) {
+    u32 bits;
+    std::memcpy(&bits, &v, 4);
+    return m.constant_f32_bits(bits);
+}
+
+void Tx::note_unsupported(const std::string& what) {
+    Unsupported& u = unsupported[what];
+    if (u.count++ == 0) {
+        u.what = what;
+        u.offset = inst ? inst->offset + stage.code_start : 0;
+        u.word = inst ? inst->word : 0;
+    }
+}
+
+u32 Tx::fadd(u32 a, u32 b) {
+    const u32 r = m.op(spv::Op::OpFAdd, t_f32, {a, b});
+    m.decorate(r, spv::Decoration::NoContraction);
+    return r;
+}
+u32 Tx::fsub(u32 a, u32 b) {
+    const u32 r = m.op(spv::Op::OpFSub, t_f32, {a, b});
+    m.decorate(r, spv::Decoration::NoContraction);
+    return r;
+}
+u32 Tx::fmul(u32 a, u32 b) {
+    const u32 r = m.op(spv::Op::OpFMul, t_f32, {a, b});
+    m.decorate(r, spv::Decoration::NoContraction);
+    return r;
+}
+
+u32 Tx::reg_ptr(u32 r) {
+    if (!reg_var[r]) reg_var[r] = m.local_variable(p_func_u32, c0);
+    return reg_var[r];
+}
+u32 Tx::pred_ptr(u32 p) {
+    if (!pred_var[p]) pred_var[p] = m.local_variable(p_func_bool, c_false);
+    return pred_var[p];
+}
+u32 Tx::cc_ptr(u32 which) {
+    if (!cc_var[which]) cc_var[which] = m.local_variable(p_func_bool, c_false);
+    return cc_var[which];
+}
+u32 Tx::ld_reg(u32 r) { return r >= kMxRZ ? c0 : m.op(spv::Op::OpLoad, t_u32, {reg_ptr(r)}); }
+u32 Tx::ld_pred(u32 p, bool negated) {
+    u32 v = p >= kMxPT ? c_true : m.op(spv::Op::OpLoad, t_bool, {pred_ptr(p)});
+    return negated ? bnot(v) : v;
+}
+u32 Tx::guard() {
+    if (!guard_done) {
+        guard_done = true;
+        guard_value = inst->predicated() ? ld_pred(inst->pred(), inst->pred_neg()) : c_true;
+    }
+    return guard_value;
+}
+void Tx::st_reg(u32 r, u32 value) {
+    if (r >= kMxRZ) return;
+    const u32 var = reg_ptr(r);
+    if (inst->predicated()) value = sel(guard(), value, m.op(spv::Op::OpLoad, t_u32, {var}));
+    m.op_void(spv::Op::OpStore, {var, value});
+}
+void Tx::st_pred(u32 p, u32 value) {
+    if (p >= kMxPT) return;
+    const u32 var = pred_ptr(p);
+    if (inst->predicated()) value = selb(guard(), value, m.op(spv::Op::OpLoad, t_bool, {var}));
+    m.op_void(spv::Op::OpStore, {var, value});
+}
+void Tx::st_cc(u32 z, u32 s, u32 c, u32 o) {
+    const u32 values[4] = {z, s, c, o};
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 var = cc_ptr(i);
+        u32 v = values[i];
+        if (inst->predicated()) v = selb(guard(), v, m.op(spv::Op::OpLoad, t_bool, {var}));
+        m.op_void(spv::Op::OpStore, {var, v});
+    }
+}
+
+// ---- constant banks ---------------------------------------------------------------------------------------------------------------------------------
+
+u32 Tx::bank_variable(u32 bank) {
+    if (const auto it = bank_var.find(bank); it != bank_var.end()) return it->second;
+    if (!bank_block) {  // one block type for every bank: decorated once
+        const u32 words = m.constant_u32(16384);
+        const u32 array = m.type_array(t_u32, words);
+        m.decorate(array, spv::Decoration::ArrayStride, {4});
+        bank_block = m.type_struct({array});
+        m.decorate(bank_block, spv::Decoration::Block);
+        m.member_decorate(bank_block, 0, spv::Decoration::Offset, {0});
+    }
+    const u32 var = m.global_variable(m.type_pointer(spv::StorageClass::Uniform, bank_block), spv::StorageClass::Uniform);
+    const u32 set = 1 + static_cast<u32>(stage.kind);
+    m.decorate(var, spv::Decoration::DescriptorSet, {options.alu_test ? 1u : set});
+    m.decorate(var, spv::Decoration::Binding, {bank});
+    bank_var[bank] = var;
+    result.iface.banks_used |= 1u << bank;
+    return var;
+}
+
+u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
+    if (bank == 1) {
+        result.iface.reads_c1 = true;
+        u32 v = 0;
+        if (byte_offset + 4 <= stage.constants.size()) std::memcpy(&v, stage.constants.data() + byte_offset, 4);
+        return cu(v);  // past the data: Maxwell reads 0
+    }
+    return cbuf_word_dynamic(bank, cu(byte_offset));
+}
+
+u32 Tx::cbuf_word_dynamic(u32 bank, u32 byte_offset_id) {
+    if (bank == 1) return c1_word(shr(byte_offset_id, c2));
+    const u32 var = bank_variable(bank);
+    const u32 index = shr(byte_offset_id, c2);
+    const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Uniform, t_u32), {var, c0, index});
+    return m.op(spv::Op::OpLoad, t_u32, {ptr});  // robustBufferAccess2: out of range reads 0
+}
+
+u32 Tx::c1_word(u32 index_id) {
+    result.iface.reads_c1 = true;
+    result.iface.indirect_c1 = true;
+    const u32 words = static_cast<u32>(stage.constants.size() / 4);
+    if (words == 0) return c0;
+    if (!c1_array) {
+        std::vector<u32> members;
+        for (u32 i = 0; i < words; ++i) {
+            u32 v;
+            std::memcpy(&v, stage.constants.data() + i * 4, 4);
+            members.push_back(cu(v));
+        }
+        const u32 array_type = m.type_array(t_u32, m.constant_u32(words));
+        const u32 init = m.constant_composite(array_type, members);
+        c1_array = m.global_variable(m.type_pointer(spv::StorageClass::Private, array_type), spv::StorageClass::Private, init);
+    }
+    const u32 in_range = ult(index_id, cu(words));
+    const u32 safe = sel(in_range, index_id, c0);
+    const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Private, t_u32), {c1_array, safe});
+    return sel(in_range, m.op(spv::Op::OpLoad, t_u32, {ptr}), c0);
+}
+
+// ---- operands by form --------------------------------------------------------------------------------------------------------------------------------
+
+u32 Tx::src_b_u32() {
+    switch (inst->form) {
+        case MxForm::Reg: return ld_reg(inst->rb());
+        case MxForm::RegCbuf: return ld_reg(inst->rc());  // "rc": B is the register at 39
+        case MxForm::Cbuf:
+        case MxForm::CbufReg: return cbuf_word(inst->cbuf_bank(), inst->cbuf_offset());
+        case MxForm::Imm: return cu(static_cast<u32>(inst->imm20()));
+        case MxForm::Imm32: return cu(inst->imm32());
+        default: note_unsupported(shader_op_name(*inst) + ": operand form"); return c0;
+    }
+}
+
+u32 Tx::src_b_f32() {
+    if (inst->form == MxForm::Imm) return bits_to_f(cu(inst->imm20_float_bits()));
+    return bits_to_f(src_b_u32());
+}
+
+u32 Tx::src_c_u32() {
+    switch (inst->form) {
+        case MxForm::RegCbuf: return cbuf_word(inst->cbuf_bank(), inst->cbuf_offset());  // "rc": C is the constant
+        default: return ld_reg(inst->rc());
+    }
+}
+
+// For the three-source forms: the second source. Reg: B register at 20; Imm: the immediate; Cbuf ("cr"): the constant; RegCbuf ("rc"): B register at 39.
+u32 Tx::src_b_alt_u32() {
+    if (inst->form == MxForm::RegCbuf) return ld_reg(inst->rc());
+    return src_b_u32();
+}
+
+// ---- attribute classification ---------------------------------------------------------------------------------------------------------------------
+
+Tx::Attr Tx::classify_attribute(u32 a) {
+    Attr r;
+    if (a >= 0x80 && a < 0x280) {
+        r.kind = Attr::Generic;
+        r.location = (a - 0x80) / 16;
+        r.component = ((a - 0x80) / 4) % 4;
+    } else if (a >= 0x70 && a < 0x80) {
+        r.kind = Attr::Position;
+        r.component = (a - 0x70) / 4;
+    } else if (a == 0x6c) {
+        r.kind = Attr::PointSize;
+    } else if (a == 0x64) {
+        r.kind = Attr::Layer;
+    } else if (a == 0x68) {
+        r.kind = Attr::ViewportIndex;
+    } else if (a == 0x60) {
+        r.kind = Attr::PrimitiveId;
+    } else if (a >= 0x2c0 && a < 0x2e0) {
+        r.kind = Attr::ClipDistance;
+        r.component = (a - 0x2c0) / 4;
+    } else if (a == 0x3fc) {
+        r.kind = Attr::FrontFacing;
+    } else if (a == 0x2e0 || a == 0x2e4) {
+        r.kind = Attr::PointCoord;
+        r.component = (a - 0x2e0) / 4;
+    } else if (a == 0x2f8 || a == 0x2fc) {  // the instance id and the vertex id: the last two system values (the game reads both in its vertex stages)
+        r.kind = a == 0x2fc ? Attr::VertexId : Attr::InstanceId;
+    }
+    return r;
+}
+
+// A variable of a generic location (vec4 float), made on first use, with the interpolation of a pixel input.
+u32 Tx::io_var(std::map<u32, Io>& table, u32 location, bool input, bool flat, bool noperspective, bool centroid) {
+    if (const auto it = table.find(location); it != table.end()) return it->second.var;
+    const u32 pointer = m.type_pointer(input ? spv::StorageClass::Input : spv::StorageClass::Output, t_v4f32);
+    const u32 var = m.global_variable(pointer, input ? spv::StorageClass::Input : spv::StorageClass::Output);
+    m.decorate(var, spv::Decoration::Location, {location});
+    if (flat) m.decorate(var, spv::Decoration::Flat);
+    if (noperspective) m.decorate(var, spv::Decoration::NoPerspective);
+    if (centroid) m.decorate(var, spv::Decoration::Centroid);
+    interface_ids.push_back(var);
+    table[location] = Io{var, t_v4f32, 4};
+    return var;
+}
+
+// ALD [address]: one 32-bit word of an attribute (vertex stage inputs, and the system values both stages read).
+u32 Tx::input_component(u32 address) {
+    const Attr a = classify_attribute(address);
+    ShaderInterface& iface = result.iface;
+    switch (a.kind) {
+        case Attr::Generic: {
+            if (!stage.has_sph || stage.kind != ShaderKind::Vertex) {
+                note_unsupported(std::format("ALD of a generic attribute in a {} stage", shader_kind_name(stage.kind)));
+                return c0;
+            }
+            auto it = std::find_if(iface.inputs.begin(), iface.inputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; });
+            if (it == iface.inputs.end()) iface.inputs.push_back({a.location, 0, 0});
+            std::find_if(iface.inputs.begin(), iface.inputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; })->component_mask |= 1u << a.component;
+            const u32 var = io_var(generic_in, a.location, true, false, false, false);
+            const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {var, cu(a.component)});
+            return f_to_bits(m.op(spv::Op::OpLoad, t_f32, {ptr}));
+        }
+        case Attr::VertexId:
+        case Attr::InstanceId: {
+            if (stage.kind != ShaderKind::Vertex) break;
+            const bool vertex = a.kind == Attr::VertexId;
+            (vertex ? iface.reads_vertex_id : iface.reads_instance_id) = true;
+            u32& var = vertex ? vertex_index_in : instance_index_in;
+            if (!var) {
+                var = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_u32), spv::StorageClass::Input);
+                m.decorate(var, spv::Decoration::BuiltIn, {static_cast<u32>(vertex ? spv::BuiltIn::VertexIndex : spv::BuiltIn::InstanceIndex)});
+                interface_ids.push_back(var);
+            }
+            return m.op(spv::Op::OpLoad, t_u32, {var});
+        }
+        case Attr::Position: {
+            if (stage.kind != ShaderKind::Pixel) break;
+            iface.reads_frag_coord = true;
+            return c0;  // handled by IPA
+        }
+        default: break;
+    }
+    note_unsupported(std::format("ALD [0x{:x}] in a {} stage", address, shader_kind_name(stage.kind)));
+    return c0;
+}
+
+void Tx::output_component(u32 address, u32 value_bits) {
+    const Attr a = classify_attribute(address);
+    ShaderInterface& iface = result.iface;
+    auto store_component = [&](u32 var, u32 component) {
+        const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {var, cu(component)});
+        m.op_void(spv::Op::OpStore, {ptr, bits_to_f(value_bits)});
+    };
+    if (stage.kind != ShaderKind::Vertex) {
+        note_unsupported(std::format("AST in a {} stage", shader_kind_name(stage.kind)));
+        return;
+    }
+    switch (a.kind) {
+        case Attr::Generic: {
+            auto it = std::find_if(iface.outputs.begin(), iface.outputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; });
+            if (it == iface.outputs.end()) {
+                iface.outputs.push_back({a.location, 0, 0});
+                it = iface.outputs.end() - 1;
+            }
+            it->component_mask |= 1u << a.component;
+            store_component(io_var(generic_out, a.location, false, false, false, false), a.component);
+            return;
+        }
+        case Attr::Position: {
+            iface.writes_position = true;
+            if (!position_out) {
+                position_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, t_v4f32), spv::StorageClass::Output);
+                m.decorate(position_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::Position)});
+                interface_ids.push_back(position_out);
+            }
+            store_component(position_out, a.component);
+            return;
+        }
+        case Attr::PointSize: {
+            iface.writes_point_size = true;
+            if (!point_size_out) {
+                point_size_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, t_f32), spv::StorageClass::Output);
+                m.decorate(point_size_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::PointSize)});
+                interface_ids.push_back(point_size_out);
+            }
+            m.op_void(spv::Op::OpStore, {point_size_out, bits_to_f(value_bits)});
+            return;
+        }
+        case Attr::ClipDistance: {
+            iface.clip_distances |= 1u << a.component;
+            if (!clip_out) {
+                m.capability(spv::Capability::ClipDistance);
+                const u32 array = m.type_array(t_f32, m.constant_u32(8));
+                clip_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, array), spv::StorageClass::Output);
+                m.decorate(clip_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::ClipDistance)});
+                interface_ids.push_back(clip_out);
+            }
+            const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {clip_out, cu(a.component)});
+            m.op_void(spv::Op::OpStore, {ptr, bits_to_f(value_bits)});
+            return;
+        }
+        case Attr::Layer:
+        case Attr::ViewportIndex: {
+            const bool layer = a.kind == Attr::Layer;
+            (layer ? iface.writes_layer : iface.writes_viewport) = true;
+            u32& var = layer ? layer_out : viewport_out;
+            if (!var) {
+                m.capability(spv::Capability::ShaderViewportIndexLayerEXT);
+                m.extension("SPV_EXT_shader_viewport_index_layer");
+                var = m.global_variable(m.type_pointer(spv::StorageClass::Output, t_s32), spv::StorageClass::Output);
+                m.decorate(var, spv::Decoration::BuiltIn, {static_cast<u32>(layer ? spv::BuiltIn::Layer : spv::BuiltIn::ViewportIndex)});
+                interface_ids.push_back(var);
+            }
+            m.op_void(spv::Op::OpStore, {var, as_s(value_bits)});
+            return;
+        }
+        default: break;
+    }
+    note_unsupported(std::format("AST [0x{:x}]", address));
+}
+
+// IPA Rd, [attribute], Rb: the value of a pixel input. Modes: 0 pass, 1 multiply by Rb (perspective attributes: the varying already is the corrected value, Rb is
+// the interpolated w), 2 constant, 3 screen-linear. Position (0x70 to 0x7c) is the fragment coordinate: y follows the window origin through the render
+// parameters.
+u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
+    (void)rb_bits;
+    const Attr a = classify_attribute(address);
+    ShaderInterface& iface = result.iface;
+    if (stage.kind != ShaderKind::Pixel) {
+        note_unsupported("IPA outside a pixel stage");
+        return c0;
+    }
+    if (a.kind == Attr::Position) {
+        iface.reads_frag_coord = true;
+        if (!frag_coord_in) {
+            frag_coord_in = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_v4f32), spv::StorageClass::Input);
+            m.decorate(frag_coord_in, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::FragCoord)});
+            interface_ids.push_back(frag_coord_in);
+        }
+        const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {frag_coord_in, cu(a.component)});
+        u32 value = m.op(spv::Op::OpLoad, t_f32, {ptr});
+        if (a.component == 1) {
+            // y origin: the window's origin may be the upper left (Vulkan's) or the lower left; the render parameters say which (y flip -1 means lower left).
+            const u32 height = bits_to_f(render_param(2)), flip = bits_to_f(render_param(3));
+            value = selb_f(m.op(spv::Op::OpFOrdLessThan, t_bool, {flip, f_zero}), fsub(height, value), value);
+        }
+        return f_to_bits(value);
+    }
+    if (a.kind == Attr::FrontFacing) {
+        iface.reads_front_facing = true;
+        if (!front_facing_in) {
+            front_facing_in = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_bool), spv::StorageClass::Input);
+            m.decorate(front_facing_in, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::FrontFacing)});
+            interface_ids.push_back(front_facing_in);
+        }
+        return sel(m.op(spv::Op::OpLoad, t_bool, {front_facing_in}), cffff_ffff, c0);  // the hardware's boolean: all ones when front facing
+    }
+    if (a.kind == Attr::PointCoord) {
+        iface.reads_point_coord = true;
+        if (!point_coord_in) {
+            point_coord_in = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_v2f32), spv::StorageClass::Input);
+            m.decorate(point_coord_in, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::PointCoord)});
+            interface_ids.push_back(point_coord_in);
+        }
+        const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {point_coord_in, cu(a.component)});
+        return f_to_bits(m.op(spv::Op::OpLoad, t_f32, {ptr}));
+    }
+    if (a.kind != Attr::Generic) {
+        note_unsupported(std::format("IPA [0x{:x}]", address));
+        return c0;
+    }
+    // interpolation class from the use: constant -> flat, screen-linear (pass or SC) -> noperspective, multiply -> perspective
+    u32 klass = mode == 2 ? 2u : (mode == 1 ? 0u : 1u);
+    u32& seen = pixel_in_decoration[a.location];
+    if (!(seen & 0x80)) seen = 0x80 | klass | (sample_mode == 1 ? 0x10u : 0u) | (sample_mode == 2 ? 0x20u : 0u);
+    else if ((seen & 3) != klass) seen = (seen & ~3u) | std::min(seen & 3, klass);  // a mixed use: the more specific class wins (see the report)
+    auto it = std::find_if(iface.inputs.begin(), iface.inputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; });
+    if (it == iface.inputs.end()) {
+        iface.inputs.push_back({a.location, 0, 0});
+        it = iface.inputs.end() - 1;
+    }
+    it->component_mask |= 1u << a.component;
+    const u32 var = io_var(generic_in, a.location, true, false, false, false);  // decorated when the module is finished (finish_pixel_inputs)
+    const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {var, cu(a.component)});
+    return f_to_bits(m.op(spv::Op::OpLoad, t_f32, {ptr}));
+}
+
+// ---- the push constant block (render parameters) -----------------------------------------------------------------------------------------------
+
+// RenderParameters word `index` (0 alpha function, 1 alpha reference bits, 2 render target height bits, 3 y flip bits) as a uint.
+u32 Tx::render_param(u32 index) {
+    if (!render_params) {
+        const u32 block = m.type_struct({t_u32, t_u32, t_u32, t_u32});
+        m.decorate(block, spv::Decoration::Block);
+        for (u32 i = 0; i < 4; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});
+        render_params = m.global_variable(m.type_pointer(spv::StorageClass::PushConstant, block), spv::StorageClass::PushConstant);
+    }
+    const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::PushConstant, t_u32), {render_params, cu(index)});
+    return m.op(spv::Op::OpLoad, t_u32, {ptr});
+}
+
+// At EXIT of a pixel stage: the colour registers as the SPH's output map lays them out (R0 on, one register per enabled component of each target in
+// order), the sample mask and depth, then the alpha test.
+void Tx::emit_pixel_epilogue() {
+    if (options.alu_test) {
+        alu_test_epilogue();
+        return;
+    }
+    if (!pixel_stage()) return;
+    const MxSph& sph = stage.sph;
+    u32 src = 0;
+    u32 alpha_value = 0;
+    for (u32 target = 0; target < 8; ++target) {
+        const u32 mask = (sph.ps_omap_targets >> (4 * target)) & 0xF;
+        if (!mask) continue;
+        result.iface.color_targets |= 1u << target;
+        auto it = color_out.find(target);
+        if (it == color_out.end()) {
+            const u32 var = m.global_variable(m.type_pointer(spv::StorageClass::Output, t_v4f32), spv::StorageClass::Output);
+            m.decorate(var, spv::Decoration::Location, {target});
+            interface_ids.push_back(var);
+            it = color_out.emplace(target, var).first;
+        }
+        for (u32 component = 0; component < 4; ++component) {
+            if (!(mask & (1u << component))) continue;
+            const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {it->second, cu(component)});
+            const u32 value = ld_reg_f(src);
+            m.op_void(spv::Op::OpStore, {ptr, value});
+            if (target == 0 && component == 3) alpha_value = value;
+            ++src;
+        }
+    }
+    if (sph.ps_sample_mask) {
+        result.iface.writes_sample_mask = true;
+        if (!sample_mask_out) {
+            sample_mask_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, m.type_array(t_u32, c1)), spv::StorageClass::Output);
+            m.decorate(sample_mask_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::SampleMask)});
+            interface_ids.push_back(sample_mask_out);
+        }
+        const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_u32), {sample_mask_out, c0});
+        m.op_void(spv::Op::OpStore, {ptr, ld_reg(src)});
+    }
+    if (sph.ps_depth) {
+        result.iface.writes_depth = true;
+        if (!depth_out) {
+            depth_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, t_f32), spv::StorageClass::Output);
+            m.decorate(depth_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::FragDepth)});
+            interface_ids.push_back(depth_out);
+        }
+        m.op_void(spv::Op::OpStore, {depth_out, ld_reg_f(src + 1)});
+    }
+    if (alpha_value) {
+        // The alpha test: function from NVN's compare enum minus one (0 never .. 7 always); "always" costs one uniform branch.
+        const u32 function = render_param(0);
+        const u32 reference = bits_to_f(render_param(1));
+        const u32 test_label = m.new_id(), merge_label = m.new_id(), not_always = ine(function, cu(7));
+        m.selection_merge(merge_label);
+        m.branch_conditional(not_always, test_label, merge_label);
+        m.label(test_label);
+        auto cmp = [&](spv::Op op) { return m.op(op, t_bool, {alpha_value, reference}); };
+        u32 pass = c_false;  // function 0: never
+        pass = selb(ieq(function, cu(1)), cmp(spv::Op::OpFOrdLessThan), pass);
+        pass = selb(ieq(function, cu(2)), cmp(spv::Op::OpFOrdEqual), pass);
+        pass = selb(ieq(function, cu(3)), cmp(spv::Op::OpFOrdLessThanEqual), pass);
+        pass = selb(ieq(function, cu(4)), cmp(spv::Op::OpFOrdGreaterThan), pass);
+        pass = selb(ieq(function, cu(5)), cmp(spv::Op::OpFUnordNotEqual), pass);
+        pass = selb(ieq(function, cu(6)), cmp(spv::Op::OpFOrdGreaterThanEqual), pass);
+        const u32 kill_label = m.new_id(), inner_merge = m.new_id();
+        m.selection_merge(inner_merge);
+        m.branch_conditional(pass, inner_merge, kill_label);
+        m.label(kill_label);
+        m.op_void(spv::Op::OpDemoteToHelperInvocation, {});
+        m.branch(inner_merge);
+        m.label(inner_merge);
+        m.branch(merge_label);
+        m.label(merge_label);
+        m.capability(spv::Capability::DemoteToHelperInvocation);
+    }
+}
+
+}  // namespace ttyd

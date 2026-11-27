@@ -108,4 +108,6 @@ void nvn_report(JsonWriter& json) {
 
 u64 nvn_present_count() { return capture_frames(); }
 
+u64 nvn_vram_use_bytes() { return vk_ready() ? vk_vram_use().used : 0; }
+
 }  // namespace ttyd

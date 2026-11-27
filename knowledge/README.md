@@ -270,3 +270,37 @@ Addresses are sdk offsets unless they name main.
   Windows, device-local allocations count towards the process's private bytes
   (not its working set), so a run's private bytes are about 1.2 GB higher than
   without Vulkan.
+- **Shader modifiers the game uses:**
+  - Every FADD, FMUL, FFMA and FMNMX word has `.FTZ`; none uses FMZ.
+  - FADD and FFMA always round to nearest, but 6,048 FMUL words use `.RZ`.
+  - F2F rounds to an integer, nearly always with floor (all but 64 of
+    21,894 words).
+  - 32-bit integer multiplies are XMAD sequences (XMAD, XMAD.MRG,
+    XMAD.PSL.CBCC). No word uses IMUL, IMAD, PRMT, BFI, P2R, CS2R, LEA.HI,
+    HMUL2, HFMA2 or HSET2.
+  - HADD2 and HSETP2 (180 stages) and LEA.LO (118 stages, shift always 3)
+    appear in one fixed form each.
+  - Branches test condition codes T and NEU only: NEU in 478 BRA and all
+    2,848 CSETP words.
+  - The meaning of VMNMX (129 stages, 1,034 words), VMAD and VSETP is not
+    established yet.
+- **System values:** the vertex id is attribute 0x2fc and the instance id
+  0x2f8. 647 translated vertex stages read the first and 21 the second.
+- **Shader translation so far:**
+  - 2,126 of the 10,675 stages translate with arithmetic, control flow,
+    constant banks and attributes alone (2,090 vertex, 36 pixel). All of them
+    pass spirv-val, and the driver accepts them.
+  - The rest wait on texture sampling (TEXS in 8,495 stages), global memory
+    (LDG in 4,184), compute stages (861), shared memory and warp operations.
+  - 1,672 of the translated stages are structured; 454 use the dispatcher
+    loop, 451 of them for BRX.
+  - BRX jump tables are in c1, loaded by `LDC c[1][R+imm]`. Code that only a
+    BRX reaches can lie after the last EXIT, so c1 starts at the first 0x100
+    boundary where every table names instructions before it.
+- **Denormals on the reference GPU:** the driver (621.40) offers neither the
+  flush nor the preserve mode for 32-bit floats, and in practice flushes
+  everywhere. `.FTZ` is written out in each module, which makes up about half
+  of a module's SPIR-V.
+- **Driver compile time:** building the 2,126 stages (325 MB of SPIR-V) takes
+  238 s cold, 112 ms per stage, but 7.6 s once NVIDIA's own disk cache holds
+  them.

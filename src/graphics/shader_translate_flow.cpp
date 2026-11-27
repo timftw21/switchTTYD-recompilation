@@ -1,0 +1,1276 @@
+// The translator's control flow and driver (shader_translate.h): the control-flow graph of a stage, its two emitters (a structurizer for the reducible shapes
+// the compiler writes, and a dispatcher loop that is valid for any graph), the I/O instructions, and translate_shader itself.
+
+#include <algorithm>
+#include <bit>
+#include <format>
+#include <functional>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+#include "graphics/shader_translate_internal.h"
+
+namespace ttyd {
+
+// ---- small Tx members -------------------------------------------------------------------------------------------------------------------------------
+
+void Tx::begin_guarded() {
+    guarded_merge = 0;
+    if (!inst->predicated()) return;
+    const u32 then_label = m.new_id(), g = guard();
+    guarded_merge = m.new_id();
+    m.selection_merge(guarded_merge);
+    m.branch_conditional(g, then_label, guarded_merge);
+    m.label(then_label);
+}
+
+void Tx::end_guarded() {
+    if (!guarded_merge) return;
+    m.branch(guarded_merge);
+    m.label(guarded_merge);
+    guarded_merge = 0;
+}
+
+u32 Tx::cc_test(u32 code) {
+    const u32 z = ld_cc(0), s = ld_cc(1), c = ld_cc(2), o = ld_cc(3);
+    const u32 lt = bxor(s, o);
+    (void)c;
+    switch (code & 15) {
+        case 0: return c_false;
+        case 1: return lt;
+        case 2: return z;
+        case 3: return bor(lt, z);
+        case 4: return bnot(bor(lt, z));
+        case 5: return bnot(z);
+        case 6: return bnot(lt);
+        case 7: return c_true;     // NUM: no NaN flags are kept
+        case 8: return c_false;    // NAN
+        case 9: return lt;         // the unordered forms test the same flags
+        case 10: return z;
+        case 11: return bor(lt, z);
+        case 12: return bnot(bor(lt, z));
+        case 13: return bnot(z);
+        case 14: return bnot(lt);
+        default: return c_true;
+    }
+}
+
+bool Tx::bits_ok(const MxInst& i, u64 modeled) {
+    const u64 opcode = i.encoding == 0xFFFF ? 0 : static_cast<u64>(mx_encodings()[i.encoding].mask) << 48;
+    const u64 common = 0xFFFFull;                // destination and first source registers (and the 16..19 guard below)
+    const u64 guard = u64{0xF} << 16;
+    const u64 extra = i.word & ~(opcode | common | guard | modeled);
+    if (extra == 0) return true;
+    note_unsupported(std::format("{} (unmodelled bits 0x{:x})", shader_op_name(i), extra));
+    return false;
+}
+
+void Tx::finish_pixel_inputs() {
+    for (const auto& [location, klass] : pixel_in_decoration) {
+        const auto it = generic_in.find(location);
+        if (it == generic_in.end()) continue;
+        const u32 var = it->second.var;
+        if ((klass & 3) == 2) m.decorate(var, spv::Decoration::Flat);
+        else if ((klass & 3) == 1) m.decorate(var, spv::Decoration::NoPerspective);
+        if (klass & 0x10) m.decorate(var, spv::Decoration::Centroid);
+        if (klass & 0x20) m.decorate(var, spv::Decoration::Sample);
+        for (ShaderAttribute& a : result.iface.inputs)
+            if (a.location == location) a.interpolation = (klass & 3) == 2 ? 2u : ((klass & 3) == 1 ? 1u : 0u) | (klass & 0x30);
+    }
+}
+
+// ---- the I/O instructions -----------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+bool translate_io_inner(Tx& t, const MxInst& i) {
+    switch (i.op) {
+        case MxOp::ALD: {
+            // ALD.<n> Rd, [imm]: address bits 20..29, size 47..48 (words minus one), the vertex index (39..46) and the indirect register (8..15) are RZ.
+            if (!t.bits_ok(i, (u64{0x3FF} << 20) | (u64{3} << 47) | (u64{0xFF} << 39))) return true;
+            if (i.ra() != kMxRZ || mx_bits(i.word, 39, 8) != kMxRZ) {
+                t.note_unsupported("ALD with an indirect address or a vertex index");
+                return true;
+            }
+            const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1;
+            const u32 address = static_cast<u32>(mx_bits(i.word, 20, 10));
+            for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, t.input_component(address + 4 * w));
+            return true;
+        }
+        case MxOp::AST: {
+            if (!t.bits_ok(i, (u64{0x3FF} << 20) | (u64{3} << 47) | (u64{0xFF} << 39))) return true;
+            if (i.ra() != kMxRZ || mx_bits(i.word, 39, 8) != kMxRZ) {
+                t.note_unsupported("AST with an indirect address or a vertex index");
+                return true;
+            }
+            const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1;
+            const u32 address = static_cast<u32>(mx_bits(i.word, 20, 10));
+            t.begin_guarded();
+            for (u32 w = 0; w < words; ++w) t.output_component(address + 4 * w, t.ld_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w));
+            t.end_guarded();
+            return true;
+        }
+        case MxOp::IPA: {
+            // IPA.<mode> Rd, [addr], Rb: address 28..37, Rb 20..27, saturate 51, sample mode 52..53, interpolation mode 54..55.
+            if (!t.bits_ok(i, (u64{0xFF} << 20) | (u64{0x3FF} << 28) | (u64{0x7FF} << 39) | (u64{1} << 51) | (u64{3} << 52) | (u64{3} << 54))) return true;
+            // bits 39..49 are all set in every IPA of the game (no indexing register, no offset): any other value is a form not built
+            if (i.ra() != kMxRZ || mx_bits(i.word, 39, 11) != 0x7FF) {
+                t.note_unsupported("IPA with an indirect address or an offset");
+                return true;
+            }
+            const u32 address = static_cast<u32>(mx_bits(i.word, 28, 10));
+            u32 v = t.interpolated(address, static_cast<u32>(mx_bits(i.word, 54, 2)), static_cast<u32>(mx_bits(i.word, 52, 2)), t.ld_reg(i.rb()));
+            if (mx_bits(i.word, 51, 1)) v = t.f_to_bits(t.fsat(t.bits_to_f(v)));
+            t.st_reg(i.rd(), v);
+            return true;
+        }
+        case MxOp::LDC: {
+            // LDC.<size> Rd, c[bank][Ra + imm]: imm 20..35 (signed), bank 36..40, mode 44..45 (0 only), size 48..50.
+            if (!t.bits_ok(i, (u64{0xFFFF} << 20) | (u64{0x1F} << 36) | (u64{3} << 44) | (u64{7} << 48))) return true;
+            if (mx_bits(i.word, 44, 2) != 0) {
+                t.note_unsupported("LDC with an indexed-segment mode");
+                return true;
+            }
+            const u32 bank = static_cast<u32>(mx_bits(i.word, 36, 5));
+            const s32 imm = static_cast<s32>(mx_sbits(i.word, 20, 16));
+            const u32 size = static_cast<u32>(mx_bits(i.word, 48, 3));
+            const bool direct = i.ra() == kMxRZ;
+            auto word_at = [&](u32 extra) {
+                if (direct) return t.cbuf_word(bank, static_cast<u32>(imm) + extra);
+                return t.cbuf_word_dynamic(bank, t.iadd(t.iadd(t.ld_reg(i.ra()), t.cu(static_cast<u32>(imm))), t.cu(extra)));
+            };
+            if (size >= 4) {
+                const u32 words = size == 4 ? 1 : (size == 5 ? 2 : 4);
+                for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, word_at(4 * w));
+            } else {
+                // 8 and 16 bit loads: the word holding the byte or half, shifted down and (for S8, S16) sign-extended
+                const u32 byte_address = direct ? t.cu(static_cast<u32>(imm)) : t.iadd(t.ld_reg(i.ra()), t.cu(static_cast<u32>(imm)));
+                const u32 word = direct ? t.cbuf_word(bank, static_cast<u32>(imm) & ~3u) : t.cbuf_word_dynamic(bank, t.and_(byte_address, t.cu(~3u)));
+                const u32 shift = t.shl(t.and_(byte_address, t.cu(3)), t.cu(3));
+                const u32 shifted = t.shr(word, shift);
+                u32 v;
+                if (size == 0) v = t.and_(shifted, t.cu(0xFF));
+                else if (size == 1) v = t.bit_extract_s(shifted, t.c0, t.cu(8));
+                else if (size == 2) v = t.and_(shifted, t.c0xFFFF);
+                else v = t.bit_extract_s(shifted, t.c0, t.cu(16));
+                t.st_reg(i.rd(), v);
+            }
+            return true;
+        }
+        case MxOp::KIL: {
+            if (!t.bits_ok(i, 0x1F)) return true;  // the condition-code test in bits 0..4
+            t.result.iface.kills = true;
+            t.m.capability(spv::Capability::DemoteToHelperInvocation);
+            const u32 then_label = t.m.new_id(), merge = t.m.new_id();
+            u32 condition = i.predicated() ? t.guard() : t.c_true;
+            if ((i.word & 0x1F) != 0xF) condition = t.band(condition, t.cc_test(static_cast<u32>(i.word & 0x1F)));
+            t.m.selection_merge(merge);
+            t.m.branch_conditional(condition, then_label, merge);
+            t.m.label(then_label);
+            t.m.op_void(spv::Op::OpDemoteToHelperInvocation, {});
+            t.m.branch(merge);
+            t.m.label(merge);
+            return true;
+        }
+        case MxOp::S2R: {
+            // S2R Rd, SR: the register number in bits 20..27
+            if (!t.bits_ok(i, u64{0xFF} << 20)) return true;
+            const u32 sr = static_cast<u32>(mx_bits(i.word, 20, 8));
+            if (sr == 0x12) {  // SR_Y_DIRECTION: the sign the clip-space y is multiplied by (the render parameters' y flip)
+                t.st_reg(i.rd(), t.render_param(3));
+                return true;
+            }
+            t.note_unsupported(std::format("S2R SR 0x{:02x}", sr));
+            return true;
+        }
+        case MxOp::NOP:
+        case MxOp::DEPBAR: return true;  // pipeline scheduling: no semantics
+        default: return false;
+    }
+}
+
+}  // namespace
+
+bool Tx::translate_io(const MxInst& i) { return translate_io_inner(*this, i); }
+
+void translate_instruction(Tx& tx, const MxInst& inst) {
+    tx.inst = &inst;
+    tx.guard_done = false;
+    if (!inst.known()) {
+        tx.note_unsupported("an undecodable word");
+        return;
+    }
+    if (tx.translate_alu(inst)) return;
+    if (tx.translate_io(inst)) return;
+    tx.note_unsupported(shader_op_name(inst));
+}
+
+// ---- the control-flow graph -----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+enum class Term : u8 { None, Bra, Exit, Pop, Brx };
+
+struct Block {
+    u32 first = 0, last = 0;
+    Term term = Term::None;
+    u32 taken = ~0u;                // BRA: the target block
+    u32 fall = ~0u;                 // the block that follows when the block can fall through
+    std::vector<u32> brx_targets;   // BRX: the blocks of the table's entries
+    std::vector<u32> brx_offsets;   // and their code offsets (the switch literals)
+    u32 brx_base = 0;               // BRX: next instruction's offset + the immediate
+};
+
+Term term_of(const MxInst& i) {
+    switch (i.op) {
+        case MxOp::BRA: return Term::Bra;
+        case MxOp::EXIT: return Term::Exit;
+        case MxOp::SYNC:
+        case MxOp::BRK:
+        case MxOp::CONT: return Term::Pop;
+        case MxOp::BRX: return Term::Brx;
+        default: return Term::None;
+    }
+}
+
+bool is_push(const MxInst& i) { return i.op == MxOp::SSY || i.op == MxOp::PBK || i.op == MxOp::PCNT; }
+u32 pop_kind(const MxInst& i) { return i.op == MxOp::SYNC ? 0u : (i.op == MxOp::BRK ? 1u : 2u); }
+u32 push_kind(const MxInst& i) { return i.op == MxOp::SSY ? 0u : (i.op == MxOp::PBK ? 1u : 2u); }
+
+struct Cfg {
+    const ShaderStage& st;
+    std::vector<Block> blocks;
+    std::vector<u32> block_of;               // instruction -> block (~0 when unreachable)
+    std::unordered_map<u32, u32> index_of;   // code offset -> instruction index
+    std::string error;
+    bool has_brx = false;
+    u32 pushes = 0;
+    mutable u64 debug_value = 0;  // for the message of a BRX table that does not check out
+    explicit Cfg(const ShaderStage& s) : st(s) {}
+
+    const std::vector<MxInst>& insts() const { return st.code.insts; }
+    // The instruction a relative target names: a target on a scheduling word is the first instruction of the group.
+    s64 target_index(s64 offset) const {
+        if (offset < 0) return -1;
+        if (offset % 32 == 0) offset += 8;
+        const auto it = index_of.find(static_cast<u32>(offset));
+        return it == index_of.end() ? -1 : static_cast<s64>(it->second);
+    }
+
+    // The table of a BRX: the `LDC Rx, c[1][Ry + imm]` before it fills Rx; the entries are code offsets and the branch goes to (next offset + the immediate + Rx).
+    bool brx_table(u32 at, std::vector<u32>& offsets, u32& base, u32& error_code) const {
+        const MxInst& b = insts()[at];
+        base = static_cast<u32>(b.offset + 8 + static_cast<u32>(mx_sbits(b.word, 20, 24)));
+        const u32 reg = b.ra();
+        if (reg == kMxRZ) {
+            error_code = 1;
+            return false;
+        }
+        // walk back in the straight line before the BRX for the LDC that defines the register, and the IMNMX that bounds the index
+        s64 ldc = -1;
+        for (s64 k = static_cast<s64>(at) - 1, n = 0; k >= 0 && n < 160; --k, ++n) {  // the load can be many instructions before (the index is scaled and bounded first)
+            const MxInst& p = insts()[static_cast<size_t>(k)];
+            if (p.op == MxOp::LDC && p.rd() == reg) {
+                ldc = k;
+                break;
+            }
+        }
+        if (ldc < 0) {
+            error_code = 2;
+            return false;
+        }
+        const MxInst& l = insts()[static_cast<size_t>(ldc)];
+        if (mx_bits(l.word, 36, 5) != 1) {
+            error_code = 3;
+            return false;
+        }
+        const s32 table_base = static_cast<s32>(mx_sbits(l.word, 20, 16));
+        // the entry count: IMNMX.imm with a true predicate (min) on the index, else scan while the entries are instruction slots
+        u32 count = 0;
+        for (s64 k = ldc - 1, n = 0; k >= 0 && n < 40; --k, ++n) {
+            const MxInst& p = insts()[static_cast<size_t>(k)];
+            if (p.op == MxOp::IMNMX && p.form == MxForm::Imm && mx_bits(p.word, 39, 3) == kMxPT && mx_bits(p.word, 42, 1) == 0 && mx_bits(p.word, 48, 1) == 0) {
+                count = static_cast<u32>(p.imm20()) + 1;
+                break;
+            }
+            if (term_of(p) != Term::None) break;
+        }
+        const u32 limit = count ? count : 256;
+        for (u32 e = 0; e < limit; ++e) {
+            const u32 at_byte = static_cast<u32>(table_base) + 4 * e;
+            if (at_byte + 4 > st.constants.size()) {
+                if (count && offsets.empty()) {
+                    error_code = 4;
+                    return false;
+                }
+                break;
+            }
+            u32 value;
+            std::memcpy(&value, st.constants.data() + at_byte, 4);
+            const s64 target = static_cast<s64>(base) + static_cast<s64>(value);
+            if (target_index(target) < 0) {  // a target on a scheduling word is the first instruction of its group, as for a branch
+                // the table ends here: the entries so far are the cases (a bound from an IMNMX can be one past the table)
+                if (offsets.empty()) {
+                    error_code = 5;
+                    debug_value = (u64{value} << 32) | base;
+                    return false;
+                }
+                break;
+            }
+            offsets.push_back(static_cast<u32>(target));
+        }
+        if (offsets.empty()) {
+            error_code = 6;
+            return false;
+        }
+        return true;
+    }
+
+    bool build() {
+        const auto& in = insts();
+        if (in.empty()) {
+            error = "the stage has no code";
+            return false;
+        }
+        for (u32 i = 0; i < in.size(); ++i) index_of[in[i].offset] = i;
+        std::vector<char> reach(in.size(), 0);
+        std::vector<u32> work{0};
+        std::set<u32> leaders{0};
+        std::map<u32, std::vector<u32>> brx_offsets;
+        std::map<u32, u32> brx_base;
+        while (!work.empty()) {
+            const u32 i = work.back();
+            work.pop_back();
+            if (i >= in.size() || reach[i]) continue;
+            reach[i] = 1;
+            const MxInst& x = in[i];
+            auto push = [&](s64 t) {
+                if (t < 0 || t >= static_cast<s64>(in.size())) return;
+                work.push_back(static_cast<u32>(t));
+            };
+            const bool predicated = x.predicated() || (term_of(x) != Term::None && (x.word & 0x1F) != 0xF && x.op != MxOp::BRX && x.op != MxOp::SYNC && x.op != MxOp::BRK && x.op != MxOp::CONT && x.op != MxOp::EXIT ? true : false);
+            switch (x.op) {
+                case MxOp::BRA: {
+                    const s64 t = target_index(mx_branch_target(x));
+                    if (t < 0) {
+                        error = std::format("a branch at 0x{:x} goes outside the code", x.offset);
+                        return false;
+                    }
+                    leaders.insert(static_cast<u32>(t));
+                    push(t);
+                    if (x.predicated() || (x.word & 0x1F) != 0xF) {
+                        push(i + 1);
+                        leaders.insert(i + 1);
+                    }
+                    continue;
+                }
+                case MxOp::EXIT:
+                    if (x.predicated() || (x.word & 0x1F) != 0xF) {
+                        push(i + 1);
+                        leaders.insert(i + 1);
+                    }
+                    continue;
+                case MxOp::SSY:
+                case MxOp::PBK:
+                case MxOp::PCNT: {
+                    const s64 t = target_index(mx_branch_target(x));
+                    if (t < 0) {
+                        error = std::format("a reconvergence target at 0x{:x} goes outside the code", x.offset);
+                        return false;
+                    }
+                    ++pushes;
+                    leaders.insert(static_cast<u32>(t));
+                    push(t);
+                    push(i + 1);
+                    continue;
+                }
+                case MxOp::SYNC:
+                case MxOp::BRK:
+                case MxOp::CONT:
+                    if (x.predicated()) {
+                        push(i + 1);
+                        leaders.insert(i + 1);
+                    }
+                    continue;
+                case MxOp::BRX: {
+                    has_brx = true;
+                    std::vector<u32> offsets;
+                    u32 base = 0, code = 0;
+                    if (!brx_table(i, offsets, base, code)) {
+                        error = std::format("the jump table of the BRX at 0x{:x} was not found ({}, value 0x{:x}, base 0x{:x})", x.offset, code, debug_value >> 32, debug_value & 0xFFFFFFFF);
+                        return false;
+                    }
+                    brx_offsets[i] = offsets;
+                    brx_base[i] = base;
+                    for (u32 o : offsets) {
+                        const s64 t = target_index(o);
+                        leaders.insert(static_cast<u32>(t));
+                        push(t);
+                    }
+                    if (x.predicated()) {
+                        push(i + 1);
+                        leaders.insert(i + 1);
+                    }
+                    continue;
+                }
+                default: break;
+            }
+            (void)predicated;
+            push(i + 1);
+        }
+        // blocks: from each leader to the next leader or the first terminator
+        block_of.assign(in.size(), ~0u);
+        std::vector<u32> starts;
+        for (u32 l : leaders)
+            if (l < in.size() && reach[l]) starts.push_back(l);
+        std::sort(starts.begin(), starts.end());
+        for (u32 s : starts) {
+            Block b;
+            b.first = s;
+            u32 k = s;
+            for (;; ++k) {
+                if (term_of(in[k]) != Term::None) {
+                    b.term = term_of(in[k]);
+                    break;
+                }
+                if (k + 1 >= in.size() || leaders.count(k + 1) || !reach[k + 1]) break;
+            }
+            b.last = k;
+            for (u32 j = b.first; j <= b.last; ++j) block_of[j] = static_cast<u32>(blocks.size());
+            blocks.push_back(b);
+        }
+        for (Block& b : blocks) {
+            const MxInst& last = in[b.last];
+            const bool can_fall = b.last + 1 < in.size() && block_of[b.last + 1] != ~0u && (b.term == Term::None || last.predicated() || (b.term == Term::Bra && (last.word & 0x1F) != 0xF) ||
+                                                                                          (b.term == Term::Exit && (last.word & 0x1F) != 0xF));
+            if (can_fall) b.fall = block_of[b.last + 1];
+            else if (b.term == Term::None) {
+                error = std::format("the code runs off its end at 0x{:x}", last.offset);
+                return false;
+            }
+            if (b.term == Term::Bra) b.taken = block_of[static_cast<size_t>(target_index(mx_branch_target(last)))];
+            if (b.term == Term::Brx) {
+                b.brx_base = brx_base[b.last];
+                b.brx_offsets = brx_offsets[b.last];
+                for (u32 o : b.brx_offsets) b.brx_targets.push_back(block_of[static_cast<size_t>(target_index(o))]);
+            }
+        }
+        return true;
+    }
+};
+
+// ---- static resolution of SSY, PBK and PCNT ----------------------------------------------------------------------------------------------------------
+
+struct Resolved {
+    std::map<u32, u32> pop_target;  // pop instruction -> the instruction it jumps to
+};
+
+bool resolve_stack(const Cfg& cfg, Resolved& out, std::string& why) {
+    struct Tok {
+        u8 kind;
+        u32 target;
+        bool operator==(const Tok&) const = default;
+    };
+    const auto& in = cfg.insts();
+    std::map<u32, std::vector<Tok>> state;
+    std::vector<std::pair<u32, std::vector<Tok>>> work{{0, {}}};
+    while (!work.empty()) {
+        auto [i, stack] = std::move(work.back());
+        work.pop_back();
+        for (;;) {
+            if (i >= in.size() || cfg.block_of[i] == ~0u) break;
+            if (const auto it = state.find(i); it != state.end()) {
+                if (it->second != stack) {
+                    why = std::format("the reconvergence stack differs between two paths to 0x{:x}", in[i].offset);
+                    return false;
+                }
+                break;
+            }
+            state[i] = stack;
+            const MxInst& x = in[i];
+            if (x.op == MxOp::BRX) {
+                why = "BRX";
+                return false;
+            }
+            if (is_push(x)) {
+                stack.push_back({static_cast<u8>(push_kind(x)), static_cast<u32>(cfg.target_index(mx_branch_target(x)))});
+                ++i;
+                continue;
+            }
+            if (term_of(x) == Term::Pop) {
+                std::vector<Tok> rest = stack;
+                const u32 kind = pop_kind(x);
+                while (!rest.empty() && rest.back().kind != kind) rest.pop_back();
+                if (rest.empty()) {
+                    why = std::format("a pop at 0x{:x} finds no matching push", x.offset);
+                    return false;
+                }
+                out.pop_target[i] = rest.back().target;
+                rest.pop_back();
+                work.emplace_back(out.pop_target[i], rest);
+                if (x.predicated()) {
+                    ++i;
+                    continue;
+                }
+                break;
+            }
+            if (x.op == MxOp::BRA) {
+                work.emplace_back(static_cast<u32>(cfg.target_index(mx_branch_target(x))), stack);
+                if (x.predicated() || (x.word & 0x1F) != 0xF) {
+                    ++i;
+                    continue;
+                }
+                break;
+            }
+            if (x.op == MxOp::EXIT) {
+                if (x.predicated() || (x.word & 0x1F) != 0xF) {
+                    ++i;
+                    continue;
+                }
+                break;
+            }
+            ++i;
+        }
+    }
+    return true;
+}
+
+// ---- the structurizer ------------------------------------------------------------------------------------------------------------------------------------
+
+struct SNode {
+    u32 block = ~0u;      // the CFG block (~0: a synthetic exit stub)
+    int uncond = -1;      // unconditional successor
+    int t = -1, f = -1;   // conditional: successors when the guard holds and when it does not
+    bool conditional = false;
+    bool is_return = false;
+    u32 guard_inst = ~0u; // the instruction whose predicate (and condition code) decides
+    std::vector<int> preds;
+    std::vector<int> succs() const {
+        std::vector<int> s;
+        if (conditional) {
+            s.push_back(t);
+            s.push_back(f);
+        } else if (uncond >= 0) {
+            s.push_back(uncond);
+        }
+        return s;
+    }
+};
+
+class Structurizer {
+public:
+    Structurizer(Tx& tx, const Cfg& cfg, const Resolved& resolved, const std::function<void(u32)>& body) : tx_(tx), cfg_(cfg), resolved_(resolved), body_(body) {}
+    bool run(std::string& why);
+
+private:
+    Tx& tx_;
+    const Cfg& cfg_;
+    const Resolved& resolved_;
+    const std::function<void(u32)>& body_;
+    std::vector<SNode> nodes_;
+    std::vector<int> idom_, ipdom_, rpo_index_;
+    std::vector<std::vector<int>> preds_fwd_;
+    std::vector<bool> is_header_, emitted_;
+    std::vector<std::set<int>> loop_nodes_;
+    std::vector<int> loop_exit_, innermost_;
+    std::vector<u32> label_, header_label_, merge_label_x_, continue_label_;
+    struct Ctx {
+        bool is_loop;
+        u32 merge_label;
+        int real_target;
+        u32 continue_label;
+        int header;
+    };
+    std::vector<Ctx> ctx_;
+    std::string why_;
+
+    bool fail(const std::string& w) {
+        if (why_.empty()) why_ = w;
+        return false;
+    }
+    bool build_nodes();
+    bool analyse();
+    bool emit_node(int n);
+    bool emit_terminator(int n);
+    bool branch_to(int target, bool relaxed);
+    bool is_back_edge(int from, int to) const { return is_header_[static_cast<size_t>(to)] && dominates(to, from); }
+    bool dominates(int a, int b) const {
+        while (b != a) {
+            if (b == idom_[static_cast<size_t>(b)]) return false;
+            b = idom_[static_cast<size_t>(b)];
+        }
+        return true;
+    }
+    u32 entry_label(int n) const { return is_header_[static_cast<size_t>(n)] ? header_label_[static_cast<size_t>(n)] : label_[static_cast<size_t>(n)]; }
+};
+
+bool Structurizer::build_nodes() {
+    const auto& in = cfg_.insts();
+    nodes_.resize(cfg_.blocks.size());
+    for (u32 b = 0; b < cfg_.blocks.size(); ++b) {
+        const Block& blk = cfg_.blocks[b];
+        SNode& n = nodes_[b];
+        n.block = b;
+        const MxInst& last = in[blk.last];
+        const bool cond = last.predicated() || ((blk.term == Term::Bra || blk.term == Term::Exit) && (last.word & 0x1F) != 0xF);
+        switch (blk.term) {
+            case Term::None: n.uncond = static_cast<int>(blk.fall); break;
+            case Term::Bra:
+                if (cond && blk.fall != ~0u && blk.fall != blk.taken) {
+                    n.conditional = true;
+                    n.t = static_cast<int>(blk.taken);
+                    n.f = static_cast<int>(blk.fall);
+                    n.guard_inst = blk.last;
+                } else {
+                    n.uncond = static_cast<int>(blk.taken);
+                }
+                break;
+            case Term::Pop: {
+                const u32 target_inst = resolved_.pop_target.at(blk.last);
+                const int target = static_cast<int>(cfg_.block_of[target_inst]);
+                if (cfg_.block_of[target_inst] == ~0u) return fail("a pop targets unreachable code");
+                if (cond || last.predicated()) {
+                    if (blk.fall == ~0u) return fail("a guarded pop without a fall-through");
+                    n.conditional = true;
+                    n.t = target;
+                    n.f = static_cast<int>(blk.fall);
+                    n.guard_inst = blk.last;
+                } else {
+                    n.uncond = target;
+                }
+                break;
+            }
+            case Term::Exit:
+                if (cond && blk.fall != ~0u) {
+                    SNode stub;
+                    stub.is_return = true;
+                    stub.block = ~0u;
+                    const int stub_index = static_cast<int>(nodes_.size());
+                    n.conditional = true;
+                    n.t = stub_index;
+                    n.f = static_cast<int>(blk.fall);
+                    n.guard_inst = blk.last;
+                    nodes_.push_back(stub);
+                } else {
+                    n.is_return = true;
+                }
+                break;
+            case Term::Brx: return fail("BRX");
+        }
+    }
+    for (u32 b = 0; b < nodes_.size(); ++b)
+        for (int s : nodes_[b].succs()) nodes_[static_cast<size_t>(s)].preds.push_back(static_cast<int>(b));
+    return true;
+}
+
+bool Structurizer::analyse() {
+    const size_t n = nodes_.size();
+    // reverse post-order by DFS from node 0
+    std::vector<int> order, state(n, 0);
+    std::function<void(int)> dfs = [&](int v) {
+        state[static_cast<size_t>(v)] = 1;
+        for (int s : nodes_[static_cast<size_t>(v)].succs())
+            if (!state[static_cast<size_t>(s)]) dfs(s);
+        order.push_back(v);
+    };
+    dfs(0);
+    std::reverse(order.begin(), order.end());
+    if (order.size() != n) return fail("a node is not reachable");
+    rpo_index_.assign(n, -1);
+    for (size_t i = 0; i < n; ++i) rpo_index_[static_cast<size_t>(order[i])] = static_cast<int>(i);
+    // dominators (Cooper, Harvey, Kennedy)
+    idom_.assign(n, -1);
+    idom_[0] = 0;
+    auto intersect = [&](int a, int b) {
+        while (a != b) {
+            while (rpo_index_[static_cast<size_t>(a)] > rpo_index_[static_cast<size_t>(b)]) a = idom_[static_cast<size_t>(a)];
+            while (rpo_index_[static_cast<size_t>(b)] > rpo_index_[static_cast<size_t>(a)]) b = idom_[static_cast<size_t>(b)];
+        }
+        return a;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 1; i < n; ++i) {
+            const int v = order[i];
+            int d = -1;
+            for (int p : nodes_[static_cast<size_t>(v)].preds) {
+                if (idom_[static_cast<size_t>(p)] < 0) continue;
+                d = d < 0 ? p : intersect(p, d);
+            }
+            if (d != idom_[static_cast<size_t>(v)]) {
+                idom_[static_cast<size_t>(v)] = d;
+                changed = true;
+            }
+        }
+    }
+    // back edges and reducibility: every edge to a node that is earlier in the order (a retreating edge) must go to a dominator
+    is_header_.assign(n, false);
+    loop_nodes_.assign(n, {});
+    std::vector<std::vector<int>> latches(n);
+    for (size_t v = 0; v < n; ++v)
+        for (int s : nodes_[v].succs())
+            if (rpo_index_[static_cast<size_t>(s)] <= rpo_index_[v]) {
+                if (!dominates(s, static_cast<int>(v))) return fail("an irreducible loop");
+                is_header_[static_cast<size_t>(s)] = true;
+                latches[static_cast<size_t>(s)].push_back(static_cast<int>(v));
+            }
+    for (size_t h = 0; h < n; ++h) {
+        if (!is_header_[h]) continue;
+        std::set<int>& body = loop_nodes_[h];
+        body.insert(static_cast<int>(h));
+        std::vector<int> work(latches[h].begin(), latches[h].end());
+        while (!work.empty()) {
+            const int v = work.back();
+            work.pop_back();
+            if (!body.insert(v).second) continue;
+            for (int p : nodes_[static_cast<size_t>(v)].preds) work.push_back(p);
+        }
+    }
+    // the innermost loop of each node (the smallest set containing it)
+    innermost_.assign(n, -1);
+    for (size_t v = 0; v < n; ++v)
+        for (size_t h = 0; h < n; ++h)
+            if (is_header_[h] && loop_nodes_[h].count(static_cast<int>(v)) && (innermost_[v] < 0 || loop_nodes_[h].size() < loop_nodes_[static_cast<size_t>(innermost_[v])].size())) innermost_[v] = static_cast<int>(h);
+    // the exit of each loop: the one target outside it (return stubs with one predecessor stay inside as arms)
+    loop_exit_.assign(n, -1);
+    for (size_t h = 0; h < n; ++h) {
+        if (!is_header_[h]) continue;
+        std::set<int> exits;
+        for (int v : loop_nodes_[h])
+            for (int s : nodes_[static_cast<size_t>(v)].succs()) {
+                if (loop_nodes_[h].count(s)) continue;
+                const SNode& target = nodes_[static_cast<size_t>(s)];
+                if (target.is_return && target.preds.size() == 1) continue;
+                exits.insert(s);
+            }
+        if (exits.size() > 1) return fail("a loop with two exits");
+        if (!exits.empty()) loop_exit_[h] = *exits.begin();
+    }
+    // forward predecessors (back edges removed)
+    preds_fwd_.assign(n, {});
+    for (size_t v = 0; v < n; ++v)
+        for (int s : nodes_[v].succs())
+            if (!is_back_edge(static_cast<int>(v), s)) preds_fwd_[static_cast<size_t>(s)].push_back(static_cast<int>(v));
+    // post-dominators of the graph in which break and continue edges lead to a virtual exit
+    const int virtual_exit = static_cast<int>(n);
+    std::vector<std::vector<int>> succ_g(n + 1), pred_g(n + 1);
+    for (size_t v = 0; v < n; ++v) {
+        const std::vector<int> successors = nodes_[v].succs();
+        if (successors.empty()) {
+            succ_g[v].push_back(virtual_exit);
+            continue;
+        }
+        for (int s : successors) {
+            bool leaves = is_back_edge(static_cast<int>(v), s);
+            if (!leaves && innermost_[v] >= 0 && !loop_nodes_[static_cast<size_t>(innermost_[v])].count(s)) leaves = true;
+            succ_g[v].push_back(leaves ? virtual_exit : s);
+        }
+    }
+    for (size_t v = 0; v <= n; ++v)
+        for (int s : succ_g[v])
+            if (static_cast<size_t>(s) <= n) pred_g[static_cast<size_t>(s)].push_back(static_cast<int>(v));
+    // reverse post-order on the reversed graph from the virtual exit
+    std::vector<int> rorder, rstate(n + 1, 0);
+    std::function<void(int)> rdfs = [&](int v) {
+        rstate[static_cast<size_t>(v)] = 1;
+        for (int p : pred_g[static_cast<size_t>(v)])
+            if (!rstate[static_cast<size_t>(p)]) rdfs(p);
+        rorder.push_back(v);
+    };
+    rdfs(virtual_exit);
+    std::reverse(rorder.begin(), rorder.end());
+    std::vector<int> ridx(n + 1, -1);
+    for (size_t i = 0; i < rorder.size(); ++i) ridx[static_cast<size_t>(rorder[i])] = static_cast<int>(i);
+    ipdom_.assign(n + 1, -1);
+    ipdom_[static_cast<size_t>(virtual_exit)] = virtual_exit;
+    auto rintersect = [&](int a, int b) {
+        while (a != b) {
+            while (ridx[static_cast<size_t>(a)] > ridx[static_cast<size_t>(b)]) a = ipdom_[static_cast<size_t>(a)];
+            while (ridx[static_cast<size_t>(b)] > ridx[static_cast<size_t>(a)]) b = ipdom_[static_cast<size_t>(b)];
+        }
+        return a;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 1; i < rorder.size(); ++i) {
+            const int v = rorder[i];
+            int d = -1;
+            for (int s : succ_g[static_cast<size_t>(v)]) {
+                if (ipdom_[static_cast<size_t>(s)] < 0) continue;
+                d = d < 0 ? s : rintersect(s, d);
+            }
+            if (d != ipdom_[static_cast<size_t>(v)]) {
+                ipdom_[static_cast<size_t>(v)] = d;
+                changed = true;
+            }
+        }
+    }
+    // labels
+    label_.resize(n);
+    header_label_.assign(n, 0);
+    merge_label_x_.assign(n, 0);
+    continue_label_.assign(n, 0);
+    for (size_t v = 0; v < n; ++v) {
+        label_[v] = tx_.m.new_id();
+        if (is_header_[v]) {
+            header_label_[v] = tx_.m.new_id();
+            merge_label_x_[v] = tx_.m.new_id();
+            continue_label_[v] = tx_.m.new_id();
+        }
+    }
+    emitted_.assign(n, false);
+    return true;
+}
+
+bool Structurizer::branch_to(int target, bool relaxed) {
+    Tx& t = tx_;
+    // a back edge: the continue of the innermost loop
+    for (int i = static_cast<int>(ctx_.size()) - 1; i >= 0; --i) {
+        const Ctx& c = ctx_[static_cast<size_t>(i)];
+        if (c.is_loop && c.header == target) {
+            for (int j = i + 1; j < static_cast<int>(ctx_.size()); ++j)
+                if (ctx_[static_cast<size_t>(j)].is_loop) return fail("a continue out of a nested loop");
+            t.m.branch(c.continue_label);
+            return true;
+        }
+    }
+    if (!ctx_.empty()) {
+        const Ctx& top = ctx_.back();
+        if (top.real_target == target) {
+            t.m.branch(top.merge_label);
+            return true;
+        }
+        for (int i = static_cast<int>(ctx_.size()) - 1; i >= 0; --i)
+            if (ctx_[static_cast<size_t>(i)].is_loop) {
+                if (ctx_[static_cast<size_t>(i)].real_target == target) {
+                    t.m.branch(ctx_[static_cast<size_t>(i)].merge_label);
+                    return true;
+                }
+                break;
+            }
+    }
+    if (!emitted_[static_cast<size_t>(target)] && (relaxed || preds_fwd_[static_cast<size_t>(target)].size() == 1)) {
+        t.m.branch(entry_label(target));
+        return emit_node(target);
+    }
+    return fail(std::format("a branch to a node that is neither a merge nor a single-entry successor (node {})", target));
+}
+
+bool Structurizer::emit_node(int n) {
+    Tx& t = tx_;
+    if (emitted_[static_cast<size_t>(n)]) return fail("a node reached twice");
+    emitted_[static_cast<size_t>(n)] = true;
+    if (is_header_[static_cast<size_t>(n)]) {
+        const u32 header = header_label_[static_cast<size_t>(n)], merge = merge_label_x_[static_cast<size_t>(n)], cont = continue_label_[static_cast<size_t>(n)];
+        t.m.label(header);
+        t.m.loop_merge(merge, cont);
+        t.m.branch(label_[static_cast<size_t>(n)]);
+        ctx_.push_back({true, merge, loop_exit_[static_cast<size_t>(n)], cont, n});
+        t.m.label(label_[static_cast<size_t>(n)]);
+        if (!emit_terminator(n)) return false;
+        ctx_.pop_back();
+        t.m.label(cont);
+        t.m.branch(header);
+        t.m.label(merge);
+        if (loop_exit_[static_cast<size_t>(n)] >= 0) return branch_to(loop_exit_[static_cast<size_t>(n)], true);
+        t.m.unreachable();
+        return true;
+    }
+    t.m.label(label_[static_cast<size_t>(n)]);
+    return emit_terminator(n);
+}
+
+bool Structurizer::emit_terminator(int n) {
+    Tx& t = tx_;
+    const SNode& node = nodes_[static_cast<size_t>(n)];
+    const auto& in = cfg_.insts();
+    if (node.block != ~0u) body_(node.block);
+    if (node.is_return) {
+        t.emit_pixel_epilogue();
+        t.m.ret();
+        return true;
+    }
+    if (!node.conditional) return branch_to(node.uncond, false);
+    // the guard
+    const MxInst& g = in[node.guard_inst];
+    t.inst = &g;
+    t.guard_done = false;
+    u32 condition = g.predicated() ? t.guard() : t.c_true;
+    if ((g.word & 0x1F) != 0xF && (g.op == MxOp::BRA || g.op == MxOp::EXIT)) condition = t.band(condition, t.cc_test(static_cast<u32>(g.word & 0x1F)));
+    // arms: an arm that leaves the construct (a continue, a break, a return stub) is an exit arm; the other, when there is one, is the merge
+    auto exit_arm = [&](int x) {
+        if (is_back_edge(n, x)) return true;
+        const int inner = innermost_[static_cast<size_t>(n)];
+        if (inner >= 0 && !loop_nodes_[static_cast<size_t>(inner)].count(x)) return true;
+        return nodes_[static_cast<size_t>(x)].is_return && nodes_[static_cast<size_t>(x)].preds.size() == 1;
+    };
+    const bool et = exit_arm(node.t), ef = exit_arm(node.f);
+    int merge = -1;
+    if (et && ef) merge = -1;
+    else if (et) merge = node.f;
+    else if (ef) merge = node.t;
+    else merge = ipdom_[static_cast<size_t>(n)] >= 0 && ipdom_[static_cast<size_t>(n)] < static_cast<int>(nodes_.size()) ? ipdom_[static_cast<size_t>(n)] : -1;
+    const u32 merge_label = t.m.new_id();
+    // each arm: the node itself (when it can be emitted right here) or a stub that branches on
+    auto direct = [&](int x) { return x != merge && !emitted_[static_cast<size_t>(x)] && preds_fwd_[static_cast<size_t>(x)].size() == 1 && !is_back_edge(n, x) && !exit_arm(x); };
+    const bool dt = direct(node.t), df = direct(node.f);
+    const u32 lt = dt ? entry_label(node.t) : t.m.new_id(), lf = df ? entry_label(node.f) : t.m.new_id();
+    t.m.selection_merge(merge_label);
+    t.m.branch_conditional(condition, lt, lf);
+    ctx_.push_back({false, merge_label, merge, 0, -1});
+    const int arms[2] = {node.t, node.f};
+    const bool is_direct[2] = {dt, df};
+    const u32 labels[2] = {lt, lf};
+    for (int k = 0; k < 2; ++k) {
+        if (is_direct[k]) {
+            if (!emit_node(arms[k])) return false;
+        } else {
+            t.m.label(labels[k]);
+            if (!branch_to(arms[k], false)) return false;
+        }
+    }
+    ctx_.pop_back();
+    t.m.label(merge_label);
+    if (merge >= 0) return branch_to(merge, true);
+    t.m.unreachable();
+    return true;
+}
+
+bool Structurizer::run(std::string& why) {
+    if (!build_nodes() || !analyse()) {
+        why = why_;
+        return false;
+    }
+    Tx& t = tx_;
+    t.m.branch(entry_label(0));
+    if (!emit_node(0)) {
+        why = why_;
+        return false;
+    }
+    for (size_t v = 0; v < nodes_.size(); ++v)
+        if (!emitted_[v]) {
+            why = "a node was never emitted";
+            return false;
+        }
+    return true;
+}
+
+// ---- the dispatcher -----------------------------------------------------------------------------------------------------------------------------------------
+
+// loop { switch (current) { case k: block k; current = its successor } }: any graph, with the reconvergence stack in local variables.
+bool emit_dispatcher(Tx& t, const Cfg& cfg, std::string& why) {
+    constexpr u32 kStackDepth = 32;
+    const auto& in = cfg.insts();
+    const u32 blocks = static_cast<u32>(cfg.blocks.size());
+    const u32 p_func_u32 = t.p_func_u32;
+    const u32 cur = t.m.local_variable(p_func_u32, t.c0);
+    const u32 sp = t.m.local_variable(p_func_u32, t.c0);
+    const u32 stack_type = t.m.type_array(t.t_u32, t.cu(kStackDepth));
+    const u32 stack = t.m.local_variable(t.m.type_pointer(spv::StorageClass::Function, stack_type));
+    const u32 popped = t.m.local_variable(p_func_u32, t.c0);
+    auto store = [&](u32 var, u32 value) { t.m.op_void(spv::Op::OpStore, {var, value}); };
+    auto load = [&](u32 var) { return t.m.op(spv::Op::OpLoad, t.t_u32, {var}); };
+    auto stack_slot = [&](u32 index) { return t.m.op(spv::Op::OpAccessChain, p_func_u32, {stack, index}); };
+
+    const u32 header = t.m.new_id(), switch_label = t.m.new_id(), merge = t.m.new_id(), cont = t.m.new_id(), switch_merge = t.m.new_id(), default_label = t.m.new_id();
+    std::vector<u32> case_labels(blocks);
+    for (u32& l : case_labels) l = t.m.new_id();
+    t.m.branch(header);
+    t.m.label(header);
+    t.m.loop_merge(merge, cont);
+    t.m.branch(switch_label);
+    t.m.label(switch_label);
+    const u32 selector = load(cur);
+    t.m.selection_merge(switch_merge);
+    {
+        std::vector<u32> ops{selector, default_label};
+        for (u32 b = 0; b < blocks; ++b) {
+            ops.push_back(b);
+            ops.push_back(case_labels[b]);
+        }
+        t.m.op_void(spv::Op::OpSwitch, ops);
+    }
+    auto set_next = [&](u32 block_index) { store(cur, t.cu(block_index)); };
+    // pop the nearest token of `kind` into `popped` (leaves it unchanged when the stack has none)
+    auto emit_pop = [&](u32 kind) {
+        const u32 lh = t.m.new_id(), lc = t.m.new_id(), lb = t.m.new_id(), lm = t.m.new_id(), lcont = t.m.new_id();
+        t.m.branch(lh);
+        t.m.label(lh);
+        t.m.loop_merge(lm, lcont);
+        t.m.branch(lc);
+        t.m.label(lc);
+        const u32 depth = load(sp);
+        t.m.branch_conditional(t.ine(depth, t.c0), lb, lm);
+        t.m.label(lb);
+        const u32 lower = t.isub(depth, t.c1);
+        store(sp, lower);
+        const u32 entry = load(stack_slot(lower));
+        store(popped, t.and_(entry, t.cu(0x3FFFFFFF)));
+        t.m.branch_conditional(t.ieq(t.shr(entry, t.cu(30)), t.cu(kind)), lm, lcont);
+        t.m.label(lcont);
+        t.m.branch(lh);
+        t.m.label(lm);
+    };
+    for (u32 b = 0; b < blocks; ++b) {
+        const Block& blk = cfg.blocks[b];
+        t.m.label(case_labels[b]);
+        for (u32 i = blk.first; i <= blk.last; ++i) {
+            const MxInst& x = in[i];
+            if (i == blk.last && blk.term != Term::None) break;
+            if (!is_push(x)) {
+                translate_instruction(t, x);
+                continue;
+            }
+            // SSY, PBK, PCNT: push (kind, target block); a guard false leaves the stack as it was
+            t.inst = &x;
+            t.guard_done = false;
+            const s64 target_inst = cfg.target_index(mx_branch_target(x));
+            const u32 entry = t.cu((push_kind(x) << 30) | cfg.block_of[static_cast<size_t>(target_inst)]);
+            const u32 depth = load(sp);
+            const u32 index = t.sel(t.ult(depth, t.cu(kStackDepth)), depth, t.cu(kStackDepth - 1));
+            store(stack_slot(index), entry);
+            store(sp, x.predicated() ? t.sel(t.guard(), t.iadd(depth, t.c1), depth) : t.iadd(depth, t.c1));
+        }
+        const MxInst& last = in[blk.last];
+        t.inst = &last;
+        t.guard_done = false;
+        auto fallthrough = [&]() {
+            if (blk.fall == ~0u) {
+                why = "a block falls off its end";
+                return;
+            }
+            set_next(blk.fall);
+        };
+        switch (blk.term) {
+            case Term::None: fallthrough(); break;
+            case Term::Bra: {
+                const bool cond = last.predicated() || (last.word & 0x1F) != 0xF;
+                if (!cond) {
+                    set_next(blk.taken);
+                } else {
+                    u32 condition = last.predicated() ? t.guard() : t.c_true;
+                    if ((last.word & 0x1F) != 0xF) condition = t.band(condition, t.cc_test(static_cast<u32>(last.word & 0x1F)));
+                    store(cur, t.sel(condition, t.cu(blk.taken), t.cu(blk.fall)));
+                }
+                break;
+            }
+            case Term::Exit: {
+                const bool cond = last.predicated() || (last.word & 0x1F) != 0xF;
+                if (!cond) {
+                    t.emit_pixel_epilogue();
+                    t.m.ret();
+                    continue;  // the block is closed: no branch to the switch merge
+                }
+                u32 condition = last.predicated() ? t.guard() : t.c_true;
+                if ((last.word & 0x1F) != 0xF) condition = t.band(condition, t.cc_test(static_cast<u32>(last.word & 0x1F)));
+                const u32 then_label = t.m.new_id(), m2 = t.m.new_id();
+                t.m.selection_merge(m2);
+                t.m.branch_conditional(condition, then_label, m2);
+                t.m.label(then_label);
+                t.emit_pixel_epilogue();
+                t.m.ret();
+                t.m.label(m2);
+                fallthrough();
+                break;
+            }
+            case Term::Pop: {
+                // SYNC, BRK, CONT: pop the nearest token of the kind and go there (when the guard holds)
+                const u32 kind = pop_kind(last);
+                if (!last.predicated()) {
+                    emit_pop(kind);
+                    store(cur, load(popped));
+                } else {
+                    fallthrough();  // the guard false: the next block; true: the popped target replaces it
+                    const u32 then_label = t.m.new_id(), m2 = t.m.new_id(), g = t.guard();
+                    t.m.selection_merge(m2);
+                    t.m.branch_conditional(g, then_label, m2);
+                    t.m.label(then_label);
+                    emit_pop(kind);
+                    store(cur, load(popped));
+                    t.m.branch(m2);
+                    t.m.label(m2);
+                }
+                break;
+            }
+            case Term::Brx: {
+                // the target is the base plus the register; an inner switch maps the offsets to blocks
+                const u32 target = t.iadd(t.ld_reg(last.ra()), t.cu(blk.brx_base));
+                const u32 inner_merge = t.m.new_id(), inner_default = t.m.new_id();
+                std::vector<u32> inner_labels;
+                std::vector<std::pair<u32, u32>> unique;  // offset -> block
+                for (size_t k = 0; k < blk.brx_offsets.size(); ++k)
+                    if (std::none_of(unique.begin(), unique.end(), [&](const auto& u) { return u.first == blk.brx_offsets[k]; })) unique.emplace_back(blk.brx_offsets[k], blk.brx_targets[k]);
+                t.m.selection_merge(inner_merge);
+                std::vector<u32> ops{target, inner_default};
+                for (const auto& [offset, block] : unique) {
+                    inner_labels.push_back(t.m.new_id());
+                    ops.push_back(offset);
+                    ops.push_back(inner_labels.back());
+                }
+                t.m.op_void(spv::Op::OpSwitch, ops);
+                for (size_t k = 0; k < unique.size(); ++k) {
+                    t.m.label(inner_labels[k]);
+                    set_next(unique[k].second);
+                    t.m.branch(inner_merge);
+                }
+                t.m.label(inner_default);
+                t.m.ret();  // a target outside the table: the thread ends
+                t.m.label(inner_merge);
+                break;
+            }
+        }
+        t.m.branch(switch_merge);
+    }
+    t.m.label(default_label);
+    t.m.ret();
+    t.m.label(switch_merge);
+    t.m.branch(cont);
+    t.m.label(cont);
+    t.m.branch(header);
+    t.m.label(merge);
+    t.m.unreachable();
+    return why.empty();
+}
+
+}  // namespace
+
+// ---- translate_shader ----------------------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+bool translate_once(const ShaderStage& stage, const TranslateOptions& options, bool structured, TranslateResult& result, std::string& why) {
+    result = TranslateResult{};
+    Tx t(stage, options, result);
+    t.init_types();
+    SpvModule& m = t.m;
+    m.capability(spv::Capability::Shader);
+    m.memory_model(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+
+    Cfg cfg(stage);
+    if (!cfg.build()) {
+        result.error = cfg.error;
+        return false;
+    }
+    result.iface.blocks = static_cast<u32>(cfg.blocks.size());
+    result.iface.instructions = static_cast<u32>(stage.code.insts.size());
+
+    std::vector<u32> params;
+    const u32 void_fn = m.type_function(t.t_void, {});
+    u32 entry_label = 0;
+    const u32 main_fn = m.begin_function(t.t_void, void_fn, &params, &entry_label);
+    (void)entry_label;
+
+    // test mode (the check tool): the registers come from the buffer and go back at the end
+    const u32 test_state = options.alu_test ? t.alu_test_prologue() : 0;
+
+    if (structured) {
+        Resolved resolved;
+        std::string reason;
+        if (cfg.has_brx) {
+            why = "BRX";
+            return false;
+        }
+        if (!resolve_stack(cfg, resolved, reason)) {
+            why = reason;
+            return false;
+        }
+        // the instructions of a block, pushes dropped (the stack is resolved statically)
+        std::function<void(u32)> body = [&](u32 b) {
+            const Block& blk = cfg.blocks[b];
+            for (u32 i = blk.first; i <= blk.last; ++i) {
+                const MxInst& x = stage.code.insts[i];
+                if (i == blk.last && blk.term != Term::None) break;
+                if (is_push(x)) continue;
+                translate_instruction(t, x);
+            }
+        };
+        Structurizer s(t, cfg, resolved, body);
+        if (!s.run(reason)) {
+            why = reason;
+            return false;  // the caller retries with the dispatcher
+        }
+        result.iface.tier = cfg.blocks.size() == 1 ? FlowTier::Straight : FlowTier::Structured;
+    } else {
+        std::string reason;
+        if (!emit_dispatcher(t, cfg, reason)) {
+            why = reason;
+            return false;
+        }
+    }
+    m.end_function();
+    (void)test_state;
+    t.finish_pixel_inputs();
+    // entry point
+    std::vector<u32> iface = t.interface_ids;
+    // SPIR-V 1.4 and later: every global variable the entry point uses is part of its interface
+    if (t.render_params) iface.push_back(t.render_params);
+    for (const auto& [bank, var] : t.bank_var) iface.push_back(var);
+    if (t.c1_array) iface.push_back(t.c1_array);
+    if (t.test_buffer) iface.push_back(t.test_buffer);
+    const bool pixel = stage.kind == ShaderKind::Pixel;
+    if (options.alu_test) {
+        m.entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
+        m.execution_mode(main_fn, spv::ExecutionMode::LocalSize, {1, 1, 1});
+    } else {
+        m.entry_point(pixel ? spv::ExecutionModel::Fragment : spv::ExecutionModel::Vertex, main_fn, "main", iface);
+        if (pixel) {
+            m.execution_mode(main_fn, spv::ExecutionMode::OriginUpperLeft);
+            if (result.iface.writes_depth) m.execution_mode(main_fn, spv::ExecutionMode::DepthReplacing);
+        }
+    }
+    // Signed zeros, infinities and NaNs kept as Maxwell does (vk_device.cpp requires shaderSignedZeroInfNanPreserveFloat32). Denormals are not controlled by a mode: the
+    // device offers neither flush nor preserve for 32-bit floats, so .FTZ is written out where an instruction has it (Tx::ftz).
+    m.capability(spv::Capability::SignedZeroInfNanPreserve);
+    m.execution_mode(main_fn, spv::ExecutionMode::SignedZeroInfNanPreserve, {32});
+    result.spirv = m.finish();
+    result.ok = t.unsupported.empty();
+    for (auto& [what, u] : t.unsupported) result.iface.unsupported.push_back(u);
+    return true;
+}
+
+}  // namespace
+
+bool shader_flow_builds(const ShaderStage& stage) {
+    Cfg cfg(stage);
+    return cfg.build();
+}
+
+TranslateResult translate_shader(const ShaderStage& stage, const TranslateOptions& options) {
+    TranslateResult result;
+    std::string why;
+    if (!options.alu_test && stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::Pixel) {
+        // Not a stage M3a translates (compute, tessellation, geometry): the stage itself is the first blocker, and a scan of its instructions names the M3b
+        // instructions it needs too (control flow is not followed: every instruction is looked at once).
+        TranslateOptions scan = options;
+        scan.alu_test = false;
+        Tx t(stage, scan, result);
+        t.init_types();
+        const u32 void_fn = t.m.type_function(t.t_void, {});
+        t.m.begin_function(t.t_void, void_fn);
+        for (const MxInst& i : stage.code.insts) {
+            if (!i.known() || term_of(i) != Term::None || is_push(i) || i.op == MxOp::EXIT || i.op == MxOp::BRA) continue;
+            translate_instruction(t, i);
+        }
+        Unsupported self{std::format("{} stage", shader_kind_name(stage.kind)), stage.code_start, 0, 1};
+        result.iface.unsupported.push_back(self);
+        for (auto& [what, u] : t.unsupported) result.iface.unsupported.push_back(u);
+        result.iface.instructions = static_cast<u32>(stage.code.insts.size());
+        return result;
+    }
+    if (!options.force_dispatcher && translate_once(stage, options, true, result, why)) {
+        result.ok = result.iface.unsupported.empty();
+        return result;
+    }
+    const std::string reason = why;
+    if (translate_once(stage, options, false, result, why)) {
+        result.iface.tier = FlowTier::Dispatcher;
+        result.iface.tier_reason = options.force_dispatcher ? "requested" : reason;
+        result.ok = result.iface.unsupported.empty();
+        return result;
+    }
+    if (result.error.empty()) result.error = why;
+    return result;
+}
+
+}  // namespace ttyd

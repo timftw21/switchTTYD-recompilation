@@ -70,6 +70,12 @@ commands:
   boot       --plan: what the boot path reaches, which nn:: functions lead to IPC and where to bind them (static; no game run)
   shader     --census: every Maxwell stage in the game's shader files, decoded (data/local/reports/shader.json): the instructions by opcode
              and form, stage types, control flow, constant banks and handle fields, undecodable words, and the structure checks
+             --translate: every distinct stage to SPIR-V (data/local/shaders/<sha256>.spv and index.tsv), validated with the Vulkan SDK's
+             SPIRV-Tools; the ranked list of what blocks the rest is in data/local/reports/shader.json. --create also makes a VkShaderEXT
+             for each valid stage on the GPU. --only <hash prefix> limits the run to the stages it names
+             --check-alu: the differential ALU test: generated instruction words run through the translator on the GPU against a C++ evaluator
+               (--only <text>: only the forms whose name contains it)
+             --survey: which instruction bits the game's shaders use (development report, local only; --only a,b: the forms whose name contains a or b)
   inspect <module> <offset-hex | symbol>
              the function around an address: seeds, instructions (ours and LLVM's), bytes, symbols
                <module> is rtld, main, subsdk0 or sdk; the offset is relative to the module base
@@ -276,6 +282,10 @@ int main(int argc, char** argv) {
             shader_options.census = true;
             continue;
         }
+        if (arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--survey") {
+            (arg == "--translate" ? shader_options.translate : arg == "--create" ? shader_options.create : arg == "--check-alu" ? shader_options.check_alu : shader_options.survey) = true;
+            continue;
+        }
         if (arg == "--smoke" || arg == "--unicorn" || arg == "--unicorn-functions") {
             (arg == "--smoke" ? cpu_options.smoke : arg == "--unicorn" ? cpu_options.unicorn : cpu_options.unicorn_functions) = true;
             continue;
@@ -292,7 +302,7 @@ int main(int argc, char** argv) {
         else if (arg == "--stage") stage = display(value);
         else if (arg == "--module") only_module = display(value);
         else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
-        else if (arg == "--only") cpu_options.only = display(value);
+        else if (arg == "--only") cpu_options.only = shader_options.only = display(value);
         else if (arg == "--shader") inspect_shader = display(value);
         else if (arg == "--cases") cpu_options.cases = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--seconds") run_options.seconds = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
@@ -330,8 +340,12 @@ int main(int argc, char** argv) {
         std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>, or --shader <hash>\n" : "unexpected argument\n", kUsage);
         return 2;
     }
-    if (command == "shader" && !shader_options.census) {
-        std::print(stderr, "shader needs a mode: --census\n{}", kUsage);
+    if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.survey) {
+        std::print(stderr, "shader needs a mode: --census, --translate, --check-alu or --survey\n{}", kUsage);
+        return 2;
+    }
+    if (shader_options.create && !shader_options.translate) {
+        std::print(stderr, "--create goes with shader --translate\n{}", kUsage);
         return 2;
     }
     if (command == "cpu" && !cpu_options.smoke && !cpu_options.unicorn && !cpu_options.unicorn_functions) {

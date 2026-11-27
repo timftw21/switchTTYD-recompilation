@@ -209,8 +209,18 @@ which main links statically and which call NVN, so NVN stays the boundary.
   all precompiled NVN binaries): 227 in the 28 BFSHA archives in shaders/ and
   62 in the effect files in effect/. knowledge/shader_files.tsv lists them.
   Variations share code, so there are 10,675 distinct stages to translate.
-  spirv-val checks each result. Translations are keyed by content
-  hash. Driver binaries are built at load and persisted in data/local/.
+  spirv-val (the Vulkan SDK's SPIRV-Tools, loaded by ttyd-tool at run time)
+  checks each result. Translations are keyed by content hash. Every stage
+  shares one interface, fixed in src/graphics/shader_translate.h:
+  - a bindless set of textures, samplers and images, indexed by NVN's ids;
+  - the stage's constant banks as uniform buffers, where unbound banks and
+    reads past the end give 0 (VK_EXT_robustness2), as on Maxwell; c1, the
+    stage's own constants, is folded into the code;
+  - 128 bytes of push constants for the alpha test and the window origin.
+  Control flow is structured where the graph allows it; otherwise the stage
+  becomes a dispatcher loop over its blocks. Maxwell's .FTZ is written out
+  where the device offers no flush mode. Driver binaries are built at load and
+  persisted in data/local/.
   Shaders are never compiled on the game thread. A shader missing from the
   ahead-of-time set is an error in diagnostics. During play it is translated
   on a worker thread, the affected draws are reported, and the next install
@@ -340,7 +350,9 @@ JSON results and failure exit codes:
   boot             --plan: the static boot path, its supervisor calls and
                    the IPC frontier ranked by nn:: family
   shader           --census: decode every stage and check its structure;
-                   translate, validate and compare shaders
+                   --translate: SPIR-V for every stage, validated (--create
+                   also builds each on the driver); --check-alu: translated
+                   arithmetic on the GPU against a C++ model
   replay           re-render captured frames or single draws offscreen
   compare          image comparison with masks and tolerances
   audio            render and analyse audio offline
@@ -356,6 +368,10 @@ Every command runs from the verified files alone, without a window or user
 input. Before the first boot, cases come from executable and asset evidence.
 After it, headless runs also record frame captures (NVN calls plus the memory
 they reference) for offline, draw-by-draw replay.
+
+A run stops with a named reason when its host memory (private bytes minus
+device-local VRAM, which Windows counts as private) passes 4 GiB, or its VRAM
+passes 8 GiB.
 
 Failures map to guest addresses, symbols, draws, shaders and RomFS paths.
 Crashes produce guest backtraces: a shadow call stack in diagnostic builds and

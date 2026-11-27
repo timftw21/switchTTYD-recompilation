@@ -127,7 +127,15 @@ add_library(ttyd_core STATIC
     src/graphics/nvn_state.cpp
     src/graphics/nvn_texture.cpp
     src/graphics/nvn_window.cpp
+    src/graphics/shader_alu_check.cpp
     src/graphics/shader_census.cpp
+    src/graphics/shader_create.cpp
+    src/graphics/shader_tool.cpp
+    src/graphics/shader_translate.cpp
+    src/graphics/shader_translate_alu.cpp
+    src/graphics/shader_translate_flow.cpp
+    src/graphics/spirv_builder.cpp
+    src/graphics/spirv_tools.cpp
     src/graphics/vk_checks.cpp
     src/graphics/vk_device.cpp
     src/graphics/vk_png.cpp
@@ -164,7 +172,7 @@ add_library(ttyd_core STATIC
     src/system/threads.cpp
 )
 target_include_directories(ttyd_core PUBLIC src)
-target_include_directories(ttyd_core SYSTEM PUBLIC third_party/vma third_party/stb)
+target_include_directories(ttyd_core SYSTEM PUBLIC third_party/vma third_party/stb third_party/spirv)
 target_include_directories(ttyd_core PRIVATE "${TTYD_SHADER_DIR}")
 target_compile_definitions(ttyd_core PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS})
@@ -175,6 +183,7 @@ add_dependencies(ttyd_core ttyd_shaders)
 set_source_files_properties(src/graphics/vk_vma.cpp src/graphics/vk_png.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_THIRD_PARTY_WARNINGS}")
 # Vulkan's C structs are written VkFoo info{VK_STRUCTURE_TYPE_FOO}: the rest zero, as the API intends; the files that fill them do not warn about it.
 set_source_files_properties(src/graphics/vk_checks.cpp src/graphics/vk_device.cpp src/graphics/vk_queue.cpp src/graphics/vk_resources.cpp src/graphics/vk_texture.cpp
+                            src/graphics/shader_create.cpp src/graphics/shader_alu_check.cpp
                             PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")
 if(NOT WIN32)
     target_link_libraries(ttyd_core PUBLIC ${CMAKE_DL_LIBS} pthread)

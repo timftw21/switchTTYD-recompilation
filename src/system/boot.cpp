@@ -76,6 +76,21 @@ struct RunState {
 constexpr u64 kSelftestMemoryLimit = u64{512} << 20;
 u64 private_memory_limit() { return g_run.options.selftest == "memory" ? kSelftestMemoryLimit : kPrivateMemoryLimit; }
 
+// The limit is on HOST memory: the process's private bytes minus its device-local memory (on Windows, VRAM allocations count toward private bytes). VRAM has a
+// budget of its own, with a named stop (reason vram_limit).
+constexpr u64 kVramLimit = u64{8} << 30;
+std::atomic<u64> g_peak_host{0}, g_peak_vram{0};
+// The host bytes now (and the VRAM they were measured with); keeps the peaks for the report.
+u64 host_memory_now(u64* vram_out = nullptr) {
+    const u64 vram = nvn_vram_use_bytes();
+    const u64 priv = memory_use().private_bytes;
+    const u64 host = priv > vram ? priv - vram : 0;
+    for (u64 seen = g_peak_host.load(); host > seen && !g_peak_host.compare_exchange_weak(seen, host);) {}
+    for (u64 seen = g_peak_vram.load(); vram > seen && !g_peak_vram.compare_exchange_weak(seen, vram);) {}
+    if (vram_out) *vram_out = vram;
+    return host;
+}
+
 // ---- the stand-ins for rtld -----------------------------------------------------------------------------------------
 
 void rtld_start(Context& c) {
@@ -336,7 +351,11 @@ struct Ending {
 
     json.key("memory").begin_object();
     json.field("peak_private_bytes", memory.peak_private_bytes).field("private_bytes", memory.private_bytes).field("peak_working_set_bytes", memory.peak_working_set);
-    json.field("limit_bytes", private_memory_limit()).field("within_limit", memory.peak_private_bytes <= private_memory_limit());
+    u64 vram_final = 0;
+    const u64 host_final = host_memory_now(&vram_final);
+    json.field("host_bytes", host_final).field("peak_host_bytes", g_peak_host.load()).field("vram_bytes", vram_final).field("peak_vram_bytes", g_peak_vram.load());
+    json.field("limit_bytes", private_memory_limit()).field("limit_is_on", "host_bytes (private minus vram)").field("within_limit", g_peak_host.load() <= private_memory_limit());
+    json.field("vram_limit_bytes", kVramLimit).field("vram_within_limit", g_peak_vram.load() <= kVramLimit);
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
@@ -535,10 +554,17 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             end.message = "no guest thread made progress for 10 s (every thread is blocked or spinning)";
             finish(end);
         }
-        if (memory_use().private_bytes > private_memory_limit()) {
+        u64 vram_now = 0;
+        const u64 host_now = host_memory_now(&vram_now);
+        if (host_now > private_memory_limit()) {
             end.reason = "memory_limit";
             const u64 limit = private_memory_limit();
-            end.message = limit % (u64{1} << 30) == 0 ? std::format("the run's private memory passed {} GiB", limit >> 30) : std::format("the run's private memory passed {} MiB", limit >> 20);
+            end.message = limit % (u64{1} << 30) == 0 ? std::format("the run's host memory (private bytes minus VRAM) passed {} GiB", limit >> 30) : std::format("the run's host memory (private bytes minus VRAM) passed {} MiB", limit >> 20);
+            finish(end);
+        }
+        if (vram_now > kVramLimit) {
+            end.reason = "vram_limit";
+            end.message = std::format("the run's VRAM use passed {} GiB", kVramLimit >> 30);
             finish(end);
         }
         if (now - cpu_before_time >= std::chrono::seconds(1)) {

@@ -42,6 +42,9 @@ void nvn_start(const NvnOptions& options);
 void nvn_report(JsonWriter& json);
 // Presents seen so far.
 u64 nvn_present_count();
+// The process's device-local (VRAM) memory in use now, bytes (VK_EXT_memory_budget's heap usage through VMA; 0 before Vulkan starts). On Windows it counts toward the
+// process's private bytes, so the host memory of a run is private bytes minus this.
+u64 nvn_vram_use_bytes();
 
 // The ways the run ends in the graphics layer, raised from a guest thread by nvn_queue.cpp (boot.cpp implements it).
 [[noreturn]] void run_end_frames_done(u64 frames);
