@@ -1,5 +1,5 @@
 Vulkan Memory Allocator 3.4.0 (VMA_VERSION 3.4.0)
 Source: copied from the LunarG Vulkan SDK 1.4.357.0 (Include\vma); upstream https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
 Licence: MIT (notice at the top of vk_mem_alloc.h)
-SHA-256:
+SHA-256 (of the files as the SDK ships them, with CRLF line endings; the repository stores LF):
 8487b7995ad3b263eb73bc5b9a77d71aa69b6bef5d58a715c02d2663afd81f1a  vk_mem_alloc.h

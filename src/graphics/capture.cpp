@@ -121,6 +121,11 @@ u64 write_frame(u64 frame, bool presented, u64 window_storage, u32 texture_index
         json.field("note", "the run ended before the game presented a frame: this is everything it did until then");
     }
 
+    // Pools, textures and programs are listed when they are new: the ids of the kind count up from 1 in creation order, so the ones this frame
+    // created are those above the count at the last frame. (The full lists of every frame came to 700 KB each, and the same objects repeated.)
+    const u64 pools_before = g_capture.created_at_last_frame[static_cast<size_t>(NvnKind::MemoryPool)];
+    const u64 textures_before = g_capture.created_at_last_frame[static_cast<size_t>(NvnKind::Texture)];
+    const u64 programs_before = g_capture.created_at_last_frame[static_cast<size_t>(NvnKind::Program)];
     json.key("objects").begin_object();
     {
         std::lock_guard registry_lock(registry.lock);
@@ -133,22 +138,22 @@ u64 write_frame(u64 frame, bool presented, u64 window_storage, u32 texture_index
     }
     json.end_object();
 
-    // Memory pools.
+    // Memory pools created this frame.
     json.key("memory_pools").begin_array();
     size_t listed = 0;
     nvn_pools_for_each([&](const NvnPool& pool) {
-        if (listed++ >= kListCap) return;
+        if (pool.id <= pools_before || listed++ >= kListCap) return;
         json.begin_object().field("id", pool.id).field("guest_address", hex(pool.memory)).field("size", pool.size).field("flags", pool.flags);
         write_flags(json, pool.flags);
         json.field("gpu_base", hex(pool.gpu_base)).field("gpu_end", hex(pool.gpu_base + pool.size)).field("cpu_visible", pool.cpu_visible).field("virtual", pool.virtual_pool).end_object();
     });
     json.end_array();
 
-    // Textures, programs and the descriptor pools: the live ones, by id.
+    // Textures and programs created this frame, by id.
     json.key("textures").begin_array();
     listed = 0;
     nvn_textures_for_each([&](const NvnTexture& t) {
-        if (listed++ >= kListCap) return;
+        if (t.id <= textures_before || listed++ >= kListCap) return;
         json.begin_object().field("id", t.id).field("format", t.format).field("target", t.target).field("width", t.width).field("height", t.height).field("depth", t.depth);
         json.field("levels", t.levels).field("samples", t.samples).field("flags", t.flags).field("storage_size", t.size).field("alignment", t.alignment);
         json.field("pool", t.pool ? t.pool->id : 0).field("offset", t.offset).field("gpu_address", hex(t.gpu_address)).end_object();
@@ -157,7 +162,7 @@ u64 write_frame(u64 frame, bool presented, u64 window_storage, u32 texture_index
 
     json.field("programs_alive", nvn_programs_live());
     json.key("programs").begin_array();
-    nvn_programs_report(json);
+    nvn_programs_report(json, programs_before);
     json.end_array();
 
     json.key("commands").begin_object().field("submits", stats.submits).field("command_buffers", stats.command_buffers).field("command_words", stats.command_words);

@@ -12,6 +12,8 @@
 #include "common/json.h"
 #include "common/sha256.h"
 #include "install/assets.h"
+#include "graphics/maxwell_decode.h"
+#include "graphics/shader_census.h"
 #include "install/install.h"
 #include "recompiler/a64_selftest.h"
 #include "recompiler/census.h"
@@ -58,12 +60,18 @@ commands:
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
                --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
                                 full: also each submitted command stream and the memory it references (src/graphics/capture.h)
+               --counters zero  diagnostic: reports of counters that count rendering (samples passed and so on) write 0 instead of
+                                stopping the run, so a capture can go on past them (the default stops: nothing renders yet)
                --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
                                 ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
   boot       --plan: what the boot path reaches, which nn:: functions lead to IPC and where to bind them (static; no game run)
+  shader     --census: every Maxwell stage in the game's shader files, decoded (data/local/reports/shader.json): the instructions by opcode
+             and form, stage types, control flow, constant banks and handle fields, undecodable words, and the structure checks
   inspect <module> <offset-hex | symbol>
              the function around an address: seeds, instructions (ours and LLVM's), bytes, symbols
                <module> is rtld, main, subsdk0 or sdk; the offset is relative to the module base
+  inspect --shader <hash>
+             one shader stage (a prefix of its SHA-256 from shader.json): where it is, its SPH fields and its disassembly (local report only)
 
 options:
   --game <dir>       folder with the NSPs     (default: "Paper Mario The Thousand Year Door")
@@ -150,6 +158,22 @@ int command_selftest(JsonWriter& result) {
     check("lz4 rejects bad offsets", rejected);
 
     a64_selftest(check);
+
+    // The Maxwell decoder (words built from the public ISA description, not from the game's shaders).
+    const std::string mx_table = mx_table_check();
+    check(mx_table.empty() ? std::string("maxwell encodings: no two patterns of the same specificity overlap") : "maxwell encodings: " + mx_table, mx_table.empty());
+    {
+        const MxInst exit_inst = mx_decode(0xE30000000007000Full);
+        check("maxwell EXIT decodes, always executed", exit_inst.op == MxOp::EXIT && exit_inst.flow == MxFlow::Exit && !exit_inst.predicated());
+        const MxInst nop = mx_decode(0x50B0000000070F00ull);
+        check("maxwell NOP decodes", nop.op == MxOp::NOP);
+        const MxInst bra = mx_decode(0xE2400FFFFF87000Full, 0x48);
+        check("maxwell BRA to itself: target is its own offset", bra.op == MxOp::BRA && bra.flow == MxFlow::Branch && mx_branch_target(bra) == 0x48);
+        const MxInst guarded = mx_decode(0x5C58000000050F00ull);  // FADD (reg) guarded by @P5 (bits 16..18 = 5)
+        check("maxwell FADD (reg) with guard P5", guarded.op == MxOp::FADD && guarded.form == MxForm::Reg && guarded.pred() == 5 && !guarded.pred_neg() && guarded.predicated());
+        const MxInst unknown = mx_decode(0);
+        check("maxwell: the zero word matches no encoding", !unknown.known());
+    }
     result.end_array();
 
     result.field("sha256_hardware", cpu_has_sha()).field("aes_ni", cpu_has_aes());
@@ -174,10 +198,14 @@ int command_census(const InstallPaths& paths, JsonWriter& result) {
     std::println(stderr, "asset census");
     census.key("assets");
     write_asset_census(paths.local / "romfs", paths.knowledge, census);
+    std::println(stderr, "shader census");
+    census.key("shader_instructions");
+    const bool shaders_ok = write_shader_instruction_census(paths, census);
+    if (!shaders_ok) std::println(stderr, "shader census: structure checks or decoding failed; run ttyd-tool shader --census for the details");
     census.end_object();
     write_text(paths.knowledge / "census.json", census.text());
-    result.field("ok", true).field("knowledge", "census.json");
-    return 0;
+    result.field("ok", shaders_ok).field("knowledge", "census.json").field("shader_checks_passed", shaders_ok);
+    return shaders_ok ? 0 : 1;
 }
 
 int command_decode_check(const InstallPaths& paths, JsonWriter& result) {
@@ -208,6 +236,8 @@ int main(int argc, char** argv) {
     CpuOptions cpu_options;
     RunOptions run_options;
     BootOptions boot_options;
+    ShaderOptions shader_options;
+    std::string inspect_shader;  // inspect --shader <hash>
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -235,6 +265,10 @@ int main(int argc, char** argv) {
             boot_options.plan = true;
             continue;
         }
+        if (arg == "--census") {
+            shader_options.census = true;
+            continue;
+        }
         if (arg == "--smoke" || arg == "--unicorn" || arg == "--unicorn-functions") {
             (arg == "--smoke" ? cpu_options.smoke : arg == "--unicorn" ? cpu_options.unicorn : cpu_options.unicorn_functions) = true;
             continue;
@@ -252,6 +286,7 @@ int main(int argc, char** argv) {
         else if (arg == "--module") only_module = display(value);
         else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
         else if (arg == "--only") cpu_options.only = display(value);
+        else if (arg == "--shader") inspect_shader = display(value);
         else if (arg == "--cases") cpu_options.cases = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--seconds") run_options.seconds = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--selftest") run_options.selftest = display(value);
@@ -261,6 +296,7 @@ int main(int argc, char** argv) {
         else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full")) run_options.capture_full = display(value) == "full";
+        else if (arg == "--counters" && display(value) == "zero") run_options.zero_counters = true;
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else {
@@ -268,8 +304,13 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if ((command == "inspect") != (positional.size() == 2) || (command != "inspect" && !positional.empty())) {
-        std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>\n" : "unexpected argument\n", kUsage);
+    const bool inspect_shader_mode = command == "inspect" && !inspect_shader.empty();
+    if ((command == "inspect" && !inspect_shader_mode) != (positional.size() == 2) || (command != "inspect" && !positional.empty()) || (inspect_shader_mode && !positional.empty())) {
+        std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>, or --shader <hash>\n" : "unexpected argument\n", kUsage);
+        return 2;
+    }
+    if (command == "shader" && !shader_options.census) {
+        std::print(stderr, "shader needs a mode: --census\n{}", kUsage);
         return 2;
     }
     if (command == "cpu" && !cpu_options.smoke && !cpu_options.unicorn && !cpu_options.unicorn_functions) {
@@ -295,7 +336,8 @@ int main(int argc, char** argv) {
         else if (command == "cpu") code = command_cpu(paths, cpu_options, result);
         else if (command == "run") code = command_run(paths, run_options, result);
         else if (command == "boot") code = command_boot(paths, boot_options, result);
-        else if (command == "inspect") code = command_inspect(paths, positional[0], positional[1], window, result);
+        else if (command == "inspect") code = inspect_shader_mode ? command_inspect_shader(paths, inspect_shader, result) : command_inspect(paths, positional[0], positional[1], window, result);
+        else if (command == "shader") code = command_shader(paths, shader_options, result);
         else {
             std::print(stderr, "unknown command {}\n{}", command, kUsage);
             return 2;

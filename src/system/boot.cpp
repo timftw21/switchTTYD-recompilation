@@ -71,6 +71,11 @@ struct RunState {
     std::atomic<bool> exceptions_enabled{false};
 } g_run;
 
+// The private memory a run may use before it stops itself (reason memory_limit): kPrivateMemoryLimit for the game and the checks. The memory
+// self-test proves the stop, and it only needs a limit the run can pass quickly, so it gets a smaller one (its peak stays well under 1 GB).
+constexpr u64 kSelftestMemoryLimit = u64{512} << 20;
+u64 private_memory_limit() { return g_run.options.selftest == "memory" ? kSelftestMemoryLimit : kPrivateMemoryLimit; }
+
 // ---- the stand-ins for rtld -----------------------------------------------------------------------------------------
 
 void rtld_start(Context& c) {
@@ -331,7 +336,7 @@ struct Ending {
 
     json.key("memory").begin_object();
     json.field("peak_private_bytes", memory.peak_private_bytes).field("private_bytes", memory.private_bytes).field("peak_working_set_bytes", memory.peak_working_set);
-    json.field("limit_bytes", kPrivateMemoryLimit).field("within_limit", memory.peak_private_bytes <= kPrivateMemoryLimit);
+    json.field("limit_bytes", private_memory_limit()).field("within_limit", memory.peak_private_bytes <= private_memory_limit());
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
@@ -476,6 +481,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         NvnOptions nvn;
         nvn.frames = options.selftest.empty() ? options.frames : 4;  // the graphics self-test ends with its fourth present
         nvn.capture = options.capture_full ? CaptureMode::Full : CaptureMode::Summary;
+        nvn.zero_counters = options.zero_counters;
         nvn.capture_dir = paths.local / "captures" / "latest";
         nvn.shader_files = paths.knowledge / "shader_files.tsv";
         nvn.romfs_root = paths.local / "romfs";
@@ -524,9 +530,10 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             end.message = "no guest thread made progress for 10 s (every thread is blocked or spinning)";
             finish(end);
         }
-        if (memory_use().private_bytes > kPrivateMemoryLimit) {
+        if (memory_use().private_bytes > private_memory_limit()) {
             end.reason = "memory_limit";
-            end.message = "the run's private memory passed 4 GiB";
+            const u64 limit = private_memory_limit();
+            end.message = limit % (u64{1} << 30) == 0 ? std::format("the run's private memory passed {} GiB", limit >> 30) : std::format("the run's private memory passed {} MiB", limit >> 20);
             finish(end);
         }
         if (now - cpu_before_time >= std::chrono::seconds(1)) {

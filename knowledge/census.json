@@ -60,6 +60,13 @@
       }
     },
     "embedded_bntx": 3456,
+    "textures": {
+      "textures": 43988,
+      "formats": 21,
+      "block_compressed_bc": 27848,
+      "astc": 12768,
+      "bad_records": 0
+    },
     "elf_objects": {
       "files": 1833,
       "files_with_code": 0,
@@ -68,6 +75,23 @@
         "257": 842928
       }
     },
-    "files_written": "asset_extensions.tsv, asset_directories.tsv, asset_magics.tsv, shader_files.tsv"
+    "files_written": "asset_extensions.tsv, asset_directories.tsv, asset_magics.tsv, shader_files.tsv, texture_formats.tsv"
+  },
+  "shader_instructions": {
+    "bnsh_files": 289,
+    "stage_records": 63794,
+    "distinct_stages": 10675,
+    "instructions": 5703966,
+    "unknown_instructions": 0,
+    "checks_passed": true,
+    "distinct_stages_by_type": {
+      "vertex": 2593,
+      "tess_control": 0,
+      "tess_eval": 2,
+      "geometry": 0,
+      "pixel": 7219,
+      "compute": 861
+    },
+    "files_written": "shader_instructions.tsv"
   }
 }

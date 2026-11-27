@@ -548,6 +548,29 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         check("queue: a stream that jumps between chunks executes completely (40 draws)", stats.draws == draws_mid + 40);
         const u32* report = reinterpret_cast<const u32*>(memory_a + 0x3000);
         check("queue: ReportValue wrote its value and a timestamp from the GPU clock", report[0] == 0xBEEF && *reinterpret_cast<const u64*>(report + 2) > 0);
+
+        // CallCommands and CopyCommands (one loop each in the driver, sdk 0x445f00 and 0x445f50: command buffer, count, handles): an outer recording draws,
+        // calls the two recordings above (6 draws and a viewport, then 40 draws and a report), copies the first into itself and draws again.
+        {
+            const u64 outer_pool = storage(256), outer_memory = pools + 0x1F0000, outer = storage(256), outer_control = storage(512);
+            make_pool(outer_pool, outer_memory, 0x10000, 0x24);
+            call(c, "CommandBufferInitialize", {outer, device});
+            call(c, "CommandBufferAddControlMemory", {outer, outer_control, 512});
+            call(c, "CommandBufferAddCommandMemory", {outer, outer_pool, 0, 0x1000});
+            call(c, "CommandBufferBeginRecording", {outer});
+            call(c, "CommandBufferDrawArrays", {outer, 4, 0, 3});
+            const u64 callees = storage(64);
+            reinterpret_cast<u64*>(callees)[0] = handle;
+            reinterpret_cast<u64*>(callees)[1] = handle2;
+            call(c, "CommandBufferCallCommands", {outer, 2, callees});
+            call(c, "CommandBufferCopyCommands", {outer, 1, callees});
+            call(c, "CommandBufferDrawArrays", {outer, 4, 0, 3});
+            *reinterpret_cast<u64*>(handles) = call(c, "CommandBufferEndRecording", {outer});
+            const u64 draws_nested = stats.draws, streams_nested = stats.command_buffers;
+            call(c, "QueueSubmitCommands", {queue, 1, handles});
+            check("queue: CallCommands runs the recordings it names in place and CopyCommands records a copy (1 + 6 + 40 + 6 + 1 = 54 draws, 3 streams walked)",
+                  stats.draws == draws_nested + 54 && stats.command_buffers == streams_nested + 3, std::format("{} draws, {} streams", stats.draws - draws_nested, stats.command_buffers - streams_nested));
+        }
     }
 
     // ---- the swap chain, pacing and the frame summary ------------------------------------------------------------------------------------

@@ -80,6 +80,9 @@ void nvn_report(JsonWriter& json) {
     json.key("nvn").begin_object();
     capture_snapshot();
     json.field("frames_presented", capture_frames()).field("flips", nvn_display_flips());
+    json.key("diagnostics").begin_object().field("counters_zero", nvn_options().zero_counters).field("deepest_call_commands_nesting", nvn_deepest_call());
+    nvn_zeroed_counter_report(json);
+    json.end_object();
     nvn_table_report(json);
     nvn_device_report(json);
     nvn_objects_report(json);

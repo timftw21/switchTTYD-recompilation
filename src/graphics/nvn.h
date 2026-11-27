@@ -26,6 +26,7 @@ struct NvnOptions {
     fs::path shader_files;           // knowledge/shader_files.tsv (the BNSH files step 1 found)
     fs::path romfs_root;             // data/local/romfs
     bool paced = true;               // wait for the 60 Hz virtual vblank (the run's default)
+    bool zero_counters = false;      // run --counters zero: counters that count rendering read 0 (a diagnostic; the default is to stop the run)
 };
 
 // Registers the service entries and resets the graphics state. Called once, before the guest starts.

@@ -78,7 +78,9 @@ add_library(ttyd_core STATIC
     src/recompiler/lz4.cpp
     src/recompiler/nso.cpp
     src/recompiler/plt.cpp
+    src/graphics/bnsh.cpp
     src/graphics/capture.cpp
+    src/graphics/maxwell_decode.cpp
     src/graphics/nvn_checks.cpp
     src/graphics/nvn_command_defs.cpp
     src/graphics/nvn_commands.cpp
@@ -92,6 +94,7 @@ add_library(ttyd_core STATIC
     src/graphics/nvn_state.cpp
     src/graphics/nvn_texture.cpp
     src/graphics/nvn_window.cpp
+    src/graphics/shader_census.cpp
     src/recompiler/recompile.cpp
     src/system/audio_checks.cpp
     src/system/bindings.cpp

@@ -9,7 +9,10 @@ keys, unpack the game and record what is inside. All of the game's code
 translates to C++, compiles and matches a reference CPU in over a million
 tests. The translated game now starts without a window, sets up its files,
 controller, graphics and (muted) audio, and submits its first frames. Nothing
-is drawn on screen yet: that is step 4. Nothing is playable yet.
+is drawn on screen yet: that is step 4, which has begun. The game now gets
+through its first 8 seconds of frames, about 250, without drawing them. Every
+instruction in its 10,675 distinct shaders is decoded. Nothing is playable
+yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 
 ## What you need

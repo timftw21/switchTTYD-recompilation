@@ -21,6 +21,8 @@ derive, such as trap words and data inside `.text`) and
 | `undecodable_words.tsv` | words in `.text` the A57 cannot decode, and what a later ISA makes of them |
 | `asset_extensions.tsv`, `asset_directories.tsv`, `asset_magics.tsv` | RomFS file types, stored and unpacked sizes, magic numbers, shader and texture containers |
 | `shader_files.tsv` | every nn::gfx shader file (BNSH) in the RomFS: file, offset, size, API, code type, variations |
+| `shader_instructions.tsv` | Maxwell instructions in the distinct shader stages, by opcode and operand form: class, count, stages using it |
+| `texture_formats.tsv` | texture formats in every BNTX container (standalone and inside models): block shape, count, dimensions, largest size |
 | `hints/recompiler_hints.tsv` | hand-written: trap words and data inside `.text`, with evidence |
 | `platform-bindings.tsv` | hand-written: native bindings that do nothing on purpose, with evidence |
 
@@ -179,3 +181,70 @@ derive, such as trap words and data inside `.text`) and
   the first present takes 1.9 s and peaks at 565 MB; 30 frames take 3.4 s and
   peak at 990 MB, most of it heap the game clears. Rendering one 5 ms audio
   quantum takes a median of 40 µs (p99 85 µs).
+
+## Findings from step 4 so far (2026-11-27)
+
+Addresses are sdk offsets unless they name main.
+
+- **Nested command buffers:** `CallCommands` (0x445f00) and `CopyCommands`
+  (0x445f50) loop over an array of handles with one helper (0x44563c), with a
+  flag of 0 or 1. A frame is one submit of one command buffer that calls 14 or
+  15 others, and those call none.
+- **Boot frames without rendering:** presents 1–246 have 2–4 draws each
+  (likely the logos). Present 247 starts a heavier scene. Draw counts rise
+  from 68 to 111 over presents 488–535, and from 536 every frame is identical
+  (111 draws, 78 passes), waiting for input. Which scene is which needs the
+  references.
+- **Counters:** present ~250 reports counter type 1 32 times in one frame.
+  The driver treats type 16 as the timestamp (0x47ba6c) and 15 as ZCull
+  statistics, and looks every other type up in a table (0xb39c00), so type 1
+  counts rendering. Until Vulkan queries answer it, the run stops there;
+  `run --counters zero` is an opt-in diagnostic that writes 0 and says so in
+  the report.
+- **Shader stages:** the 289 BNSH files hold 33,668 variations and 63,794 stage
+  records, but only 10,675 distinct code blobs: 2,593 vertex, 7,219 pixel, 861
+  compute and 2 tessellation evaluation. There are no geometry or tessellation
+  control stages. The blobs total 5.7 million instructions, and every one
+  decodes. There is no fp64, CAL or RET; 1,447 stages use BRX jump tables.
+- **BNSH layout:** a variation's program holds six stage offsets (vertex,
+  tessellation control, tessellation evaluation, geometry, pixel, compute).
+  Each stage gives a control-section offset, a code-blob offset and the blob
+  size.
+- **Blob layout:**
+  - A graphics blob is 0x30 bytes the driver stamps when the program is set
+    (0x458c1c), the 0x50-byte program header (SPH), then the code. A compute
+    blob's code starts at +0x100.
+  - Code comes in 32-byte groups: a scheduling word, then three instructions.
+    It ends with `EXIT` and a branch to itself, padded to a 0x100 boundary.
+  - The stage's constant bank c1 runs from that boundary to the blob's end.
+- **Control section:** all 63,794 control sections are byte-identical (288
+  bytes, magic 0x98761234, type 16). They carry no register count, memory
+  size or binding map. A compute stage's group size and shared-memory size are
+  not in the blob either; the BNSH reflection data is the likely place.
+- **Stage numbers:** NVN numbers stages vertex 0, fragment 1, geometry 2,
+  tessellation control 3, tessellation evaluation 4, compute 5 (0xb3896c,
+  0x46a1b4).
+- **Constant banks:**
+  - Uniform buffer `i` of a stage is bank `c[i+3]` (BindUniformBuffer,
+    0x46a7e0).
+  - Bank c2 holds the bound texture handles at `0x20 + 8i`, low 32 bits only
+    (0x46b758), and image handles at `0x120 + 8i` (0x46d0d8). A texture
+    instruction's 13-bit index field is that offset divided by 4.
+  - Storage buffer `i` is a 16-byte {address, size} descriptor at
+    `c0[(base+i)*16]`, where base is 0x11 for vertex, 0x51 for fragment, 0x41
+    for geometry, 0x21 for tessellation control and 0x31 for tessellation
+    evaluation (table at 0xabc0c4). Compute reaches its descriptors from
+    0x310 the same way.
+- **Handles:** `DeviceGetTextureHandle` (0x44f550) returns
+  `texture id | sampler id << 20`, with a driver flag at bit 32;
+  `DeviceGetImageHandle` (0x44f4d0) returns the image id.
+- **State layouts:** the driver's own getters fix the bit layouts of the
+  blend, channel-mask, colour, depth-stencil, polygon and multisample state
+  objects, and of the 4-byte vertex attribute and 8-byte vertex stream states
+  nn::gfx fills itself (0x47a1d0, 0x47a340).
+- **Textures:** the BNTX containers hold 43,988 textures in 21 formats.
+  - BC formats account for 27,848, BC7 sRGB being the most common.
+  - ASTC accounts for 12,768: 6x6 sRGB, 8x8 sRGB and UNORM, and 8x6 sRGB. The
+    game creates an ASTC 6x6 texture by present 106.
+  - Everything else is uncompressed, mostly R11G11B10F and R16F, many of them
+    3D.

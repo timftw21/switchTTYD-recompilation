@@ -321,18 +321,68 @@ NVN_FN(CommandBufferSetCopyImageStride) { nvn_command_buffer_at(arg(c, 0))->copy
 NVN_FN(CommandBufferGetCopyRowStride) { set_result(c, nvn_command_buffer_at(arg(c, 0))->copy_row_stride); }
 NVN_FN(CommandBufferGetCopyImageStride) { set_result(c, nvn_command_buffer_at(arg(c, 0))->copy_image_stride); }
 
+// void nvnCommandBufferCopyCommands(NVNcommandBuffer*, int numCommands, const NVNcommandHandle* handles): the driver's loop (sdk 0x445f50) calls its
+// one helper (0x44563c) for each handle with the flag 1, and CallCommands (0x445f00) with the flag 0; the signature is the same. The commands of
+// each recording are written into this command buffer as they are (our encoding is position independent: pointer arguments were copied into the
+// words when they were recorded, and only the chunk ends hold an address, which a copy leaves out). A CallCommands inside a copied recording is
+// copied as the call it is.
+NVN_FN(CommandBufferCopyCommands) {
+    NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
+    const s32 count = static_cast<s32>(arg32(c, 1));
+    const u64* handles = arg_ptr<const u64>(c, 2);
+    if (!cmd.recording) nvn_unsupported(c, __func__, "a command buffer that is not recording");
+    for (s32 i = 0; i < count; ++i) {
+        if (!(handles[i] & 1)) nvn_unsupported(c, __func__, "a command handle without its low bit");
+        const u32* at = reinterpret_cast<const u32*>(handles[i] & 0x0000'FFFF'FFFF'FFFEull);
+        for (;;) {
+            const u32 header = *at;
+            const u32 opcode = command_opcode(header), words = command_words(header);
+            if (words == 0) nvn_unsupported(c, __func__, "a zero-length command in the recording to copy");
+            if (opcode == kOpEnd) break;
+            if (opcode == kOpJump) {
+                at = reinterpret_cast<const u32*>(*reinterpret_cast<const u64*>(at + 1));
+                continue;
+            }
+            ensure_command_space(c, cmd, words);
+            std::memcpy(cmd.cursor, at, u64{words} * 4);
+            cmd.cursor += words;
+            ++cmd.commands_recorded;
+            at += words;
+        }
+    }
+}
+
 // The commands themselves are in nvn_command_defs.cpp. The submit's walk over a recording:
 namespace ttyd {
 
-void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle) {
+namespace {
+
+// CallCommands inside CallCommands is legal in NVN. A stream that nests deeper than this stops the run, in case a handle ever pointed back into the
+// streams that call it (the run report says the deepest nesting it saw).
+constexpr u32 kMaxCallDepth = 8;
+std::atomic<u32> g_deepest_call{0};
+
+std::atomic<u64> g_zeroed_counter_reports{0};  // reports of rendering counters that run --counters zero wrote as 0
+std::atomic<u64> g_zeroed_by_type[32];         // the same by counter type (types past 31 count in the last slot)
+
+// The opcode of CallCommands (nvn_command_defs.cpp), found by name once.
+u32 call_commands_opcode() {
+    static const u32 opcode = nvn_command_find("CallCommands");
+    return opcode;
+}
+
+// Walks one recording to its end: each command is executed in order, and a CallCommands is replaced by the recordings it names, walked
+// in place (a flat order, which is also what the full capture stores: the stream before the call, then the called streams, then the rest).
+void walk_recording(Context& c, NvnQueue& queue, u64 handle, u32 depth) {
     if (!(handle & 1)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a command handle without its low bit");
     FrameStats& stats = capture_stats();
     ++stats.command_buffers;
     const u32* at = reinterpret_cast<const u32*>(handle & 0x0000'FFFF'FFFF'FFFEull);
-    const u32* part = at;  // the part of the stream (up to a jump or the end) not yet handed to the full capture
+    const u32* part = at;  // the part of the stream (up to a jump, a call or the end) not yet handed to the full capture
     auto flush_part = [&](const u32* end) {
         if (capture_full() && end > part) capture_stream(queue.id, part, static_cast<u64>(end - part));
     };
+    const u32 call_opcode = call_commands_opcode();
     for (;;) {
         const u32 header = *at;
         const u32 opcode = command_opcode(header), words = command_words(header);
@@ -349,9 +399,44 @@ void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle) {
             part = at;
             continue;
         }
+        if (opcode == call_opcode) {
+            // { count, then count handles of 2 words each }, the layout record_command wrote for "ia2"
+            const u32 count = at[1];
+            if (words != 2 + 2 * count) nvn_unsupported(c, "nvnQueueSubmitCommands", "a CallCommands whose length does not match its handle count");
+            if (depth + 1 > kMaxCallDepth) nvn_unsupported(c, "nvnQueueSubmitCommands", "command streams nested deeper than 8 levels of CallCommands");
+            for (u32 seen = g_deepest_call.load(std::memory_order_relaxed); seen < depth + 1 && !g_deepest_call.compare_exchange_weak(seen, depth + 1, std::memory_order_relaxed);) {}
+            flush_part(at);  // the call itself is not part of the flat stream
+            nvn_command_execute(c, queue, opcode, at, words);
+            for (u32 i = 0; i < count; ++i) walk_recording(c, queue, u64{at[2 + 2 * i]} | (u64{at[3 + 2 * i]} << 32), depth + 1);
+            at += words;
+            part = at;
+            continue;
+        }
         nvn_command_execute(c, queue, opcode, at, words);
         at += words;
     }
+}
+
+}  // namespace
+
+u32 nvn_command_find(std::string_view name) {
+    const auto& table = command_table();
+    for (u32 i = 0; i < table.size(); ++i)
+        if (name == table[i].name) return i;
+    return kOpEnd;  // no such command: never matches a real opcode (the walk handles kOpEnd before it looks for a call)
+}
+
+void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle) { walk_recording(c, queue, handle, 0); }
+
+u32 nvn_deepest_call() { return g_deepest_call.load(std::memory_order_relaxed); }
+
+u64 nvn_zeroed_counter_reports() { return g_zeroed_counter_reports.load(std::memory_order_relaxed); }
+
+void nvn_zeroed_counter_report(JsonWriter& json) {
+    json.key("zeroed_counter_reports").begin_object().field("total", nvn_zeroed_counter_reports()).key("by_counter_type").begin_object();
+    for (u32 type = 0; type < 32; ++type)
+        if (const u64 n = g_zeroed_by_type[type].load(std::memory_order_relaxed)) json.field(std::to_string(type), n);
+    json.end_object().end_object();
 }
 
 // What one command does when its queue submits it. Draws, clears, dispatches and copies are counted (and attributed to the render pass
@@ -403,10 +488,16 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
         const bool value_form = name == "ReportValue";
         const u32 first = at[1];
         const u64 address = u64_at(2);
-        if (!value_form && first != 16) {
-            static thread_local char text[128];
-            std::snprintf(text, sizeof text, "nvnCommandBufferReportCounter(type %u) reports a hardware counter that counts rendering", first);
-            nvn_unsupported(c, "nvnQueueSubmitCommands", text);
+        const bool counts_rendering = !value_form && first != 16;
+        if (counts_rendering) {
+            // run --counters zero (a diagnostic, off by default): the report says 0, the answer of a GPU that drew nothing, and is counted
+            if (!nvn_options().zero_counters) {
+                static thread_local char text[128];
+                std::snprintf(text, sizeof text, "nvnCommandBufferReportCounter(type %u) reports a hardware counter that counts rendering", first);
+                nvn_unsupported(c, "nvnQueueSubmitCommands", text);
+            }
+            g_zeroed_counter_reports.fetch_add(1, std::memory_order_relaxed);
+            g_zeroed_by_type[std::min<u32>(first, 31)].fetch_add(1, std::memory_order_relaxed);
         }
         u64 report[2] = {value_form ? u64{first} : 0, nvn_gpu_time_ns()};
         void* host = nvn_gpu_memory(address, sizeof report);

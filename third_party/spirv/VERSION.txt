@@ -2,7 +2,7 @@ SPIR-V headers (SPIRV-Headers as shipped in the LunarG Vulkan SDK 1.4.357.0, Inc
 Upstream: https://github.com/KhronosGroup/SPIRV-Headers
 Copied: spirv.h, spirv.hpp11, GLSL.std.450.h
 Licence: MIT (Khronos; notice in each header)
-SHA-256:
+SHA-256 (of the files as the SDK ships them, with CRLF line endings; the repository stores LF):
 28b569f84c8253dbb4088ff24d9b264343d786c38060236f19bf4735829d461a  spirv.h
 94ae57903b76240beeb418023b7600d4f65dec2989c37163276b27b694db4732  spirv.hpp11
 057b8f4286a9ba6f208b47ee381dbf2775bae0d5208caba7166dfc5e7438c60e  GLSL.std.450.h

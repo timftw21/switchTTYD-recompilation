@@ -147,11 +147,13 @@ struct Match {
 
 }  // namespace
 
-void nvn_programs_report(JsonWriter& json) {
+void nvn_programs_report(JsonWriter& json, u64 after_id) {
     std::lock_guard lock(g_program_lock);
-    std::vector<const NvnProgram*> sorted(g_programs.begin(), g_programs.end());
+    std::vector<const NvnProgram*> sorted;
+    for (const NvnProgram* program : g_programs)
+        if (program->id > after_id) sorted.push_back(program);
     std::sort(sorted.begin(), sorted.end(), [](const NvnProgram* a, const NvnProgram* b) { return a->id < b->id; });
-    // The list is the first programs; their number and the distinct shaders are in the match report (a game makes tens of thousands).
+    // The list is the first of the new programs; their number and the distinct shaders are in the match report (a game makes tens of thousands).
     for (size_t i = 0; i < sorted.size() && i < kProgramListCap; ++i) {
         const NvnProgram* program = sorted[i];
         json.begin_object().field("id", program->id).key("stages").begin_array();

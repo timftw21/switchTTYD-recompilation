@@ -89,8 +89,12 @@ struct NvnDriverRegistrar {
 NvnCommandBuffer* nvn_command_buffer_at(u64 storage);
 u32 nvn_command_register(const char* name, const char* spec);  // the opcode of a command: the order they register in
 const char* nvn_command_name(u32 opcode);
+u32 nvn_command_find(std::string_view name);  // the opcode of a command by name, or kOpEnd when there is none
 void record_command(Context& c, u32 opcode, const char* spec);
 void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle);
+u32 nvn_deepest_call();            // the deepest nesting of CallCommands a submit walked (1: a submitted recording called others, which called none)
+u64 nvn_zeroed_counter_reports();  // reports of counters that count rendering that run --counters zero answered with 0
+void nvn_zeroed_counter_report(JsonWriter& json);  // the same by counter type, as a JSON member
 void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* words, u32 count);
 // The storage one level of a texture needs by the block-linear rule (nvn_texture.cpp), for nvn_checks.cpp to compare with the driver's answer.
 u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 depth);

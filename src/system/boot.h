@@ -25,6 +25,8 @@ struct RunOptions {
     std::string save;        // --save <dir>: a console save to copy into the run's save directory first
     u32 frames = 1;          // --frames <n>: stop after n presents (exit 0, reason frames_done); --until first-present is --frames 1
     bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references
+    bool zero_counters = false; // --counters zero: a report of a counter that counts rendering (samples passed, ...) writes 0 instead of stopping the run.
+                                // A diagnostic for surveying frames before step 4 renders; the run report says it was on.
 };
 
 struct BootOptions {

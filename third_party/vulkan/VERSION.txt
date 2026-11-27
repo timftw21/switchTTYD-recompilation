@@ -3,7 +3,7 @@ Source: copied from the LunarG Vulkan SDK 1.4.357.0 for Windows (C:\VulkanSDK\1.
         upstream https://github.com/KhronosGroup/Vulkan-Headers (tag v1.4.357)
 Copied: include/vulkan/*.h (without vk_icd.h, vk_layer.h and vk_enum_string_helper.h), include/vk_video/*.h
 Licence: Apache-2.0 OR MIT (SPDX line in each header); used under MIT, LICENSE.txt
-SHA-256:
+SHA-256 (of the files as the SDK ships them, with CRLF line endings; the repository stores LF):
 1fc08c530b46e587295aafb19493eb9d434e963f7e48d3a323adbee06f59976c  vulkan/vk_platform.h
 2d1a6f00bfdcddbe1c68bf5f574a0fc4cf95c4be9eae683123b6db8af9d1a1de  vulkan/vulkan.h
 4f5afd4b0b31b655b7e6a27d9954ab232f0f3cd8bfa6a340335ba939d20648c7  vulkan/vulkan_android.h

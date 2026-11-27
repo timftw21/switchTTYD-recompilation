@@ -8,7 +8,7 @@
 //            ends with ExitProcess when every check passes (exit 0)
 //   hang     blocks the main thread forever: the watchdog must end the run with reason `hang` after 10 s (exit 0 when it does)
 //   threads  asks for 70 threads: the run must stop with reason `thread_limit`
-//   memory   maps and touches more than 4 GiB: the run must stop with reason `memory_limit`
+//   memory   maps and touches more than its limit (512 MiB for this check): the run must stop with reason `memory_limit`
 //   cpu      keeps 6 threads spinning: the run must stop with reason `cpu_limit`
 //   platform calls the platform bindings (oe, settings, time, csrng, hid, fs) as generated code does and checks their answers and the
 //            files they write (in data/local/runs/selftest-save); ends with ExitProcess when every check passes (exit 0)
@@ -422,7 +422,8 @@ void test_threads(Context& c) {
 }
 
 void test_memory(Context& c) {
-    // 1 GiB at a time in the alias region, touched page by page: the run has to stop itself above 4 GiB private.
+    // 1 GiB at a time in the alias region, touched page by page: the run has to stop itself above its private-memory limit, which for this
+    // check is 512 MiB (boot.cpp), so it stops well under 1 GB; the 8 GiB mapped would be over the game's own 4 GiB limit as well.
     const u64 base = address_space().alias_base;
     for (u64 chunk = 0; chunk < 8; ++chunk) {
         const u64 at = base + chunk * (u64{1} << 30);

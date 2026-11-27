@@ -199,12 +199,15 @@ which main links statically and which call NVN, so NVN stays the boundary.
   and upload only changed data. Explicit NVN uploads and copies are tracked;
   page write-watch catches direct CPU writes to texture memory. Render targets
   stay on the GPU and are reswizzled only for CPU readback. Desktop GPUs lack
-  ASTC, so decode ASTC exactly on the GPU where the game uses it.
+  ASTC, which the game uses for 29% of its textures (6x6 and 8x8 blocks), so
+  decode ASTC exactly on the GPU.
 - Shaders: ttyd-tool finds every Maxwell (SM 5.3) shader binary in the RomFS
   and executables and translates it, with its program header, to SPIR-V ahead
   of time. The RomFS holds 289 nn::gfx shader files (BNSH, 33,668 variations,
   all precompiled NVN binaries): 227 in the 28 BFSHA archives in shaders/ and
-  62 in the effect files in effect/. knowledge/shader_files.tsv lists them. spirv-val checks each result. Translations are keyed by content
+  62 in the effect files in effect/. knowledge/shader_files.tsv lists them.
+  Variations share code, so there are 10,675 distinct stages to translate.
+  spirv-val checks each result. Translations are keyed by content
   hash. Driver binaries are built at load and persisted in data/local/.
   Shaders are never compiled on the game thread. A shader missing from the
   ahead-of-time set is an error in diagnostics. During play it is translated
@@ -331,7 +334,8 @@ JSON results and failure exit codes:
                    cases against Unicorn
   boot             --plan: the static boot path, its supervisor calls and
                    the IPC frontier ranked by nn:: family
-  shader           translate, validate and compare shaders
+  shader           --census: decode every stage and check its structure;
+                   translate, validate and compare shaders
   replay           re-render captured frames or single draws offscreen
   compare          image comparison with masks and tolerances
   audio            render and analyse audio offline

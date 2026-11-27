@@ -2,7 +2,8 @@
 // The capture back end's frame summary (DESIGN.txt section 8): what the game did between two presents, written when it presents.
 //
 // data/local/captures/latest/frame-NNNNNN.json (NNNNNN counts presents from 1): the objects created, the memory pools, textures and
-// programs, the commands submitted (counts by kind, draws, the render targets of each pass), the syncs and the present itself. With
+// programs (those created since the last frame; the object counts say how many are alive), the commands submitted (counts by kind, draws, the
+// render targets of each pass), the syncs and the present itself. With
 // --capture full each frame also gets frame-NNNNNN.cap beside it: the submitted command streams and the memory they reference, in the
 // format described below (a header and chunks) so that step 4 can replay a frame offline.
 //
@@ -10,7 +11,8 @@
 //     header   char magic[8] = "TTYDCAP1"; u32 version = 1; u32 flags = 0; u64 frame; u64 chunk_count (patched when the file closes)
 //     chunk    u32 kind; u32 size; u64 arg0; u64 arg1; u8 data[size] padded to 8 bytes
 //     kinds    1 POOL     arg0 = gpu base, arg1 = size; data = {u64 guest address; u32 flags; u32 id}: a memory pool
-//              2 STREAM   arg0 = submit index in the frame, arg1 = queue id; data = the command words (our encoding, nvn_commands.h)
+//              2 STREAM   arg0 = submit index in the frame, arg1 = queue id; data = the command words (our encoding, nvn_commands.h). The
+//                         streams of a submit are flat: a CallCommands is left out and the recordings it names follow in its place, in order
 //              3 MEMORY   arg0 = gpu address, arg1 = guest address; data = the bytes a command stream references (buffers)
 //              4 TEXTURE  arg0 = gpu address, arg1 = id; data = {u32 target, format, width, height, depth, levels, samples, flags; u64 size}
 //              5 SKIPPED  arg0 = gpu address, arg1 = size: a referenced range left out (over the per-frame budget or not CPU-visible)

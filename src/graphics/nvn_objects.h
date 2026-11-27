@@ -115,7 +115,9 @@ struct NvnDescriptorPool : NvnHeader {
 // One shader stage of a program: the code the game gave and a hash of it and of its control section (the identity step 1's BNSH
 // variations are matched by).
 struct NvnShaderStage {
-    u32 stage = 0;                    // NVNshaderStage as the control section says (vertex 0, tessellation control 1, ..., fragment 4, compute 5)
+    u32 stage = 0;                    // the control section's type word (the driver's class for the stage object, sdk 0x458230): 16 for every stage of this game, so
+                                      // it does not name the pipeline stage. That is in the code's own header (the SPH), and NVNshaderStage numbers are vertex 0,
+                                      // fragment 1, geometry 2, tessellation control 3, tessellation evaluation 4, compute 5 (BindProgram's mask bit 5, sdk 0x46a1b4)
     u64 code_address = 0;             // the GPU address of the code
     u64 control = 0;                  // the guest address of the control section
     u64 code_size = 0, control_size = 0;
