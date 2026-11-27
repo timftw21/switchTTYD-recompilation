@@ -148,12 +148,15 @@ std::shared_ptr<KThread> handle_get_thread(u32 handle) {
 
 bool handle_close(u32 handle) {
     if (handle == kPseudoCurrentThread || handle == kPseudoCurrentProcess) return false;
-    std::lock_guard lock(g_handle_lock);
-    const u32 index = handle & kIndexMask;
-    if (index == 0 || index >= g_handles.size()) return false;
-    Slot& slot = g_handles[index];
-    if (!slot.object || slot.generation != handle >> kIndexBits) return false;
-    slot.object.reset();
+    std::shared_ptr<KObject> closed;  // released after the handle lock: a transfer memory takes the kernel lock to give its range back
+    {
+        std::lock_guard lock(g_handle_lock);
+        const u32 index = handle & kIndexMask;
+        if (index == 0 || index >= g_handles.size()) return false;
+        Slot& slot = g_handles[index];
+        if (!slot.object || slot.generation != handle >> kIndexBits) return false;
+        closed = std::move(slot.object);
+    }
     return true;
 }
 
@@ -192,7 +195,7 @@ void svc_dispatch(Context& c, u32 number, u64 site) {
     if (!svc_allowed(number)) guest_stop(c, StopReason::Svc, site, number, "supervisor call outside the NPDM's allowed list");
     if (svc_is_ipc(number)) guest_stop(c, StopReason::IpcReached, site, number, svc_name(number));
     switch (number) {
-        case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x2C: case 0x2D: memory_svc(c, number, site); break;
+        case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x15: case 0x2C: case 0x2D: memory_svc(c, number, site); break;
         case 0x07:  // ExitProcess
             g_exit.code.store(0);
             g_exit.requested.store(true, std::memory_order_release);

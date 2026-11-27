@@ -5,6 +5,7 @@
 
 #include "common/sha256.h"
 #include "recompiler/emit_internal.h"
+#include "system/bindings.h"
 
 namespace ttyd {
 
@@ -101,12 +102,14 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
                 window_key = key;
             }
             // A function that native code replaces gets no body: its dispatch entry names the native function, and the
-            // symbol stays in the table so reports still name it.
+            // symbol stays in the table so reports still name it. A wrapper keeps its body too, under the alias address.
+            bool wrapped = false;
             if (const std::string& native = program.native_function(m, f.start); !native.empty()) {
                 dispatch.push_back({program.base(m) + f.start, emit::Program::native_name(native)});
                 for (const std::string& sym : program.symbol_names(m, f.start)) symbols.push_back({program.base(m) + f.start, sym});
                 ++counts[m].native;
-                continue;
+                wrapped = options.native_wrapping.contains(native);
+                if (!wrapped) continue;
             }
             emit::FunctionOut fo;
             if (f.plt_stub) {
@@ -122,6 +125,10 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
             counts[m].instructions += fo.instructions;
             counts[m].analysis_words += f.code_words;
             ++counts[m].functions;
+            if (wrapped) {
+                dispatch.push_back({(program.base(m) + f.start) | kOriginalAlias, program.fn_name(m, f.start)});
+                continue;
+            }
             dispatch.push_back({program.base(m) + f.start, program.fn_name(m, f.start)});
             for (const std::string& sym : program.symbol_names(m, f.start)) symbols.push_back({program.base(m) + f.start, sym});
         }

@@ -80,12 +80,23 @@ add_library(ttyd_core STATIC
     src/recompiler/plt.cpp
     src/recompiler/recompile.cpp
     src/system/bindings.cpp
+    src/system/bind_account.cpp
+    src/system/bind_aoc.cpp
+    src/system/bind_csrng.cpp
+    src/system/bind_err.cpp
+    src/system/bind_fs.cpp
+    src/system/bind_hid.cpp
     src/system/bind_lm.cpp
+    src/system/bind_oe.cpp
+    src/system/bind_pctl.cpp
+    src/system/bind_settings.cpp
+    src/system/bind_time.cpp
     src/system/boot_plan.cpp
     src/system/host.cpp
     src/system/kernel.cpp
     src/system/log.cpp
     src/system/memory.cpp
+    src/system/platform_config.cpp
     src/system/selftest.cpp
     src/system/sync.cpp
     src/system/threads.cpp

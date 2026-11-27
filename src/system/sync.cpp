@@ -345,6 +345,25 @@ void event_clear(KEvent& event) {
     event.signaled_flag = false;
 }
 
+u32 event_wait(KEvent& event, s64 timeout_ns, bool clear) {
+    KThread* self = current_thread();
+    std::unique_lock lock(kernel_lock());
+    for (;;) {
+        if (event.signaled_flag) {
+            if (clear) event.signaled_flag = false;
+            return result::kSuccess;
+        }
+        if (timeout_ns == 0) return result::kTimedOut;
+        self->sync_count = 1;
+        self->sync_objects[0] = &event;
+        self->sync_index = -1;
+        begin_wait(*self, WaitKind::Synchronization, 0, 0, 0);
+        const u32 r = thread_block(lock, *self, timeout_ns);
+        self->sync_count = 0;
+        if (r != result::kSuccess) return r;  // timed out
+    }
+}
+
 void sync_svc(Context& c, u32 number, u64 site) {
     switch (number) {
         case 0x11: c.x[0] = signal_event(static_cast<u32>(c.x[0])); break;

@@ -98,9 +98,19 @@ derive, such as trap words and data inside `.text`) and
   supervisor call while the condition variable's word is 0, so the kernel must
   set it while threads wait and clear it when the last one is woken.
 - **Boot path:** about 3,200 functions are statically reachable from
-  `nn::init::Start`. The first IPC is `nn::lm::Initialize`, then `nn::oe`,
-  `nn::aoc`, `nn::err`, `nn::pctl`, the CSRNG, `nn::apm`, `nn::applet`,
-  `nn::time`, `nn::settings`, `nn::fs`, `nn::hid`, `nn::vi`, `nn::account`
-  and `nv`.
+  `nn::init::Start`. With the system families bound, the boot calls them in
+  this order: `nn::lm`, `nn::oe`, `nn::aoc`, `nn::err`, `nn::pctl`, the CSRNG
+  (`std::random_device`), `nn::oe` performance set-up, `nn::time`,
+  `nn::settings`, `nn::fs` (mounts), `nn::hid`, then `nv::InitializeGraphics`
+  and NVN device creation. `nn::apm` and `nn::applet` are only reached
+  through `nn::oe`.
+- **Launch message:** `nn::oe::Initialize` waits for FocusStateChanged (15),
+  then polls the focus state until it is InFocus (sdk 0x39b7e0). The game
+  enables operation- and performance-mode notifications afterwards, so
+  nothing else is queued at launch.
+- **File systems:** the game mounts `contents` (RomFS), `save` (with the
+  user's id) and `cache`, an SDK-side RAM disk on a buffer the game supplies
+  (`cache:/%08zx` paths). The game never calls CreateSaveData or
+  EnsureSaveData, so the save's size and journal (4 MiB each) are the NACP's.
 - **Generated code:** 574 files, 238 MB of C++. A clean build takes about 5
   minutes on 3 workers, at most 340 MB per compiler process.

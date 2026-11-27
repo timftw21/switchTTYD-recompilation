@@ -10,6 +10,8 @@
 //   threads  asks for 70 threads: the run must stop with reason `thread_limit`
 //   memory   maps and touches more than 4 GiB: the run must stop with reason `memory_limit`
 //   cpu      keeps 6 threads spinning: the run must stop with reason `cpu_limit`
+//   platform calls the platform bindings (oe, settings, time, csrng, hid, fs) as generated code does and checks their answers and the
+//            files they write (in data/local/runs/selftest-save); ends with ExitProcess when every check passes (exit 0)
 //
 // A test passes when the run ends the way it names. The report carries the individual checks.
 
@@ -23,7 +25,9 @@
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
 #include "cpu/stop.h"
+#include "system/bindings.h"
 #include "system/kernel.h"
+#include "system/platform_state.h"
 #include "system/selftest.h"
 
 namespace ttyd {
@@ -31,7 +35,7 @@ namespace ttyd {
 namespace {
 
 constexpr u64 kSite = 0xFFFF'0000'0000ull;  // the "guest address" the test's supervisor calls come from
-constexpr u32 kEntryMain = 5, kEntryMutexWorker = 6, kEntryProducer = 7, kEntryConsumer = 8, kEntryWaiter = 9, kEntrySleeper = 10, kEntrySpinner = 11, kEntryPriority = 12;
+constexpr u32 kEntryMain = 5, kEntryMutexWorker = 6, kEntryProducer = 7, kEntryConsumer = 8, kEntryWaiter = 9, kEntrySleeper = 10, kEntrySpinner = 11, kEntryPriority = 12, kEntryPoster = 13;
 
 std::mutex g_results_lock;
 std::vector<std::pair<std::string, std::string>> g_results;  // check name -> "ok" or what went wrong
@@ -372,10 +376,233 @@ void test_cpu(Context& c) {
     for (;;) svc(c, 0x0B, 100'000'000);
 }
 
+// ---- the platform bindings (src/system/bind_*.cpp), called as the generated code calls them -----------------------------------
+
+// Runs the registered native function for `symbol` with integer arguments in x0.. and returns x0.
+u64 native(Context& c, const char* symbol, std::initializer_list<u64> args = {}) {
+    const NativeBinding* binding = find_native_binding(symbol);
+    if (!binding) {
+        check(std::string("registered: ") + symbol, false, "no such binding");
+        return 0;
+    }
+    unsigned i = 0;
+    for (const u64 a : args) c.x[i++] = a;
+    binding->fn(c);
+    return c.x[0];
+}
+
+// Posts an operation-mode message after 100 ms, for the blocking PopNotificationMessage check.
+void message_poster(Context& c) {
+    svc(c, 0x0B, 100'000'000);
+    oe_post_message(OeMessage::OperationModeChanged);
+    exit_thread(c);
+}
+
+std::string text_at(u64 address, size_t length) {
+    std::string out(reinterpret_cast<const char*>(address), length);
+    return out.substr(0, out.find('\0'));
+}
+
+void test_platform(Context& c) {
+    check("SetHeapSize", svc(c, 0x01, 0, 0x40'0000) == 0);
+    const u64 heap = c.x[1];
+    std::memset(reinterpret_cast<void*>(heap), 0, 0x1000);
+    const PlatformConfig& config = platform_config();
+    auto put = [&](u64 at, std::string_view text) {
+        std::memcpy(reinterpret_cast<void*>(heap + at), text.data(), text.size());
+        reinterpret_cast<char*>(heap + at)[text.size()] = 0;
+        return heap + at;
+    };
+    constexpr u64 kOut = 0x100, kBuffer = 0x1000, kBig = 0x10000;
+
+    // oe: the launch state, the queue and the blocking pop.
+    native(c, "_ZN2nn2oe10InitializeEv");
+    native(c, "_ZN2nn2oe10InitializeEv");
+    check("oe: docked reports operation mode Console (1)", native(c, "_ZN2nn2oe16GetOperationModeEv") == 1);
+    check("oe: docked reports performance mode Boost (1)", native(c, "_ZN2nn2oe18GetPerformanceModeEv") == 1);
+    check("oe: in focus after Initialize", native(c, "_ZN2nn2oe20GetCurrentFocusStateEv") == 1);
+    const u64 language = native(c, "_ZN2nn2oe18GetDesiredLanguageEv");
+    check("oe: desired language is the system language", std::string(reinterpret_cast<const char*>(&language), strnlen(reinterpret_cast<const char*>(&language), 8)) == config.language, std::format("0x{:x}", language));
+    native(c, "_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb", {1});
+    oe_post_message(OeMessage::PerformanceModeChanged);  // not enabled: AM does not queue it
+    oe_post_message(OeMessage::OperationModeChanged);
+    check("oe: an enabled message is delivered at once", native(c, "_ZN2nn2oe22PopNotificationMessageEv") == 30);
+    {
+        Threads threads{c, heap};
+        Args args{};
+        const double t0 = now_ms();
+        const u32 poster = threads.create(kEntryPoster, &args);
+        const u64 message = native(c, "_ZN2nn2oe22PopNotificationMessageEv");
+        const double waited = now_ms() - t0;
+        check("oe: PopNotificationMessage blocks until a message arrives", poster && message == 30 && waited > 60, std::format("message {} after {:.0f} ms", message, waited));
+        wait_all(c, {poster}, 5000);
+    }
+    check("oe: the program has been active for a while", native(c, "_ZN2nn2oe25GetProgramTotalActiveTimeEv") > 0);
+
+    // settings: the console's 18 language codes in Language order.
+    const u64 codes = heap + kBuffer;
+    check("settings: 18 language codes", native(c, "_ZN2nn8settings25GetAvailableLanguageCodesEPNS0_12LanguageCodeEi", {codes, 32}) == 18);
+    check("settings: Language 1 is en-US, 12 en-GB", text_at(codes + 8, 8) == "en-US" && text_at(codes + 96, 8) == "en-GB");
+    check("settings: LanguageCode::Make(14) is es-419", [&] {
+        const u64 code = native(c, "_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", {14});
+        return std::string(reinterpret_cast<const char*>(&code), 6) == "es-419";
+    }());
+
+    // time: a frozen clock with an offset converts as the console does.
+    native(c, "_ZN2nn4time10InitializeEv");
+    PlatformConfig& writable = platform_config();
+    const bool was_fixed = writable.clock_fixed;
+    const s64 was_seconds = writable.clock_posix_seconds;
+    const s32 was_offset = writable.clock_utc_offset_seconds;
+    writable.clock_fixed = true;
+    writable.clock_posix_seconds = 1700000000;  // 2023-11-14 22:13:20 UTC, a Tuesday
+    writable.clock_utc_offset_seconds = 3600;
+    check("time: GetCurrentTime returns the frozen clock", native(c, "_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", {heap + kOut}) == 0 && *reinterpret_cast<s64*>(heap + kOut) == 1700000000);
+    *reinterpret_cast<s64*>(heap + kOut + 64) = 1700000000;
+    check("time: ToCalendarTime succeeds", native(c, "_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE", {heap + kOut + 16, heap + kOut + 32, heap + kOut + 64}) == 0);
+    {
+        const u8* calendar = reinterpret_cast<const u8*>(heap + kOut + 16);
+        const u8* info = reinterpret_cast<const u8*>(heap + kOut + 32);
+        s16 year;
+        std::memcpy(&year, calendar, 2);
+        s32 day_of_week, year_day, offset;
+        std::memcpy(&day_of_week, info, 4);
+        std::memcpy(&year_day, info + 4, 4);
+        std::memcpy(&offset, info + 20, 4);
+        check("time: 2023-11-14 23:13:20 at UTC+1", year == 2023 && calendar[2] == 11 && calendar[3] == 14 && calendar[4] == 23 && calendar[5] == 13 && calendar[6] == 20,
+              std::format("{}-{}-{} {}:{}:{}", year, calendar[2], calendar[3], calendar[4], calendar[5], calendar[6]));
+        check("time: Tuesday, day 317 of the year, offset 3600", day_of_week == 2 && year_day == 317 && offset == 3600, std::format("dow {} yday {} offset {}", day_of_week, year_day, offset));
+    }
+    writable.clock_fixed = was_fixed;
+    writable.clock_posix_seconds = was_seconds;
+    writable.clock_utc_offset_seconds = was_offset;
+
+    // csrng: a fixed seed repeats from run to run and moves on from call to call.
+    native(c, "_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", {heap + kOut, 16});
+    const u64 first = *reinterpret_cast<u64*>(heap + kOut);
+    native(c, "_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", {heap + kOut + 16, 16});
+    const u64 second = *reinterpret_cast<u64*>(heap + kOut + 16);
+    check("csrng: bytes come out and differ from call to call", first != 0 && second != 0 && first != second);
+
+    // hid: the docked controller is a Pro Controller on npad No1, nothing pressed.
+    native(c, "_ZN2nn3hid14InitializeNpadEv");
+    *reinterpret_cast<u32*>(heap + kOut) = 0;
+    *reinterpret_cast<u32*>(heap + kOut + 4) = 32;
+    native(c, "_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", {heap + kOut, 2});
+    native(c, "_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", {7});
+    check("hid: npad No1 has the FullKey style, Handheld has none", native(c, "_ZN2nn3hid15GetNpadStyleSetERKj", {heap + kOut}) == 1 && native(c, "_ZN2nn3hid15GetNpadStyleSetERKj", {heap + kOut + 4}) == 0);
+    {
+        u8* state = reinterpret_cast<u8*>(heap + kOut + 64);
+        std::memset(state, 0xEE, 40);
+        native(c, "_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", {heap + kOut + 64, heap + kOut});
+        s64 sampling;
+        u32 attributes;
+        std::memcpy(&sampling, state, 8);
+        std::memcpy(&attributes, state + 32, 4);
+        check("hid: the state is connected with nothing pressed", sampling >= 1 && attributes == 1 && *reinterpret_cast<u64*>(state + 8) == 0 && *reinterpret_cast<u64*>(state + 16) == 0);
+        native(c, "_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", {heap + kOut + 64, heap + kOut});
+        check("hid: a Handheld state for the Pro Controller is the empty state", *reinterpret_cast<u64*>(state) == 0 && *reinterpret_cast<u32*>(state + 32) == 0);
+    }
+    *reinterpret_cast<u32*>(heap + kOut + 128) = 0x10001;  // the right device's handle
+    native(c, "_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", {heap + kOut + 132, heap + kOut + 128});
+    check("hid: a right-hand vibration device reports position 2", *reinterpret_cast<s32*>(heap + kOut + 132) == 1 && *reinterpret_cast<s32*>(heap + kOut + 136) == 2);
+
+    // fs: the RomFS.
+    native(c, "_ZN2nn2fs8MountRomEPKcPvm", {put(0x400, "contents"), 0, 0});
+    check("fs: QueryMountRomCacheSize is a multiple of 8", native(c, "_ZN2nn2fs22QueryMountRomCacheSizeEPm", {heap + kOut}) == 0 && *reinterpret_cast<u64*>(heap + kOut) > 32 && *reinterpret_cast<u64*>(heap + kOut) % 8 == 0);
+    check("fs: MountRom twice fails", native(c, "_ZN2nn2fs8MountRomEPKcPvm", {put(0x400, "contents"), 0, 0}) != 0);
+    const u64 type = heap + kOut;
+    check("fs: a RomFS directory is a directory", native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {type, put(0x500, "contents:/ui/icon")}) == 0 && *reinterpret_cast<s32*>(type) == 0);
+    check("fs: a RomFS file is a file", native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {type, put(0x500, "contents:/ui/icon/icon.bntx.zst")}) == 0 && *reinterpret_cast<s32*>(type) == 1);
+    check("fs: a missing path is ResultPathNotFound (0x202)", native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {type, put(0x500, "contents:/ui/icon/nothing.bin")}) == 0x202);
+    check("fs: ../ climbs inside the mount", native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {type, put(0x500, "contents:/ui/cmn/../icon/./icon.bntx.zst")}) == 0);
+    {
+        const u64 handle = heap + kOut + 16, count = heap + kOut + 24, entries = heap + kBig;
+        check("fs: OpenDirectory lists files", native(c, "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", {handle, put(0x500, "contents:/ui/icon"), 2}) == 0);
+        native(c, "_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", {count, *reinterpret_cast<u64*>(handle)});
+        const s64 total = *reinterpret_cast<s64*>(count);
+        native(c, "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", {count, entries, *reinterpret_cast<u64*>(handle), 16});
+        check("fs: ui/icon holds icon.bntx.zst, icon_3d.bntx.zst and monosiri.bntx.zst in name order", total == 3 && *reinterpret_cast<s64*>(count) == 3 && text_at(entries, 64) == "icon.bntx.zst" &&
+              text_at(entries + 0x310, 64) == "icon_3d.bntx.zst" && text_at(entries + 2 * 0x310, 64) == "monosiri.bntx.zst" && *reinterpret_cast<s8*>(entries + 0x304) == 1 &&
+              *reinterpret_cast<s64*>(entries + 0x308) > 0, std::format("{} entries", total));
+        native(c, "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", {*reinterpret_cast<u64*>(handle)});
+    }
+    {
+        const u64 handle = heap + kOut + 16, size = heap + kOut + 24, read = heap + kOut + 32, data = heap + kBig;
+        check("fs: OpenFile on a RomFS file", native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle, put(0x500, "contents:/ui/icon/icon.bntx.zst"), 1}) == 0);
+        native(c, "_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", {size, *reinterpret_cast<u64*>(handle)});
+        std::vector<u8> host;
+        try {
+            host = read_file(config.romfs_root / "ui/icon/icon.bntx.zst");
+        } catch (const Failure&) {
+        }
+        check("fs: the size is the file's", *reinterpret_cast<s64*>(size) == static_cast<s64>(host.size()), std::format("{}", *reinterpret_cast<s64*>(size)));
+        check("fs: ReadFile returns the file's bytes", native(c, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", {read, *reinterpret_cast<u64*>(handle), 16, data, 64}) == 0 && *reinterpret_cast<u64*>(read) == 64 &&
+              host.size() >= 80 && std::memcmp(reinterpret_cast<void*>(data), host.data() + 16, 64) == 0);
+        check("fs: the short read at the end gets what is there", native(c, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", {read, *reinterpret_cast<u64*>(handle), host.size() - 10, data, 64}) == 0 && *reinterpret_cast<u64*>(read) == 10);
+        check("fs: the exact ReadFile past the end is ResultOutOfRange", native(c, "_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", {*reinterpret_cast<u64*>(handle), host.size() - 10, data, 64}) != 0);
+        check("fs: writing a RomFS file is refused", native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle + 8, put(0x500, "contents:/ui/icon/icon.bntx.zst"), 2}) != 0);
+        native(c, "_ZN2nn2fs9CloseFileENS0_10FileHandleE", {*reinterpret_cast<u64*>(handle)});
+    }
+
+    // fs: a mount the SDK serves itself (a RAM disk, say) goes to the translated original. The generator must have kept it, at the
+    // function's address with the alias bit set, apart from the native function.
+    {
+        const u64 original = original_address("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc");
+        const GuestFn native_fn = find_native_binding("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc")->fn;
+        check("fs: the translated original of GetEntryType is in the dispatch tables", original != 0 && dispatch_find(original) && dispatch_find(original) != native_fn && dispatch_find(original & ~kOriginalAlias) == native_fn);
+        // (Calling it here would fault inside nn::os::SdkMutexType::Lock: a test thread has no nn::os thread object. The call got that
+        // far, through nn::fs::detail::FindFileSystem and MountTable::Find, which shows the hand-over works; the game's own threads run it.)
+    }
+
+    // fs: save data, atomic commit and limits.
+    {
+        const u64 uid = heap + kOut + 256;
+        std::memcpy(reinterpret_cast<void*>(uid), config.user_id, 16);
+        check("fs: MountSaveData for the user", native(c, "_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", {put(0x600, "save"), uid}) == 0);
+        const u64 handle = heap + kOut + 16, type_out = heap + kOut, free_out = heap + kOut + 24, size_out = heap + kOut + 32, option = heap + kOut + 40;
+        *reinterpret_cast<s32*>(option) = 0;
+        check("fs: a new save has no files (ResultPathNotFound)", native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {type_out, put(0x500, "save:/a.bin")}) == 0x202);
+        check("fs: GetFreeSpaceSize starts at the save's size", native(c, "_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", {free_out, put(0x600, "save")}) == 0 && *reinterpret_cast<s64*>(free_out) == static_cast<s64>(config.control.user_save_size));
+        check("fs: CreateFile with size 0", native(c, "_ZN2nn2fs10CreateFileEPKcl", {put(0x500, "save:/a.bin"), 0}) == 0);
+        check("fs: CreateFile again is ResultPathAlreadyExists (0x402)", native(c, "_ZN2nn2fs10CreateFileEPKcl", {put(0x500, "save:/a.bin"), 0}) == 0x402);
+        check("fs: CreateDirectory", native(c, "_ZN2nn2fs15CreateDirectoryEPKc", {put(0x500, "save:/dir")}) == 0 && native(c, "_ZN2nn2fs15CreateDirectoryEPKc", {put(0x500, "save:/dir")}) == 0x402);
+        check("fs: OpenFile read-write append", native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle, put(0x500, "save:/a.bin"), 7}) == 0);
+        const u64 data = heap + kBig;
+        std::memcpy(reinterpret_cast<void*>(data), "hello save", 10);
+        check("fs: WriteFile extends the file", native(c, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", {*reinterpret_cast<u64*>(handle), 0, data, 10, option}) == 0);
+        native(c, "_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", {size_out, *reinterpret_cast<u64*>(handle)});
+        check("fs: the file is 10 bytes", *reinterpret_cast<s64*>(size_out) == 10);
+        native(c, "_ZN2nn2fs9FlushFileENS0_10FileHandleE", {*reinterpret_cast<u64*>(handle)});
+        native(c, "_ZN2nn2fs9CloseFileENS0_10FileHandleE", {*reinterpret_cast<u64*>(handle)});
+        const fs::path committed = config.save_dir / "a.bin";
+        check("fs: nothing is committed before Commit", !fs::exists(committed));
+        check("fs: Commit", native(c, "_ZN2nn2fs6CommitEPKc", {put(0x600, "save")}) == 0);
+        std::vector<u8> on_disk;
+        try {
+            on_disk = read_file(committed);
+        } catch (const Failure&) {
+        }
+        check("fs: the committed tree holds the file", on_disk.size() == 10 && std::memcmp(on_disk.data(), "hello save", 10) == 0);
+        check("fs: GetFreeSpaceSize shrank by a block", native(c, "_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", {free_out, put(0x600, "save")}) == 0 && *reinterpret_cast<s64*>(free_out) == static_cast<s64>(config.control.user_save_size) - 16384);
+        check("fs: a file bigger than the save is ResultUsableSpaceNotEnough", native(c, "_ZN2nn2fs10CreateFileEPKcl", {put(0x500, "save:/big.bin"), 5ll << 20}) == 0x4402);
+        check("fs: a write without Write mode is refused", native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle, put(0x500, "save:/a.bin"), 1}) == 0 &&
+              native(c, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", {*reinterpret_cast<u64*>(handle), 0, data, 1, option}) != 0);
+        native(c, "_ZN2nn2fs9CloseFileENS0_10FileHandleE", {*reinterpret_cast<u64*>(handle)});
+        check("fs: DeleteFile", native(c, "_ZN2nn2fs10DeleteFileEPKc", {put(0x500, "save:/a.bin")}) == 0 && native(c, "_ZN2nn2fs10DeleteFileEPKc", {put(0x500, "save:/a.bin")}) == 0x202);
+        check("fs: the delete is not committed yet", fs::exists(committed));
+        native(c, "_ZN2nn2fs7UnmountEPKc", {put(0x600, "save")});
+    }
+}
+
 void selftest_main(Context& c) {
     g_main_handle = static_cast<u32>(c.x[1]);
     if (g_test == "sync") {
         test_sync(c);
+        process_exit_state().code.store(g_failures.load() == 0 ? 0 : 1);
+        svc(c, 0x07);
+    } else if (g_test == "platform") {
+        test_platform(c);
         process_exit_state().code.store(g_failures.load() == 0 ? 0 : 1);
         svc(c, 0x07);
     } else if (g_test == "hang") {
@@ -393,10 +620,10 @@ void selftest_main(Context& c) {
 
 }  // namespace
 
-bool selftest_known(const std::string& name) { return name == "sync" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
+bool selftest_known(const std::string& name) { return name == "sync" || name == "platform" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
 
 std::string selftest_expected_end(const std::string& name) {
-    if (name == "sync") return "process_exit";
+    if (name == "sync" || name == "platform") return "process_exit";
     if (name == "hang") return "hang";
     if (name == "threads") return "thread_limit";
     if (name == "memory") return "memory_limit";
@@ -413,6 +640,7 @@ u64 selftest_install(const std::string& name) {
     runtime_entry_set(kEntrySleeper, sleeper, "selftest: sleeper");
     runtime_entry_set(kEntrySpinner, spinner, "selftest: spinner");
     runtime_entry_set(kEntryPriority, priority_waiter, "selftest: priority waiter");
+    runtime_entry_set(kEntryPoster, message_poster, "selftest: message poster");
     return runtime_entry_address(kEntryMain);
 }
 

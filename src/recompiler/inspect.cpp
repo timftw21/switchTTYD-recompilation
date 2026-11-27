@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <map>
+#include <set>
 
 #include "cpu/layout.h"
 #include "install/supported.h"
@@ -151,6 +152,40 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
             if (!fs::exists(p)) break;
             next = layout::align_up(next + load_nso(read_file(p), name).image_end(), layout::kModuleAlignment);
         }
+    }
+
+    // "callers:<symbol | 0xoffset>": every direct call (bl) and tail call (b) in this module's text that reaches the function, directly
+    // or through one of this module's PLT stubs for the symbol. For a symbol main imports, the callers are main's functions.
+    if (where.starts_with("callers:")) {
+        const std::string wanted(where.substr(8));
+        std::set<u64> targets;
+        if (const auto number = wanted.starts_with("0x") ? parse_offset(wanted) : std::nullopt) {
+            targets.insert(*number);
+        } else {
+            for (const ElfSymbol& s : info.symbols)
+                if (s.defined() && s.name == wanted) targets.insert(s.value);
+            if (const auto plt = read_tsv(paths.local / "recompiler" / "analysis" / "plt_stubs.tsv")) {
+                const int module_column = plt->column("module"), stub_column = plt->column("stub"), symbol_column = plt->column("symbol");
+                for (const auto& row : plt->rows)
+                    if (module_column >= 0 && row[static_cast<size_t>(module_column)] == module_name && row[static_cast<size_t>(symbol_column)] == wanted)
+                        if (const auto stub = parse_offset(row[static_cast<size_t>(stub_column)])) targets.insert(*stub);
+            }
+        }
+        const std::optional<Tsv> functions = read_tsv(paths.local / "recompiler" / "analysis" / "functions.tsv");
+        result.field("module", std::string(module_name)).field("callers_of", wanted);
+        result.key("targets").begin_array();
+        for (const u64 t : targets) result.value(hex8(t));
+        result.end_array().key("callers").begin_array();
+        for (u64 at = 0; at + 4 <= (nso.text.size & ~u64{3}); at += 4) {
+            const a64::Insn insn = a64::decode(load<u32>(nso.image.data() + at));
+            if (!insn.valid() || (insn.op != a64::Op::Bl && insn.op != a64::Op::B)) continue;
+            if (!targets.contains(at + static_cast<u64>(insn.imm))) continue;
+            result.begin_object().field("offset", hex8(at)).field("kind", insn.op == a64::Op::Bl ? "bl" : "b");
+            if (const auto* row = find_range(functions, std::string(module_name), at)) result.field("function", (*row)[static_cast<size_t>(functions->column("start"))]);
+            result.end_object();
+        }
+        result.end_array();
+        return 0;
     }
 
     // Resolve the address: "0x..." (offset or guest address), an exported symbol, or bare hex digits.

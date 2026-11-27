@@ -16,6 +16,13 @@ struct RunOptions {
     u32 seconds = 30;
     bool trace_svc = false;  // every supervisor call into the guest log (opt in)
     std::string selftest;    // a kernel-layer check instead of the game (selftest.cpp)
+
+    // The platform the game runs on (system/platform_config.h); the defaults are a docked console set to en-US.
+    std::string language;    // --language <code>: the system language, e.g. ja, en-GB, es-419
+    bool handheld = false;   // --handheld: Joy-Cons attached instead of docked
+    std::string clock;       // --clock <ISO time>: freezes the wall clock, e.g. 2026-01-02T03:04:05Z or ...+09:00
+    bool random = false;     // --random: host cryptographic random instead of the fixed seed
+    std::string save;        // --save <dir>: a console save to copy into the run's save directory first
 };
 
 struct BootOptions {

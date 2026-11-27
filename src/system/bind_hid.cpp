@@ -1,0 +1,167 @@
+// nn::hid: controllers (npad) and vibration. One controller is connected, matching the platform mode (platform_config.h):
+// a Pro Controller as npad No1 when docked, the Joy-Cons attached to the console as npad Handheld in handheld mode. No button is
+// pressed and the sticks are centred; step 5 sets the values (NpadValues, platform_state.h) from SDL3 and an input script.
+//
+// Native because the SDK reads the controller state from a shared-memory page the hid service maps for the application
+// (nn::hid::detail::SharedMemoryAccessor::Activate, sdk 0x497d94, after InitializeNpad's IPC) and configures the service through
+// IHidServer proxies (sdk 0x4b0bf0): InitializeNpad, SetSupportedNpadIdType, SetSupportedNpadStyleSet, SetNpadJoyHoldType,
+// InitializeVibrationDevice, GetVibrationDeviceInfo and detail::SendVibrationValues reach the service; GetNpadStyleSet and
+// GetNpadState read the page. Everything else (VibrationNode, VibrationPlayer and the rest, and GetVibrationDeviceHandles with its
+// handle encoding, sdk 0x4a6e20) is pure SDK code and stays translated: a rumble request becomes SendVibrationValues, which is
+// accepted and recorded with no device behind it. ShowControllerSupport is an applet (step 5) and stays unbound.
+//
+// Layouts (evidence: the game's polling function main 0x3119ec reads them, the SDK checks the ids at sdk 0x49ee80):
+//   NpadIdType        u32: No1..No8 = 0..7, Other = 0x10, Handheld = 0x20
+//   NpadStyleSet      u32 flags: FullKey bit 0, Handheld bit 1, JoyDual bit 2, JoyLeft bit 3, JoyRight bit 4
+//   NpadFullKeyState / NpadHandheldState / NpadJoyDualState   (one layout, 40 bytes)
+//       s64 samplingNumber; u64 buttons; s32 stickL.x, stickL.y; s32 stickR.x, stickR.y; u32 attributes; 4 bytes padding
+//   attributes        IsConnected bit 0, IsWired 1, IsLeftConnected 2, IsLeftWired 3, IsRightConnected 4, IsRightWired 5
+//   VibrationDeviceInfo { s32 deviceType (LinearResonantActuator 1); s32 position (Left 1, Right 2) }
+//   VibrationDeviceHandle u32: the right device has bit 16 set (sdk 0x4a6e20 builds both)
+//   VibrationValue    { f32 amplitudeLow, frequencyLow, amplitudeHigh, frequencyHigh }
+
+#include <atomic>
+#include <mutex>
+
+#include "system/bindings.h"
+#include "system/native.h"
+#include "system/platform_config.h"
+#include "system/platform_state.h"
+
+namespace ttyd {
+
+namespace {
+
+constexpr u32 kIdNo1 = 0, kIdHandheld = 0x20;
+constexpr u32 kStyleFullKey = 1u << 0, kStyleHandheld = 1u << 1, kStyleJoyDual = 1u << 2;
+constexpr u32 kAttrConnected = 1u << 0, kAttrHandheld = 0x3F;  // a handheld's Joy-Cons are attached to the console: connected and wired
+
+struct Hid {
+    std::mutex lock;
+    bool npad_initialized = false;
+    u32 supported_style_set = 0;
+    u32 supported_ids[16] = {};
+    u32 supported_id_count = 0;
+    u32 joy_hold_type = 0;
+    NpadValues values;
+    std::atomic<s64> sampling{0};
+    std::atomic<u64> state_reads{0}, vibration_devices_initialized{0}, vibration_sends{0}, vibration_values{0};
+    float last_vibration[4] = {};
+} g_hid;
+
+// The style of the controller connected as `id`, 0 when none is.
+u32 connected_style(u32 id) {
+    if (platform_config().docked) return id == kIdNo1 ? kStyleFullKey : 0;
+    return id == kIdHandheld ? kStyleHandheld : 0;
+}
+
+bool id_supported(u32 id) {
+    for (u32 i = 0; i < g_hid.supported_id_count; ++i)
+        if (g_hid.supported_ids[i] == id) return true;
+    return false;
+}
+
+// The style set the application sees for `id`: what is connected, limited to what it said it supports.
+u32 visible_style(u32 id) {
+    if (!g_hid.npad_initialized || !id_supported(id)) return 0;
+    return connected_style(id) & g_hid.supported_style_set;
+}
+
+// Fills one state structure (all three styles share the layout) for the style the caller asked for.
+void fill_state(u8* out, u32 id, u32 style) {
+    std::memset(out, 0, 40);
+    std::lock_guard lock(g_hid.lock);
+    if (!(visible_style(id) & style)) return;
+    const s64 sampling = ++g_hid.sampling;
+    const u32 attributes = style == kStyleHandheld ? kAttrHandheld : kAttrConnected;
+    std::memcpy(out + 0, &sampling, 8);
+    std::memcpy(out + 8, &g_hid.values.buttons, 8);
+    std::memcpy(out + 16, g_hid.values.stick_l, 8);
+    std::memcpy(out + 24, g_hid.values.stick_r, 8);
+    std::memcpy(out + 32, &attributes, 4);
+    ++g_hid.state_reads;
+}
+
+}  // namespace
+
+void hid_set_npad_values(const NpadValues& values) {
+    std::lock_guard lock(g_hid.lock);
+    g_hid.values = values;
+}
+
+void hid_report(JsonWriter& json) {
+    std::lock_guard lock(g_hid.lock);
+    json.key("hid").begin_object().field("controller", platform_config().docked ? "Pro Controller as npad No1 (docked)" : "Joy-Cons attached, npad Handheld (handheld)");
+    json.field("npad_initialized", g_hid.npad_initialized).field("supported_style_set", g_hid.supported_style_set).field("joy_hold_type", g_hid.joy_hold_type);
+    json.key("supported_npad_ids").begin_array();
+    for (u32 i = 0; i < g_hid.supported_id_count; ++i) json.value(g_hid.supported_ids[i]);
+    json.end_array();
+    json.field("state_reads", g_hid.state_reads.load()).field("vibration_devices_initialized", g_hid.vibration_devices_initialized.load());
+    json.field("vibration_sends", g_hid.vibration_sends.load()).field("vibration_values_sent", g_hid.vibration_values.load()).end_object();
+}
+
+}  // namespace ttyd
+
+using namespace ttyd;
+
+TTYD_NATIVE(_ZN2nn3hid14InitializeNpadEv) {
+    (void)c;
+    std::lock_guard lock(g_hid.lock);
+    g_hid.npad_initialized = true;
+}
+
+TTYD_NATIVE(_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm) {
+    const u32* ids = arg_ptr<const u32>(c, 0);
+    const u64 count = std::min<u64>(arg(c, 1), 16);
+    std::lock_guard lock(g_hid.lock);
+    for (u64 i = 0; i < count; ++i) g_hid.supported_ids[i] = ids[i];
+    g_hid.supported_id_count = static_cast<u32>(count);
+}
+
+TTYD_NATIVE(_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE) {
+    std::lock_guard lock(g_hid.lock);
+    g_hid.supported_style_set = arg32(c, 0);
+}
+
+TTYD_NATIVE(_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE) {
+    std::lock_guard lock(g_hid.lock);
+    g_hid.joy_hold_type = arg32(c, 0);
+}
+
+TTYD_NATIVE(_ZN2nn3hid15GetNpadStyleSetERKj) {
+    const u32 id = *arg_ptr<const u32>(c, 0);
+    std::lock_guard lock(g_hid.lock);
+    set_result(c, visible_style(id));
+}
+
+TTYD_NATIVE(_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj) { fill_state(arg_ptr<u8>(c, 0), *arg_ptr<const u32>(c, 1), kStyleFullKey); }
+TTYD_NATIVE(_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj) { fill_state(arg_ptr<u8>(c, 0), *arg_ptr<const u32>(c, 1), kStyleHandheld); }
+// A JoyDual state would need two Joy-Cons detached; none is connected here, so it is always the empty state.
+TTYD_NATIVE(_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj) { fill_state(arg_ptr<u8>(c, 0), *arg_ptr<const u32>(c, 1), kStyleJoyDual); }
+
+TTYD_NATIVE(_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE) {
+    (void)c;
+    ++g_hid.vibration_devices_initialized;
+}
+
+TTYD_NATIVE(_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE) {
+    s32* info = arg_ptr<s32>(c, 0);
+    const u32 handle = *arg_ptr<const u32>(c, 1);
+    info[0] = 1;                            // LinearResonantActuator
+    info[1] = (handle & 0x10000) ? 2 : 1;  // the right device carries bit 16
+    set_result(c, 0);
+}
+
+// nn::hid::detail::SendVibrationValues(const VibrationDeviceHandle*, const VibrationValue*, int count): the SDK's vibration nodes
+// end here when they flush; there is no motor, so the values are only counted and the last one kept.
+TTYD_NATIVE(_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi) {
+    const float* values = arg_ptr<const float>(c, 1);
+    const s32 count = static_cast<s32>(arg32(c, 2));
+    ++g_hid.vibration_sends;
+    if (count > 0) {
+        g_hid.vibration_values += static_cast<u64>(count);
+        std::lock_guard lock(g_hid.lock);
+        std::memcpy(g_hid.last_vibration, values + 4 * (count - 1), sizeof g_hid.last_vibration);
+    }
+    set_result(c, 0);
+}

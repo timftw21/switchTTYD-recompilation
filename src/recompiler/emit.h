@@ -25,6 +25,9 @@ struct GenerateOptions {
     // Exported functions that native code replaces (the registry of src/system/bindings.h): no body is generated for them, and
     // every call, PLT stub and dispatch entry that reaches one goes to its native function (bind_<symbol>).
     std::set<std::string> native;
+    // The natives that wrap their function: the translated body is generated too, and its dispatch entry sits at the function's
+    // address with the alias bit set (system/bindings.h kOriginalAlias), where the native code finds it.
+    std::set<std::string> native_wrapping;
 };
 
 // Generates every function of the analysed modules. Returns true when every reachable instruction was emitted with

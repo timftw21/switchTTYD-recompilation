@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <print>
@@ -35,6 +36,7 @@
 #include "system/log.h"
 #include "system/selftest.h"
 #include "system/native.h"
+#include "system/platform_state.h"
 
 namespace ttyd {
 
@@ -172,7 +174,7 @@ struct HostFunctionIndex {
     void build(const GuestTables& tables) {
         for (size_t p = 0; p < tables.part_count; ++p)
             for (size_t i = 0; i < tables.parts[p].count; ++i)
-                by_host.emplace_back(reinterpret_cast<u64>(tables.parts[p].entries[i].fn), tables.parts[p].entries[i].address);
+                by_host.emplace_back(reinterpret_cast<u64>(tables.parts[p].entries[i].fn), tables.parts[p].entries[i].address & ~kOriginalAlias);
         std::sort(by_host.begin(), by_host.end());
     }
     // The guest function whose host code starts at or before `ip` (the nearest one: close to right inside generated code).
@@ -293,7 +295,7 @@ struct Ending {
     json.key("registered").begin_array();
     for (const NativeBinding& b : native_bindings()) {
         json.begin_object().field("symbol", b.symbol).field("status", b.status == BindingStatus::Implemented ? "implemented" : "intentionally_empty");
-        if (b.calls) json.field("calls", b.calls->load());
+        if (b.calls) json.field("calls", b.calls->load()).field("first_use", binding_first_call_order(b));
         json.end_object();
     }
     json.end_array();
@@ -302,6 +304,8 @@ struct Ending {
     for (u32 i = kEntrySentinel; i < 5; ++i) json.begin_object().field("name", entries[i]).field("address", hex64(runtime_entry_address(i))).field("calls", g_run.calls[i].load()).end_object();
     json.end_array();
     json.end_object();
+
+    platform_report(json);
 
     json.key("memory").begin_object();
     json.field("peak_private_bytes", memory.peak_private_bytes).field("private_bytes", memory.private_bytes).field("peak_working_set_bytes", memory.peak_working_set);
@@ -332,6 +336,62 @@ struct Ending {
     std::_Exit(end.expected ? 0 : 1);
 }
 
+// Days since 1970-01-01 of a civil date (proleptic Gregorian), after Howard Hinnant's algorithm.
+s64 days_from_civil(s64 year, s64 month, s64 day) {
+    year -= month <= 2;
+    const s64 era = (year >= 0 ? year : year - 399) / 400;
+    const s64 yoe = year - era * 400;
+    const s64 doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    const s64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// "2026-01-02T03:04:05Z", "2026-01-02T03:04:05+09:00" or the same without a zone (UTC): the instant and the offset it was given in.
+bool parse_iso_time(const std::string& text, s64& posix, s32& offset) {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, used = 0;
+    if (std::sscanf(text.c_str(), "%d-%d-%dT%d:%d:%d%n", &year, &month, &day, &hour, &minute, &second, &used) < 6) return false;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) return false;
+    offset = 0;
+    const char* rest = text.c_str() + used;
+    if (*rest == '+' || *rest == '-') {
+        int zone_hours = 0, zone_minutes = 0;
+        if (std::sscanf(rest + 1, "%d:%d", &zone_hours, &zone_minutes) < 1) return false;
+        offset = (zone_hours * 3600 + zone_minutes * 60) * (*rest == '-' ? -1 : 1);
+    } else if (*rest != 0 && std::string_view(rest) != "Z") {
+        return false;
+    }
+    posix = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset;
+    return true;
+}
+
+// The platform the game runs on: the defaults of platform_config.h, then the run's options, then the files the bindings serve.
+void configure_platform(const InstallPaths& paths, const RunOptions& options) {
+    PlatformConfig& config = platform_config();
+    if (!options.language.empty()) {
+        if (language_index(options.language) < 0)
+            fail("--language {} is not one of the console's 18 language codes (ja, en-US, fr, de, it, es, zh-CN, ko, nl, pt, ru, zh-TW, en-GB, fr-CA, es-419, zh-Hans, zh-Hant, pt-BR)", options.language);
+        config.language = options.language;
+    }
+    config.docked = !options.handheld;
+    config.random_from_host = options.random;
+    if (!options.clock.empty()) {
+        config.clock_fixed = true;
+        if (!parse_iso_time(options.clock, config.clock_posix_seconds, config.clock_utc_offset_seconds)) fail("--clock {} is not an ISO time such as 2026-01-02T03:04:05Z", options.clock);
+    }
+    config.romfs_root = paths.local / "romfs";
+    config.romfs_index = paths.knowledge / "romfs_index.tsv";
+    config.control_nacp = paths.local / "control" / "control.nacp";
+    config.save_dir = paths.local / "runs" / (options.selftest == "platform" ? "selftest-save" : "save");
+    if (options.selftest == "platform") {  // the self-test starts from an empty save and never touches the run's own
+        std::error_code ignored;
+        fs::remove_all(config.save_dir, ignored);
+    }
+    if (!options.save.empty()) config.save_import = utf8_path(options.save);
+    config.control = read_application_control(config.control_nacp);
+    fs_start(config);
+    time_start();
+}
+
 void on_stop(const std::string&) {
     const StopInfo& info = stop_info();
     Ending end;
@@ -350,9 +410,10 @@ void on_stop(const std::string&) {
 int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter& result) {
     if (!options.headless) fail("run needs --headless (windowed play is ttyd's job)");
     (void)result;  // the report is written by finish(), which ends the process
-    if (!options.selftest.empty() && !selftest_known(options.selftest)) fail("unknown self-test {}: use sync, hang, threads, memory or cpu", options.selftest);
+    if (!options.selftest.empty() && !selftest_known(options.selftest)) fail("unknown self-test {}: use sync, platform, hang, threads, memory or cpu", options.selftest);
     g_run.paths = paths;
     g_run.options = options;
+    if (options.selftest.empty() || options.selftest == "platform") configure_platform(paths, options);
     const GuestTables& tables = guest_tables();
     tables_install(&tables);
     for (size_t i = 0; i < tables.symbol_count; ++i)

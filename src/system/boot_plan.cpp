@@ -274,6 +274,115 @@ int command_boot(const InstallPaths& paths, const BootOptions& options, JsonWrit
         }
     }
 
+    // The game's own imports: which of them reach an IPC call, whether or not the boot path calls them. The boot path only shows
+    // what start-up needs; the game calls the rest later, and every one of those that reaches IPC needs a binding too. The walk
+    // starts at each sdk function main imports and follows the same edges.
+    struct ImportOut {
+        std::string name;
+        u32 id = 0, mask = 0;
+        std::vector<std::string> via;   // named functions it calls that reach IPC (where the IPC call comes from)
+        std::vector<std::string> path;  // the shortest chain of calls from it to an IPC svc: "module offset symbol"
+    };
+    std::vector<ImportOut> imports_ipc;
+    u64 import_names = 0, import_functions = 0, import_reached = 0;
+    {
+        std::set<std::string> imported;
+        for (const ElfSymbol& s : analysis.modules[0].module->info.symbols)
+            if (!s.defined() && !s.name.empty()) imported.insert(s.name);
+        import_names = imported.size();
+        std::vector<std::pair<std::string, u32>> import_roots;  // (symbol, function)
+        for (size_t m = 1; m < analysis.modules.size(); ++m)
+            for (const ElfSymbol& s : analysis.modules[m].module->info.symbols)
+                if (s.defined() && s.type == 2 && imported.contains(s.name))
+                    if (const u32 id = plan.id_of(m, s.value); id != ~0u) import_roots.emplace_back(s.name, id);
+        import_functions = import_roots.size();
+
+        std::vector<bool> scanned(plan.nodes.size(), false), member(plan.nodes.size(), false);
+        for (const u32 id : queue) scanned[id] = true;  // the boot walk already followed these
+        std::vector<u32> set;
+        for (const auto& [name, id] : import_roots)
+            if (!member[id]) {
+                member[id] = true;
+                set.push_back(id);
+            }
+        for (size_t head = 0; head < set.size(); ++head) {
+            const u32 id = set[head];
+            if (!scanned[id]) {
+                scan(plan, id);
+                scanned[id] = true;
+            }
+            for (const u32 callee : plan.nodes[id].callees)
+                if (!member[callee]) {
+                    member[callee] = true;
+                    set.push_back(callee);
+                }
+        }
+        import_reached = set.size();
+        std::vector<std::vector<u32>> up(plan.nodes.size());
+        for (const u32 id : set)
+            for (const u32 callee : plan.nodes[id].callees) up[callee].push_back(id);
+        std::vector<u32> mask(plan.nodes.size(), 0);
+        for (u32 bit = 0; bit < 5; ++bit) {
+            std::vector<u32> work;
+            for (const u32 id : set)
+                for (const u32 svc : plan.nodes[id].svcs)
+                    if (svc == 0x1F + bit && !(mask[id] & (1u << bit))) {
+                        mask[id] |= 1u << bit;
+                        work.push_back(id);
+                    }
+            for (size_t head = 0; head < work.size(); ++head)
+                for (const u32 caller : up[work[head]])
+                    if (!(mask[caller] & (1u << bit))) {
+                        mask[caller] |= 1u << bit;
+                        work.push_back(caller);
+                    }
+        }
+        // Calls to the nearest IPC svc, for the shortest chain from each import.
+        std::vector<u32> distance(plan.nodes.size(), ~0u);
+        {
+            std::vector<u32> work;
+            for (const u32 id : set)
+                for (const u32 svc : plan.nodes[id].svcs)
+                    if (is_ipc_svc(svc) && distance[id] == ~0u) {
+                        distance[id] = 0;
+                        work.push_back(id);
+                    }
+            for (size_t head = 0; head < work.size(); ++head)
+                for (const u32 caller : up[work[head]])
+                    if (distance[caller] == ~0u) {
+                        distance[caller] = distance[work[head]] + 1;
+                        work.push_back(caller);
+                    }
+        }
+        std::set<std::string> listed;
+        for (const auto& [name, id] : import_roots) {
+            if (!mask[id] || !listed.insert(name).second) continue;
+            ImportOut out;
+            out.name = name;
+            out.id = id;
+            out.mask = mask[id];
+            for (const u32 callee : plan.nodes[id].callees)
+                if (mask[callee] && !plan.nodes[callee].symbol.empty() && out.via.size() < 8) out.via.push_back(plan.nodes[callee].symbol);
+            for (u32 at = id; at != ~0u && out.path.size() < 24;) {
+                const Node& n = plan.nodes[at];
+                out.path.push_back(std::format("{} {}{}{}", analysis.modules[n.module].module->nso.name, hex(n.offset), n.symbol.empty() ? "" : " ", n.symbol));
+                u32 next = ~0u;
+                if (distance[at] != 0 && distance[at] != ~0u)
+                    for (const u32 callee : n.callees)
+                        if (distance[callee] == distance[at] - 1) {
+                            next = callee;
+                            break;
+                        }
+                at = next;
+            }
+            imports_ipc.push_back(std::move(out));
+        }
+        std::sort(imports_ipc.begin(), imports_ipc.end(), [](const ImportOut& a, const ImportOut& b) {
+            const std::string fa = symbol_family(a.name), fb = symbol_family(b.name);
+            return fa != fb ? fa < fb : a.name < b.name;
+        });
+    }
+
     // ---- the result --------------------------------------------------------------------------------------------------------------
     result.field("stage", "boot-plan");
     result.key("entry_contract").begin_object();
@@ -375,6 +484,29 @@ int command_boot(const InstallPaths& paths, const BootOptions& options, JsonWrit
             result.field("bind_point", fr->from_main && fr->from_sdk ? "shared: the game and the SDK both call it" : fr->from_main ? "the game calls it (an nn:: export main imports)" : "the SDK calls it during startup");
             result.end_object();
         }
+        result.end_array().end_object();
+    }
+    result.end_array().end_object();
+
+    result.key("main_imports").begin_object();
+    result.field("imported_names", import_names).field("defined_in_translated_modules", import_functions).field("functions_reached_from_them", import_reached);
+    result.field("reaching_ipc", imports_ipc.size());
+    u64 import_unbound = 0;
+    for (const ImportOut& i : imports_ipc) import_unbound += !native.contains(i.name);
+    result.field("reaching_ipc_unbound", import_unbound);
+    result.field("rule", "every sdk function main imports, walked through direct calls like the boot walk; listed when it can reach an IPC svc. via names the exported functions it calls that reach IPC");
+    result.key("list").begin_array();
+    for (const ImportOut& i : imports_ipc) {
+        const Node& n = plan.nodes[i.id];
+        std::string ipc;
+        for (u32 bit = 0; bit < 5; ++bit)
+            if (i.mask & (1u << bit)) ipc += std::format("{}0x{:x}", ipc.empty() ? "" : ",", 0x1F + bit);
+        result.begin_object().field("symbol", i.name).field("readable", symbol_readable(i.name)).field("family", symbol_family(i.name));
+        result.field("address", hex(plan.program.base(n.module) + n.offset)).field("ipc_svcs", ipc).field("bound", native.contains(i.name));
+        result.key("via").begin_array();
+        for (const std::string& v : i.via) result.value(v);
+        result.end_array().key("path").begin_array();
+        for (const std::string& p : i.path) result.value(p);
         result.end_array().end_object();
     }
     result.end_array().end_object();

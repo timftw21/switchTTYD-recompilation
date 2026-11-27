@@ -48,8 +48,13 @@ commands:
                --cases <n>      inputs per encoding (or function) instead of the defaults (96 or 400; 12)
   run        start the game on the translated code and report where it stops
                --headless       no window, muted (required; windowed play is ttyd)
-               --selftest <n>   run a kernel-layer check instead of the game: sync, hang, threads, memory or cpu (exit 0 when it ends as named)
+               --selftest <n>   run a check instead of the game: sync, platform, hang, threads, memory or cpu (exit 0 when it ends as named)
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
+               --language <c>   the system language code the console reports (default en-US; ja, en-GB, fr-CA, es-419, ...)
+               --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)
+               --clock <time>   freeze the wall clock at an ISO time (2026-01-02T03:04:05Z or with an offset such as +09:00)
+               --random         host cryptographic random for the console's CSRNG (default: a fixed seed, so runs repeat)
+               --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
                --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
                                 ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
   boot       --plan: what the boot path reaches, which nn:: functions lead to IPC and where to bind them (static; no game run)
@@ -215,6 +220,14 @@ int main(int argc, char** argv) {
             run_options.trace_svc = true;
             continue;
         }
+        if (arg == "--handheld") {
+            run_options.handheld = true;
+            continue;
+        }
+        if (arg == "--random") {
+            run_options.random = true;
+            continue;
+        }
         if (arg == "--plan") {
             boot_options.plan = true;
             continue;
@@ -239,6 +252,9 @@ int main(int argc, char** argv) {
         else if (arg == "--cases") cpu_options.cases = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--seconds") run_options.seconds = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--selftest") run_options.selftest = display(value);
+        else if (arg == "--language") run_options.language = display(value);
+        else if (arg == "--clock") run_options.clock = display(value);
+        else if (arg == "--save") run_options.save = display(value);
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else {

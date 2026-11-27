@@ -352,6 +352,36 @@ u32 map_physical_memory(u64 address, u64 size) {
     return result::kSuccess;
 }
 
+// CreateTransferMemory: the range must be plain, readable and writable memory with no attribute set (heap or physical memory the
+// process mapped). It becomes inaccessible to its owner and carries the Locked attribute until the transfer memory is closed
+// (Mesosphere's LockForTransferMemory: the pages are NotMapped and Locked whatever permission the other side gets).
+constexpr u32 kAttrLocked = 1;
+
+u32 create_transfer_memory(u64 address, u64 size, u32 perm, u32& handle_out) {
+    if (!aligned4k(address)) return result::kInvalidAddress;
+    if (size == 0 || !aligned4k(size)) return result::kInvalidSize;
+    if (address + size < address) return result::kInvalidCurrentMemory;
+    if (perm != kPermNone && perm != kPermRead && perm != kPermReadWrite) return result::kInvalidNewMemoryPermission;
+    std::lock_guard lock(kernel_lock());
+    if (!range_all(address, size, [](const Block& b) { return b.state == kNormal && b.perm == kPermReadWrite && b.attr == 0; })) return result::kInvalidCurrentMemory;
+    const auto object = std::make_shared<KTransferMemory>(address, size, perm);
+    handle_out = handle_create(object);
+    if (handle_out == 0) return result::kOutOfHandles;
+    object->locked = true;
+    arena_demand_touch(address, size);
+    arena_protect(address, size, ArenaAccess::None);
+    for (u64 at = address; at < address + size;) {
+        const auto it = block_at(at);
+        const u64 stop = std::min(address + size, it->first + it->second.size);
+        Block b = it->second;
+        b.perm = kPermNone;
+        b.attr |= kAttrLocked;
+        assign(at, stop - at, b);
+        at = stop;
+    }
+    return result::kSuccess;
+}
+
 u32 unmap_physical_memory(u64 address, u64 size) {
     if (!aligned4k(address)) return result::kInvalidAddress;
     if (size == 0 || !aligned4k(size)) return result::kInvalidSize;
@@ -364,6 +394,25 @@ u32 unmap_physical_memory(u64 address, u64 size) {
     return result::kSuccess;
 }
 }  // namespace
+
+void memory_unlock_transfer(u64 address, u64 size) {
+    std::lock_guard lock(kernel_lock());
+    arena_protect(address, size, ArenaAccess::ReadWrite);
+    for (u64 at = address; at < address + size;) {
+        const auto it = block_at(at);
+        if (it == g_blocks.end()) break;
+        const u64 stop = std::min(address + size, it->first + it->second.size);
+        Block b = it->second;
+        b.perm = kPermReadWrite;
+        b.attr &= ~kAttrLocked;
+        assign(at, stop - at, b);
+        at = stop;
+    }
+}
+
+KTransferMemory::~KTransferMemory() {
+    if (locked) memory_unlock_transfer(address, size);
+}
 
 // Horizon ABI: x0..x7 in, result in w0, outputs in x1.. . (The svc numbers are those of the NPDM's allowed list.)
 void memory_svc(Context& c, u32 number, u64 site) {
@@ -378,6 +427,12 @@ void memory_svc(Context& c, u32 number, u64 site) {
         case 0x03: c.x[0] = set_memory_attribute(c.x[0], c.x[1], static_cast<u32>(c.x[2]), static_cast<u32>(c.x[3])); break;
         case 0x04: c.x[0] = map_memory(c.x[0], c.x[1], c.x[2]); break;
         case 0x05: c.x[0] = unmap_memory(c.x[0], c.x[1], c.x[2]); break;
+        case 0x15: {  // CreateTransferMemory(_, address, size, permission) -> result, handle
+            u32 handle = 0;
+            c.x[0] = create_transfer_memory(c.x[1], c.x[2], static_cast<u32>(c.x[3]), handle);
+            c.x[1] = c.x[0] == 0 ? handle : 0;
+            break;
+        }
         case 0x2C: c.x[0] = map_physical_memory(c.x[0], c.x[1]); break;
         case 0x2D: c.x[0] = unmap_physical_memory(c.x[0], c.x[1]); break;
         case 0x06: {  // QueryMemory(MemoryInfo*, _, address) -> result, page info

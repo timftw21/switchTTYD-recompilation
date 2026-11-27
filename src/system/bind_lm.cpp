@@ -5,13 +5,6 @@
 // guest-log.txt through svcOutputDebugString (kernel.cpp). The game itself imports nothing from nn::lm.
 // The row in knowledge/platform-bindings.tsv gives the evidence for leaving the connection out.
 
-#include <atomic>
-
 #include "system/bindings.h"
 
-std::atomic<ttyd::u64> g_calls_lm_initialize{0};
-
-TTYD_NATIVE(_ZN2nn2lm10InitializeEv) {
-    (void)c;
-    ++g_calls_lm_initialize;
-}
+TTYD_NATIVE(_ZN2nn2lm10InitializeEv) { (void)c; }

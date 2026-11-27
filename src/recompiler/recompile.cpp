@@ -92,6 +92,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         options.shard_window = settings.shard_window;
         options.annotate = settings.annotate;
         options.native = native_binding_symbols();
+        options.native_wrapping = native_binding_wrappers();
         generated_ok = generate_program(analysis, hints, options, result);
         std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
     }

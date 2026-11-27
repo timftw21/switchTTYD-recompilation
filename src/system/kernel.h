@@ -55,7 +55,7 @@ struct KernelConfig {
 
 // Kernel objects. Handles hold shared references; a running thread holds its own.
 struct KObject {
-    enum class Type : u8 { Thread, Event, Process } type;
+    enum class Type : u8 { Thread, Event, Process, TransferMemory } type;
     explicit KObject(Type t) : type(t) {}
     virtual ~KObject() = default;
     // WaitSynchronization: signalled now? (Called under the kernel lock.)
@@ -66,6 +66,17 @@ struct KEvent : KObject {
     KEvent() : KObject(Type::Event) {}
     bool signaled_flag = false;
     bool signaled() const override { return signaled_flag; }
+};
+
+// A range of the process's memory lent to a service (svcCreateTransferMemory). While the object lives the range is locked: the
+// owner cannot touch it (memory.cpp). Closing the last handle gives it back.
+struct KTransferMemory : KObject {
+    KTransferMemory(u64 address_, u64 size_, u32 permission_) : KObject(Type::TransferMemory), address(address_), size(size_), permission(permission_) {}
+    ~KTransferMemory() override;
+    bool signaled() const override { return false; }
+    u64 address, size;
+    u32 permission;  // what the other side may map it as: None, Read or ReadWrite
+    bool locked = false;  // the range is locked (set once the handle exists); only a locked one is given back
 };
 
 enum class WaitKind : u8 { None, Lock, ConditionVariable, Address, Synchronization, Sleep };
@@ -160,7 +171,8 @@ void memory_init(const GuestTables& tables);
 const AddressSpace& address_space();
 u64 memory_alloc_tls();                     // a zeroed 0x200-byte Horizon TLS block, 0 when the region is exhausted
 u64 memory_alloc_main_stack(u64 size);      // the main thread's stack: committed, guard page below; returns the base
-void memory_svc(Context& c, u32 number, u64 site);    // SetHeapSize, SetMemoryPermission, SetMemoryAttribute, MapMemory, UnmapMemory, QueryMemory, MapPhysicalMemory ...
+void memory_svc(Context& c, u32 number, u64 site);    // SetHeapSize, SetMemoryPermission, SetMemoryAttribute, MapMemory, UnmapMemory, QueryMemory, MapPhysicalMemory, CreateTransferMemory ...
+void memory_unlock_transfer(u64 address, u64 size);   // a transfer memory's range goes back to its owner
 u64 memory_used_bytes();                    // svcGetInfo(UsedMemorySize)
 bool memory_get_info(u64 type, u64 subtype, u64& out);  // the memory-related GetInfo types
 
@@ -185,6 +197,10 @@ void sync_objects_changed();
 // Signals or clears an event from native code (kernel lock not held).
 void event_signal(KEvent& event);
 void event_clear(KEvent& event);
+// A guest thread waits in native code (a binding such as nn::oe::PopNotificationMessage) until `event` is signalled, clearing it
+// when `clear`; TimedOut after `timeout_ns` (negative: no limit). The thread shows as waiting in WaitSynchronization in reports.
+// The kernel lock must not be held.
+u32 event_wait(KEvent& event, s64 timeout_ns, bool clear);
 // Parks the calling thread until it is woken or the timeout (ns, negative: none) passes (kernel lock held on entry and exit).
 u32 thread_block(std::unique_lock<std::mutex>& lock, KThread& thread, s64 timeout_ns);
 

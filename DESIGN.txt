@@ -151,9 +151,12 @@ translated code.
   arbitration and waits on native primitives, and TLS, heap and memory mapping
   in the guest arena. The IPC calls stop the run (IpcReached), because every
   service above them is bound at its nn:: function instead.
-- fs: RomFS from the patched image through a prebuilt index and memory-mapped
-  reads. Save data goes in data/user/save/ using the console save layout, so
-  console saves can be imported and exported. Commits are atomic.
+- fs: RomFS from the verified extracted files through the prebuilt index,
+  read positionally. Save data goes in data/user/save/ using the console save
+  layout, so console saves can be imported and exported; its size and journal
+  limits are the NACP's. Commits are atomic. Headless runs use a scratch save.
+  A binding may wrap the translated original and serve only some of its cases
+  (the SDK's own mounts, such as the game's RAM disk, stay translated).
 - hid: npad styles, buttons and sticks from SDL3 gamepads and the keyboard.
 - vi, oe, applet: display, focus and operation-mode messages, docked and
   handheld modes (verify the game's render sizes in each), performance mode.
