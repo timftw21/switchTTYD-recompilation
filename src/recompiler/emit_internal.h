@@ -43,6 +43,10 @@ struct Stats {
     u64 getpc_idioms = 0;
     u64 jump_table_switches = 0;
     u64 direct_calls = 0, binding_calls = 0, indirect_calls = 0, tail_calls = 0, indirect_tail_calls = 0;
+    // `br x30` with a target the analysis cannot name, emitted as a return when x30 is what it was at the function's entry (and as the
+    // dispatch otherwise): sites and the functions that keep the entry value, per module, and the first sites' addresses.
+    std::map<std::string, u64> checked_return_sites, checked_return_functions;
+    std::vector<std::string> checked_return_examples;
     u64 flag_defs_total = 0, flag_defs_emitted = 0;  // flag-setting instructions, and how many computed any flag
     void add_stop(const std::string& reason, const std::string& where);
     void add_unsupported(const std::string& key, const std::string& where);
@@ -247,6 +251,7 @@ private:
     size_t cur_index_ = 0;
     bool ends_flow_ = false;   // the instruction just emitted does not fall through
     bool test_mode_ = false;   // emitting one instruction as a test function (branches only set the next pc)
+    bool keeps_entry_x30_ = false;  // a `br x30` that returns when x30 is what it was at entry: the function keeps that value in x30_entry
     int temp_ = 0;
 };
 

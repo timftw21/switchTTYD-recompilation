@@ -534,6 +534,16 @@ void FunctionEmitter::emit_indirect(const Inst& in) {
     }
     // A target loaded at run time: through the dispatch table, as a tail call that does not grow the host stack.
     const std::string target = rd_gpr64(i.rn);
+    if (i.rn.num == 30 && !test_mode_) {
+        // `br x30` is `ret x30` with the branch predictor not told it is a return: hand-written routines (a call stub that saves x30 below
+        // its stack pointer and restores it at the end, main 0x17c390) end this way. When x30 holds what it held at entry the branch is a
+        // return, and returns as `ret` does; any other value (a routine that changed its own return address) goes through the dispatch.
+        if (!keeps_entry_x30_) ++stats_.checked_return_functions[program_.module_name(module_)];
+        keeps_entry_x30_ = true;
+        ++stats_.checked_return_sites[program_.module_name(module_)];
+        if (stats_.checked_return_examples.size() < 20) stats_.checked_return_examples.push_back(std::format("{} 0x{:08x}", program_.module_name(module_), in.off));
+        line(std::format("if ({} == x30_entry) {{ G_SAVE; return; }}", target));
+    }
     line(std::format("c.jump_target = {}; c.jump_site = {}; G_SAVE; [[clang::musttail]] return dispatch_jump(c);", target, pc_lit(in)));
     ++stats_.indirect_tail_calls;
     ends_flow_ = true;
@@ -666,6 +676,7 @@ std::string FunctionEmitter::assemble() {
     for (u32 n = 0; n < 31; ++n)
         if ((x_used >> n) & 1) items.push_back(std::format("x{} = c.x[{}]", n, n));
     if (sp_used) items.push_back("sp = c.sp");
+    if (keeps_entry_x30_) items.push_back("x30_entry = c.x[30]");
     declare("u64", items);
     items.clear();
     for (u32 n = 0; n < 32; ++n)

@@ -160,6 +160,10 @@ derive, such as trap words and data inside `.text`) and
   wait on; the run makes them kernel events. It maps the client's work buffer
   with `svcMapTransferMemory` at random addresses in the ASLR region.
   `AudioRendererHandle` is two words, passed in x0 and x1.
+- **Returns through `br x30`:** six hand-written call stubs in main (from
+  0x17c390, no FDEs) and one function in sdk (0x5b86b0) end with `br x30`
+  after restoring x30, which is a return. The generated code returns when
+  x30 still holds its value from entry, and dispatches otherwise.
 - **Textures:** NVN texture targets are 0 = 1D, 1 = 2D, 2 = 3D. The driver's
   format table has 48-byte entries at sdk 0xd015f8 (block width and height at
   +8 and +9, bytes per block at +16). The block-linear block shape comes from

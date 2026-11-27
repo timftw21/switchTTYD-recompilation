@@ -42,6 +42,7 @@
 // every registered system, as the DSP's does.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -73,6 +74,8 @@ constexpr u64 kDefaultQuantumTicks = kTicksPerSecond / 200;  // 5 ms: what the D
 constexpr u64 kMaxCatchUpQuanta = 8;
 constexpr size_t kQuantumSamples = 1 << 18;      // how many quanta's busy times are kept (22 minutes); the rest only count
 constexpr size_t kWavLimitFrames = 48000 * 120;  // audio.wav stops growing after two minutes of 48 kHz audio
+constexpr u32 kMaxVoices = 256;                  // voices counted per quantum (the renderer's own limit is lower: 96 in the game's parameter)
+constexpr size_t kMaxOutputSamples = 24 * 1024;  // frames x channels of one quantum of a device sink: up to 24 inputs, up to 1024 frames
 
 u64 ticks_to_ns(u64 ticks) { return ticks * 625 / 12; }  // 1e9 / 19.2e6
 
@@ -87,6 +90,7 @@ struct Sdk {
     u64 thread_function = 0;       // AudioRenderSystemManager::ThreadFunction(void*), sdk 0x2077ec
     u64 system_sample_count = 0, system_sample_rate = 0, system_execution_mode = 0;  // AudioRenderSystem getters, sdk 0x20651c, 0x206514, 0x206534
     u64 add_observer = 0;          // dsp::DspExceptionNotifier::AddObserver, sdk 0x22c3f0
+    u64 dsp_start = 0;             // dsp::Start, sdk 0x220470 (the native below runs when it is called)
     u64 create_thread = 0, set_thread_name = 0, set_thread_core_mask = 0, start_thread = 0;  // nn::os, sdk 0x129150, 0x129410, 0x1295a0, 0x1291a0
     u64 setup = 0, process = 0, set_process_time_max = 0;  // dsp::CommandListProcessor, sdk 0x21cf34, 0x21cf78, 0x21cf70
     u64 signal_system_event = 0, create_system_event = 0;  // nn::os, sdk 0x125650, 0x125440
@@ -130,8 +134,9 @@ struct State {
     u32 busy_max_us = 0;
     char device_name[64] = {};
     u64 upsample_lists = 0;
+    std::vector<s16> scratch_output;  // the quantum being taken out of the mix (the renderer thread only); both buffers are reserved once by audio_start
     std::vector<s16> last_output;
-    bool collect = false;           // the self-test: keep every first-sink frame
+    bool collect = false;          // the self-test: keep every first-sink frame
     std::vector<s16> collected;
     std::vector<s16> wav;
     u32 wav_channels = 0, wav_rate = 0;
@@ -196,15 +201,21 @@ constexpr u32 kCommandUpsample = 0x11, kCommandDeviceSink = 0x13;           // s
 // Takes the device sinks' output out of a processed command list: for each enabled DeviceSink command, its input mix buffers
 // (count at +304, 16-bit indexes from +308, in the list's mix buffer array) as interleaved 16-bit frames. The int32 to int16 rule is
 // the circular buffer sink's (sdk 0x21dd38 to 0x21dd50, in Process's handler for command type 0x14): clamp to -32768..32767, no shift.
+//
+// This runs on the renderer thread every quantum, where nothing may allocate (AGENTS.md): the voice list is a fixed array and the frames go
+// through buffers (State::scratch_output, State::last_output) that audio_start sizes for the largest sink once and every quantum reuses.
+// Only one thread runs the DSP, so the scratch buffer needs no lock. What does grow is kept for measuring and never runs in a played game: the
+// self-test's collection of every frame and the WAV of --capture full (both appended to below, under the lock).
 void take_device_output(const u8* list) {
     const u32 command_count = *reinterpret_cast<const u32*>(list + 4);
     const s32* mix = *reinterpret_cast<const s32* const*>(list + 8);
     const u32 buffer_count = *reinterpret_cast<const u32*>(list + 16);
     const u32 frames = *reinterpret_cast<const u32*>(list + 20);
     const u32 rate = *reinterpret_cast<const u32*>(list + 24);
-    std::vector<u32> voices;  // distinct node ids of the data sources playing
+    std::array<u32, kMaxVoices> voices;  // distinct node ids of the data sources playing (the renderer has at most 96 voices; more would not be counted)
+    u32 voice_count = 0;
     bool first_sink = true, upsample = false;
-    std::vector<s16> out;
+    std::vector<s16>& out = g.scratch_output;
     u64 hash;
     u32 peak;
     {
@@ -220,7 +231,7 @@ void take_device_output(const u8* list) {
         if (!enabled) continue;
         if (type == static_cast<s32>(kCommandPcm16) || type == static_cast<s32>(kCommandAdpcm) || type == static_cast<s32>(kCommandPcmFloat)) {
             const u32 node = *reinterpret_cast<const u32*>(command + 12);
-            if (std::find(voices.begin(), voices.end(), node) == voices.end()) voices.push_back(node);
+            if (std::find(voices.begin(), voices.begin() + voice_count, node) == voices.begin() + voice_count && voice_count < kMaxVoices) voices[voice_count++] = node;
         } else if (type == static_cast<s32>(kCommandUpsample)) {
             upsample = true;
         } else if (type == static_cast<s32>(kCommandDeviceSink)) {
@@ -252,13 +263,13 @@ void take_device_output(const u8* list) {
     std::lock_guard lock(g.lock);
     g.stats.output_hash = hash;
     g.stats.peak_sample = peak;
-    g.stats.peak_voices = std::max<u32>(g.stats.peak_voices, static_cast<u32>(voices.size()));
+    g.stats.peak_voices = std::max<u32>(g.stats.peak_voices, voice_count);
     g.upsample_lists += upsample;
     if (channels_seen != 0) {
         g.stats.output_frames += frames;
         g.stats.channels = channels_seen;
         g.stats.rate = rate;
-        g.last_output = out;
+        g.last_output.assign(out.begin(), out.end());  // no allocation while the buffer holds a quantum (audio_start reserved the largest)
         if (g.collect) g.collected.insert(g.collected.end(), out.begin(), out.end());
         if (g.options.capture_full) {
             if (g.wav_channels == 0) {
@@ -302,22 +313,28 @@ void advance_locked(State::Out& out, u64 now) {
 }  // namespace
 
 void audio_out_pump(Context& c) {
-    struct Signal {
-        u64 event;
-        u32 count;
-    };
-    std::vector<Signal> signals;
+    // The renderer thread runs this every quantum: nothing here allocates. The outputs that have releases to signal are taken one at a time.
     {
         std::lock_guard lock(g.lock);
         const u64 now = guest_cntpct();
-        for (auto& [address, out] : g.outs) {
-            advance_locked(out, now);
-            if (out.pending_signals != 0 && out.event != 0) signals.push_back({out.event, out.pending_signals});
-            if (out.event != 0) out.pending_signals = 0;
-        }
+        for (auto& [address, out] : g.outs) advance_locked(out, now);
     }
-    for (const Signal& s : signals)
-        for (u32 i = 0; i < s.count; ++i) guest_call(c, g_sdk.signal_system_event, {s.event});  // one signal per released buffer
+    for (;;) {
+        u64 event = 0;
+        u32 count = 0;
+        {
+            std::lock_guard lock(g.lock);
+            for (auto& [address, out] : g.outs)
+                if (out.pending_signals != 0 && out.event != 0) {
+                    event = out.event;
+                    count = out.pending_signals;
+                    out.pending_signals = 0;
+                    break;
+                }
+        }
+        if (event == 0) break;
+        for (u32 i = 0; i < count; ++i) guest_call(c, g_sdk.signal_system_event, {event});  // one signal per released buffer
+    }
 }
 
 namespace {
@@ -399,15 +416,18 @@ TTYD_NATIVE(_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImplD2Ev
 
 // AudioRenderSystemManager::InitializeUnsafe (sdk 0x2076d0), the thread's creation, with the priority and core this process may have.
 // The SDK's steps, in its order (sdk 0x2076e4 to 0x207764): return if the running flag (+456) is set; add the DSP exception observer
-// (0x207790); set the flag; dsp::Start; nn::os::CreateThread(thread at +8, ThreadFunction, the manager, the static stack at sdk 0xd55000,
-// 12288 bytes, nn priority -8); SetThreadNamePointer; StartThread. The SDK's -8 is a system thread priority (kernel 20); the application's
-// NPDM allows kernel 28 to 59, so this asks for nn priority 0 (kernel 28), the highest an application has, on core 2.
+// (0x207790, the call at 0x2076fc); set the flag (stlrb at 0x207704); dsp::Start (the call at 0x207708, its Result checked: non-zero aborts);
+// nn::os::CreateThread(thread at +8, ThreadFunction, the manager, the static stack at sdk 0xd55000, 12288 bytes, nn priority -8); SetThreadNamePointer;
+// StartThread. dsp::Start is called through its translated entry, which is the native below, so the clock restarts as the SDK's order says.
+// The SDK's -8 is a system thread priority (kernel 20); the application's NPDM allows kernel 28 to 59, so this asks for nn priority 0
+// (kernel 28), the highest an application has, on core 2.
 TTYD_NATIVE(_ZN2nn5audio6server24AudioRenderSystemManager16InitializeUnsafeEv) {
     const u64 manager = arg(c, 0);
     u8* running = reinterpret_cast<u8*>(manager + 456);
     if (__atomic_load_n(running, __ATOMIC_ACQUIRE)) return;
     guest_call(c, g_sdk.add_observer, {g_sdk.base + 0x207790, 0});
     __atomic_store_n(running, 1, __ATOMIC_RELEASE);
+    if (static_cast<u32>(guest_call(c, g_sdk.dsp_start)) != 0) audio_stop(c, "dsp::Start failed for the audio renderer");
     const u64 thread = manager + 8;
     const u64 created = static_cast<u32>(guest_call(c, g_sdk.create_thread, {thread, runtime_entry_address(kEntryAudioThread), manager, g_sdk.base + 0xd55000, 12288, 0}));
     if (created != 0) audio_stop(c, "nn::os::CreateThread failed for the audio renderer thread");
@@ -728,6 +748,8 @@ namespace ttyd {
 void audio_start(const AudioOptions& options) {
     g.options = options;
     g.busy_us.reserve(kQuantumSamples);
+    g.scratch_output.reserve(kMaxOutputSamples);
+    g.last_output.reserve(kMaxOutputSamples);
     g.stats = AudioStats{};
     g.stats.output_hash = 0xcbf29ce484222325ull;
     const GuestTables* tables = tables_installed();
@@ -742,6 +764,7 @@ void audio_start(const AudioOptions& options) {
     g_sdk.system_sample_rate = required("_ZNK2nn5audio6server17AudioRenderSystem13GetSampleRateEv");
     g_sdk.system_execution_mode = required("_ZNK2nn5audio6server17AudioRenderSystem16GetExecutionModeEv");
     g_sdk.add_observer = required("_ZN2nn5audio3dsp20DspExceptionNotifier11AddObserverEPFvPvES3_");
+    g_sdk.dsp_start = required("_ZN2nn5audio3dsp5StartEv");
     g_sdk.create_thread = required("_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi");
     g_sdk.set_thread_name = required("_ZN2nn2os20SetThreadNamePointerEPNS0_10ThreadTypeEPKc");
     g_sdk.set_thread_core_mask = required("_ZN2nn2os17SetThreadCoreMaskEPNS0_10ThreadTypeEim");

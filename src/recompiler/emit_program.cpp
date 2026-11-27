@@ -239,6 +239,16 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     result.field("direct", stats.direct_calls).field("bindings", stats.binding_calls).field("indirect_blr", stats.indirect_calls);
     result.field("tail_calls", stats.tail_calls).field("indirect_tail_calls", stats.indirect_tail_calls).field("jump_table_switches", stats.jump_table_switches);
     result.field("getpc_idioms", stats.getpc_idioms).end_object();
+    // `br x30` sites emitted as a return when x30 is what it was at entry (the dispatch otherwise): per module, the sites and the functions
+    // that keep the entry value, and up to 20 site addresses.
+    result.key("checked_returns").begin_object();
+    result.key("sites").begin_object();
+    for (const auto& [module_name, n] : stats.checked_return_sites) result.field(module_name, n);
+    result.end_object().key("functions_with_entry_x30").begin_object();
+    for (const auto& [module_name, n] : stats.checked_return_functions) result.field(module_name, n);
+    result.end_object().key("site_addresses").begin_array();
+    for (const std::string& site : stats.checked_return_examples) result.value(site);
+    result.end_array().end_object();
     result.key("flags").begin_object();
     result.field("flag_setting_instructions", stats.flag_defs_total).field("computed_at_least_one_flag", stats.flag_defs_emitted).end_object();
     result.key("noops").begin_object();
