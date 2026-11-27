@@ -55,7 +55,7 @@ struct KernelConfig {
 
 // Kernel objects. Handles hold shared references; a running thread holds its own.
 struct KObject {
-    enum class Type : u8 { Thread, Event, Process, TransferMemory } type;
+    enum class Type : u8 { Thread, Event, Process, TransferMemory, WritableEvent } type;
     explicit KObject(Type t) : type(t) {}
     virtual ~KObject() = default;
     // WaitSynchronization: signalled now? (Called under the kernel lock.)
@@ -68,6 +68,14 @@ struct KEvent : KObject {
     bool signaled() const override { return signaled_flag; }
 };
 
+// The writable half of an event pair (svcCreateEvent): its handle signals and clears the event, the readable half (a KEvent) is what
+// is waited on. Mesosphere keeps the two apart, and so does this: the writable handle cannot be waited on.
+struct KWritableEvent : KObject {
+    explicit KWritableEvent(std::shared_ptr<KEvent> parent_) : KObject(Type::WritableEvent), parent(std::move(parent_)) {}
+    bool signaled() const override { return false; }
+    std::shared_ptr<KEvent> parent;
+};
+
 // A range of the process's memory lent to a service (svcCreateTransferMemory). While the object lives the range is locked: the
 // owner cannot touch it (memory.cpp). Closing the last handle gives it back.
 struct KTransferMemory : KObject {
@@ -77,6 +85,7 @@ struct KTransferMemory : KObject {
     u64 address, size;
     u32 permission;  // what the other side may map it as: None, Read or ReadWrite
     bool locked = false;  // the range is locked (set once the handle exists); only a locked one is given back
+    u64 mapped_at = 0;    // where svcMapTransferMemory put it (0: not mapped); the object stays alive while it is
 };
 
 enum class WaitKind : u8 { None, Lock, ConditionVariable, Address, Synchronization, Sleep };
@@ -140,6 +149,19 @@ void kernel_svc(Context& c, u32 number, u64 address);
 
 // Per-svc counters for the report: svc number -> calls.
 void svc_counts(std::vector<std::pair<u32, u64>>& out);
+
+// Supervisor calls beyond the NPDM's list. The gate lets through the NPDM's list and nothing else, except these: the in-process audio
+// renderer (the SDK's own server, bound by bind_audio.cpp) stands in for a system service, and the calls that service makes when it
+// maps the client's memory or creates its events are the service's own (CreateEvent 0x45, MapTransferMemory 0x51, UnmapTransferMemory
+// 0x52). The report lists every use with the instruction that made it and the function that called that stub.
+bool svc_extension_allowed(u32 number);
+struct SvcExtensionUse {
+    u32 number = 0;
+    u64 site = 0;    // the svc instruction
+    u64 caller = 0;  // x30 at the call: the SDK function that called the stub
+    u64 count = 0;
+};
+void svc_extension_uses(std::vector<SvcExtensionUse>& out);
 // Progress: a counter every state-changing kernel call bumps, for the watchdog.
 extern std::atomic<u64> g_progress;
 

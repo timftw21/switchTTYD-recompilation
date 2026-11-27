@@ -93,14 +93,17 @@ add_library(ttyd_core STATIC
     src/graphics/nvn_texture.cpp
     src/graphics/nvn_window.cpp
     src/recompiler/recompile.cpp
+    src/system/audio_checks.cpp
     src/system/bindings.cpp
     src/system/bind_account.cpp
     src/system/bind_aoc.cpp
+    src/system/bind_audio.cpp
     src/system/bind_csrng.cpp
     src/system/bind_err.cpp
     src/system/bind_fs.cpp
     src/system/bind_hid.cpp
     src/system/bind_lm.cpp
+    src/system/bind_movie.cpp
     src/system/bind_nv.cpp
     src/system/bind_oe.cpp
     src/system/bind_pctl.cpp

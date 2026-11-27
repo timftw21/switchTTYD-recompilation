@@ -91,10 +91,14 @@ public:
     // The native function that replaces the function at `offset` ("" when it is translated), and the registry symbol.
     const std::string& native_function(size_t module, u64 offset) const;
     static std::string native_name(std::string_view symbol) { return "bind_" + std::string(symbol); }
+    // True when native code serves an import no translated module defines (main's movie:: imports from subsdk0): calls to its binding
+    // go to the native function instead of the stop.
+    bool native_import(std::string_view symbol) const { return native_imports_.contains(std::string(symbol)); }
 
 private:
     std::vector<std::map<u64, std::vector<std::string>>> symbols_;
     std::vector<std::map<u64, std::string>> native_;  // per module: function offset -> registry symbol
+    std::set<std::string> native_imports_;            // registry symbols that stand in for imports (bindings)
     std::set<u32> trap_words_;
     std::string empty_;
 };

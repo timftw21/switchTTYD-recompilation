@@ -2,7 +2,10 @@
 // What the native bindings keep, for the run report and for step 5's input and settings (DESIGN.txt sections 3 and 11).
 // Each family has its own state in its own bind_<family>.cpp; this header names the few entry points other code uses.
 
+#include <vector>
+
 #include "common/json.h"
+#include "cpu/context.h"
 #include "system/platform_config.h"
 
 namespace ttyd {
@@ -39,7 +42,40 @@ struct ViState {
 };
 const ViState& vi_state();
 
+// nn::audio (bind_audio.cpp): the SDK's own audio renderer runs in-process (translated) and these bindings drive it, give it its platform
+// layer (the DSP stubs, the audio devices) and serve AudioOut. Everything is muted: the mixed output is measured (and written as a WAV
+// with --capture full), never played.
+struct AudioOptions {
+    bool capture_full = false;
+    fs::path capture_dir;  // audio.wav goes here with capture_full
+};
+void audio_start(const AudioOptions& options);  // once, before the guest starts: finds the SDK functions the bindings call, sizes the buffers
+// What the renderer produced since the run began (the self-test and the report read it).
+struct AudioStats {
+    u64 systems_started = 0;     // renderers that joined the loop (a restarted one counts again)
+    u64 systems_registered = 0;  // renderers in the loop now
+    u64 quanta = 0;           // command lists the DSP stand-in processed
+    u64 late_quanta = 0;      // quanta whose deadline had passed before the thread asked for the next one
+    u64 output_frames = 0;    // frames the device sinks received
+    u64 output_hash = 0;      // FNV-1a over the 16-bit samples, in order
+    u32 peak_voices = 0;      // the most voices playing in one quantum
+    u32 peak_sample = 0;      // the largest 16-bit magnitude
+    u32 channels = 0, rate = 0;
+    u64 audio_out_frames = 0, audio_out_released = 0;  // AudioOut: frames played, buffers released
+};
+AudioStats audio_stats();
+// The interleaved 16-bit frames of the last quantum's first device sink (for the self-test).
+std::vector<s16> audio_last_output();
+// The self-test keeps every frame the first device sink gets, in order (off by default: a run would keep them for ever).
+void audio_collect_output(bool on);
+std::vector<s16> audio_collected_output();
+// Lets AudioOut play: releases buffers whose samples have played and signals their events. Called from the audio thread every quantum and
+// from every AudioOut call; a guest thread's context is needed (the signal is a translated nn::os call).
+void audio_out_pump(Context& c);
+
 // The report sections, one per family; platform_report writes all of them under "platform".
+void audio_report(JsonWriter& json);
+void movie_report(JsonWriter& json);
 void oe_report(JsonWriter& json);
 void time_report(JsonWriter& json);
 void csrng_report(JsonWriter& json);

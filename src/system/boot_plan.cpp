@@ -92,7 +92,9 @@ void scan(Plan& plan, u32 id) {
             node.callees.push_back(callee);
             node.call_sites.push_back(site);
         } else if (t.kind == emit::Target::Kind::Binding) {
-            ++plan.bindings_reached[t.text];
+            // An import that native code serves counts as a bound native; any other is a stop waiting to be reached.
+            if (plan.program.native_import(t.text)) ++plan.natives_reached[t.text];
+            else ++plan.bindings_reached[t.text];
         } else {
             ++plan.unresolved_targets;
         }

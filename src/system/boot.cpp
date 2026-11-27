@@ -278,6 +278,11 @@ struct Ending {
         write_address(json, "site", end.address);
         json.field("arg", hex64(end.arg));
         if (!end.text.empty()) json.field("text", end.text);
+        if (end.reason == "memory_fault" && host_in_own_image(end.arg)) {  // arg is the host instruction that faulted: the guest function whose code it is in
+            HostFunctionIndex index;
+            index.build(*tables_installed());
+            if (const u64 guest = index.find(end.arg)) write_address(json, "faulting_guest_function", guest);
+        }
         json.field("thread", c.thread_id);
         write_address(json, "caller", c.x[30]);
         json.key("x").begin_array();
@@ -292,6 +297,19 @@ struct Ending {
     std::vector<std::pair<u32, u64>> svcs;
     svc_counts(svcs);
     for (const auto& [number, count] : svcs) json.begin_object().field("number", number).field("name", svc_name(number)).field("count", count).end_object();
+    json.end_array();
+
+    // The supervisor calls beyond the NPDM's list that the in-process audio server made (kernel.h): each with the svc instruction and the
+    // SDK function that called the stub, and how often.
+    json.key("svc_extensions").begin_array();
+    std::vector<SvcExtensionUse> extension_uses;
+    svc_extension_uses(extension_uses);
+    for (const SvcExtensionUse& use : extension_uses) {
+        json.begin_object().field("number", use.number).field("name", svc_name(use.number));
+        write_address(json, "site", use.site);
+        write_address(json, "caller", use.caller);
+        json.field("count", use.count).end_object();
+    }
     json.end_array();
 
     json.key("bindings").begin_object();
@@ -463,6 +481,11 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.romfs_root = paths.local / "romfs";
         nvn_start(nvn);
     }
+
+    AudioOptions audio;  // the SDK's renderer, driven natively (bind_audio.cpp); muted, with --capture full it also writes audio.wav
+    audio.capture_full = options.capture_full;
+    audio.capture_dir = paths.local / "captures" / "latest";
+    audio_start(audio);
 
     g_run.started = std::chrono::steady_clock::now();
     g_run.cpu_at_start = host_process_cpu_seconds();

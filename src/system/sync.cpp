@@ -214,17 +214,43 @@ u32 signal_to_address(u64 address, u32 type, s32 value, s32 count) {
 
 // ---- events and WaitSynchronization -----------------------------------------------------------------------------------
 
-u32 signal_event(u32 handle) {
+// The event a SignalEvent or ClearEvent handle names: the writable half of a pair, or (kept for events the runtime makes itself, which
+// have a single handle) the event.
+std::shared_ptr<KEvent> signalled_event(u32 handle) {
     const auto object = handle_get(handle);
-    if (!object || object->type != KObject::Type::Event) return result::kInvalidHandle;
-    event_signal(static_cast<KEvent&>(*object));
+    if (!object) return nullptr;
+    if (object->type == KObject::Type::WritableEvent) return static_cast<KWritableEvent&>(*object).parent;
+    if (object->type == KObject::Type::Event) return std::static_pointer_cast<KEvent>(object);
+    return nullptr;
+}
+
+u32 signal_event(u32 handle) {
+    const auto event = signalled_event(handle);
+    if (!event) return result::kInvalidHandle;
+    event_signal(*event);
     return result::kSuccess;
 }
 
 u32 clear_event(u32 handle) {
-    const auto object = handle_get(handle);
-    if (!object || object->type != KObject::Type::Event) return result::kInvalidHandle;
-    event_clear(static_cast<KEvent&>(*object));
+    const auto event = signalled_event(handle);
+    if (!event) return result::kInvalidHandle;
+    event_clear(*event);
+    return result::kSuccess;
+}
+
+// svcCreateEvent (0x45, beyond the NPDM's list: the in-process audio server's events, kernel.h) -> result, writable handle, readable
+// handle (Mesosphere: w0, w1, w2). One event; the writable handle signals and clears it, the readable one is waited on and reset.
+u32 create_event(u32& writable, u32& readable) {
+    const auto event = std::make_shared<KEvent>();
+    const u32 read_handle = handle_create(event);
+    if (read_handle == 0) return result::kOutOfHandles;
+    const u32 write_handle = handle_create(std::make_shared<KWritableEvent>(event));
+    if (write_handle == 0) {
+        handle_close(read_handle);
+        return result::kOutOfHandles;
+    }
+    writable = write_handle;
+    readable = read_handle;
     return result::kSuccess;
 }
 
@@ -245,7 +271,7 @@ u32 wait_synchronization(u64 handles_address, s32 count, s64 timeout, s32& index
         const u32 handle = reinterpret_cast<const u32*>(handles_address)[i];
         if (handle == kPseudoCurrentThread || handle == kPseudoCurrentProcess) return result::kInvalidHandle;
         objects[static_cast<size_t>(i)] = handle_get(handle);
-        if (!objects[static_cast<size_t>(i)]) return result::kInvalidHandle;
+        if (!objects[static_cast<size_t>(i)] || objects[static_cast<size_t>(i)]->type == KObject::Type::WritableEvent) return result::kInvalidHandle;  // the writable half cannot be waited on
     }
     KThread* self = current_thread();
     std::unique_lock lock(kernel_lock());
@@ -368,6 +394,13 @@ void sync_svc(Context& c, u32 number, u64 site) {
     switch (number) {
         case 0x11: c.x[0] = signal_event(static_cast<u32>(c.x[0])); break;
         case 0x12: c.x[0] = clear_event(static_cast<u32>(c.x[0])); break;
+        case 0x45: {
+            u32 writable = 0, readable = 0;
+            c.x[0] = create_event(writable, readable);
+            c.x[1] = c.x[0] == 0 ? writable : 0;
+            c.x[2] = c.x[0] == 0 ? readable : 0;
+            break;
+        }
         case 0x17: c.x[0] = reset_signal(static_cast<u32>(c.x[0])); break;
         case 0x18: {  // WaitSynchronization(_, handles, count, timeout) -> result, index
             s32 index = 0;

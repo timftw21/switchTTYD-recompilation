@@ -93,6 +93,8 @@ const char* nvn_name(u32 index) { return index < kNvnFunctionCount ? kNvnFunctio
 
 u64 nvn_driver_address(u32 index) { return g_sdk_base + kNvnFunctionNames[index].driver; }
 
+u64 nvn_sdk_base() { return g_sdk_base; }
+
 void nvn_call_driver(Context& c, u32 index) {
     const GuestFn fn = dispatch_find(nvn_driver_address(index));
     if (!fn) guest_stop(c, StopReason::DispatchMiss, c.x[30], nvn_driver_address(index), "an NVN driver function is not translated");

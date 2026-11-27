@@ -16,6 +16,7 @@
 #include "cpu/cpu_cases.h"
 #include "cpu/cpu_checks.h"
 #include "cpu/guest.h"
+#include "system/bindings.h"
 
 namespace ttyd {
 
@@ -183,10 +184,21 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
     report_profile.x_used = 0xFF;
     report_profile.v_used = 0x3;
 
+    // A function that native code replaces is not translated code: its dispatch entry runs the native function, which does what the platform
+    // needs and not what the original instructions did, so comparing the two (with random registers) tests nothing and a native that writes
+    // through its argument would fault on a random one. The list of functions stays the generated one, so the even sample of it does not move
+    // when a binding is added.
+    std::set<GuestFn> native_entries;
+    for (const NativeBinding& binding : native_bindings()) native_entries.insert(binding.fn);
+    u64 native_skipped = 0;
     for (size_t f = 0; f < chosen.size(); ++f) {
         const u64 address = chosen[f];
         const GuestFn fn = dispatch_find(address);
         if (!fn) fail("function-level run: {} has no translated entry", hex64(address));
+        if (native_entries.contains(fn)) {
+            ++native_skipped;
+            continue;
+        }
         Rng rng;
         rng.state = 0x9E3779B97F4A7C15ull ^ (address * 0xBF58476D1CE4E5B9ull);
         rng.next();
@@ -326,7 +338,7 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
     result.field("cases_per_function", cases_per_function).field("instruction_limit", kInstructionLimit);
     result.field("result_mismatches", result_mismatches).field("flag_mismatches", flag_mismatches).field("stray_writes", stray_writes);
     result.field("oracle_rejected", rejected).field("skipped", skipped).field("instruction_limit_hits", limit_hits).field("global_stores_compared", stores_checked);
-    result.field("flag_cases_accepted", known_flag_cases);
+    result.field("flag_cases_accepted", known_flag_cases).field("functions_replaced_by_native_code", native_skipped);
     result.key("accepted_flag_differences").begin_array();
     for (size_t k = 0; k < flag_rules().size(); ++k) {
         const FlagRule& rule = flag_rules()[k];

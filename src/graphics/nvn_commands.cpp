@@ -76,19 +76,22 @@ const char* nvn_command_name(u32 opcode) {
 //   i  a 32-bit integer (from x1, x2, ... in order)    q  a 64-bit integer or pointer, kept as a value    f  a float (from v0, v1, ...)
 //   pN a pointer whose N words are copied in           nN the same when it may be null: a presence word, then N words (zeros when null)
 //   aN an array of N-word elements, as many as the last i said
+//   d  a block of bytes the pointer points at, as many as the last q said, rounded up to whole words with zeros (UpdateUniformBuffer's data)
 //   T  the SetRenderTargets block (colour textures, their views, the depth texture and its view; see below)
 // Two passes over the spec: the first counts the words (so one check makes room), the second writes.
 void record_command(Context& c, u32 opcode, const char* spec) {
     NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
     unsigned next_int = 1, next_fp = 0;
     u32 total_words = 1, last_int = 0;
+    u64 last_quad = 0;
     for (const char* s = spec; *s;) {
         const char kind = *s++;
         u32 n = 0;
         while (*s >= '0' && *s <= '9') n = n * 10 + static_cast<u32>(*s++ - '0');
         switch (kind) {
             case 'i': last_int = arg32(c, next_int++); total_words += 1; break;
-            case 'q': ++next_int; total_words += 2; break;
+            case 'q': last_quad = arg(c, next_int++); total_words += 2; break;
+            case 'd': ++next_int; total_words += static_cast<u32>((last_quad + 3) / 4); break;
             case 'f': ++next_fp; total_words += 1; break;
             case 'p': ++next_int; total_words += n; break;
             case 'n': ++next_int; total_words += n + 1; break;
@@ -103,6 +106,7 @@ void record_command(Context& c, u32 opcode, const char* spec) {
     next_int = 1;
     next_fp = 0;
     last_int = 0;
+    last_quad = 0;
     auto copy_words = [&](u64 address, u32 words) {
         std::memcpy(out, reinterpret_cast<const void*>(address), u64{words} * 4);
         out += words;
@@ -121,7 +125,17 @@ void record_command(Context& c, u32 opcode, const char* spec) {
         while (*s >= '0' && *s <= '9') n = n * 10 + static_cast<u32>(*s++ - '0');
         switch (kind) {
             case 'i': last_int = arg32(c, next_int++); *out++ = last_int; break;
-            case 'q': { const u64 v = arg(c, next_int++); *out++ = static_cast<u32>(v); *out++ = static_cast<u32>(v >> 32); break; }
+            case 'q': { const u64 v = arg(c, next_int++); last_quad = v; *out++ = static_cast<u32>(v); *out++ = static_cast<u32>(v >> 32); break; }
+            case 'd': {
+                const u32 words = static_cast<u32>((last_quad + 3) / 4);
+                const u64 address = arg(c, next_int++);
+                if (words) {
+                    out[words - 1] = 0;  // the bytes past the data's end in the last word
+                    std::memcpy(out, reinterpret_cast<const void*>(address), last_quad);
+                }
+                out += words;
+                break;
+            }
             case 'f': *out++ = static_cast<u32>(c.v[next_fp++][0]); break;
             case 'p': copy_words(arg(c, next_int++), n); break;
             case 'n': copy_nullable(arg(c, next_int++), n); break;
@@ -409,9 +423,9 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
         // The memory a stream names: the buffers it binds and the indices it draws with. (Textures are named by handles in descriptor
         // pools, not by address here.)
         if (name == "BindVertexBuffer") capture_reference(u64_at(2), u64_at(4));
-        else if (name == "BindUniformBuffer") capture_reference(u64_at(3), u64_at(5));
-        else if (name == "BindVertexBuffers" || name == "BindUniformBuffers") {
-            const bool uniform = name == "BindUniformBuffers";
+        else if (name == "BindUniformBuffer" || name == "BindStorageBuffer") capture_reference(u64_at(3), u64_at(5));
+        else if (name == "BindVertexBuffers" || name == "BindUniformBuffers" || name == "BindStorageBuffers") {
+            const bool uniform = name != "BindVertexBuffers";  // stage, first, count, ranges (the vertex form has no stage)
             const u32 count = at[uniform ? 3 : 2];
             const u32* ranges = at + (uniform ? 4 : 3);
             for (u32 i = 0; i < count; ++i) capture_reference(u64{ranges[4 * i]} | (u64{ranges[4 * i + 1]} << 32), u64{ranges[4 * i + 2]} | (u64{ranges[4 * i + 3]} << 32));

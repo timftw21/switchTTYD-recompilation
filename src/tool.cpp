@@ -48,7 +48,7 @@ commands:
                --cases <n>      inputs per encoding (or function) instead of the defaults (96 or 400; 12)
   run        start the game on the translated code and report where it stops
                --headless       no window, muted (required; windowed play is ttyd)
-               --selftest <n>   run a check instead of the game: sync, platform, hang, threads, memory, cpu or graphics (exit 0 when it ends as named)
+               --selftest <n>   run a check instead of the game: sync, platform, audio, hang, threads, memory, cpu or graphics (exit 0 when it ends as named)
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
                --language <c>   the system language code the console reports (default en-US; ja, en-GB, fr-CA, es-419, ...)
                --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)

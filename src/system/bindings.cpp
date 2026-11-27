@@ -54,6 +54,7 @@ TTYD_NATIVE_DECLARE(_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb);
+TTYD_NATIVE_DECLARE(_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb);
 TTYD_NATIVE_DECLARE(_ZN2nn2vi10InitializeEv);
 TTYD_NATIVE_DECLARE(_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE);
 TTYD_NATIVE_DECLARE(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE);
@@ -76,6 +77,37 @@ TTYD_NATIVE_DECLARE(_ZN2nn4time10InitializeEv);
 TTYD_NATIVE_DECLARE(_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE);
 TTYD_NATIVE_DECLARE(_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE);
 TTYD_NATIVE_DECLARE(_ZN2nn4time8FinalizeEv);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventERKNS0_17AudioOutParameterE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio32CreateAudioRendererManagerByHipcEv);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio3dsp17SendCommandBufferEimmibm);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio3dsp4WaitEv);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio3dsp5StartEv);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server24AudioRenderSystemManager16InitializeUnsafeEv);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImplD2Ev);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail19ListAudioDeviceNameEPNS0_15AudioDeviceNameEij);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail21GetActiveChannelCountEv);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameEj);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEij);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameERKNS_6applet20AppletResourceUserIdEj);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEfRKNS_6applet20AppletResourceUserIdEj);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail27QueryAudioDeviceSystemEventEPjRKNS_6applet20AppletResourceUserIdE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameEj);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail33GetAudioSystemMasterVolumeSettingEPKNS0_15AudioDeviceNameE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail38QueryAudioDeviceInputNotificationEventEPjRKNS_6applet20AppletResourceUserIdE);
+TTYD_NATIVE_DECLARE(_ZN2nn5audio6server6detail39QueryAudioDeviceOutputNotificationEventEPjRKNS_6applet20AppletResourceUserIdE);
 TTYD_NATIVE_DECLARE(_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm);
 TTYD_NATIVE_DECLARE(_ZN2nn7account10InitializeEv);
 TTYD_NATIVE_DECLARE(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE);
@@ -83,6 +115,8 @@ TTYD_NATIVE_DECLARE(_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE);
 TTYD_NATIVE_DECLARE(_ZN2nn8settings25GetAvailableLanguageCodesEPNS0_12LanguageCodeEi);
 TTYD_NATIVE_DECLARE(_ZN2nv18InitializeGraphicsEPvm);
 TTYD_NATIVE_DECLARE(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_);
+TTYD_NATIVE_DECLARE(_ZN5movie11SetCoreMaskEm);
+TTYD_NATIVE_DECLARE(_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_);
 TTYD_NATIVE_DECLARE(nvnBootstrapLoader);
 
 namespace ttyd {
@@ -90,7 +124,7 @@ namespace ttyd {
 namespace {
 
 // One call counter per row, in row order (TTYD_NATIVE counts into it through binding_counter).
-std::atomic<u64> g_counts[128];
+std::atomic<u64> g_counts[256];
 constexpr int kFirstCounter = __COUNTER__ + 1;
 
 // Sorted by symbol. Status IntentionallyEmpty rows need a row in knowledge/platform-bindings.tsv. TTYD_WRAP rows keep the translated
@@ -142,6 +176,7 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb, Implemented),
     TTYD_ROW(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb, Implemented),
     TTYD_ROW(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb, Implemented),
+    TTYD_WRAP(_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb),
     TTYD_ROW(_ZN2nn2vi10InitializeEv, IntentionallyEmpty),
     TTYD_ROW(_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE, Implemented),
     TTYD_ROW(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE, Implemented),
@@ -164,6 +199,37 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE, Implemented),
     TTYD_ROW(_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE, Implemented),
     TTYD_ROW(_ZN2nn4time8FinalizeEv, Implemented),
+    TTYD_ROW(_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf, Implemented),
+    TTYD_WRAP(_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE),
+    TTYD_WRAP(_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE),
+    TTYD_ROW(_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventERKNS0_17AudioOutParameterE, Implemented),
+    TTYD_ROW(_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE, Implemented),
+    TTYD_ROW(_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE, Implemented),
+    TTYD_ROW(_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE, Implemented),
+    TTYD_ROW(_ZN2nn5audio32CreateAudioRendererManagerByHipcEv, Implemented),
+    TTYD_ROW(_ZN2nn5audio3dsp17SendCommandBufferEimmibm, Implemented),
+    TTYD_ROW(_ZN2nn5audio3dsp4WaitEv, Implemented),
+    TTYD_ROW(_ZN2nn5audio3dsp5StartEv, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server24AudioRenderSystemManager16InitializeUnsafeEv, Implemented),
+    TTYD_WRAP(_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImplD2Ev),
+    TTYD_ROW(_ZN2nn5audio6server6detail19ListAudioDeviceNameEPNS0_15AudioDeviceNameEij, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail21GetActiveChannelCountEv, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameEj, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEij, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameERKNS_6applet20AppletResourceUserIdEj, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEfRKNS_6applet20AppletResourceUserIdEj, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail27QueryAudioDeviceSystemEventEPjRKNS_6applet20AppletResourceUserIdE, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameEj, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail33GetAudioSystemMasterVolumeSettingEPKNS0_15AudioDeviceNameE, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail38QueryAudioDeviceInputNotificationEventEPjRKNS_6applet20AppletResourceUserIdE, Implemented),
+    TTYD_ROW(_ZN2nn5audio6server6detail39QueryAudioDeviceOutputNotificationEventEPjRKNS_6applet20AppletResourceUserIdE, Implemented),
     TTYD_ROW(_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm, Implemented),
     TTYD_ROW(_ZN2nn7account10InitializeEv, Implemented),
     TTYD_ROW(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE, Implemented),
@@ -171,11 +237,13 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn8settings25GetAvailableLanguageCodesEPNS0_12LanguageCodeEi, Implemented),
     TTYD_ROW(_ZN2nv18InitializeGraphicsEPvm, IntentionallyEmpty),
     TTYD_ROW(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, IntentionallyEmpty),
+    TTYD_ROW(_ZN5movie11SetCoreMaskEm, IntentionallyEmpty),
+    TTYD_ROW(_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, IntentionallyEmpty),
     TTYD_ROW(nvnBootstrapLoader, Implemented),
     {nullptr, nullptr, BindingStatus::Implemented, nullptr, false},  // end marker
 };
 constexpr size_t kBindingCount = sizeof(kBindings) / sizeof(kBindings[0]) - 1;
-static_assert(kBindingCount <= 128, "grow g_counts");
+static_assert(kBindingCount <= 256, "grow g_counts");
 
 }  // namespace
 
@@ -187,16 +255,16 @@ std::atomic<u64>& binding_counter(std::string_view symbol) {
 }
 
 namespace {
-std::atomic<u64> g_first_order[128];  // per row: 1 + how many bindings were first used before it
+std::atomic<u64> g_first_order[256];  // per row: 1 + how many bindings were first used before it
 std::atomic<u64> g_first_sequence{0};
 }  // namespace
 
 void binding_first_call(std::atomic<u64>& calls) {
-    if (&calls >= g_counts && &calls < g_counts + 128) g_first_order[&calls - g_counts].store(++g_first_sequence, std::memory_order_relaxed);
+    if (&calls >= g_counts && &calls < g_counts + 256) g_first_order[&calls - g_counts].store(++g_first_sequence, std::memory_order_relaxed);
 }
 
 u64 binding_first_call_order(const NativeBinding& binding) {
-    return binding.calls >= g_counts && binding.calls < g_counts + 128 ? g_first_order[binding.calls - g_counts].load(std::memory_order_relaxed) : 0;
+    return binding.calls >= g_counts && binding.calls < g_counts + 256 ? g_first_order[binding.calls - g_counts].load(std::memory_order_relaxed) : 0;
 }
 
 void platform_report(JsonWriter& json) {
@@ -210,6 +278,8 @@ void platform_report(JsonWriter& json) {
     account_report(json);
     nv_report(json);
     vi_report(json);
+    audio_report(json);
+    movie_report(json);
     hid_report(json);
     fs_report(json);
     json.end_object();

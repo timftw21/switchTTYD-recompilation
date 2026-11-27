@@ -47,8 +47,15 @@ Program::Program(const ProgramAnalysis& a, std::set<u32> trap_words, const std::
                     found.insert(name);
                     native_[m].emplace(offset, name);
                 }
-    for (const std::string& name : native)
-        if (!found.contains(name)) fail("the native binding {} matches no function exported by main or sdk", name);
+    // A native that no translated module defines may stand in for an import (main's movie:: functions, which subsdk0 provides and is not
+    // translated): its binding then calls the native function.
+    std::set<std::string> imports;
+    for (const Binding& b : a.program->bindings) imports.insert(b.symbol);
+    for (const std::string& name : native) {
+        if (found.contains(name)) continue;
+        if (!imports.contains(name)) fail("the native binding {} matches no function exported by main or sdk and no import of the program", name);
+        native_imports_.insert(name);
+    }
 }
 
 const std::string& Program::native_function(size_t module, u64 offset) const {
@@ -96,7 +103,7 @@ Target Program::resolve(u64 address) const {
         }
         if (const Binding* b = analysis.program->binding_at(at)) {
             t.kind = Target::Kind::Binding;
-            t.name = binding_name(b->index);
+            t.name = native_import(b->symbol) ? native_name(b->symbol) : binding_name(b->index);
             t.text = b->symbol;
             return t;
         }

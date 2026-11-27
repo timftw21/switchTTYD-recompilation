@@ -139,15 +139,20 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     const LinkedProgram& linked = *analysis.program;
     {
         std::string text = kHeader;
-        for (const Binding& b : linked.bindings) text += std::format("void {}(Context& c) {{ guest_stop(c, StopReason::UnimplementedBinding, 0x{:x}ull, 0, \"{}\"); }}\n", emit::Program::binding_name(b.index), b.address, escape(b.symbol));
+        // An import that native code serves (main's movie:: functions) has no stop: its entry and its callers name the native function.
+        auto entry_name = [&](const Binding& b) { return program.native_import(b.symbol) ? emit::Program::native_name(b.symbol) : emit::Program::binding_name(b.index); };
+        for (const Binding& b : linked.bindings) {
+            if (program.native_import(b.symbol)) text += std::format("void {}(Context& c);\n", entry_name(b));
+            else text += std::format("void {}(Context& c) {{ guest_stop(c, StopReason::UnimplementedBinding, 0x{:x}ull, 0, \"{}\"); }}\n", entry_name(b), b.address, escape(b.symbol));
+        }
         text += "\nextern const GuestBinding kGuestBindings[];\nextern const size_t kGuestBindingCount;\n";
         text += "const GuestBinding kGuestBindings[] = {\n";
         for (const Binding& b : linked.bindings)
-            text += std::format("    {{0x{:x}ull, \"{}\", \"{}\", &{}}},\n", b.address, escape(b.symbol), escape(b.provider), emit::Program::binding_name(b.index));
+            text += std::format("    {{0x{:x}ull, \"{}\", \"{}\", &{}}},\n", b.address, escape(b.symbol), escape(b.provider), entry_name(b));
         text += "    {0, nullptr, nullptr, nullptr}};\n";
         text += std::format("const size_t kGuestBindingCount = {};\n", linked.bindings.size());
         out.put("bindings.cpp", text);
-        for (const Binding& b : linked.bindings) dispatch.push_back({b.address, emit::Program::binding_name(b.index)});
+        for (const Binding& b : linked.bindings) dispatch.push_back({b.address, entry_name(b)});
     }
 
     // ---- dispatch parts --------------------------------------------------------------------------------------------

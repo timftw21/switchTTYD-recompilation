@@ -143,6 +143,35 @@ derive, such as trap words and data inside `.text`) and
   picks the IPC service when the renderer parameter's execution mode (+44) is
   0 (automatic) and its own in-process renderer
   (`nn::audio::server::AudioRendererManagerImpl`) when it is 1 (manual).
+  The game asks for 48 kHz, 240 samples (5 ms), 96 voices and one 6-channel
+  device sink, `MainAudioOut`.
+- **The in-process renderer:** the SDK's server and software DSP (about 560
+  functions) need no IPC, but four pieces of the console are missing from it:
+  - nothing calls `AudioRenderSystemManager::Add` (sdk 0x207968);
+  - its thread asks for nn priority -8, a system priority outside the NPDM's
+    range (the run uses 0, the application's highest);
+  - `dsp::Wait`, `dsp::Start` and `dsp::SendCommandBuffer` are empty stubs
+    (sdk 0x220510, 0x220470, 0x220500), the DSP's porting boundary;
+  - the device sink command (type 0x13) is skipped by the processor, because
+    the DSP plays it.
+
+  The server creates its system events in-process (`SystemEventHolderPool`,
+  interProcess = false), so a client in the same process gets no handle to
+  wait on; the run makes them kernel events. It maps the client's work buffer
+  with `svcMapTransferMemory` at random addresses in the ASLR region.
+  `AudioRendererHandle` is two words, passed in x0 and x1.
+- **Textures:** NVN texture targets are 0 = 1D, 1 = 2D, 2 = 3D. The driver's
+  format table has 48-byte entries at sdk 0xd015f8 (block width and height at
+  +8 and +9, bytes per block at +16). The block-linear block shape comes from
+  sdk 0x48f9b0. 2D block heights step at 1.5 × the height (15, 31, 63, 127
+  rows). 3D blocks are one GOB tall, and their depths step at 1.5 × the depth
+  (1, 3, 7, 15).
+- **First frames:** the first frame has 1 submit, 2 draws, 11 clears and 23
+  textures (two 1920×1080 swap-chain images and a 1600×900 set of render
+  targets). Each frame calls `nvnQueueFlush` once. In 30 frames the game
+  inserts 76 debug markers and writes texels once.
 - **Generated code:** 574 files, 238 MB of C++. A clean build takes about 5
   minutes on 3 workers, at most 340 MB per compiler process. A headless run to
-  the audio set-up takes 0.8 s and peaks at 377 MB.
+  the first present takes 1.9 s and peaks at 565 MB; 30 frames take 3.4 s and
+  peak at 990 MB, most of it heap the game clears. Rendering one 5 ms audio
+  quantum takes a median of 40 µs (p99 85 µs).

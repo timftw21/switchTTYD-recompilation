@@ -393,6 +393,65 @@ u32 unmap_physical_memory(u64 address, u64 size) {
     g_physical_bytes -= size;
     return result::kSuccess;
 }
+
+// MapTransferMemory and UnmapTransferMemory (0x51 and 0x52, beyond the NPDM's list: the in-process audio server maps the client's work
+// buffer as the system service would, kernel.h). Mesosphere's checks: aligned, the permission equal to the one the transfer memory was
+// created with, the size the whole range, one mapping at a time, and the address in the address space the ASLR info describes but not in the
+// heap region nor the alias region (CanContain for the Transfered state; the SDK's nn::os picks random addresses in the ASLR region and
+// tries again on this answer, trace of the audio self-test: GetInfo 0xC and 0xD, then MapTransferMemory until one is accepted). The mapping always gets read and write
+// access; the permission only says what the owner keeps (None here: the SDK passes 0 both ways), and the owner's pages stay locked
+// until the handle is closed. The model is MapMemory's: the range appears at `address` as a copy and unmapping copies it back.
+std::map<u64, std::shared_ptr<KTransferMemory>> g_mapped_transfers;  // address -> the memory (alive while mapped, even if its handle closes)
+
+u32 map_transfer_memory(u32 handle, u64 address, u64 size, u32 perm) {
+    if (!aligned4k(address)) return result::kInvalidAddress;
+    if (size == 0 || !aligned4k(size)) return result::kInvalidSize;
+    if (address + size < address) return result::kInvalidCurrentMemory;
+    if (perm != kPermNone && perm != kPermRead && perm != kPermReadWrite) return result::kInvalidNewMemoryPermission;
+    const auto object = handle_get(handle);
+    if (!object || object->type != KObject::Type::TransferMemory) return result::kInvalidHandle;
+    const auto memory = std::static_pointer_cast<KTransferMemory>(object);
+    auto overlaps = [&](u64 region_begin, u64 region_size) { return address < region_begin + region_size && region_begin < address + size; };
+    if (!inside(address, size, g_space.aslr_base, g_space.aslr_size) || overlaps(g_space.heap_base, g_space.heap_size_max) || overlaps(g_space.alias_base, g_space.alias_size))
+        return result::kInvalidCurrentMemory;
+    std::lock_guard lock(kernel_lock());
+    if (size != memory->size) return result::kInvalidSize;
+    if (perm != memory->permission || memory->mapped_at != 0) return result::kInvalidState;
+    for (u64 at = address; at < address + size;) {  // the destination must be free
+        if (block_at(at) != g_blocks.end()) return result::kInvalidCurrentMemory;
+        const auto next = g_blocks.upper_bound(at);
+        at = next == g_blocks.end() ? address + size : next->first;
+    }
+    arena_commit(address, size);  // zeroed read/write memory: the ASLR region has no demand range (only the heap and the alias region do)
+    arena_protect(memory->address, size, ArenaAccess::ReadWrite);  // the owner's pages are locked: open them for the copy only
+    std::memcpy(reinterpret_cast<void*>(address), reinterpret_cast<const void*>(memory->address), size);
+    arena_protect(memory->address, size, ArenaAccess::None);
+    assign(address, size, {0, kAlias, kPermReadWrite, 0});
+    memory->mapped_at = address;
+    g_mapped_transfers[address] = memory;
+    return result::kSuccess;
+}
+
+u32 unmap_transfer_memory(u32 handle, u64 address, u64 size) {
+    if (!aligned4k(address)) return result::kInvalidAddress;
+    if (size == 0 || !aligned4k(size)) return result::kInvalidSize;
+    if (address + size < address) return result::kInvalidCurrentMemory;
+    const auto object = handle_get(handle);
+    if (!object || object->type != KObject::Type::TransferMemory) return result::kInvalidHandle;
+    const auto memory = std::static_pointer_cast<KTransferMemory>(object);
+    std::lock_guard lock(kernel_lock());
+    if (size != memory->size) return result::kInvalidSize;
+    if (memory->mapped_at == 0) return result::kInvalidState;
+    if (memory->mapped_at != address) return result::kInvalidCurrentMemory;
+    arena_protect(memory->address, size, ArenaAccess::ReadWrite);
+    std::memcpy(reinterpret_cast<void*>(memory->address), reinterpret_cast<const void*>(address), size);
+    arena_protect(memory->address, size, ArenaAccess::None);
+    arena_decommit(address, size);  // back to reserved: zero on the next commit
+    assign(address, size, {0, kFree, kPermNone, 0});
+    memory->mapped_at = 0;
+    g_mapped_transfers.erase(address);
+    return result::kSuccess;
+}
 }  // namespace
 
 void memory_unlock_transfer(u64 address, u64 size) {
@@ -433,6 +492,8 @@ void memory_svc(Context& c, u32 number, u64 site) {
             c.x[1] = c.x[0] == 0 ? handle : 0;
             break;
         }
+        case 0x51: c.x[0] = map_transfer_memory(static_cast<u32>(c.x[0]), c.x[1], c.x[2], static_cast<u32>(c.x[3])); break;   // (handle, address, size, permission)
+        case 0x52: c.x[0] = unmap_transfer_memory(static_cast<u32>(c.x[0]), c.x[1], c.x[2]); break;                          // (handle, address, size)
         case 0x2C: c.x[0] = map_physical_memory(c.x[0], c.x[1]); break;
         case 0x2D: c.x[0] = unmap_physical_memory(c.x[0], c.x[1]); break;
         case 0x06: {  // QueryMemory(MemoryInfo*, _, address) -> result, page info

@@ -189,12 +189,13 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
 
     // ---- textures: the driver's layout code and the block-linear rule -------------------------------------------------------------------
     const u64 texture_builder = storage(128);
-    auto sizes = [&](u32 target, u32 format, u32 width, u32 height, u32 flags, u32 levels = 1) {
+    auto sizes = [&](u32 target, u32 format, u32 width, u32 height, u32 flags, u32 levels = 1, u32 depth = 0) {
         call(c, "TextureBuilderSetDefaults", {texture_builder});
         call(c, "TextureBuilderSetDevice", {texture_builder, device});
         call(c, "TextureBuilderSetTarget", {texture_builder, target});
         call(c, "TextureBuilderSetFormat", {texture_builder, format});
-        call(c, "TextureBuilderSetSize2D", {texture_builder, width, height});
+        if (depth) call(c, "TextureBuilderSetSize3D", {texture_builder, width, height, depth});
+        else call(c, "TextureBuilderSetSize2D", {texture_builder, width, height});
         call(c, "TextureBuilderSetFlags", {texture_builder, flags});
         call(c, "TextureBuilderSetLevels", {texture_builder, levels});
         return std::pair<u64, u64>{call(c, "TextureBuilderGetStorageSize", {texture_builder}), call(c, "TextureBuilderGetStorageAlignment", {texture_builder})};
@@ -216,6 +217,52 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             if (alignment != 512 && alignment != 0x10000 && alignment != 0x1000) disagreement += std::format(" {}x{} alignment {};", t.w, t.h, alignment);
         }
         check("texture: RGBA8 2D sizes from the driver's layout code equal the block-linear rule (GOB 64 x 8, block height up to 16 GOBs)", rule_agrees, disagreement);
+        {
+            // The rule nvnTextureWriteTexels lays texels out by (nvn_texture.cpp) against the driver's own size answers, over shapes of
+            // four formats (1 byte, 4 bytes, 16 bytes, a 4 x 4 block of 8 bytes), 2D and 3D, odd sizes and depths either side of each
+            // block-depth step: if the block height or depth rule were wrong anywhere in them the sizes would differ.
+            struct Shape {
+                u32 w, h;
+            };
+            const Shape flat[] = {{1, 1}, {8, 8}, {31, 17}, {64, 64}, {100, 3}, {333, 77}, {512, 40}, {1024, 1024}, {16, 200}, {1920, 1080}, {7, 129}};
+            const u32 depths[] = {2, 3, 5, 8, 9, 16, 17, 32, 33, 40, 64};
+            const Shape slices[] = {{8, 8}, {32, 32}, {64, 16}, {17, 5}, {256, 130}};
+            u32 compared = 0, differing = 0;
+            std::string differences;
+            auto compare = [&](u32 target, u32 format, u32 w, u32 h, u32 d) {
+                const u64 driver = sizes(target, format, w, h, 0, 1, target == 2 ? d : 0).first;
+                const u64 rule = nvn_block_linear_size(target, format, w, h, d);
+                ++compared;
+                if (driver != rule && ++differing <= 6) differences += std::format(" target {} format {} {}x{}x{}: driver {} rule {};", target, format, w, h, d, driver, rule);
+            };
+            for (const u32 format : {1u, 0x25u, 0x30u, 0x41u}) {
+                for (const Shape& s : flat) compare(kTarget2D, format, s.w, s.h, 1);
+                for (const Shape& s : slices)
+                    for (const u32 d : depths) compare(2, format, s.w, s.h, d);
+            }
+            check("texture: the block-linear rule texel access uses equals the driver's storage size over 2D and 3D shapes of four formats", differing == 0,
+                  std::format("{} of {} differ:{}", differing, compared, differences));
+            // The block shape itself (not only the sizes it makes, which agree for shapes that pad alike): the driver's own function for
+            // it (sdk 0x48f9b0: out, bytes per block, 1, 1, dimension class, width, height in blocks, depth) over every height up to 600
+            // and every depth up to 80. The out words are [width log2, height log2, depth log2].
+            u32 shapes_compared = 0, shapes_differing = 0;
+            std::string shape_differences;
+            const u64 out_words = storage(16);
+            for (const bool three_d : {false, true})
+                for (u32 n = 1; n <= (three_d ? 80u : 600u); ++n) {
+                    std::memset(reinterpret_cast<void*>(out_words), 0xFF, 16);
+                    nvn_driver_call(c, 0x48f9b0, {out_words, 4, 1, 1, three_d ? 3u : 2u, 64, three_d ? 64u : n, three_d ? n : 1u});
+                    const u32* driver = reinterpret_cast<const u32*>(out_words);
+                    u32 tall = 0, deep = 0;
+                    nvn_block_shape(three_d, n, &tall, &deep);
+                    ++shapes_compared;
+                    if (driver[0] != 0 || driver[1] != tall || driver[2] != deep) {
+                        if (++shapes_differing <= 8) shape_differences += std::format(" {} {}: driver [{} {} {}] rule [0 {} {}];", three_d ? "3D depth" : "2D height", n, driver[0], driver[1], driver[2], tall, deep);
+                    }
+                }
+            check("texture: the block shape rule equals the driver's own function for every 2D height to 600 and 3D depth to 80", shapes_differing == 0,
+                  std::format("{} of {} differ:{}", shapes_differing, shapes_compared, shape_differences));
+        }
         const auto plain = sizes(kTarget2D, kRgba8, 256, 256, 0);
         check("texture: an incompressible texture aligns to a GOB (512)", plain.second == 512, std::format("{}", plain.second));
         const auto compressible = sizes(kTarget2D, kRgba8, 1920, 1080, 0x8);
@@ -272,6 +319,139 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         const u64 texture_pool = storage(64);
         check("texture: a texture pool initializes and registers the texture", call(c, "TexturePoolInitialize", {texture_pool, texture_memory_pool, 0x80000, 64}) == 1 &&
               (call(c, "TexturePoolRegisterTexture", {texture_pool, 3, texture, 0}), true) && call(c, "TexturePoolGetSize", {texture_pool}) == 64);
+        {
+            // Texel access: texels written linearly land in the block-linear places and read back the same.
+            auto make_texture = [&](u32 target, u32 format, u32 w, u32 h, u32 d, u64 offset) -> u64 {
+                const u64 builder = storage(128), tex = storage(256);
+                call(c, "TextureBuilderSetDefaults", {builder});
+                call(c, "TextureBuilderSetDevice", {builder, device});
+                call(c, "TextureBuilderSetTarget", {builder, target});
+                call(c, "TextureBuilderSetFormat", {builder, format});
+                if (target == 2) call(c, "TextureBuilderSetSize3D", {builder, w, h, d});
+                else call(c, "TextureBuilderSetSize2D", {builder, w, h});
+                call(c, "TextureBuilderSetStorage", {builder, texture_memory_pool, offset});
+                return call(c, "TextureInitialize", {tex, builder}) == 1 ? tex : 0;
+            };
+            struct Region {
+                s32 x, y, z, w, h, d;
+            };
+            // Every texel of a texture is written once with its own number; the storage then holds each number exactly once.
+            auto permutation = [&](u32 target, u32 format, u32 w, u32 h, u32 d, u64 offset, const char* what) {
+                const u64 tex = make_texture(target, format, w, h, d, offset);
+                const u32 bytes = format == 1 ? 1 : 4;
+                const u64 count = u64{w} * h * d, size = tex ? call(c, "TextureGetStorageSize", {tex}) : 0;
+                std::memset(reinterpret_cast<void*>(texture_pool_memory + offset), 0, size);
+                std::vector<u32> linear(count * bytes / 4 + 1);
+                auto* bytes_in = reinterpret_cast<u8*>(linear.data());
+                for (u64 i = 0; i < count; ++i) {
+                    if (bytes == 1) bytes_in[i] = static_cast<u8>(i % 251 + 1);
+                    else linear[i] = static_cast<u32>(i + 1);
+                }
+                const Region region{0, 0, 0, static_cast<s32>(w), static_cast<s32>(h), static_cast<s32>(d)};
+                call(c, "TextureWriteTexels", {tex, 0, reinterpret_cast<u64>(&region), reinterpret_cast<u64>(linear.data())});
+                // Each byte value the pattern holds appears as often in the storage as in the linear data, and nowhere else is written.
+                std::vector<u32> wanted(256, 0), found(256, 0);
+                u64 touched = 0;
+                for (u64 i = 0; i < count * bytes; ++i) ++wanted[bytes_in[i]];
+                const auto* stored = reinterpret_cast<const u8*>(texture_pool_memory + offset);
+                for (u64 i = 0; i < size; ++i) {
+                    ++found[stored[i]];
+                    touched += stored[i] != 0;
+                }
+                bool same = true;
+                for (u32 v = 1; v < 256; ++v) same &= wanted[v] == found[v];
+                std::vector<u32> back(linear.size(), 0);
+                call(c, "TextureReadTexels", {tex, 0, reinterpret_cast<u64>(&region), reinterpret_cast<u64>(back.data())});
+                const bool round_trip = std::memcmp(back.data(), linear.data(), count * bytes) == 0;
+                check(std::string("texture: texel access ") + what + ": every texel lands once inside the storage and reads back",
+                      tex && same && round_trip && size > 0, std::format("size {} touched {} same {} round trip {}", size, touched, same, round_trip));
+                return tex;
+            };
+            const u64 rgba_128 = permutation(1, 0x25, 128, 128, 1, 0x20000, "2D RGBA8 128 x 128");
+            permutation(1, 0x25, 100, 37, 1, 0x40000, "2D RGBA8 100 x 37 (a partial last GOB column and block)");
+            permutation(1, 1, 8, 8, 1, 0x50000, "2D R8 8 x 8");
+            permutation(2, 0x25, 32, 32, 32, 0x60000, "3D RGBA8 32 x 32 x 32 (the shape of the game's 3D texture)");
+            permutation(2, 0x25, 20, 11, 5, 0x80000, "3D RGBA8 20 x 11 x 5");
+            // The driver's own swizzle (sdk 0x4437b0, what nvnTextureWriteTexels calls, 0x4605b0) over the same texels: dst, src, the byte range of a row,
+            // the row range, the source's row stride, the block's three log2 shapes (width, height, depth in GOBs), then on the stack the GOB columns
+            // of a row. The whole storage the native write fills must equal the storage the driver's routine fills, for 2D shapes of four formats.
+            {
+                struct Shape {
+                    u32 format, w, h;
+                };
+                const Shape shapes[] = {{0x25, 100, 37}, {0x25, 128, 128}, {0x25, 33, 300}, {1, 8, 8}, {1, 61, 90}, {0x30, 17, 9}, {0x41, 40, 28}, {0x41, 64, 100}, {0x25, 1, 1}, {0x25, 512, 12}};
+                u32 compared = 0, differing = 0;
+                std::string detail;
+                for (const Shape& s : shapes) {
+                    u32 bw = 1, bh = 1, bytes = 0;
+                    nvn_format_block(s.format, &bw, &bh, &bytes);
+                    const u32 width_blocks = (s.w + bw - 1) / bw, height_blocks = (s.h + bh - 1) / bh, row_bytes = width_blocks * bytes;
+                    const u64 tex = make_texture(1, s.format, s.w, s.h, 1, 0x90000);
+                    const u64 size = tex ? call(c, "TextureGetStorageSize", {tex}) : 0;
+                    if (!tex || size == 0 || size > 0x40000) {
+                        ++differing;
+                        detail += std::format(" format {} {}x{}: no texture;", s.format, s.w, s.h);
+                        continue;
+                    }
+                    std::vector<u8> linear(static_cast<size_t>(row_bytes) * height_blocks);
+                    for (size_t i = 0; i < linear.size(); ++i) linear[i] = static_cast<u8>(i * 131 + (i >> 8) * 17 + 1);
+                    std::memset(reinterpret_cast<void*>(texture_pool_memory + 0x90000), 0, size);
+                    const Region region{0, 0, 0, static_cast<s32>(s.w), static_cast<s32>(s.h), 1};
+                    call(c, "TextureWriteTexels", {tex, 0, reinterpret_cast<u64>(&region), reinterpret_cast<u64>(linear.data())});
+                    std::vector<u8> reference(size, 0);
+                    u32 tall = 0, deep = 0;
+                    nvn_block_shape(false, height_blocks, &tall, &deep);
+                    const u32 params[3] = {0, tall, deep};
+                    const u64 columns = (u64{row_bytes} + 63) / 64;
+                    c.sp -= 64;  // the thread's sp is the top of its stack: room for the ninth argument, which the callee reads at [sp] on entry
+                    *reinterpret_cast<u32*>(c.sp) = static_cast<u32>(columns);
+                    nvn_driver_call(c, 0x4437b0, {reinterpret_cast<u64>(reference.data()), reinterpret_cast<u64>(linear.data()), 0, row_bytes, 0, height_blocks, row_bytes,
+                                                  reinterpret_cast<u64>(params)});
+                    c.sp += 64;
+                    ++compared;
+                    size_t first_difference = size;
+                    for (size_t i = 0; i < size; ++i)
+                        if (reference[i] != reinterpret_cast<const u8*>(texture_pool_memory + 0x90000)[i]) {
+                            first_difference = i;
+                            break;
+                        }
+                    if (first_difference != size) {
+                        ++differing;
+                        detail += std::format(" format {} {}x{}: first difference at byte {} of {};", s.format, s.w, s.h, first_difference, size);
+                    }
+                }
+                check("texture: the native texel write fills the storage as the driver's own swizzle does (2D, four formats, ten shapes)", differing == 0 && compared == std::size(shapes),
+                      std::format("{} of {} differ:{}", differing, compared, detail));
+            }
+            // Where texels land (the 128 x 128 RGBA8 texture: 8 GOB columns, 16 GOB rows, one block of 16 GOBs per column): texel (3, 5)
+            // is in the first GOB at the interleaved offset, texel (20, 9) in the second column's block, second GOB.
+            {
+                const u8* base = reinterpret_cast<const u8*>(texture_pool_memory + 0x20000);
+                u32 at_3_5 = 0, at_20_9 = 0;
+                std::memcpy(&at_3_5, base + 156, 4);     // (x byte 12, row 5): (5 / 2) * 64 + (5 % 2) * 16 + 12
+                std::memcpy(&at_20_9, base + 8752, 4);   // (x byte 80, row 9): column 1 of 8192-byte blocks + GOB row 1 * 512 + 32 + 16
+                check("texture: texels land at the GOB offsets (3, 5) -> 156 and (20, 9) -> 8752", at_3_5 == 5 * 128 + 3 + 1 && at_20_9 == 9 * 128 + 20 + 1, std::format("{} {}", at_3_5, at_20_9));
+            }
+            // Strided access: a 16 x 8 window of the texture at (8, 8) read into a buffer with its own row stride, then written back from it.
+            {
+                std::vector<u8> wide(8 * 256, 0xEE);
+                const Region window{8, 8, 0, 16, 8, 1};
+                call(c, "TextureReadTexelsStrided", {rgba_128, 0, reinterpret_cast<u64>(&window), reinterpret_cast<u64>(wide.data()), 256, 0});
+                bool ok = true;
+                for (u32 row = 0; row < 8; ++row)
+                    for (u32 col = 0; col < 16; ++col) {
+                        u32 value = 0;
+                        std::memcpy(&value, wide.data() + row * 256 + col * 4, 4);
+                        ok &= value == (8 + row) * 128 + (8 + col) + 1;
+                    }
+                bool padding = true;
+                for (u32 row = 0; row < 8; ++row)
+                    for (u32 i = 64; i < 256; ++i) padding &= wide[row * 256 + i] == 0xEE;
+                check("texture: a strided read of a window returns its texels and leaves the padding between rows alone", ok && padding);
+            }
+            // Cache maintenance for texels is nothing here (platform-bindings.tsv).
+            check("texture: nvnTextureFlushTexels and InvalidateTexels do nothing", (call(c, "TextureFlushTexels", {rgba_128, 0, 0}), call(c, "TextureInvalidateTexels", {rgba_128, 0, 0}), true));
+        }
         const u64 sampler_builder = storage(64), sampler = storage(128);
         call(c, "SamplerBuilderSetDefaults", {sampler_builder});
         call(c, "SamplerBuilderSetDevice", {sampler_builder, device});

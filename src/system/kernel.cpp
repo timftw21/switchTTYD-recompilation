@@ -36,6 +36,7 @@ const char* svc_name(u32 n) {
         case 0x2D: return "UnmapPhysicalMemory"; case 0x2F: return "GetLastThreadInfo"; case 0x32: return "SetThreadActivity";
         case 0x33: return "GetThreadContext3"; case 0x34: return "WaitForAddress"; case 0x35: return "SignalToAddress";
         case 0x36: return "SynchronizePreemptionState"; case 0x5F: return "FlushProcessDataCache";
+        case 0x45: return "CreateEvent"; case 0x51: return "MapTransferMemory"; case 0x52: return "UnmapTransferMemory";
         default: return "?";
     }
 }
@@ -68,6 +69,12 @@ constexpr u32 kIndexMask = (1u << kIndexBits) - 1;
 bool svc_allowed(u32 n) { return (n >= 0x01 && n <= 0x29) || n == 0x2C || n == 0x2D || n == 0x2F || (n >= 0x32 && n <= 0x36) || n == 0x5F; }
 
 bool svc_is_ipc(u32 n) { return n == 0x1F || n == 0x20 || n == 0x21 || n == 0x22 || n == 0x23; }
+
+// Uses of the extension SVCs, by (number, calling function): a handful of distinct places, so a small table under its own lock.
+constexpr size_t kExtensionUseCapacity = 32;
+std::mutex g_extension_lock;
+SvcExtensionUse g_extension_uses[kExtensionUseCapacity];
+size_t g_extension_use_count = 0;
 
 // svcGetInfo(out, id0, handle, id1): outputs in x1.
 u32 get_info(u64 type, u32 handle, u64 subtype, u64& out) {
@@ -165,6 +172,25 @@ void svc_counts(std::vector<std::pair<u32, u64>>& out) {
         if (const u64 count = g_svc_counts[n].load(std::memory_order_relaxed)) out.emplace_back(n, count);
 }
 
+bool svc_extension_allowed(u32 n) { return n == 0x45 || n == 0x51 || n == 0x52; }
+
+void svc_extension_uses(std::vector<SvcExtensionUse>& out) {
+    std::lock_guard lock(g_extension_lock);
+    out.assign(g_extension_uses, g_extension_uses + g_extension_use_count);
+}
+
+namespace {
+void note_extension_use(u32 number, u64 site, u64 caller) {
+    std::lock_guard lock(g_extension_lock);
+    for (size_t i = 0; i < g_extension_use_count; ++i)
+        if (g_extension_uses[i].number == number && g_extension_uses[i].caller == caller) {
+            ++g_extension_uses[i].count;
+            return;
+        }
+    if (g_extension_use_count < kExtensionUseCapacity) g_extension_uses[g_extension_use_count++] = {number, site, caller, 1};
+}
+}  // namespace
+
 namespace {
 void svc_dispatch(Context& c, u32 number, u64 site);
 }  // namespace
@@ -192,10 +218,13 @@ void svc_dispatch(Context& c, u32 number, u64 site) {
         t->last_svc_site.store(site, std::memory_order_relaxed);
     }
     g_svc_counts[number & 0xFF].fetch_add(1, std::memory_order_relaxed);
-    if (!svc_allowed(number)) guest_stop(c, StopReason::Svc, site, number, "supervisor call outside the NPDM's allowed list");
+    if (!svc_allowed(number)) {
+        if (!svc_extension_allowed(number)) guest_stop(c, StopReason::Svc, site, number, "supervisor call outside the NPDM's allowed list (and not one of the in-process audio server's)");
+        note_extension_use(number, site, c.x[30]);
+    }
     if (svc_is_ipc(number)) guest_stop(c, StopReason::IpcReached, site, number, svc_name(number));
     switch (number) {
-        case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x15: case 0x2C: case 0x2D: memory_svc(c, number, site); break;
+        case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x15: case 0x2C: case 0x2D: case 0x51: case 0x52: memory_svc(c, number, site); break;
         case 0x07:  // ExitProcess
             g_exit.code.store(0);
             g_exit.requested.store(true, std::memory_order_release);
@@ -204,7 +233,7 @@ void svc_dispatch(Context& c, u32 number, u64 site) {
         case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x10: case 0x24: case 0x25: case 0x36:
             thread_svc(c, number, site);
             break;
-        case 0x11: case 0x12: case 0x17: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x34: case 0x35:
+        case 0x11: case 0x12: case 0x17: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x34: case 0x35: case 0x45:
             sync_svc(c, number, site);
             break;
         case 0x16: c.x[0] = handle_close(static_cast<u32>(c.x[0])) ? result::kSuccess : result::kInvalidHandle; break;  // CloseHandle

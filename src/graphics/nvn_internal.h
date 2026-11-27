@@ -41,6 +41,8 @@ u64 nvn_proc_address(const char* name);
 // Calls the driver's translated function for a name with integer arguments and returns x0 (for reading builders the game filled in).
 // The caller's x30 is kept, so a stop after the call still reports the real caller.
 u64 nvn_driver_value(Context& c, std::string_view name, std::initializer_list<u64> args);
+// The sdk module's guest base once the tables are installed (data the driver reads, such as its format table, is found from it).
+u64 nvn_sdk_base();
 // The same for a function of the driver that has no NVN name (a helper some entries share): `offset` is its place in the sdk module.
 u64 nvn_driver_call(Context& c, u64 offset, std::initializer_list<u64> args);
 // Compares `count` names and driver offsets (the layout of kNvnFunctionNames) with the loaded sdk image's own table: the strings at sdk
@@ -90,6 +92,12 @@ const char* nvn_command_name(u32 opcode);
 void record_command(Context& c, u32 opcode, const char* spec);
 void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle);
 void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* words, u32 count);
+// The storage one level of a texture needs by the block-linear rule (nvn_texture.cpp), for nvn_checks.cpp to compare with the driver's answer.
+u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 depth);
+// A format's block in the driver's table: texels across and down, bytes (0 bytes: the table has no such format).
+void nvn_format_block(u32 format, u32* block_width, u32* block_height, u32* bytes);
+// The block shape of that rule as log2 of the GOBs a block is tall and slices deep, for a level `n` texel blocks high (2D) or `n` slices deep (3D).
+void nvn_block_shape(bool three_d, u32 n, u32* tall_log2, u32* deep_log2);
 void nvn_link_device();
 void nvn_link_memory();
 void nvn_link_texture();

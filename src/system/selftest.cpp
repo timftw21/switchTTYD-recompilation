@@ -12,6 +12,9 @@
 //   cpu      keeps 6 threads spinning: the run must stop with reason `cpu_limit`
 //   platform calls the platform bindings (oe, settings, time, csrng, hid, fs) as generated code does and checks their answers and the
 //            files they write (in data/local/runs/selftest-save); ends with ExitProcess when every check passes (exit 0)
+//   audio    opens a renderer through the SDK's own audio API, plays a voice through a device sink and a circular buffer sink and checks
+//            the quanta, the events, the voice's progress and the output; then AudioOut (audio_checks.cpp); ends with ExitProcess
+//   graphics the NVN front end through its entries (nvn_checks.cpp); ends with the fourth present (frames_done)
 //
 // A test passes when the run ends the way it names. The report carries the individual checks.
 
@@ -26,6 +29,7 @@
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
 #include "cpu/stop.h"
+#include "system/audio_checks.h"
 #include "system/bindings.h"
 #include "system/kernel.h"
 #include "system/platform_state.h"
@@ -339,6 +343,64 @@ void test_sync(Context& c) {
         }());
     }
     check("the heap committed only what the test touched", arena_demand_committed() <= 8 * kDemandGranule, std::format("{} bytes", arena_demand_committed()));
+
+    // 7. The calls beyond the NPDM's list that the in-process audio server makes (kernel.h): CreateEvent (0x45), MapTransferMemory (0x51) and
+    // UnmapTransferMemory (0x52), with Mesosphere's results. UnmapSharedMemory (0x14) is in the NPDM's list and has no implementation:
+    // it is not an extension, and a call to it stops the run ("supervisor call not implemented").
+    {
+        bool exactly_three = true;
+        for (u32 n = 0; n < 256; ++n) exactly_three &= svc_extension_allowed(n) == (n == 0x45 || n == 0x51 || n == 0x52);
+        check("the extension list is exactly CreateEvent, MapTransferMemory and UnmapTransferMemory (0x14 is not on it)", exactly_three && !svc_extension_allowed(0x14));
+        constexpr u64 kShort = 5'000'000;  // ns
+        // CreateEvent -> result, writable handle, readable handle.
+        check("CreateEvent returns two different handles", svc(c, 0x45) == 0 && c.x[1] != 0 && c.x[2] != 0 && c.x[1] != c.x[2]);
+        const u32 writable = static_cast<u32>(c.x[1]), readable = static_cast<u32>(c.x[2]);
+        u32 readable_list[1] = {readable}, writable_list[1] = {writable};
+        auto readable_state = [&](u64 timeout) { return svc(c, 0x18, 0, reinterpret_cast<u64>(readable_list), 1, timeout); };
+        check("the readable half is clear until the writable half signals", readable_state(kShort) == result::kTimedOut);
+        check("SignalEvent on the writable handle signals the readable one", svc(c, 0x11, writable) == 0 && readable_state(0) == 0);
+        check("ResetSignal on the readable handle clears it", svc(c, 0x17, readable) == 0 && readable_state(kShort) == result::kTimedOut);
+        check("ClearEvent on the writable handle clears it too", svc(c, 0x11, writable) == 0 && svc(c, 0x12, writable) == 0 && readable_state(kShort) == result::kTimedOut);
+        check("the writable half cannot be waited on", svc(c, 0x18, 0, reinterpret_cast<u64>(writable_list), 1, kShort) == result::kInvalidHandle);
+        check("both halves close", svc(c, 0x16, writable) == 0 && svc(c, 0x16, readable) == 0);
+        check("a closed event is no handle any more", svc(c, 0x11, writable) == result::kInvalidHandle);
+        // The transfer memory: a range of the heap with a pattern, mapped into the alias region and back.
+        // The mapping goes to free address space the ASLR info describes, outside the heap and alias regions (memory.cpp).
+        const u64 range = heap + 0x10'0000, bytes = 0x3000, alias = address_space().aslr_base + 0x30'0000'0000ull;
+        auto* data = reinterpret_cast<u8*>(range);
+        for (u64 i = 0; i < bytes; ++i) data[i] = static_cast<u8>(i * 7 + 3);
+        check("CreateTransferMemory takes the range", svc(c, 0x15, 0, range, bytes, 0) == 0 && c.x[1] != 0);
+        const u32 memory = static_cast<u32>(c.x[1]);
+        check("MapTransferMemory refuses an unaligned address", svc(c, 0x51, memory, alias + 0x10, bytes, 0) == result::kInvalidAddress);
+        check("MapTransferMemory refuses a size that is not the whole range", svc(c, 0x51, memory, alias, bytes - 0x1000, 0) == result::kInvalidSize);
+        check("MapTransferMemory refuses an address in the heap region, in the alias region and past the address space",
+              svc(c, 0x51, memory, range, bytes, 0) == result::kInvalidCurrentMemory && svc(c, 0x51, memory, address_space().alias_base + 0x100'0000, bytes, 0) == result::kInvalidCurrentMemory &&
+                  svc(c, 0x51, memory, address_space().aslr_base + address_space().aslr_size, bytes, 0) == result::kInvalidCurrentMemory);
+        check("MapTransferMemory refuses a permission other than the one the memory was created with", svc(c, 0x51, memory, alias, bytes, 1) == result::kInvalidState);
+        check("MapTransferMemory refuses a handle that is no transfer memory", svc(c, 0x51, 0x1234, alias, bytes, 0) == result::kInvalidHandle);
+        check("MapTransferMemory maps the range", svc(c, 0x51, memory, alias, bytes, 0) == 0);
+        const auto* mapped = reinterpret_cast<u8*>(alias);
+        bool pattern = true;
+        for (u64 i = 0; i < bytes; ++i) pattern &= mapped[i] == static_cast<u8>(i * 7 + 3);
+        check("the mapping holds the owner's bytes", pattern);
+        reinterpret_cast<u8*>(alias)[5] = 0xEE;
+        check("a second mapping of the same memory is InvalidState", svc(c, 0x51, memory, alias + 0x10'0000, bytes, 0) == result::kInvalidState);
+        check("UnmapTransferMemory refuses another address", svc(c, 0x52, memory, alias + 0x1000, bytes) == result::kInvalidCurrentMemory);
+        check("UnmapTransferMemory unmaps it", svc(c, 0x52, memory, alias, bytes) == 0);
+        check("unmapping again is InvalidState", svc(c, 0x52, memory, alias, bytes) == result::kInvalidState);
+        check("CloseHandle gives the range back to its owner", svc(c, 0x16, memory) == 0);
+        check("the owner sees the bytes the mapping changed, and no others", data[5] == 0xEE && data[4] == static_cast<u8>(4 * 7 + 3) && data[bytes - 1] == static_cast<u8>((bytes - 1) * 7 + 3));
+        // Every use is counted by number with the instruction and the caller: CreateEvent once, Map nine times (eight refused), Unmap three.
+        std::vector<SvcExtensionUse> uses;
+        svc_extension_uses(uses);
+        u64 creates = 0, maps = 0, unmaps = 0;
+        bool sites_ok = !uses.empty();
+        for (const SvcExtensionUse& use : uses) {
+            (use.number == 0x45 ? creates : use.number == 0x51 ? maps : unmaps) += use.count;
+            sites_ok &= use.site == kSite && (use.number == 0x45 || use.number == 0x51 || use.number == 0x52);
+        }
+        check("the report counts each extension use with its site", sites_ok && creates == 1 && maps == 9 && unmaps == 3, std::format("CreateEvent {} Map {} Unmap {}", creates, maps, unmaps));
+    }
 }
 
 void test_hang(Context& c) {
@@ -666,6 +728,16 @@ void selftest_main(Context& c) {
         test_platform(c);
         process_exit_state().code.store(g_failures.load() == 0 ? 0 : 1);
         svc(c, 0x07);
+    } else if (g_test == "audio") {
+        check("SetHeapSize", svc(c, 0x01, 0, 0x200'0000) == 0);
+        const u64 heap = c.x[1];
+        try {
+            audio_selftest(c, g_main_handle, heap, 0x200'0000, [](const std::string& name, bool ok, const std::string& detail) { check(name, ok, detail); });
+        } catch (const std::exception& error) {
+            check("the audio self-test ran to its end", false, error.what());
+        }
+        process_exit_state().code.store(g_failures.load() == 0 ? 0 : 1);
+        svc(c, 0x07);
     } else if (g_test == "graphics") {
         check("SetHeapSize", svc(c, 0x01, 0, 0x100'0000) == 0);
         nvn_selftest(c, c.x[1], 0x100'0000, [](const std::string& name, bool ok, const std::string& detail) { check(name, ok, detail); });
@@ -684,10 +756,10 @@ void selftest_main(Context& c) {
 
 }  // namespace
 
-bool selftest_known(const std::string& name) { return name == "graphics" || name == "sync" || name == "platform" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
+bool selftest_known(const std::string& name) { return name == "graphics" || name == "sync" || name == "platform" || name == "audio" || name == "hang" || name == "threads" || name == "memory" || name == "cpu"; }
 
 std::string selftest_expected_end(const std::string& name) {
-    if (name == "sync" || name == "platform") return "process_exit";
+    if (name == "sync" || name == "platform" || name == "audio") return "process_exit";
     if (name == "graphics") return "frames_done";
     if (name == "hang") return "hang";
     if (name == "threads") return "thread_limit";
