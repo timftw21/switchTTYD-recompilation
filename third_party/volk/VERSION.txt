@@ -1,0 +1,6 @@
+volk 1.4.357 (VOLK_HEADER_VERSION 357), the Vulkan meta-loader
+Source: copied from the LunarG Vulkan SDK 1.4.357.0 (Include\Volk); upstream https://github.com/zeux/volk
+Licence: MIT (notice at the end of volk.h)
+SHA-256:
+036348b6f0dd7310c5e3bc04417be9ee56271c9997bd5eca49946ed52eca0e76  volk.h
+e3401bab5e1d69b4e09fb95143490cda40740a3d3906c4e99f388071c7809602  volk.c

@@ -17,3 +17,37 @@ Unicorn 2.1.4 (AArch64 only; built locally, not in the repository and not redist
   Licence:  GPL-2.0
   Used by:  ttyd-tool only, loaded at run time as the reference for the cpu --unicorn checks.
             Never linked into or shipped with ttyd.
+
+Vulkan headers 1.4.357 (C headers only)
+  Location: third_party/vulkan/include (see third_party/vulkan/VERSION.txt for each file's SHA-256)
+  Source:   the LunarG Vulkan SDK 1.4.357.0; upstream https://github.com/KhronosGroup/Vulkan-Headers
+  Licence:  Apache-2.0 OR MIT, used under MIT (third_party/vulkan/LICENSE.txt)
+  Used by:  the NVN back end (ttyd and ttyd-tool)
+
+volk 1.4.357
+  Location: third_party/volk (VERSION.txt)
+  Source:   the LunarG Vulkan SDK 1.4.357.0; upstream https://github.com/zeux/volk
+  Licence:  MIT (notice at the end of volk.h)
+  Used by:  the NVN back end, to load Vulkan at run time
+
+Vulkan Memory Allocator 3.4.0
+  Location: third_party/vma (VERSION.txt)
+  Source:   the LunarG Vulkan SDK 1.4.357.0; upstream https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
+  Licence:  MIT (notice at the top of vk_mem_alloc.h)
+  Used by:  the NVN back end, for device memory
+
+SPIR-V headers (spirv.h, spirv.hpp11, GLSL.std.450.h)
+  Location: third_party/spirv (VERSION.txt)
+  Source:   the LunarG Vulkan SDK 1.4.357.0; upstream https://github.com/KhronosGroup/SPIRV-Headers
+  Licence:  MIT (notice in each header)
+  Used by:  the shader translator (Maxwell to SPIR-V)
+
+stb_image 2.34 and stb_image_write 1.19
+  Location: third_party/stb (VERSION.txt: commit, sizes, SHA-256)
+  Source:   https://github.com/nothings/stb, commit 6b5799bae8a1fe3792691ef4b72ae26434c3e799
+  Licence:  MIT or public domain (notice at the end of each file), used under MIT
+  Used by:  ttyd-tool, to read reference screenshots and write frame images
+
+Vulkan SDK tools (not in the repository and not redistributed)
+  glslc builds the runtime's own GLSL shaders to SPIR-V at build time. ttyd-tool loads SPIRV-Tools
+  (SPIRV-Tools-shared.dll, Apache-2.0) from the SDK at run time to validate translated shaders.
