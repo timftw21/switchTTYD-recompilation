@@ -328,6 +328,15 @@ Addresses are sdk offsets unless they name main.
       multiply by 8, 4, 2. About 28,000 game FMUL words carry one.
     - XMAD with a constant-bank B: B.H1 52, mode 50–51 (no CBCC), extend
       54, PSL 55, MRG 56. 1,024 game words set B.H1 and MRG.
+    - SULD, SUST and SURED name their image in the last operand: bit 51
+      set, a word of bank 2 at the 13-bit index at bit 36; bit 51 clear, a
+      register at bits 39–46. All 1,665 SUST words in the game are the
+      register form (R0 to R11, all 2D, formatted, all four components),
+      the register loaded from bank 2's image handles at `0x120 + 8i`.
+      Before translator m4h.1, SUST read bank 2 at the register number's
+      offset, which is a texture handle for most registers, so its stores
+      went to the wrong image or stopped the run (599 compute stages
+      appeared to read `c2[0x0]`).
     Retranslating after the FADD fix changed 9,742 of the 10,675 modules.
     The rest of the float and integer modifier, compare-code, MUFU-function
     and rounding fields agree with envytools. Before trusting a field the
@@ -391,6 +400,30 @@ Addresses are sdk offsets unless they name main.
   destination, and check-mem has overlap cases that fail on the old order.
   The guarded modules always loaded into temporaries first, which is why
   they never faulted.
+- **The GPU fault at present 989 (M5b):** in the curtain scene, once in six
+  runs. The driver log had the same MMU-fault value (`0x1174_1c813b60`, in
+  the ESR's third and fourth words) on every faulting SM, and the same as at
+  present 248. A data address would differ between warps, so it is most
+  likely the PC of one instruction. The curtain lighting stage
+  `376bffd18108` loads a 128-byte light record from a storage buffer at an
+  index read from a texture (texel × 255, F2I, × 128), with no carry into
+  the high address word, so a texel outside [0, 1] gives a wild address.
+  Its SUSTs name registers R6 and R7, which the translator before m4h.1
+  read as bank-2 offsets `0xC0` and `0xE0`: the stage's lighting results
+  went into the textures bound at slots 20 and 24 (it samples slot 20
+  itself), and the sibling stage `561e460eae83` wrote into slots 4 and 8.
+  That corrupted sampled textures, but it is not the cause, or not the
+  only one: after the SUST fix a plain run still lost the GPU at present
+  992, this time as a timeout with no SM exception. In both crashes the
+  frames up to the fault are identical in shape (925 draws, 6 dispatches,
+  no pool or texture churn), and the user-mode driver then crashed while
+  recording the same 3-vertex draw. Guarded runs (`run --shader-guard`)
+  have never crashed here. Nine pixel stages of the scene load light
+  records the same way from their storage slot 3 (`c0[0x540]`). Open.
+- **Crash forensics:** when the user-mode driver crashes before the device
+  is reported lost, the crash file also asks for the checkpoints and the
+  `VK_EXT_device_fault` report from a helper thread (3 s limit). At present
+  992 the driver did not answer in time.
 - **Bounds:** texture handles the runtime didn't write at a constant c2
   offset (6,511 sites in 2,672 stages) are clamped to a reserved null
   descriptor. Dynamic local-memory accesses (1,036 sites in 74 stages) and

@@ -842,7 +842,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     result.key("dynamic_local_memory_sites").begin_object().field("sites", sites_local).field("stages", stages_local).end_object();
     result.key("dynamic_shared_memory_sites").begin_object().field("sites", sites_shared).field("stages", stages_shared).end_object();
     result.field("sampler_index_sites", 0).field("sampler_note", "a sampler index is the handle's top 12 bits: never past the 4,096 samplers");
-    result.field("storage_image_index_sites", 0).field("image_note", "SUST names its image by a constant offset of bank 2, which the runtime checks").end_object();
+    result.field("image_note", "SUST takes its image handle from a register (all 1,665 of the game's SUSTs): those sites are counted and clamped with the texture index sites").end_object();
     result.key("subgroup_operations").begin_object().field("stages_with_shfl_or_vote", subgroup_stages).field("of_them_dispatcher_stages_that_hold_the_lanes_together_and_need_maximal_reconvergence", lockstep_stages).end_object();
     result.key("timing").begin_object().field("translate_seconds", translate_seconds).field("validate_seconds", validate_seconds).field("total_seconds", total_seconds).field("instructions_translated_or_attempted", instructions_total);
     result.field("spirv_bytes", spirv_total).end_object();

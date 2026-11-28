@@ -227,7 +227,7 @@ struct Tx {
     u32 image_type(u32 dim);                                 // the float sampled image type of descriptor array `dim`: 1D, 2D, 2D array, 3D, cube, cube array
     u32 sampled_image_of(u32 dim, u32 handle);               // OpSampledImage from set 0: image `handle & 0xFFFFF` of array `dim`, sampler `handle >> 20`
     u32 image_of(u32 dim, u32 handle);                       // the image alone (fetch, size queries)
-    u32 storage_image_of(u32 dim, u32 image_id);             // set 0 storage image arrays 7..11
+    u32 storage_image_of(u32 dim, u32 handle);               // set 0 storage image arrays 7..11 (the id is the handle's low 20 bits; untrusted ids are clamped)
     u32 global_pointer(u32 address64);                       // OpConvertUToPtr to PhysicalStorageBuffer u32
     u32 local_ptr(u32 byte_address);                         // the word of the per-invocation local memory
     u32 shared_ptr(u32 byte_address);                        // the word of the workgroup's shared memory

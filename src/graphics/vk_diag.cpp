@@ -55,6 +55,7 @@ std::vector<BoundsFlag> g_bounds;
 const char* bounds_kind_name(u32 kind) {
     switch (kind) {
         case 1: return "texture index (read the reserved null descriptor)";
+        case 2: return "image index (wrote to the reserved null descriptor)";
         case 4: return "local load (read 0)";
         case 5: return "local store (not made)";
         case 6: return "shared load (read 0)";

@@ -126,7 +126,14 @@ u32 Tx::sampled_image_of(u32 dim, u32 handle) {
     return combined;
 }
 
-u32 Tx::storage_image_of(u32 dim, u32 image_id) {
+// An image handle's storage image of array `dim`: the index is the handle's image id (low 20 bits). A handle that is not a bank-2 word the runtime wrote at a constant offset (a register:
+// SUST's register form) is untrusted, and an id at or past the array's reserved last element is sent there (a null descriptor: the write goes nowhere).
+u32 Tx::storage_image_of(u32 dim, u32 handle) {
+    u32 image_id = and_(handle, cu(0xFFFFF));
+    if (!c2_static_ids.contains(handle)) {
+        ++result.iface.untrusted_texture_sites;
+        image_id = clamp_index(image_id, kStorageArrayCount - 1, 2);
+    }
     static const spv::Dim dims[5] = {spv::Dim::Dim1D, spv::Dim::Dim2D, spv::Dim::Dim2D, spv::Dim::Dim3D, spv::Dim::Dim2D};
     static const u32 arrayed[5] = {0, 0, 1, 0, 1};
     const u32 image = m.type_image(t_f32, dims[dim], 0, arrayed[dim], 0, 2, spv::ImageFormat::Unknown);
@@ -549,10 +556,12 @@ void op_fswzadd(Tx& t, const MxInst& i) {
 // ---- surfaces: SUST --------------------------------------------------------------------------------------------------------------------------------
 
 void op_sust(Tx& t, const MxInst& i) {
-    // SUST.P.<dim> [coordinates at Ra], Rd..Rd+3: the image is the handle in bank 2 at (13-bit index at 36) * 4; dim 33..35 (1 1D, 3 2D, 4 2D array, 5 3D); the component mask
-    // 20..23 (all four built), cache op 24..25, clamp mode 49..50, bit 52 selects the raw (unformatted) form (not built). The image is a float storage image of unknown
-    // format: an image of an integer format cannot be written through it (M4 refuses to bind one: shader_translate.h).
-    if (!t.bits_ok(i, span(20, 6) | span(33, 16) | span(49, 2) | bit(52))) return;
+    // SUST.P.<dim> [coordinates at Ra], Rd..Rd+3: dim 33..35 (1 1D, 3 2D, 4 2D array, 5 3D); the component mask 20..23 (all four built), cache op 24..25, clamp mode 49..50,
+    // bit 52 selects the raw (unformatted) form (not built). The image handle (envytools gm107.c, the surface instructions' last operand): bit 51 set, the handle in bank 2 at
+    // (13-bit index at 36) * 4; bit 51 clear, the handle in register Rc (39..46). All 1,665 SUST words of the game are the register form (Rc R0 to R11, loaded from the image
+    // handles of bank 2 at 0x120 + 8 i); before m4h.1 the translator read bank 2 at the register number's offset. The image is a float storage image of unknown format: an image
+    // of an integer format cannot be written through it (M4 refuses to bind one: shader_translate.h).
+    if (!t.bits_ok(i, span(20, 6) | span(33, 19) | bit(52))) return;
     const u32 dim_code = field(i, 33, 3);
     if (field(i, 20, 4) != 0xF || flag(i, 52) || field(i, 49, 2) != 0 || (dim_code != 1 && dim_code != 3 && dim_code != 4 && dim_code != 5)) {
         t.note_unsupported(std::format("SUST of mask {:x}, dimension {}, clamp {}, bit 52 {}", field(i, 20, 4), dim_code, field(i, 49, 2), flag(i, 52)));
@@ -564,8 +573,17 @@ void op_sust(Tx& t, const MxInst& i) {
     }
     const u32 dim = dim_code == 1 ? D1 : dim_code == 3 ? D2 : dim_code == 4 ? D2A : D3;
     const u32 count = dim == D1 ? 1 : (dim == D2 ? 2 : 3);
-    const u32 handle = t.cbuf_word(2, field(i, 36, 13) * 4);
-    const u32 image = t.storage_image_of(dim, t.and_(handle, t.cu(0xFFFFF)));
+    u32 handle;
+    if (flag(i, 51)) {
+        handle = t.cbuf_word(2, field(i, 36, 13) * 4);
+    } else {
+        if (field(i, 36, 3) != 0 || field(i, 47, 2) != 0) {
+            t.note_unsupported(std::format("SUST register form with bits 36..38 = {} and 47..48 = {}", field(i, 36, 3), field(i, 47, 2)));
+            return;
+        }
+        handle = t.ld_reg(field(i, 39, 8));
+    }
+    const u32 image = t.storage_image_of(dim, handle);
     std::vector<u32> parts;
     for (u32 k = 0; k < count; ++k) parts.push_back(t.as_s(t.ld_reg(i.ra() == kMxRZ ? kMxRZ : i.ra() + k)));
     const u32 coord = count == 1 ? parts[0] : t.m.op(spv::Op::OpCompositeConstruct, count == 2 ? t.t_v2s32 : t.t_v3s32, parts);

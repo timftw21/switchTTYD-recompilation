@@ -108,8 +108,31 @@ LONG CALLBACK vectored(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// The device report (checkpoints, the commands around them, VK_EXT_device_fault) made from a thread of its own: the dying thread may hold the driver's locks, so it is never made there.
+DWORD WINAPI device_report_thread(LPVOID) {
+    const std::string report = vk_diag_device_lost_report();
+    const std::string line = "device report after the fatal exception (the driver may not have reported the loss yet):" + report + "\n";
+    area_write(line.data(), line.size());
+    std::fprintf(stderr, "%s", line.c_str());
+    if (g_map) FlushViewOfFile(g_map, kFileBytes);
+    return 0;
+}
+
 LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
     log_exception(info, "UNHANDLED (the process dies)");
+    // A fault inside the graphics driver usually follows a GPU fault that the driver has not yet returned as VK_ERROR_DEVICE_LOST, so the device-lost report would never be made. When
+    // the back end has noted commands, ask for it now, from another thread, waiting at most 3 s (a driver lock the dying thread holds would block it).
+    static std::atomic<bool> asked{false};
+    if (vk_diag_commands_noted() > 0 && !asked.exchange(true)) {
+        if (HANDLE t = CreateThread(nullptr, 0, device_report_thread, nullptr, 0, nullptr)) {
+            if (WaitForSingleObject(t, 3000) != WAIT_OBJECT_0) {
+                static const char timeout[] = "device report after the fatal exception: no answer from the driver within 3 s\n";
+                area_write(timeout, sizeof timeout - 1);
+                if (g_map) FlushViewOfFile(g_map, kFileBytes);
+            }
+            CloseHandle(t);
+        }
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

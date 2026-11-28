@@ -640,7 +640,11 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         Tally& tally = by_family["SUST"];
         for (u32 module = 0; module < kModules / 4; ++module) {
             ++tally.modules;
-            const u64 word = enc(MxOp::SUST) | 8 | (u64{4} << 8) | (u64{0xF} << 20) | (u64{3} << 33) | (u64{kSustHandle} << 36) | (u64{7} << 16);
+            // The handle (envytools gm107.c): variant 0 the bank-2 form (bit 51 set, the word index at 36); 1 and 2 the register form (bit 51 clear, the handle in R12 named at
+            // 39..46), which is the form of all the game's SUSTs; variant 2's handle has high bits set above the 20-bit image id.
+            const u32 variant = module % 3;
+            const u64 handle_field = variant == 0 ? (u64{1} << 51) | (u64{kSustHandle} << 36) : (u64{12} << 39);
+            const u64 word = enc(MxOp::SUST) | 8 | (u64{4} << 8) | (u64{0xF} << 20) | (u64{3} << 33) | handle_field | (u64{7} << 16);
             // SUST [Ra], Rd: the coordinates at Ra (x) and Ra+1 (y), the four values at Rd
             std::vector<u32> spirv;
             std::string note;
@@ -655,6 +659,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
                 for (u32 i = 0; i < kRegs; ++i) l.r[i] = static_cast<u32>(rng.next()) & 0xBFFFFFFFu;  // values that are not NaN
                 l.r[4] = index % 16;
                 l.r[5] = index / 16;
+                l.r[12] = variant == 2 ? 5u | 0xABC00000u : 5u;  // the register form's handle: image id 5
                 u32* at = mapped + u64{index} * kStride;
                 for (u32 i = 0; i < kRegs; ++i) at[i] = l.r[i];
                 for (u32 i = 0; i < 11; ++i) at[kRegs + i] = 0;

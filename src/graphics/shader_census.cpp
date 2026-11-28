@@ -412,7 +412,10 @@ void Census::analyse(const std::string& hash, const StageVisit& visit) {
             case MxOp::SULD: case MxOp::SUST: case MxOp::SURED: {
                 std::string name = mx_name(op);
                 if (inst.form == MxForm::Bindless) name += ".b";
-                ++handle_fields[name][static_cast<u32>(mx_bits(inst.word, 36, 13))];
+                // the surface instructions' register form (bit 51 clear, envytools gm107.c): the handle is in register Rc (39..46), not at an offset of bank 2
+                const bool surface_register = (op == MxOp::SULD || op == MxOp::SUST || op == MxOp::SURED) && mx_bits(inst.word, 51, 1) == 0;
+                if (surface_register) name += ".reg";
+                ++handle_fields[name][static_cast<u32>(surface_register ? mx_bits(inst.word, 39, 8) : mx_bits(inst.word, 36, 13))];
                 break;
             }
             default: break;
