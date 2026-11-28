@@ -80,6 +80,11 @@ struct InputBinding {
 std::span<const InputBinding> default_keyboard_bindings();
 std::span<const InputBinding> default_gamepad_bindings();
 
+// Whether a binding's source and target are names the core knows (the settings check a remapped list with them). A key's name is any printable name of up to 32 characters (SDL's
+// scancode names, which the core cannot list without SDL); a pad button and an axis with its direction are from the lists above; a target is a button name or stick_l/stick_r with a direction.
+bool input_source_valid(std::string_view source);
+bool input_target_valid(std::string_view target);
+
 // What the sources held down add up to. `pressed` holds the names of the buttons and keys down ("key:W", "pad:south"); `axes` holds a gamepad axis' value in -1..1 by name without
 // a direction ("leftx"). A source with a direction ("axis:leftx+") counts as pressed when the axis is that way past the dead zone (0.15), and drives a stick target with its value.
 HostInput host_input_from_sources(const std::set<std::string>& pressed, const std::map<std::string, float>& axes, std::span<const InputBinding> bindings);

@@ -72,6 +72,7 @@ add_library(ttyd_core STATIC
     src/common/file.cpp
     src/common/json.cpp
     src/common/json_read.cpp
+    src/audio/audio_ring.cpp
     src/diagnostics/compare.cpp
     src/common/memory.cpp
     src/common/sha256.cpp
@@ -184,6 +185,7 @@ add_library(ttyd_core STATIC
     src/system/platform_config.cpp
     src/system/save_tree.cpp
     src/system/selftest.cpp
+    src/system/settings.cpp
     src/system/sync.cpp
     src/system/threads.cpp
 )
@@ -230,8 +232,12 @@ if(WIN32)
     target_link_libraries(imgui PUBLIC volk)
     target_compile_definitions(imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
     target_compile_options(imgui PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
-    add_executable(ttyd src/play.cpp)
+    # The play executable carries the same start of the game as ttyd-tool run (src/system/boot.cpp and the generated code, linked below) with a window around it (src/ui).
+    add_executable(ttyd src/play.cpp src/system/boot.cpp src/ui/audio_game_test.cpp src/ui/audio_output.cpp src/ui/audio_selftest.cpp src/ui/display.cpp src/ui/play_host.cpp src/ui/settings_ui.cpp src/ui/ui_selftest.cpp)
+    set_source_files_properties(src/ui/display.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")  # Vulkan's C structs, as in the files of src/graphics
     target_link_libraries(ttyd PRIVATE ttyd_core imgui "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib")
+    target_include_directories(ttyd PRIVATE "${TTYD_SHADER_DIR}")  # display_blit.comp.spv.inc
+    add_dependencies(ttyd ttyd_shaders)
     target_compile_options(ttyd PRIVATE ${TTYD_WARNINGS})
     target_link_options(ttyd PRIVATE /HIGHENTROPYVA:NO)
     add_custom_command(TARGET ttyd POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/bin/SDL3.dll" "$<TARGET_FILE_DIR:ttyd>")
@@ -271,6 +277,10 @@ if(EXISTS "${TTYD_GUEST_SOURCES_FILE}")
     ttyd_generated_code_options(ttyd_guest)
     target_link_libraries(ttyd-tool PRIVATE ttyd_guest)
     target_compile_definitions(ttyd-tool PRIVATE TTYD_HAVE_GUEST=1)
+    if(TARGET ttyd)
+        target_link_libraries(ttyd PRIVATE ttyd_guest)
+        target_compile_definitions(ttyd PRIVATE TTYD_HAVE_GUEST=1)
+    endif()
 endif()
 
 # The CPU test functions (ttyd-tool recompile --stage tests writes them to data/local/generated_tests/): one function

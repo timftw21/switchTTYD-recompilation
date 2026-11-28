@@ -42,6 +42,10 @@ struct NvnOptions {
     std::vector<u32> screenshots;    // run --screenshots 1,60,246: the presents whose window texture is written as a PNG (sorted)
     u32 screenshot_every = 0;        // run --screenshot-every K: every K-th present too
     fs::path screenshot_dir;         // data/local/runs/latest/frames
+    // ttyd (play): the instance extensions the window's surface needs (SDL's list) and whether the device gets VK_KHR_swapchain and a queue of its own for the display thread. Left empty
+    // and false, as in every headless run, the device is exactly the one the headless checks were made on.
+    std::vector<std::string> instance_extensions;
+    bool present = false;
 };
 
 // Registers the service entries and resets the graphics state. Called once, before the guest starts.

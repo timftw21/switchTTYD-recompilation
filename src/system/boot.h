@@ -7,14 +7,32 @@
 //                                   clean ExitProcess; 1 for any other end; 2 usage; 3 internal error.
 //   boot --plan                     static analysis only: what the boot path reaches and which nn:: functions lead to IPC.
 
+#include <string>
 #include <vector>
 
 #include "install/install.h"
 
 namespace ttyd {
 
+// The window side of ttyd's play mode (src/ui/play_host.cpp), which runs the same start as `run --headless` with a window, audio and a controller. The coordinator below calls it on the
+// main thread (the thread that owns the window and its events), except `stopping`, which may come from the thread that ended the run. A headless run has no host.
+struct PlayHost {
+    virtual ~PlayHost() = default;
+    // Before the graphics start: the Vulkan instance extensions the window's surface needs.
+    virtual std::vector<std::string> instance_extensions() = 0;
+    // After the Vulkan device exists: the surface, the swap chain, the display thread and the overlay.
+    virtual void graphics_ready() = 0;
+    // Just before the game's main thread starts: the audio output (bind_audio.cpp's sink) and the controller.
+    virtual void game_starting() = 0;
+    // Every 5 ms from the coordinator: the window's events, the controller and the overlay's requests. False once the player has closed the window.
+    virtual bool pump() = 0;
+    // The run is ending: stops the display thread and the audio, and writes the host's own numbers into the run report (inside an object the caller opened).
+    virtual void stopping(JsonWriter& report) = 0;
+};
+
 struct RunOptions {
     bool headless = false;
+    PlayHost* host = nullptr;  // ttyd: play with a window (headless is then false; seconds 0 means no time limit)
     u32 seconds = 30;
     bool trace_svc = false;  // every supervisor call into the guest log (opt in)
     std::string selftest;    // a kernel-layer check instead of the game (selftest.cpp)

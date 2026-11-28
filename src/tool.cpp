@@ -6,6 +6,7 @@
 
 #include <print>
 
+#include "audio/audio_ring.h"
 #include "common/aes.h"
 #include "common/cpu.h"
 #include "common/file.h"
@@ -27,6 +28,7 @@
 #include "system/boot.h"
 #include "system/input.h"
 #include "system/save_tree.h"
+#include "system/settings.h"
 
 using namespace ttyd;
 
@@ -198,6 +200,8 @@ int command_selftest(JsonWriter& result) {
     compare_selftest(check);
     input_selftest(check);
     save_tree_selftest(check);
+    audio_ring_selftest(check);
+    settings_selftest(check);
 
     // The Maxwell decoder (words built from the public ISA description, not from the game's shaders).
     const std::string mx_table = mx_table_check();

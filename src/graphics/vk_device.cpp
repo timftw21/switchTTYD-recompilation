@@ -239,6 +239,8 @@ void vk_init(const NvnOptions& options) {
         layers.push_back(kValidationLayer);
         instance_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
+    for (const std::string& name : options.instance_extensions)  // the window's surface (ttyd); the strings are the options' own and outlive the call
+        if (std::find_if(instance_extensions.begin(), instance_extensions.end(), [&](const char* have) { return name == have; }) == instance_extensions.end()) instance_extensions.push_back(name.c_str());
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "ttyd";
     app.apiVersion = VK_API_VERSION_1_3;
@@ -327,11 +329,11 @@ void vk_init(const NvnOptions& options) {
     }
     if (!family_found) fail("Vulkan: {} has no queue family with graphics, compute and transfer", g_device_name);
     bool memory_budget = false;
-    const float priority = 1.0f;
+    const float priorities[2] = {1.0f, 1.0f};
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = v.queue_family;
-    queue_info.queueCount = 1;
-    queue_info.pQueuePriorities = &priority;
+    queue_info.queueCount = options.present && families[v.queue_family].queueCount >= 2 ? 2 : 1;  // play: a second queue for the display thread, when the family has one
+    queue_info.pQueuePriorities = priorities;
 
     // Everything the device supports of the required structs is enabled. Buffer robustness is on for the constant banks (robustBufferAccess2 needs
     // robustBufferAccess). Image robustness (robustImageAccess2 and robustImageAccess: an access outside an image or through a null descriptor reads zero and writes nothing) is on
@@ -396,12 +398,25 @@ void vk_init(const NvnOptions& options) {
         if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
         if (v.checkpoints) extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         if (v.device_fault) extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        if (options.present) {
+            const bool swapchain = std::any_of(available.begin(), available.end(), [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0; });
+            if (!swapchain) fail("Vulkan: {} has no {}: the window cannot be presented to", g_device_name, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+            extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+            v.present_enabled = true;
+        }
     }
     device_info.enabledExtensionCount = static_cast<u32>(extensions.size());
     device_info.ppEnabledExtensionNames = extensions.data();
     vk_check(vkCreateDevice(chosen, &device_info, nullptr, &v.device), "vkCreateDevice");
     volkLoadDevice(v.device);
     vkGetDeviceQueue(v.device, v.queue_family, 0, &v.queue);
+    if (v.present_enabled) {
+        if (queue_info.queueCount >= 2) vkGetDeviceQueue(v.device, v.queue_family, 1, &v.present_queue);
+        else {
+            v.present_queue = v.queue;
+            v.present_queue_shared = true;
+        }
+    }
     for (const char* e : extensions) v.extensions.emplace_back(e);
     for (const char* f : {"timelineSemaphore", "bufferDeviceAddress", "descriptorIndexing", "runtimeDescriptorArray", "descriptorBindingPartiallyBound", "descriptorBindingSampledImageUpdateAfterBind",
                           "descriptorBindingStorageImageUpdateAfterBind", "shaderSampledImageArrayNonUniformIndexing", "shaderStorageImageArrayNonUniformIndexing", "dynamicRendering", "synchronization2",

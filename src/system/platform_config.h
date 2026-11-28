@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/file.h"
 
@@ -66,5 +67,8 @@ ApplicationControl read_application_control(const fs::path& nacp);
 // The language code nn::oe::GetDesiredLanguage reports: the system language when the application supports it, else the first
 // supported language of its fallback list (sdk 0x39c2d0 asks the console's application manager, which does the same choice).
 const char* desired_language_code(int system_language_index, u32 supported_languages);
+
+// The language codes of the application languages the NACP's SupportedLanguageFlag has (13 for this game), in the NACP's bit order: what the settings offer as the game's languages.
+std::vector<std::string> application_language_codes(u32 supported_languages);
 
 }  // namespace ttyd

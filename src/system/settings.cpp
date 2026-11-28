@@ -1,0 +1,595 @@
+#include "system/settings.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <format>
+#include <set>
+
+#include "common/json_read.h"
+#include "install/install.h"
+#include "system/boot.h"
+#include "system/platform_config.h"
+#include "system/save_tree.h"
+
+namespace ttyd {
+
+namespace {
+
+constexpr u32 kMinWindow = 320, kMaxWindow = 16384;
+constexpr std::string_view kScalings[] = {"fit", "integer", "stretch"};
+constexpr std::string_view kFilters[] = {"linear", "nearest"};
+constexpr size_t kMaxText = 1024, kMaxBindings = 256;
+
+template <size_t N>
+bool one_of(const std::string& value, const std::string_view (&list)[N]) {
+    return std::find(std::begin(list), std::end(list), std::string_view(value)) != std::end(list);
+}
+
+bool plain_text(const std::string& text, size_t limit) {
+    if (text.size() > limit) return false;
+    return std::none_of(text.begin(), text.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x20 || ch == 0x7F; });
+}
+
+std::vector<BindingEntry> entries_of(std::span<const InputBinding> bindings) {
+    std::vector<BindingEntry> out;
+    for (const InputBinding& b : bindings) out.push_back({b.source, b.target});
+    return out;
+}
+
+void note(std::vector<SettingsNote>& notes, std::string field, std::string message) { notes.push_back({std::move(field), std::move(message)}); }
+
+std::string default_language(u32 supported_languages) {
+    const std::vector<std::string> languages = settings_languages(supported_languages);
+    return std::find(languages.begin(), languages.end(), "en-US") != languages.end() || languages.empty() ? "en-US" : languages.front();
+}
+
+}  // namespace
+
+InputSettings::InputSettings() : keyboard(entries_of(default_keyboard_bindings())), gamepad(entries_of(default_gamepad_bindings())) {}
+
+bool InputSettings::is_default() const { return keyboard == entries_of(default_keyboard_bindings()) && gamepad == entries_of(default_gamepad_bindings()); }
+
+const std::vector<std::string>& enhancement_names() {
+    static const std::vector<std::string> names;  // none yet: the first native source change that is optional adds its name here
+    return names;
+}
+
+bool enhancement_enabled(const Settings& settings, std::string_view name) {
+    if (settings.enhancements.original) return false;
+    const auto it = settings.enhancements.enabled.find(std::string(name));
+    return it != settings.enhancements.enabled.end() && it->second;
+}
+
+bool Settings::operator==(const Settings& o) const {
+    return game.game_dir == o.game.game_dir && game.keys_dir == o.game.keys_dir && display.window_width == o.display.window_width && display.window_height == o.display.window_height &&
+           display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
+           platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.device == o.audio.device &&
+           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled &&
+           advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
+}
+
+std::vector<std::string> settings_languages(u32 supported_languages) {
+    if (supported_languages == 0) return application_language_codes(0xFFFF);  // the control data is not known: every application language
+    return application_language_codes(supported_languages);
+}
+
+Settings settings_defaults(u32 supported_languages) {
+    Settings s;
+    s.platform.language = default_language(supported_languages);
+    return s;
+}
+
+bool settings_restore_defaults(Settings& settings, std::string_view section, u32 supported_languages) {
+    const Settings d = settings_defaults(supported_languages);
+    if (section == "all") settings = d;
+    else if (section == "game") settings.game = d.game;
+    else if (section == "display") settings.display = d.display;
+    else if (section == "platform") settings.platform = d.platform;
+    else if (section == "audio") settings.audio = d.audio;
+    else if (section == "input") settings.input = d.input;
+    else if (section == "enhancements") settings.enhancements = d.enhancements;
+    else if (section == "advanced") settings.advanced = d.advanced;
+    else return false;
+    return true;
+}
+
+// ---- validation ---------------------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+void validate_bindings(std::vector<BindingEntry>& list, const std::vector<BindingEntry>& defaults, const char* field, std::vector<SettingsNote>& notes) {
+    std::vector<BindingEntry> kept;
+    for (const BindingEntry& b : list) {
+        if (!input_source_valid(b.source)) {
+            note(notes, field, std::format("the binding source \"{}\" is not a key:<name>, pad:<name> or axis:<name><+|-> the controls know: the binding is dropped", b.source));
+        } else if (!input_target_valid(b.target)) {
+            note(notes, field, std::format("the binding target \"{}\" is not a button or a stick direction: the binding is dropped", b.target));
+        } else if (std::find(kept.begin(), kept.end(), b) != kept.end()) {
+            note(notes, field, std::format("the binding {} -> {} is there twice: the second is dropped", b.source, b.target));
+        } else if (kept.size() >= kMaxBindings) {
+            note(notes, field, std::format("more than {} bindings: the rest are dropped", kMaxBindings));
+            break;
+        } else {
+            kept.push_back(b);
+        }
+    }
+    if (kept.empty()) {
+        if (!list.empty()) note(notes, field, "no valid binding is left: the default list is used");
+        kept = defaults;
+    }
+    list = std::move(kept);
+}
+
+}  // namespace
+
+void settings_validate(Settings& s, u32 supported_languages, std::vector<SettingsNote>& notes) {
+    const Settings d = settings_defaults(supported_languages);
+    auto text = [&](std::string& value, const std::string& fallback, const char* field) {
+        if (!plain_text(value, kMaxText)) {
+            note(notes, field, "is not plain text of at most 1024 characters: the default is used");
+            value = fallback;
+        }
+    };
+    text(s.game.game_dir, d.game.game_dir, "game.game_dir");
+    text(s.game.keys_dir, d.game.keys_dir, "game.keys_dir");
+    if (s.game.game_dir.empty()) {
+        note(notes, "game.game_dir", "is empty: the default is used");
+        s.game.game_dir = d.game.game_dir;
+    }
+    if (s.display.window_width < kMinWindow || s.display.window_width > kMaxWindow) {
+        note(notes, "display.window_width", std::format("{} is outside {} to {}: the default {} is used", s.display.window_width, kMinWindow, kMaxWindow, d.display.window_width));
+        s.display.window_width = d.display.window_width;
+    }
+    if (s.display.window_height < kMinWindow || s.display.window_height > kMaxWindow) {
+        note(notes, "display.window_height", std::format("{} is outside {} to {}: the default {} is used", s.display.window_height, kMinWindow, kMaxWindow, d.display.window_height));
+        s.display.window_height = d.display.window_height;
+    }
+    if (!one_of(s.display.scaling, kScalings)) {
+        note(notes, "display.scaling", std::format("\"{}\" is not fit, integer or stretch: the default \"{}\" is used", s.display.scaling, d.display.scaling));
+        s.display.scaling = d.display.scaling;
+    }
+    if (!one_of(s.display.filter, kFilters)) {
+        note(notes, "display.filter", std::format("\"{}\" is not linear or nearest: the default \"{}\" is used", s.display.filter, d.display.filter));
+        s.display.filter = d.display.filter;
+    }
+    const std::vector<std::string> languages = settings_languages(supported_languages);
+    if (std::find(languages.begin(), languages.end(), s.platform.language) == languages.end()) {
+        note(notes, "platform.language", std::format("\"{}\" is not one of the game's languages: \"{}\" is used", s.platform.language, d.platform.language));
+        s.platform.language = d.platform.language;
+    }
+    if (!std::isfinite(s.audio.volume) || s.audio.volume < 0.0f || s.audio.volume > 1.0f) {
+        note(notes, "audio.volume", std::format("{} is outside 0 to 1: the default {} is used", s.audio.volume, d.audio.volume));
+        s.audio.volume = d.audio.volume;
+    }
+    s.audio.volume = static_cast<float>(std::round(static_cast<double>(s.audio.volume) * 100.0) / 100.0);  // hundredths: what the file writes and the window shows
+    text(s.audio.device, d.audio.device, "audio.device");
+    validate_bindings(s.input.keyboard, d.input.keyboard, "input.keyboard", notes);
+    validate_bindings(s.input.gamepad, d.input.gamepad, "input.gamepad", notes);
+    const std::vector<std::string>& known = enhancement_names();
+    for (auto it = s.enhancements.enabled.begin(); it != s.enhancements.enabled.end();) {
+        if (std::find(known.begin(), known.end(), it->first) == known.end()) {
+            note(notes, "enhancements.enabled." + it->first, "is not an enhancement this version has: it is dropped");
+            it = s.enhancements.enabled.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// ---- JSON ---------------------------------------------------------------------------------------------------------------------------------------------
+
+std::string settings_to_json(const Settings& s) {
+    JsonWriter json;
+    json.begin_object().field("version", 1);
+    json.key("game").begin_object().field("game_dir", s.game.game_dir).field("keys_dir", s.game.keys_dir).end_object();
+    json.key("display").begin_object().field("window_width", s.display.window_width).field("window_height", s.display.window_height).field("fullscreen", s.display.fullscreen);
+    json.field("vsync", s.display.vsync).field("scaling", s.display.scaling).field("filter", s.display.filter).end_object();
+    json.key("platform").begin_object().field("docked", s.platform.docked).field("language", s.platform.language).end_object();
+    json.key("audio").begin_object().field("volume", std::round(static_cast<double>(s.audio.volume) * 100.0) / 100.0).field("mute", s.audio.mute).field("device", s.audio.device).end_object();
+    auto write_list = [&](const char* name, const std::vector<BindingEntry>& list) {
+        json.key(name).begin_array();
+        for (const BindingEntry& b : list) json.begin_object().field("source", b.source).field("target", b.target).end_object();
+        json.end_array();
+    };
+    json.key("input").begin_object();
+    write_list("keyboard", s.input.keyboard);
+    write_list("gamepad", s.input.gamepad);
+    json.end_object();
+    json.key("enhancements").begin_object().field("original", s.enhancements.original).key("enabled").begin_object();
+    for (const auto& [name, on] : s.enhancements.enabled) json.field(name, on);
+    json.end_object().end_object();
+    json.key("advanced").begin_object().field("show_overlay", s.advanced.show_overlay).field("vk_validation", s.advanced.vk_validation).field("robust_images", s.advanced.robust_images).end_object();
+    json.end_object();
+    return json.text() + "\n";
+}
+
+namespace {
+
+// One member of a section by name; a member of the wrong type is a note and the field keeps its default.
+struct Reader {
+    Reader(std::vector<SettingsNote>& n, std::string s) : notes(n), section(std::move(s)) {}
+    std::vector<SettingsNote>& notes;
+    std::string section;
+    std::set<std::string> seen;
+
+    const JsonValue* member(const JsonValue& object, const char* name) {
+        seen.insert(name);
+        return object.find(name);
+    }
+    void boolean(const JsonValue& object, const char* name, bool& out) {
+        const JsonValue* v = member(object, name);
+        if (!v) return;
+        if (v->kind != JsonValue::Kind::Bool) return note(notes, section + "." + name, "is not true or false: the default is used");
+        out = v->boolean;
+    }
+    void text(const JsonValue& object, const char* name, std::string& out) {
+        const JsonValue* v = member(object, name);
+        if (!v) return;
+        if (!v->is_string()) return note(notes, section + "." + name, "is not text: the default is used");
+        out = v->string;
+    }
+    void whole(const JsonValue& object, const char* name, u32& out) {
+        const JsonValue* v = member(object, name);
+        if (!v) return;
+        if (!v->is_number() || !std::isfinite(v->number) || v->number != std::floor(v->number) || v->number < 0 || v->number > 4294967295.0)
+            return note(notes, section + "." + name, "is not a whole number of at most 4294967295: the default is used");
+        out = static_cast<u32>(v->number);
+    }
+    void real(const JsonValue& object, const char* name, float& out) {
+        const JsonValue* v = member(object, name);
+        if (!v) return;
+        if (!v->is_number() || !std::isfinite(v->number)) return note(notes, section + "." + name, "is not a number: the default is used");
+        out = static_cast<float>(v->number);
+    }
+    void unknown(const JsonValue& object) {
+        for (const auto& [name, value] : object.object)
+            if (!seen.contains(name)) note(notes, section + "." + name, "is not a setting this version has: it is ignored");
+    }
+};
+
+void read_bindings(const JsonValue& object, const char* name, std::vector<BindingEntry>& out, std::vector<SettingsNote>& notes) {
+    const JsonValue* list = object.find(name);
+    if (!list) return;
+    const std::string field = std::string("input.") + name;
+    if (!list->is_array()) return note(notes, field, "is not a list of {\"source\", \"target\"} bindings: the default list is used");
+    std::vector<BindingEntry> read;
+    for (const JsonValue& item : list->array) {
+        if (!item.is_object() || !item.find("source") || !item.find("target") || !item.find("source")->is_string() || !item.find("target")->is_string()) {
+            note(notes, field, "an entry is not {\"source\": text, \"target\": text}: it is dropped");
+            continue;
+        }
+        read.push_back({item.find("source")->string, item.find("target")->string});
+    }
+    out = std::move(read);  // the entries that are not valid names are dropped (with their notes) by settings_validate
+}
+
+}  // namespace
+
+bool settings_from_json(std::string_view text, u32 supported_languages, Settings& s, std::vector<SettingsNote>& notes) {
+    s = settings_defaults(supported_languages);
+    JsonValue root;
+    std::string error;
+    if (!json_parse(text, root, error)) {
+        note(notes, "file", "is not valid JSON (" + error + "): the defaults are used");
+        return false;
+    }
+    if (!root.is_object()) {
+        note(notes, "file", "is not a JSON object: the defaults are used");
+        return false;
+    }
+    std::set<std::string> sections;
+    auto section = [&](const char* name) -> const JsonValue* {
+        sections.insert(name);
+        const JsonValue* v = root.find(name);
+        if (!v) return nullptr;
+        if (!v->is_object()) {
+            note(notes, name, "is not an object: the section's defaults are used");
+            return nullptr;
+        }
+        return v;
+    };
+    sections.insert("version");
+    if (const JsonValue* v = root.find("version"); v && (!v->is_number() || v->number != 1)) note(notes, "version", "is not 1: the file is read as version 1 anyway");
+    if (const JsonValue* o = section("game")) {
+        Reader r{notes, "game"};
+        r.text(*o, "game_dir", s.game.game_dir);
+        r.text(*o, "keys_dir", s.game.keys_dir);
+        r.unknown(*o);
+    }
+    if (const JsonValue* o = section("display")) {
+        Reader r{notes, "display"};
+        r.whole(*o, "window_width", s.display.window_width);
+        r.whole(*o, "window_height", s.display.window_height);
+        r.boolean(*o, "fullscreen", s.display.fullscreen);
+        r.boolean(*o, "vsync", s.display.vsync);
+        r.text(*o, "scaling", s.display.scaling);
+        r.text(*o, "filter", s.display.filter);
+        r.unknown(*o);
+    }
+    if (const JsonValue* o = section("platform")) {
+        Reader r{notes, "platform"};
+        r.boolean(*o, "docked", s.platform.docked);
+        r.text(*o, "language", s.platform.language);
+        r.unknown(*o);
+    }
+    if (const JsonValue* o = section("audio")) {
+        Reader r{notes, "audio"};
+        r.real(*o, "volume", s.audio.volume);
+        r.boolean(*o, "mute", s.audio.mute);
+        r.text(*o, "device", s.audio.device);
+        r.unknown(*o);
+    }
+    if (const JsonValue* o = section("input")) {
+        Reader r{notes, "input"};
+        read_bindings(*o, "keyboard", s.input.keyboard, notes);
+        read_bindings(*o, "gamepad", s.input.gamepad, notes);
+        r.seen = {"keyboard", "gamepad"};
+        r.unknown(*o);
+    }
+    if (const JsonValue* o = section("enhancements")) {
+        Reader r{notes, "enhancements"};
+        r.boolean(*o, "original", s.enhancements.original);
+        if (const JsonValue* list = r.member(*o, "enabled")) {
+            if (!list->is_object()) {
+                note(notes, "enhancements.enabled", "is not an object of name: true|false: the default (none) is used");
+            } else {
+                for (const auto& [name, value] : list->object) {
+                    if (value.kind != JsonValue::Kind::Bool) note(notes, "enhancements.enabled." + name, "is not true or false: it is dropped");
+                    else s.enhancements.enabled[name] = value.boolean;
+                }
+            }
+        }
+        r.unknown(*o);
+    }
+    if (const JsonValue* o = section("advanced")) {
+        Reader r{notes, "advanced"};
+        r.boolean(*o, "show_overlay", s.advanced.show_overlay);
+        r.boolean(*o, "vk_validation", s.advanced.vk_validation);
+        r.boolean(*o, "robust_images", s.advanced.robust_images);
+        r.unknown(*o);
+    }
+    for (const auto& [name, value] : root.object)
+        if (!sections.contains(name)) note(notes, name, "is not a section this version has: it is ignored");
+    settings_validate(s, supported_languages, notes);
+    return true;
+}
+
+bool settings_load(const fs::path& path, u32 supported_languages, Settings& settings, std::vector<SettingsNote>& notes) {
+    settings = settings_defaults(supported_languages);
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return true;  // no file: the defaults
+    std::vector<u8> bytes;
+    try {
+        bytes = read_file(path);
+    } catch (const std::exception& e) {
+        note(notes, "file", std::string("cannot be read (") + e.what() + "): the defaults are used");
+        return false;
+    }
+    return settings_from_json(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), supported_languages, settings, notes);
+}
+
+bool settings_save(const fs::path& path, const Settings& settings) { return atomic_write_file(path, settings_to_json(settings)); }
+
+std::vector<InputBinding> settings_input_bindings(const std::vector<BindingEntry>& entries) {
+    std::vector<InputBinding> out;
+    out.reserve(entries.size());
+    for (const BindingEntry& b : entries) out.push_back({b.source.c_str(), b.target.c_str()});
+    return out;
+}
+
+void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& options) {
+    paths.game = utf8_path(settings.game.game_dir);
+    paths.keys = settings.game.keys_dir.empty() ? paths.game / "Keys" : utf8_path(settings.game.keys_dir);
+    options.language = settings.platform.language;  // -> configure_platform (boot.cpp) -> PlatformConfig::language, which nn::oe::GetDesiredLanguage and nn::settings answer from
+    options.handheld = !settings.platform.docked;   // -> PlatformConfig::docked: the operation mode nn::oe reports and the controller style the input core feeds
+    options.vk_validation = settings.advanced.vk_validation;
+    options.robust_images = settings.advanced.robust_images;
+}
+
+// ---- the self-test ------------------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+bool has_note(const std::vector<SettingsNote>& notes, std::string_view field) {
+    return std::any_of(notes.begin(), notes.end(), [&](const SettingsNote& n) { return n.field == field; });
+}
+
+bool put_text(const fs::path& path, std::string_view text) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    FILE* f = nullptr;
+#ifdef _WIN32
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0) return false;
+#else
+    f = std::fopen(path.c_str(), "wb");
+#endif
+    if (!f) return false;
+    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    std::fclose(f);
+    return ok;
+}
+
+}  // namespace
+
+void settings_selftest(const std::function<void(std::string_view, bool)>& check) {
+    constexpr u32 kAll = 0xFFFF;                            // every application language
+    constexpr u32 kJapaneseOnly = 1u << 2;                  // bit 2 is ApplicationLanguage::Japanese
+    std::vector<SettingsNote> notes;
+    const Settings defaults = settings_defaults(kAll);
+
+    // defaults
+    check("settings: the defaults are docked, en-US, windowed 1280x720 with vsync, full volume, the Original switch on and no enhancement on",
+          defaults.platform.docked && defaults.platform.language == "en-US" && defaults.display.window_width == 1280 && defaults.display.window_height == 720 && !defaults.display.fullscreen &&
+              defaults.display.vsync && defaults.audio.volume == 1.0f && !defaults.audio.mute && defaults.enhancements.original && defaults.enhancements.enabled.empty() && enhancement_names().empty() &&
+              !enhancement_enabled(defaults, "anything") && !defaults.advanced.show_overlay && !defaults.advanced.vk_validation && defaults.advanced.robust_images);
+    check("settings: the default controls are input.h's keyboard and gamepad lists", defaults.input.is_default() && defaults.input.keyboard.size() == default_keyboard_bindings().size() && defaults.input.gamepad.size() == default_gamepad_bindings().size());
+    check("settings: a game without en-US starts in its first language", settings_defaults(kJapaneseOnly).platform.language == "ja");
+    {
+        // the game's own list, from the extracted control data when it is there
+        std::error_code ec;
+        const fs::path nacp = "data/local/control/control.nacp";
+        if (fs::is_regular_file(nacp, ec)) {
+            const ApplicationControl control = read_application_control(nacp);
+            const std::vector<std::string> languages = settings_languages(control.supported_languages);
+            check("settings: the game's languages are the 13 its application control data lists, and the default is one of them",
+                  languages.size() == 13 && std::find(languages.begin(), languages.end(), settings_defaults(control.supported_languages).platform.language) != languages.end());
+        }
+    }
+
+    // a round trip, byte for byte
+    {
+        Settings s = defaults;
+        s.game.game_dir = "D:/games/Paper Mario";
+        s.game.keys_dir = "D:/keys";
+        s.display = {1920, 1080, true, false, "integer", "nearest"};
+        s.platform = {false, "ja"};
+        s.audio = {0.35f, true, "Speakers (Realtek)"};
+        s.input.keyboard.push_back({"key:P", "A"});
+        s.input.gamepad.erase(s.input.gamepad.begin());
+        s.enhancements.original = false;
+        s.advanced = {true, true, false};
+        const std::string a = settings_to_json(s);
+        Settings back;
+        notes.clear();
+        const bool parsed = settings_from_json(a, kAll, back, notes);
+        check("settings: a changed value of every kind survives writing and reading, with no note", parsed && notes.empty() && back == s && settings_to_json(back) == a);
+        Settings two;
+        notes.clear();
+        settings_from_json(settings_to_json(defaults), kAll, two, notes);
+        check("settings: the defaults survive the round trip, and the text is the same every time", notes.empty() && two == defaults && settings_to_json(two) == settings_to_json(defaults));
+    }
+
+    // bad input never throws and always falls back to the field's default with a note that names it
+    {
+        const char* bad = R"({"display":{"window_width":-5,"window_height":"tall","fullscreen":3,"scaling":"zoom","filter":"cubic","vsync":false},
+            "audio":{"volume":7,"mute":"yes","device":5},"platform":{"language":"xx","docked":false},
+            "input":{"keyboard":[{"source":"key:W","target":"nonsense"},{"source":"pad:zzz","target":"A"},{"source":"key:P","target":"A"},{"source":"key:P","target":"A"},{"x":1}],"gamepad":"none"},
+            "enhancements":{"original":false,"enabled":{"nothing_yet":true}},"advanced":{"show_overlay":1,"extra":true},"game":[],"bogus":1})";
+        Settings s;
+        notes.clear();
+        const bool parsed = settings_from_json(bad, kAll, s, notes);
+        check("settings: out-of-range and wrong-type values fall back to their defaults and say so, and the valid ones next to them are kept",
+              parsed && s.display.window_width == 1280 && s.display.window_height == 720 && !s.display.fullscreen && s.display.scaling == "fit" && s.display.filter == "linear" && !s.display.vsync &&
+                  s.audio.volume == 1.0f && !s.audio.mute && s.audio.device.empty() && s.platform.language == "en-US" && !s.platform.docked && !s.enhancements.original && s.enhancements.enabled.empty() &&
+                  !s.advanced.show_overlay);
+        check("settings: each of them has a note naming the field",
+              has_note(notes, "display.window_width") && has_note(notes, "display.window_height") && has_note(notes, "display.fullscreen") && has_note(notes, "display.scaling") && has_note(notes, "display.filter") &&
+                  has_note(notes, "audio.volume") && has_note(notes, "audio.mute") && has_note(notes, "audio.device") && has_note(notes, "platform.language") && has_note(notes, "input.keyboard") &&
+                  has_note(notes, "input.gamepad") && has_note(notes, "enhancements.enabled.nothing_yet") && has_note(notes, "advanced.show_overlay") && has_note(notes, "advanced.extra") && has_note(notes, "game") &&
+                  has_note(notes, "bogus"));
+        check("settings: of a remapped list the bad bindings are dropped and the good one stays (once)",
+              std::count(s.input.keyboard.begin(), s.input.keyboard.end(), BindingEntry{"key:P", "A"}) == 1 && std::none_of(s.input.keyboard.begin(), s.input.keyboard.end(), [](const BindingEntry& b) { return b.target == "nonsense"; }) &&
+                  s.input.keyboard.size() == 1 && s.input.gamepad == defaults.input.gamepad);
+        Settings empty_list;
+        notes.clear();
+        settings_from_json(R"({"input":{"keyboard":[{"source":"nope","target":"A"}]}})", kAll, empty_list, notes);
+        check("settings: a list with no valid binding left is the default list", empty_list.input.keyboard == defaults.input.keyboard && has_note(notes, "input.keyboard"));
+    }
+    {
+        Settings s;
+        notes.clear();
+        check("settings: text that is not JSON is the defaults and one note", !settings_from_json("{ not json", kAll, s, notes) && s == defaults && notes.size() == 1);
+        notes.clear();
+        check("settings: JSON that is not an object is the defaults and a note", !settings_from_json("[1,2]", kAll, s, notes) && s == defaults && has_note(notes, "file"));
+        notes.clear();
+        check("settings: an empty object is the defaults without a note", settings_from_json("{}", kAll, s, notes) && s == defaults && notes.empty());
+        notes.clear();
+        settings_from_json(R"({"platform":{"language":"fr-CA"}})", kJapaneseOnly, s, notes);
+        check("settings: a language the game does not have is refused", s.platform.language == "ja" && has_note(notes, "platform.language"));
+        notes.clear();
+        settings_from_json(R"({"display":{"window_width":99999999999,"window_height":100.5}})", kAll, s, notes);
+        check("settings: a width past 32 bits and a fractional height are notes, not crashes", s.display.window_width == 1280 && s.display.window_height == 720 && has_note(notes, "display.window_width") && has_note(notes, "display.window_height"));
+    }
+
+    // restore defaults
+    {
+        Settings s = defaults;
+        s.display.fullscreen = true;
+        s.audio.mute = true;
+        s.platform.docked = false;
+        s.input.keyboard.clear();
+        s.input.keyboard.push_back({"key:P", "A"});
+        Settings one = s;
+        const bool ok = settings_restore_defaults(one, "display", kAll);
+        check("settings: restoring one section changes that section only", ok && !one.display.fullscreen && one.audio.mute && !one.platform.docked && one.input.keyboard.size() == 1);
+        Settings controls = s;
+        settings_restore_defaults(controls, "input", kAll);
+        check("settings: restoring the controls brings back both default lists", controls.input.is_default() && controls.display.fullscreen);
+        Settings all = s;
+        check("settings: restoring everything is the defaults, and a name that is no section is refused", settings_restore_defaults(all, "all", kAll) && all == defaults && !settings_restore_defaults(all, "colours", kAll));
+    }
+
+    // the Original switch
+    {
+        Settings s = defaults;
+        s.enhancements.enabled["x"] = true;
+        s.enhancements.original = false;
+        check("settings: with the Original switch off an enhancement that is on is in effect; with it on, none is", enhancement_enabled(s, "x") && !enhancement_enabled(s, "y") && (s.enhancements.original = true, !enhancement_enabled(s, "x")));
+    }
+
+    // where it reaches the game
+    {
+        Settings s = defaults;
+        s.game.game_dir = "games/ttyd";
+        s.platform = {false, "ja"};
+        s.advanced.vk_validation = true;
+        s.advanced.robust_images = false;
+        InstallPaths paths{"unset", "unset", "data/local", "knowledge"};
+        RunOptions options;
+        settings_apply(s, paths, options);
+        check("settings: they reach the run: the game and keys folders, the language and handheld mode the platform config is made from, and the diagnostics",
+              paths.game == fs::path("games/ttyd") && paths.keys == fs::path("games/ttyd") / "Keys" && paths.local == "data/local" && options.language == "ja" && options.handheld && options.vk_validation && !options.robust_images);
+        s.game.keys_dir = "keys";
+        s.platform.docked = true;
+        settings_apply(s, paths, options);
+        check("settings: a keys folder of its own is used, and docked is the platform's default", paths.keys == fs::path("keys") && !options.handheld);
+    }
+
+    // a remapped control reaches the input core
+    {
+        Settings s = defaults;
+        s.input.keyboard = {{"key:P", "A"}, {"key:Space", "stick_l.up"}};
+        const std::vector<InputBinding> bindings = settings_input_bindings(s.input.keyboard);
+        const HostInput held = host_input_from_sources({"key:P", "key:Space"}, {}, bindings);
+        const HostInput old_key = host_input_from_sources({"key:F"}, {}, bindings);
+        check("settings: a remapped key drives its button and stick, and the key it replaced no longer does", (held.buttons & npad_button::A) != 0 && held.stick_l[1] == kStickMax && old_key.buttons == 0);
+        check("settings: the names the controls accept: keys, pad buttons, axes with a direction, buttons and stick directions",
+              input_source_valid("key:Left Shift") && input_source_valid("pad:south") && input_source_valid("axis:lefttrigger+") && !input_source_valid("axis:leftx") && !input_source_valid("pad:") && !input_source_valid("key:") &&
+                  input_target_valid("StickL") && input_target_valid("stick_r.down") && !input_target_valid("stick_l.sideways") && !input_target_valid("stick_x.up") && !input_target_valid("a"));
+    }
+
+    // files: the atomic save
+    {
+        std::error_code ec;
+        const fs::path root = fs::temp_directory_path() / "ttyd-settings-selftest";
+        fs::remove_all(root, ec);
+        const fs::path file = root / "user" / "settings.json";
+        Settings s = defaults;
+        s.audio.volume = 0.5f;
+        s.display.fullscreen = true;
+        Settings loaded;
+        notes.clear();
+        check("settings: a missing file is the defaults, with no note", settings_load(file, kAll, loaded, notes) && loaded == defaults && notes.empty());
+        check("settings: a save makes the folder, writes the file and leaves no temporary file", settings_save(file, s) && fs::is_regular_file(file) && !fs::exists(fs::path(file.string() + ".tmp")));
+        notes.clear();
+        check("settings: the saved file loads back as it was", settings_load(file, kAll, loaded, notes) && loaded == s && notes.empty());
+        // a stop in the middle of a save leaves a half-written temporary file: the settings are still the old ones, and the next save replaces the leftover
+        put_text(fs::path(file.string() + ".tmp"), "{\"audio\":{\"volume\":0.1");
+        notes.clear();
+        check("settings: a stale half-written temporary file does not touch the settings", settings_load(file, kAll, loaded, notes) && loaded == s && notes.empty());
+        s.audio.volume = 0.75f;
+        check("settings: the next save replaces the leftover and the new settings load", settings_save(file, s) && !fs::exists(fs::path(file.string() + ".tmp")) && settings_load(file, kAll, loaded, notes) && loaded == s);
+        // a file that is not JSON: the defaults and a note, and the file stays as it was until something is saved
+        put_text(file, "garbage");
+        notes.clear();
+        const bool parsed = settings_load(file, kAll, loaded, notes);
+        check("settings: a damaged file is the defaults with a note and is left alone until a save", !parsed && loaded == defaults && !notes.empty() && fs::file_size(file, ec) == 7);
+        // a save that cannot be made reports it and leaves the old file: the destination's folder is a file
+        put_text(root / "blocked", "x");
+        check("settings: a save that cannot be made says so and changes nothing", !settings_save(root / "blocked" / "settings.json", s) && fs::file_size(root / "blocked", ec) == 1);
+        fs::remove_all(root, ec);
+    }
+}
+
+}  // namespace ttyd

@@ -79,6 +79,12 @@ constexpr size_t kMaxOutputSamples = 24 * 1024;  // frames x channels of one qua
 
 u64 ticks_to_ns(u64 ticks) { return ticks * 625 / 12; }  // 1e9 / 19.2e6
 
+// Where the mixed output of every quantum goes in a played game (audio_set_output); null in a headless run, which never opens a device.
+struct OutputSinkSlot {
+    std::atomic<AudioOutputFunction> function{nullptr};
+    std::atomic<void*> user{nullptr};
+} g_output_sink;
+
 // ---- the SDK functions the bindings call -------------------------------------------------------------------------------------------------
 // By exported name, found once in the symbol table. Evidence for each is in the comments where it is called.
 struct Sdk {
@@ -260,25 +266,31 @@ void take_device_output(const u8* list) {
             first_sink = false;
         }
     }
-    std::lock_guard lock(g.lock);
-    g.stats.output_hash = hash;
-    g.stats.peak_sample = peak;
-    g.stats.peak_voices = std::max<u32>(g.stats.peak_voices, voice_count);
-    g.upsample_lists += upsample;
-    if (channels_seen != 0) {
-        g.stats.output_frames += frames;
-        g.stats.channels = channels_seen;
-        g.stats.rate = rate;
-        g.last_output.assign(out.begin(), out.end());  // no allocation while the buffer holds a quantum (audio_start reserved the largest)
-        if (g.collect) g.collected.insert(g.collected.end(), out.begin(), out.end());
-        if (g.options.capture_full) {
-            if (g.wav_channels == 0) {
-                g.wav_channels = channels_seen;
-                g.wav_rate = rate;
+    {
+        std::lock_guard lock(g.lock);
+        g.stats.output_hash = hash;
+        g.stats.peak_sample = peak;
+        g.stats.peak_voices = std::max<u32>(g.stats.peak_voices, voice_count);
+        g.upsample_lists += upsample;
+        if (channels_seen != 0) {
+            g.stats.output_frames += frames;
+            g.stats.channels = channels_seen;
+            g.stats.rate = rate;
+            g.last_output.assign(out.begin(), out.end());  // no allocation while the buffer holds a quantum (audio_start reserved the largest)
+            if (g.collect) g.collected.insert(g.collected.end(), out.begin(), out.end());
+            if (g.options.capture_full) {
+                if (g.wav_channels == 0) {
+                    g.wav_channels = channels_seen;
+                    g.wav_rate = rate;
+                }
+                if (channels_seen == g.wav_channels && g.wav.size() / g.wav_channels < kWavLimitFrames) g.wav.insert(g.wav.end(), out.begin(), out.end());
+                else if (channels_seen == g.wav_channels) g.wav_truncated = true;
             }
-            if (channels_seen == g.wav_channels && g.wav.size() / g.wav_channels < kWavLimitFrames) g.wav.insert(g.wav.end(), out.begin(), out.end());
-            else if (channels_seen == g.wav_channels) g.wav_truncated = true;
         }
+    }
+    // The play path: the quantum goes to the output sink (a lock-free ring, src/audio/audio_ring.h), outside the lock. No sink in a headless run: nothing is played.
+    if (channels_seen != 0) {
+        if (const AudioOutputFunction sink = g_output_sink.function.load(std::memory_order_acquire)) sink(g_output_sink.user.load(std::memory_order_relaxed), out.data(), frames, channels_seen, rate);
     }
 }
 
@@ -777,6 +789,11 @@ void audio_start(const AudioOptions& options) {
     g_sdk.sample_byte_size = required("_ZN2nn5audio17GetSampleByteSizeENS0_12SampleFormatE");
     g_sdk.wait_site = required("_ZN2nn5audio3dsp4WaitEv");
     runtime_entry_set(kEntryAudioThread, audio_thread_entry, "audio: renderer thread entry");
+}
+
+void audio_set_output(AudioOutputFunction function, void* user) {
+    g_output_sink.user.store(user, std::memory_order_relaxed);
+    g_output_sink.function.store(function, std::memory_order_release);
 }
 
 AudioStats audio_stats() {

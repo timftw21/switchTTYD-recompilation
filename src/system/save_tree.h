@@ -28,6 +28,10 @@ SaveTreePaths save_tree_paths(const fs::path& committed);
 // Where the player's save lives: data/user/save under the user data folder (data/user).
 fs::path save_tree_user_dir(const fs::path& data_user);
 
+// A file whose new contents replace the old ones atomically: written to `<path>.tmp`, flushed, then renamed over `path`. A stop leaves the old file whole (and maybe a stale
+// `.tmp`, which the next write replaces). False on any failure, with `path` as it was. Never throws.
+bool atomic_write_file(const fs::path& path, std::string_view contents);
+
 // Replaces `to` with a copy of `from`; with `flush` every copied file is flushed to the disk. Never throws (it runs on guest threads); false on any failure.
 bool save_tree_copy(const fs::path& from, const fs::path& to, bool flush);
 // The commit above. False when it could not be made, with `committed` as it was.

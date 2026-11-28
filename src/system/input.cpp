@@ -113,6 +113,32 @@ struct Direction {
 
 }  // namespace
 
+bool input_source_valid(std::string_view source) {
+    constexpr std::string_view kPads[] = {"south", "east", "west", "north", "back", "start", "left_stick", "right_stick", "left_shoulder", "right_shoulder", "dpad_up", "dpad_down", "dpad_left", "dpad_right"};
+    constexpr std::string_view kAxes[] = {"leftx", "lefty", "rightx", "righty", "lefttrigger", "righttrigger"};
+    if (source.starts_with("key:")) {
+        const std::string_view name = source.substr(4);
+        if (name.empty() || name.size() > 32 || name.front() == ' ' || name.back() == ' ') return false;
+        for (const char ch : name)
+            if (ch < 0x20 || ch > 0x7E) return false;
+        return true;
+    }
+    if (source.starts_with("pad:")) return std::find(std::begin(kPads), std::end(kPads), source.substr(4)) != std::end(kPads);
+    if (source.starts_with("axis:") && source.size() > 6 && (source.back() == '+' || source.back() == '-'))
+        return std::find(std::begin(kAxes), std::end(kAxes), source.substr(5, source.size() - 6)) != std::end(kAxes);
+    return false;
+}
+
+bool input_target_valid(std::string_view target) {
+    if (target.starts_with("stick_")) {
+        if (target.size() < 9 || (target[6] != 'l' && target[6] != 'r') || target[7] != '.') return false;
+        const std::string_view direction = target.substr(8);
+        return direction == "left" || direction == "right" || direction == "up" || direction == "down";
+    }
+    u64 bit = 0;
+    return button_named(target, bit) && std::any_of(std::begin(kButtons), std::end(kButtons), [&](const ButtonName& b) { return b.name == target; });  // the exact spelling the script format and the files use
+}
+
 std::span<const InputBinding> default_keyboard_bindings() { return kKeyboard; }
 std::span<const InputBinding> default_gamepad_bindings() { return kGamepad; }
 

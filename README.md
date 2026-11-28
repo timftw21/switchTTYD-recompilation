@@ -16,8 +16,11 @@ images are black. All of the game's 10,675 distinct shaders translate to
 Vulkan shaders. The code that draws with them, and that decodes the game's
 ASTC textures on the graphics card, is written, but it has not run
 correctly yet: its first run crashed the graphics driver. Step 5 has begun:
-the controller mapping and scripted input for test runs are in, and saves
-are now written so that an interruption never leaves a half-written one.
+the controller mapping and scripted input for test runs are in, saves are
+written so that an interruption never leaves a half-written one, the game's
+sound reaches an audio stream unchanged, and settings are stored in
+`data\user\settings.json`. The window, its settings screen and the
+connection to a real sound device are written but have not run yet.
 Nothing is playable yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 

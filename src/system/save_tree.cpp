@@ -71,6 +71,37 @@ bool write_marker(const fs::path& marker) {
 
 }  // namespace
 
+bool atomic_write_file(const fs::path& path, std::string_view contents) {
+    std::error_code ec;
+    if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), ec);
+    const fs::path temporary = fs::path(path.string() + ".tmp");
+    {
+        FILE* f = nullptr;
+#ifdef _WIN32
+        if (_wfopen_s(&f, temporary.c_str(), L"wb") != 0) return false;
+#else
+        f = std::fopen(temporary.c_str(), "wb");
+#endif
+        if (!f) return false;
+        const bool wrote = std::fwrite(contents.data(), 1, contents.size(), f) == contents.size();
+        const bool closed = std::fclose(f) == 0;
+        if (!wrote || !closed) {
+            fs::remove(temporary, ec);
+            return false;
+        }
+    }
+    if (!flush_file(temporary)) {
+        fs::remove(temporary, ec);
+        return false;
+    }
+    fs::rename(temporary, path, ec);  // replaces an existing file (MoveFileEx with MOVEFILE_REPLACE_EXISTING on Windows, rename(2) elsewhere)
+    if (ec) {
+        fs::remove(temporary, ec);
+        return false;
+    }
+    return true;
+}
+
 bool save_tree_copy(const fs::path& from, const fs::path& to, bool flush) {
     std::error_code ec;
     fs::remove_all(to, ec);

@@ -39,6 +39,7 @@
 #include "system/selftest.h"
 #include "system/native.h"
 #include "system/platform_state.h"
+#include "system/save_tree.h"
 
 namespace ttyd {
 
@@ -291,9 +292,14 @@ struct Ending {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_run.started).count();
     const double cpu = host_process_cpu_seconds() - g_run.cpu_at_start;
     JsonWriter json;
-    json.begin_object().field("command", "run").field("mode", "headless");
+    json.begin_object().field("command", "run").field("mode", g_run.options.headless ? "headless" : "play");
     json.field("ok", end.expected);
     json.key("end").begin_object().field("reason", end.reason).field("message", end.message).field("expected", end.expected).end_object();
+    if (g_run.options.host) {  // play: the display thread and the audio stop here, before the graphics section counts what is left
+        json.key("play").begin_object();
+        g_run.options.host->stopping(json);
+        json.end_object();
+    }
     if (end.context) {
         const Context& c = *end.context;
         json.key("stop").begin_object().field("reason", end.reason).field("message", end.message);
@@ -446,7 +452,8 @@ void configure_platform(const InstallPaths& paths, const RunOptions& options) {
     config.romfs_index = paths.knowledge / "romfs_index.tsv";
     config.supported_target = paths.knowledge / "supported_target.json";
     config.control_nacp = paths.local / "control" / "control.nacp";
-    config.save_dir = paths.local / "runs" / (options.selftest == "platform" ? "selftest-save" : "save");
+    // A headless run keeps its save in data/local/runs/save (its own copy of a console save); play keeps the player's in data/user/save (save_tree.h).
+    config.save_dir = options.host ? save_tree_user_dir(paths.local.parent_path() / "user") : paths.local / "runs" / (options.selftest == "platform" ? "selftest-save" : "save");
     if (options.selftest == "platform") {  // the self-test starts from an empty save and never touches the run's own
         std::error_code ignored;
         fs::remove_all(config.save_dir, ignored);
@@ -480,7 +487,7 @@ void on_stop(const std::string&) {
 }  // namespace
 
 int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter& result) {
-    if (!options.headless) fail("run needs --headless (windowed play is ttyd's job)");
+    if (!options.headless && !options.host) fail("run needs --headless (windowed play is ttyd's job)");
     (void)result;  // the report is written by finish(), which ends the process
     if (!options.selftest.empty() && !selftest_known(options.selftest)) fail("unknown self-test {}: use sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan", options.selftest);
     g_run.paths = paths;
@@ -510,7 +517,11 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     runtime_entry_set(kEntryRunFinalizers, rtld_run_finalizers, "rtld: run finalizers");
     if (options.selftest.empty() || options.selftest == "graphics" || options.selftest == "vulkan") {  // the graphics layer: the entries the game finds by name, and the captures of the frames it presents
         NvnOptions nvn;
-        nvn.frames = options.selftest.empty() ? options.frames : 4;  // the graphics self-test ends with its fourth present
+        nvn.frames = options.host ? ~u32{0} : options.selftest.empty() ? options.frames : 4;  // the graphics self-test ends with its fourth present; play has no frame limit
+        if (options.host) {
+            nvn.instance_extensions = options.host->instance_extensions();
+            nvn.present = true;
+        }
         nvn.capture = options.capture_full ? CaptureMode::Full : CaptureMode::Summary;
         nvn.zero_counters = options.zero_counters;
         nvn.selftest = !options.selftest.empty();
@@ -527,6 +538,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.screenshot_every = options.screenshot_every;
         nvn.screenshot_dir = paths.local / "runs" / "latest" / "frames";
         nvn_start(nvn);
+        if (options.host) options.host->graphics_ready();
     }
 
     AudioOptions audio;  // the SDK's renderer, driven natively (bind_audio.cpp); muted, with --capture full it also writes audio.wav
@@ -538,8 +550,10 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     g_run.cpu_at_start = host_process_cpu_seconds();
     const u64 stack_base = memory_alloc_main_stack(config.main_stack_size);
     const u64 entry = options.selftest.empty() ? runtime_entry_address(kEntryStart) : selftest_install(options.selftest);
+    if (options.host) options.host->game_starting();
     thread_create_main(entry, stack_base + config.main_stack_size);
-    std::println(stderr, "run: started the main thread; running up to {} s", options.seconds);
+    if (options.host) std::println(stderr, "run: started the main thread; playing until the window closes");
+    else std::println(stderr, "run: started the main thread; running up to {} s", options.seconds);
 
     // The coordinator: the guest runs on its own threads; this one watches the clock, the guest's progress, memory and CPU use.
     u64 last_progress = g_progress.load();
@@ -557,7 +571,13 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             end.expected = process_exit_state().code.load() == 0;
             finish(end);
         }
-        if (now - g_run.started > std::chrono::seconds(options.seconds)) {
+        if (options.host && !options.host->pump()) {
+            end.reason = "window_closed";
+            end.message = "the player closed the window";
+            end.expected = true;
+            finish(end);
+        }
+        if (options.seconds != 0 && now - g_run.started > std::chrono::seconds(options.seconds)) {
             end.reason = "timeout";
             end.message = std::format("the run reached its {} s limit without stopping", options.seconds);
             finish(end);
@@ -587,7 +607,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         if (now - cpu_before_time >= std::chrono::seconds(1)) {
             const double cpu = host_process_cpu_seconds();
             const double cores = (cpu - cpu_before) / std::chrono::duration<double>(now - cpu_before_time).count();
-            busy_windows = cores > 4.0 ? busy_windows + 1 : 0;
+            busy_windows = cores > 4.0 && !options.host ? busy_windows + 1 : 0;  // play has no CPU limit: the display thread and the audio use cores of their own
             cpu_before = cpu;
             cpu_before_time = now;
             if (busy_windows >= 3) {

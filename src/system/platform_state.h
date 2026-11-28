@@ -64,6 +64,10 @@ struct AudioStats {
     u64 audio_out_frames = 0, audio_out_released = 0;  // AudioOut: frames played, buffers released
 };
 AudioStats audio_stats();
+// The play path: where the renderer's mixed output goes. `function` is called on the renderer thread once per quantum (240 frames, 5 ms) with the first device sink's interleaved
+// 16-bit frames, and must not block, allocate or lock (the audio ring's push is all it does). Set before the guest starts; null (the default) plays nothing.
+using AudioOutputFunction = void (*)(void* user, const s16* frames, u32 frame_count, u32 channels, u32 rate);
+void audio_set_output(AudioOutputFunction function, void* user);
 // The interleaved 16-bit frames of the last quantum's first device sink (for the self-test).
 std::vector<s16> audio_last_output();
 // The self-test keeps every frame the first device sink gets, in order (off by default: a run would keep them for ever).

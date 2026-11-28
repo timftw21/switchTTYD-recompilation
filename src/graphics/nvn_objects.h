@@ -112,6 +112,9 @@ struct NvnWindow : NvnHeader {
     s32 front = -1, last_acquired = -1;
     u32 queued_mask = 0;    // bit i: texture i is presented and waiting for its flip
     u32 acquired_mask = 0;  // bit i: texture i is handed out and not yet presented
+    // bit i: texture i is on its way to the screen (ttyd's display thread still reads it): the game is not given it again until vk_display_release. Atomic so that releasing it needs no
+    // lock: a run can end (a stop on a thread that holds the display lock) while the display thread is releasing, and neither may wait for the other (nvn_window.cpp).
+    std::atomic<u32> display_hold{0};
     u64 presents = 0;
     // The GPU work that drew into texture i: the texture is free to draw into again once that queue's timeline reaches the value (vk_queue.cpp).
     VkQueueData* ready_queue[4] = {};

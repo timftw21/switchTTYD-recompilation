@@ -17,10 +17,15 @@
 #include <map>
 #include <thread>
 
+#include <set>
+
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_display.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_queue.h"
+#include "graphics/vk_texture.h"
 
 namespace ttyd {
 
@@ -35,6 +40,15 @@ struct Display {
     bool started = false;
     u64 flips = 0;
 } g_display;
+
+// ttyd's display hook (vk_display.h): null in every headless run.
+std::atomic<DisplayHook> g_hook{nullptr};
+std::atomic<void*> g_hook_user{nullptr};
+// Windows with a texture on its way to the screen. Added to under g_display.lock and g_held_lock together (the flip, the window's finalize); vk_display_release_all takes g_held_lock
+// alone. Every other holder of g_held_lock already holds g_display.lock and keeps it for a set insert or erase only, so a thread that holds g_display.lock (a stop that comes from inside
+// a flip) can take g_held_lock without ever waiting on anything.
+std::mutex g_held_lock;
+std::set<NvnWindow*> g_held_windows;
 
 u64 vblank_at(std::chrono::steady_clock::time_point t) {
     return static_cast<u64>(std::chrono::duration<double>(t - g_display.epoch).count() / kVblankSeconds);
@@ -57,6 +71,7 @@ void process_flips(NvnWindow& window, u64 now) {
         window.queued_mask &= ~(1u << pending.index[0]);
         pending.last_flip = pending.vblank[0];
         ++g_display.flips;
+        if (g_hook.load(std::memory_order_acquire)) vk_display_flip(window, pending.index[0]);
         for (u32 i = 1; i < pending.count; ++i) {
             pending.index[i - 1] = pending.index[i];
             pending.vblank[i - 1] = pending.vblank[i];
@@ -66,6 +81,53 @@ void process_flips(NvnWindow& window, u64 now) {
 }
 
 }  // namespace
+
+// ---- the display hook (vk_display.h) ---------------------------------------------------------------------------------------------------------------
+
+void vk_display_set_hook(DisplayHook hook, void* user) {
+    g_hook_user.store(user, std::memory_order_relaxed);
+    g_hook.store(hook, std::memory_order_release);
+}
+
+bool vk_display_active() { return g_hook.load(std::memory_order_acquire) != nullptr; }
+
+// Under g_display.lock, from process_flips: texture `index` of the window came on screen.
+void vk_display_flip(NvnWindow& window, u32 index) {
+    const DisplayHook hook = g_hook.load(std::memory_order_acquire);
+    NvnTexture* texture = window.textures[index];
+    if (!hook || !texture) return;
+    VkImageRec& image = vk_texture_image(*texture);
+    PresentedFrame frame;
+    frame.number = g_display.flips;
+    frame.timeline = window.ready_queue[index] ? window.ready_queue[index]->timeline : VK_NULL_HANDLE;
+    frame.value = window.ready_value[index];
+    frame.image = image.image;
+    frame.format = image.format;
+    frame.width = image.width;
+    frame.height = image.height;
+    std::copy(std::begin(window.crop), std::end(window.crop), std::begin(frame.crop));
+    frame.flip_y = vk_origin_lower_left();
+    frame.interval = std::max<u32>(window.present_interval, 1);
+    frame.window = &window;
+    frame.index = index;
+    window.display_hold.fetch_or(1u << index);
+    {
+        std::lock_guard held(g_held_lock);
+        g_held_windows.insert(&window);
+    }
+    hook(g_hook_user.load(std::memory_order_relaxed), frame);
+}
+
+// No g_display.lock here, on purpose. A run can end from any thread, including one that holds g_display.lock (a stop inside a flip), and ending joins the display thread, which is
+// releasing textures at the same moment: if releasing took g_display.lock the two would wait for each other. The hold is an atomic, so a release is one atomic AND and the game's
+// acquire (which reads it under g_display.lock) sees it at its next look.
+void vk_display_release(NvnWindow& window, u32 index) { window.display_hold.fetch_and(~(1u << index)); }
+
+// Also safe from a thread that holds g_display.lock (see g_held_lock): it never takes that lock and never waits for one that a thread holding it could be the owner of.
+void vk_display_release_all() {
+    std::lock_guard held(g_held_lock);
+    for (NvnWindow* window : g_held_windows) window->display_hold.store(0);
+}
 
 void nvn_display_start(bool paced) {
     std::lock_guard lock(g_display.lock);
@@ -116,16 +178,19 @@ u32 nvn_window_acquire(NvnWindow& window) {
             const auto now = std::chrono::steady_clock::now();
             process_flips(window, vblank_at(now));
             const u32 next = static_cast<u32>((window.last_acquired + 1)) % count;
-            const bool free = ((window.queued_mask | window.acquired_mask) & (1u << next)) == 0 && window.front != static_cast<s32>(next);
-            if (free || !g_display.paced) {
+            const bool held = (window.display_hold.load() & (1u << next)) != 0;  // the display thread still reads it (never set in a headless run)
+            const bool free = ((window.queued_mask | window.acquired_mask) & (1u << next)) == 0 && window.front != static_cast<s32>(next) && !held;
+            if ((free || !g_display.paced) && !held) {
                 window.last_acquired = static_cast<s32>(next);
                 window.acquired_mask |= 1u << next;
                 return next;
             }
-            // Busy: the front texture is released by the next flip, due at the vblank of the oldest queued present.
+            // Busy: the front texture is released by the next flip, due at the vblank of the oldest queued present. A texture only the display holds is released within a frame of the
+            // display's: look again in a millisecond.
             const PendingFlips& pending = g_pending[&window];
             const u64 due = pending.count ? pending.vblank[0] : vblank_at(now) + 1;
             wake = g_display.epoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(due) * kVblankSeconds));
+            if (held && wake > now + std::chrono::milliseconds(1)) wake = now + std::chrono::milliseconds(1);
         }
         std::this_thread::sleep_until(wake);
     }
@@ -166,9 +231,15 @@ NVN_FN(WindowInitialize) {
 NVN_FN(WindowFinalize) {
     const u64 storage = arg(c, 0);
     NvnWindow* window = nvn_object_at<NvnWindow>(storage);
+    {
+        std::lock_guard lock(g_display.lock);
+        std::lock_guard held(g_held_lock);
+        g_held_windows.erase(window);
+        g_pending.erase(window);
+    }
     nvn_unregister_object(*window);
     nvn_set_object<NvnWindow>(storage, nullptr);
-    delete window;
+    if (!vk_display_active()) delete window;  // with a display thread the structure stays (a few hundred bytes): its release list may still name this window, and a release is a store into it
 }
 
 // NVNwindowAcquireTextureResult nvnWindowAcquireTexture(NVNwindow*, NVNsync* textureAvailableSync, int* textureIndex): 0 is success.

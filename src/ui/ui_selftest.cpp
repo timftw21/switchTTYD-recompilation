@@ -1,0 +1,84 @@
+#include "ui/ui_selftest.h"
+
+#include <imgui.h>
+
+#include <format>
+#include <string>
+
+#include "ui/settings_ui.h"
+
+namespace ttyd {
+
+int ui_selftest(JsonWriter& result) {
+    int failures = 0;
+    result.key("tests").begin_array();
+    auto check = [&](std::string_view name, bool ok, const std::string& detail = {}) {
+        result.begin_object().field("name", name).field("ok", ok);
+        if (!detail.empty()) result.field("detail", detail);
+        result.end_object();
+        if (!ok) ++failures;
+    };
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280, 720);
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;  // no renderer here: the font atlas is asked for and never uploaded
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    io.Fonts->AddFontDefault();
+
+    constexpr u32 kAllLanguages = 0xFFFF;
+    std::vector<SettingsNote> notes;
+    notes.push_back({"display.scaling", "a note the Advanced page lists"});
+    Settings settings = settings_defaults(kAllLanguages);
+    SettingsUi ui(settings, kAllLanguages, {"Speakers (selftest)", "Headphones (selftest)"}, notes);
+
+    // one frame; returns the vertices the overlay drew
+    auto frame = [&]() {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ui.draw();
+        ImGui::Render();
+        return ImGui::GetDrawData() ? ImGui::GetDrawData()->TotalVtxCount : 0;
+    };
+    for (int i = 0; i < 3; ++i) frame();  // the first frames build the atlas request
+    check("the settings window closed draws nothing (no statistics asked for)", frame() == 0);
+    {
+        Settings with_stats = settings;
+        with_stats.advanced.show_overlay = true;
+        SettingsUi stats_ui(with_stats, kAllLanguages, {}, {});
+        stats_ui.set_diagnostics({"game 30.0 fps", "audio 48000 Hz"});
+        int vertices = 0;
+        for (int i = 0; i < 3; ++i) {  // an auto-sized window draws from its second frame
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            stats_ui.draw();
+            ImGui::Render();
+            vertices = ImGui::GetDrawData()->TotalVtxCount;
+        }
+        check("the statistics overlay draws while the window is closed", vertices > 0, std::format("{} vertices", vertices));
+    }
+    ui.set_diagnostics({"game 30.0 fps | display pass 0.20 ms", "audio 48000 Hz | underruns 0"});
+    ui.set_open(true);
+    bool every_page = true;
+    std::string drawn;
+    for (int page = 0; page < SettingsUi::kPageCount; ++page) {
+        ui.open_page(page);
+        frame();
+        const int vertices = frame();
+        every_page &= vertices > 0;
+        drawn += std::format("{}{}", page ? "," : "", vertices);
+    }
+    check("the open window draws on each of its seven pages", every_page, "vertices per page: " + drawn);
+    Settings taken;
+    check("looking at the pages changes nothing", !ui.take_changes(taken) && taken == settings);
+    ui.set_open(false);
+    check("closing it again draws nothing", frame() == 0 && !ui.is_open());
+    check("a rebinding is not waiting for a key unless the player asked for one", !ui.capturing());
+    ImGui::DestroyContext();
+    result.end_array();
+    return failures == 0 ? 0 : 1;
+}
+
+}  // namespace ttyd

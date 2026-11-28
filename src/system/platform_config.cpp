@@ -80,6 +80,13 @@ ApplicationControl read_application_control(const fs::path& nacp) {
     return out;
 }
 
+std::vector<std::string> application_language_codes(u32 supported_languages) {
+    std::vector<std::string> out;
+    for (int i = 0; i < AppCount; ++i)
+        if (supported_languages >> i & 1) out.emplace_back(kApplicationLanguageCodes[i]);
+    return out;
+}
+
 const char* desired_language_code(int system_language_index, u32 supported_languages) {
     if (system_language_index >= 0 && system_language_index < kLanguageCount)
         for (const int choice : kFallback[system_language_index].choices)

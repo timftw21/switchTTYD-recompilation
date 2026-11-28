@@ -32,6 +32,11 @@ struct VkContext {
     VkQueue queue = VK_NULL_HANDLE;  // the queue everything submits to; use queue_lock around vkQueueSubmit2
     std::mutex queue_lock;
     u32 queue_family = 0;
+    // Play only (NvnOptions::present): VK_KHR_swapchain is enabled and the display thread has a queue of its own from the same family, so that a present that waits for the display's
+    // vertical blank never holds up the game's submits. When the family has only one queue the display shares `queue` and takes `queue_lock` around its submit and present.
+    bool present_enabled = false;
+    VkQueue present_queue = VK_NULL_HANDLE;
+    bool present_queue_shared = false;
     VmaAllocator vma = nullptr;
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};

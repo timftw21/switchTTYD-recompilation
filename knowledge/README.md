@@ -388,3 +388,15 @@ Addresses are sdk offsets unless they name main.
   limited colour range and a shift or scale of a few pixels; its default
   tolerances (mean error 6, 2 % bad pixels, PSNR 26 dB) are still to be
   calibrated.
+- **Audio output:** the renderer's first device sink gives one quantum of
+  240 frames of 16-bit stereo at 48 kHz every 5 ms. In play it goes through
+  a lock-free ring to an SDL3 audio stream, with about 3 quanta (15 ms) of
+  latency in tests on SDL's disk driver, bit for bit. A real device has not
+  been tested yet. At start the renderer delivers its first quanta faster
+  than real time while it catches up with its clock, so a ring bounded at 3
+  quanta drops one or two of them.
+- **Settings:** `data/user/settings.json` holds the game-file and key
+  locations, display, docked or handheld, the language (the 13 the NACP
+  lists), audio, the key and gamepad bindings, the enhancements behind the
+  one Original switch, and the advanced view. Any invalid field falls back
+  to its default with a note, and saves are atomic.

@@ -1,0 +1,31 @@
+#version 450
+// The game's picture into the window's swap chain image (src/ui/display.cpp): scaling, letterboxing and the vertical flip of a window whose origin is the lower left, in one pass.
+//
+// The source is the game's window texture seen through a UNORM view, so the bytes the game wrote are the bytes read whatever the texture's own format says (an sRGB window texture
+// holds sRGB-encoded bytes, and so does the swap chain image: nothing is converted). The target is the swap chain image as a storage image, written without a format qualifier so
+// that the image's own channel order (BGRA or RGBA) is the device's business. Pixels outside the picture are black.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1) uniform writeonly image2D target;
+
+layout(push_constant) uniform Parameters {
+    ivec2 target_size;  // the swap chain image
+    ivec2 picture_position;  // where the picture starts in it, in pixels
+    ivec2 picture_size;      // and how large it is
+    vec2 source_from;   // the first corner of the picture's part of the source, in 0..1 (the y of the two corners swap for a flipped window)
+    vec2 source_to;     // the opposite corner
+} p;
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= p.target_size.x || xy.y >= p.target_size.y) return;
+    vec4 color = vec4(0.0, 0.0, 0.0, 1.0);
+    const ivec2 inside = xy - p.picture_position;
+    if (inside.x >= 0 && inside.y >= 0 && inside.x < p.picture_size.x && inside.y < p.picture_size.y) {
+        const vec2 uv = (vec2(inside) + vec2(0.5)) / vec2(p.picture_size);
+        color = vec4(textureLod(source, mix(p.source_from, p.source_to, uv), 0.0).rgb, 1.0);
+    }
+    imageStore(target, xy, color);
+}
