@@ -880,15 +880,23 @@ void op_flo(Tx& t, const MxInst& i) {
 }
 
 void op_shf(Tx& t, const MxInst& i) {
-    // SHF.<L|R> Rd, Ra, B, Rc: the 64-bit value Rc:Ra shifted by B, the high word (hi 48) or the low word; wrap 50 (modulo 64; else clamped at 64); signed 51 for right shifts.
-    // The flag positions are a reading of the public descriptions (the game's words have all four clear).
+    // SHF.<L|R> Rd, Ra, B, Rc: a funnel shift of the 64-bit value Rc:Ra (Ra the low word at 8..15, Rc the high word at 39..46) by B. The data type at 37..38 is 0 for the
+    // 32-bit funnel (the only one the game uses: bits 37..38 are declined otherwise), whose shift amount clamps at 32 (wrap 50: modulo 32), as PTX's shf.b32 does. SHF.L
+    // gives the HIGH word of the shifted value; .HI (48) on a left shift is an illegal encoding. SHF.R gives the low word, or the high word with .HI. Independent sources: Mesa
+    // NAK's SM50 encoder (MIT: "if we're shifting left, the HW will throw an illegal instruction encoding error if we set .high and will give us the high part anyway") and
+    // PTX's shf.l/shf.r (upper and lower 32 bits). All 1,357 SHF words of the game are SHF.L Rx, RZ, 7, Rx: Rx << 7 (before m4j.1 the translator gave the low word: 0).
+    // Bit 51 is read as signed for right shifts (the game's words have it clear).
     if (!t.bits_ok(i, operand_mask(i.form) | span(39, 8) | bit(47) | bit(48) | bit(50) | bit(51))) return;
     const bool left = i.op == MxOp::SHF_L, hi = mx_bits(i.word, 48, 1), wrap = mx_bits(i.word, 50, 1), is_signed = mx_bits(i.word, 51, 1);
+    if (left && hi) {
+        t.note_unsupported("SHF.L with .HI (bit 48): an illegal encoding on Maxwell");
+        return;
+    }
     t.m.capability(spv::Capability::Int64);
     if (!t.t_u64) t.t_u64 = t.m.type_int(64, false);
     const u32 lo = t.ld_reg(i.ra()), hi_word = t.ld_reg(i.rc());
     u32 n = t.src_b_u32();
-    n = wrap ? t.and_(n, t.cu(63)) : t.sel(t.ult(n, t.cu(64)), n, t.cu(64));
+    n = wrap ? t.and_(n, t.cu(31)) : t.sel(t.ult(n, t.cu(32)), n, t.cu(32));
     const u32 wide = t.m.op(spv::Op::OpBitwiseOr, t.t_u64,
                             {t.m.op(spv::Op::OpShiftLeftLogical, t.t_u64, {t.m.op(spv::Op::OpUConvert, t.t_u64, {hi_word}), t.cu(32)}), t.m.op(spv::Op::OpUConvert, t.t_u64, {lo})});
     u32 shifted;
@@ -907,7 +915,7 @@ void op_shf(Tx& t, const MxInst& i) {
         shifted = t.m.op(spv::Op::OpShiftRightLogical, t.t_u64, {wide, n_low});
         shifted = t.m.op(spv::Op::OpSelect, t.t_u64, {is_64, t.m.constant_null(t.t_u64), shifted});
     }
-    const u32 word = hi ? t.m.op(spv::Op::OpShiftRightLogical, t.t_u64, {shifted, t.cu(32)}) : shifted;
+    const u32 word = (left || hi) ? t.m.op(spv::Op::OpShiftRightLogical, t.t_u64, {shifted, t.cu(32)}) : shifted;
     t.st_reg(i.rd(), t.m.op(spv::Op::OpUConvert, t.t_u32, {word}));
 }
 

@@ -672,12 +672,12 @@ void evaluate(u64 w, const char* op, int form, State& s) {
     if (name == "SHF_L" || name == "SHF_R") {
         const u64 wide = (u64{reg(s, static_cast<u32>(field(w, 39, 8)))} << 32) | a;
         u32 n = operand_b(s, w, form);
-        n = fl(50) ? (n & 63) : std::min<u32>(n, 64);
+        n = fl(50) ? (n & 31) : std::min<u32>(n, 32);  // the 32-bit funnel: clamp at 32, or modulo 32 with .W (Mesa NAK SM50, PTX shf.b32)
         u64 shifted;
         if (name == "SHF_L") shifted = n == 64 ? 0 : (wide << n);
         else if (fl(51)) shifted = n == 64 ? static_cast<u64>(static_cast<s64>(wide) >> 63) : static_cast<u64>(static_cast<s64>(wide) >> n);
         else shifted = n == 64 ? 0 : (wide >> n);
-        set_reg(s, rd, static_cast<u32>(fl(48) ? (shifted >> 32) : shifted));
+        set_reg(s, rd, static_cast<u32>((name == "SHF_L" || fl(48)) ? (shifted >> 32) : shifted));  // SHF.L gives the high word; SHF.R the low one, or the high one with .HI
         return;
     }
     if (name == "BFE") {
@@ -1013,9 +1013,9 @@ std::vector<Spec> make_specs() {
     });
     s[s.size() - 3].half_inputs = s[s.size() - 2].half_inputs = s[s.size() - 1].half_inputs = true;
     for (int k : {0, 2}) add("IADD3", MxOp::IADD3, k == 0 ? MxForm::Reg : MxForm::Imm, k, Judge::Exact, false, [](Rng& r) { return flag(r, 49, 50) | flag(r, 50, 50) | flag(r, 51, 50); });
-    add("SHF_L", MxOp::SHF_L, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50); });
+    add("SHF_L", MxOp::SHF_L, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 50); });  // no .HI: an illegal encoding on a left shift
     add("SHF_R", MxOp::SHF_R, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50) | flag(r, 51); });
-    add("SHF_L", MxOp::SHF_L, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50); });
+    add("SHF_L", MxOp::SHF_L, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 50); });
     add("XMAD", MxOp::XMAD, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) {
         return flag(r, 35) | flag(r, 36) | flag(r, 37) | flag(r, 38, 15) | flag(r, 47, 20) | flag(r, 48) | flag(r, 49) | (u64{pick(r, {0, 1, 2, 4})} << 50) | flag(r, 53);
     });
