@@ -18,6 +18,7 @@
 #include "graphics/astc.h"
 #include "graphics/maxwell_decode.h"
 #include "graphics/shader_census.h"
+#include "graphics/vk_lifetime.h"
 #include "install/install.h"
 #include "recompiler/a64_selftest.h"
 #include "recompiler/census.h"
@@ -25,6 +26,7 @@
 #include "recompiler/lz4.h"
 #include "recompiler/nso.h"
 #include "cpu/cpu_command.h"
+#include "cpu/report_watchdog.h"
 #include "recompiler/recompile.h"
 #include "system/boot.h"
 #include "system/input.h"
@@ -59,7 +61,27 @@ commands:
   run        start the game on the translated code and report where it stops
                --headless       no window, muted (required; windowed play is ttyd)
                --selftest <n>   run a check instead of the game: sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan (exit 0 when it ends as named)
-               --vk-validation  load the Khronos validation layer; its messages are counted in the run report (needs the layer installed)
+               --vk-validation [core|sync|gpu-av]  load the Khronos validation layer (needs it installed); its messages are counted by message id (VUID) in the run
+                                report with the first occurrence's text, objects, present and command. core (the default): the standard checks; sync: synchronization
+                                validation; gpu-av: GPU-assisted validation (descriptor indexing and buffer device address bounds). The mode is set through VK_EXT_layer_settings.
+                                Slow: core about 2.6x, sync and gpu-av more (set --seconds accordingly)
+               --gpu-sync submit|command|before-dispatch|after-dispatch  a diagnostic for a GPU that hangs: the run waits for the GPU after every submit (or every draw and dispatch) with a
+                                short limit (--gpu-sync-timeout <ms>, default 500, below the 2 s after which the OS resets the GPU) and, when it is not done in time,
+                                stops naming the command (its stages, bound buffers with pool and offset, textures) and the checkpoints the driver reached, before the
+                                driver resets. --gpu-sync-from <present> starts the waiting at that present (the waiting is slow: about a millisecond per command)
+               --lifetime-check [stop|count]  a diagnostic: every finalized memory pool, texture and descriptor entry is recorded dead (present, guest caller), the real
+                                destruction of its GPU side is delayed, and a later use stops the run naming the object (stop, the default) or is counted in the report
+                                (count): a GPU address that resolves into a finalized pool, a texture handle naming a dead texture, a descriptor slot that refers to another
+                                image than the one its command binds (an object made again at a reused host address), an image destroyed while a descriptor slot used by an
+                                unfinished command buffer still refers to it
+               --time-scale <x>  a diagnostic for reaching a late present sooner with the timeline of a paced run: the guest's clock (the system counter, every sleep and wait
+                                timeout, the 60 Hz vblank, the audio quanta, the movies' audio-against-video sync) runs x times as fast as the host's (0.1 to 32, default 1). Inputs
+                                keyed by present land on the same scenes; the run takes about 1/x of the time when the machine keeps up (the report's nvn.late_flips counts the
+                                presents that were already late for their vblank). Never in accuracy runs (a paced play session is x = 1)
+               --trace-commands <from>[-<to>]  a diagnostic: every draw and dispatch of those presents (only the stages whose hash starts with --trace-stage <prefix>, when given)
+                                is written to data/local/reports/command-trace.txt with its stages, group or vertex counts, the buffers it binds (pool, offset), the textures and images
+                                of its stages and the first 128 bytes of each uniform buffer it reads (the guest memory behind the buffer: for a GPU-only pool that is its first contents)
+               --nv-diagnostics  an evaluation: VK_NV_device_diagnostics_config with automatic checkpoints, resource tracking and shader debug info (no Aftermath library)
                --inputs <file>  a scripted controller timeline: lines of `present <n>[ for <k>]: A+B stick_l=0,1 ...` (src/system/input.h has the format)
                --unpaced        benchmark: the window does not wait for the 60 Hz virtual vblank (the report's frame_timing then shows what the renderer can do)
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
@@ -115,6 +137,9 @@ commands:
                forced dispatcher (same random registers, external reads replaced by hashes), compared on the GPU; --check-mem: LDS, STS, ATOMS, LDL, STL, LDG, STG, SHFL, VOTE, FSWZADD
                and S2R against a C++ evaluator (--legacy-writes: the translation before M4e, which must fail the "overlap" programs: a diagnostic);
                --check-tex: TLD, TLDS, TEX, TEXS, TLD4, TXQ on a synthetic texture
+             --check-enc: the encoding audit (D1 item 3): instruction words built from envytools' bit positions by an encoder of its own, compared on the GPU with models of the
+               instruction's intent; the decoder's opcode patterns against envytools'; words the translator must decline; and the programs in which some invocations leave early (a
+               guarded EXIT) before BAR.SYNC and the rest must still finish and compute right (--only <family>, "opcodes", "declines", "barrier" or "barrier:<text>")
              --survey: which instruction bits the game's shaders use (development report, local only; --only a,b: the forms whose name contains a or b;
                --only "form@lo-hi,lo-hi": the values of those bit ranges of the form; --only imap: the pixel program header's input map against the IPA modes;
                --only control: the words of the control sections and stage records that differ between stages, and the compute stages' record words against their code)
@@ -245,6 +270,8 @@ int command_selftest(JsonWriter& result) {
     save_tree_selftest(check);
     audio_ring_selftest(check);
     crash_ring_selftest(fs::temp_directory_path() / "ttyd-crash-selftest", check);  // starts child processes of this executable that die by a deliberate fault
+    vk_lifetime_selftest(check);  // run --lifetime-check: every kind of violation on made-up objects
+    stop_recovery_selftest(fs::temp_directory_path() / "ttyd-stop-selftest", check);  // children that stop with a bad text pointer, a faulting or blocked hook, two threads at once
     settings_selftest(check);
 
     // The Maxwell decoder (words built from the public ISA description, not from the game's shaders).
@@ -372,8 +399,18 @@ int main(int argc, char** argv) {
             run_options.unpaced = true;
             continue;
         }
-        if (arg == "--vk-validation") {
+        if (arg == "--vk-validation") {  // optional mode: core (the default), sync or gpu-av
             run_options.vk_validation = true;
+            if (i + 1 < argc && (std::string_view(argv[i + 1]) == "core" || std::string_view(argv[i + 1]) == "sync" || std::string_view(argv[i + 1]) == "gpu-av")) run_options.vk_validation_mode = argv[++i];
+            continue;
+        }
+        if (arg == "--lifetime-check") {  // optional mode: stop (the default) or count
+            run_options.lifetime_check = 1;
+            if (i + 1 < argc && (std::string_view(argv[i + 1]) == "stop" || std::string_view(argv[i + 1]) == "count")) run_options.lifetime_check = std::string_view(argv[++i]) == "count" ? 2 : 1;
+            continue;
+        }
+        if (arg == "--nv-diagnostics") {
+            run_options.nv_diagnostics = true;
             continue;
         }
         if (arg == "--plan") {
@@ -412,13 +449,14 @@ int main(int argc, char** argv) {
             shader_options.legacy_writes = true;
             continue;
         }
-        if (arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--survey") {
+        if (arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--check-enc" || arg == "--survey") {
             (arg == "--translate"    ? shader_options.translate
              : arg == "--create"     ? shader_options.create
              : arg == "--check-alu"  ? shader_options.check_alu
              : arg == "--check-flow" ? shader_options.check_flow
              : arg == "--check-mem"  ? shader_options.check_mem
              : arg == "--check-tex"  ? shader_options.check_tex
+             : arg == "--check-enc"  ? shader_options.check_enc
                                      : shader_options.survey) = true;
             continue;
         }
@@ -464,6 +502,17 @@ int main(int argc, char** argv) {
         else if (arg == "--counters" && display(value) == "zero") run_options.zero_counters = true;
         else if (arg == "--inputs") run_options.inputs = display(value);
         else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";
+        else if (arg == "--gpu-sync" && (display(value) == "submit" || display(value) == "command" || display(value) == "before-dispatch" || display(value) == "after-dispatch")) run_options.gpu_sync = display(value);
+        else if (arg == "--time-scale") run_options.time_scale_milli = static_cast<u32>(std::clamp(std::atof(display(value).c_str()), 0.1, 32.0) * 1000.0 + 0.5);
+        else if (arg == "--gpu-sync-from") run_options.gpu_sync_from = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
+        else if (arg == "--trace-commands") {  // <from>[-<to>]: presents
+            const std::string text = display(value);
+            const size_t dash = text.find('-');
+            run_options.trace_from = static_cast<u32>(std::max(1l, std::atol(text.c_str())));
+            run_options.trace_to = dash == std::string::npos ? run_options.trace_from : static_cast<u32>(std::max<long>(run_options.trace_from, std::atol(text.c_str() + dash + 1)));
+        }
+        else if (arg == "--trace-stage") run_options.trace_stage = display(value);
+        else if (arg == "--gpu-sync-timeout") run_options.gpu_sync_timeout_ms = static_cast<u32>(std::clamp(std::atol(display(value).c_str()), 1l, 1500l));
         else if (arg == "--shader-guard") run_options.shader_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
         else if (arg == "--hang-guard") shader_options.hang_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
         else if (arg == "--screenshots") {  // 1,60,246: a comma list of present numbers
@@ -545,6 +594,10 @@ int main(int argc, char** argv) {
         if (positional.size() != 1) return 2;
         crash_ring_child(crash_child_mode, utf8_path(positional[0]));
     }
+    if (command == "stop-test" && !crash_child_mode.empty()) {  // the child of the stop recovery's self-test (cpu/report_watchdog.h): it stops in a way that breaks the report
+        if (positional.size() != 1) return 2;
+        stop_test_child(crash_child_mode, utf8_path(positional[0]));
+    }
     if ((command == "inspect" && !inspect_shader_mode) != (positional.size() == 2) || (command != "inspect" && !positional.empty()) || (inspect_shader_mode && !positional.empty())) {
         std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>, or --shader <hash>\n" : "unexpected argument\n", kUsage);
         return 2;
@@ -553,9 +606,9 @@ int main(int argc, char** argv) {
         std::print(stderr, "movie needs --probe <path inside the RomFS>, for example movie/opening.webm\n");
         return 2;
     }
-    if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex &&
+    if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex && !shader_options.check_enc &&
         !shader_options.survey) {
-        std::print(stderr, "shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex or --survey\n{}", kUsage);
+        std::print(stderr, "shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex, --check-enc or --survey\n{}", kUsage);
         return 2;
     }
     if (command == "compare" && !compare_command.selftest && !compare_command.catalogue && (compare_command.reference.empty() || compare_command.candidate.empty())) {

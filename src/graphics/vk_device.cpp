@@ -6,12 +6,15 @@
 #include "graphics/vk_diag.h"
 
 #include <algorithm>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <set>
+#include <thread>
 
 #include "cpu/stop.h"
+#include "diagnostics/crash_ring.h"
 
 namespace ttyd {
 
@@ -21,6 +24,7 @@ VkContext g_context;
 std::atomic<bool> g_ready{false};
 std::mutex g_validation_lock;
 VkValidationCounts g_validation;
+std::map<std::string, size_t> g_record_index;  // "error <id>" -> its entry in g_validation.records (under g_validation_lock)
 std::atomic<u64> g_vram_peak{0};
 std::string g_device_name, g_driver_text;
 bool g_denorm_preserve_f32 = false, g_denorm_flush_f32 = false;  // shaderDenormPreserveFloat32 and shaderDenormFlushToZeroFloat32 of the last device checked (the report's)
@@ -29,22 +33,157 @@ u32 g_api_version = 0;
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
 constexpr size_t kFirstErrors = 12;
 
+const char* object_type_name(VkObjectType type) {
+    switch (type) {
+        case VK_OBJECT_TYPE_INSTANCE: return "VkInstance";
+        case VK_OBJECT_TYPE_PHYSICAL_DEVICE: return "VkPhysicalDevice";
+        case VK_OBJECT_TYPE_DEVICE: return "VkDevice";
+        case VK_OBJECT_TYPE_QUEUE: return "VkQueue";
+        case VK_OBJECT_TYPE_SEMAPHORE: return "VkSemaphore";
+        case VK_OBJECT_TYPE_COMMAND_BUFFER: return "VkCommandBuffer";
+        case VK_OBJECT_TYPE_FENCE: return "VkFence";
+        case VK_OBJECT_TYPE_DEVICE_MEMORY: return "VkDeviceMemory";
+        case VK_OBJECT_TYPE_BUFFER: return "VkBuffer";
+        case VK_OBJECT_TYPE_IMAGE: return "VkImage";
+        case VK_OBJECT_TYPE_QUERY_POOL: return "VkQueryPool";
+        case VK_OBJECT_TYPE_IMAGE_VIEW: return "VkImageView";
+        case VK_OBJECT_TYPE_SHADER_MODULE: return "VkShaderModule";
+        case VK_OBJECT_TYPE_PIPELINE_LAYOUT: return "VkPipelineLayout";
+        case VK_OBJECT_TYPE_SAMPLER: return "VkSampler";
+        case VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT: return "VkDescriptorSetLayout";
+        case VK_OBJECT_TYPE_DESCRIPTOR_POOL: return "VkDescriptorPool";
+        case VK_OBJECT_TYPE_DESCRIPTOR_SET: return "VkDescriptorSet";
+        case VK_OBJECT_TYPE_COMMAND_POOL: return "VkCommandPool";
+        case VK_OBJECT_TYPE_SHADER_EXT: return "VkShaderEXT";
+        default: return "object";
+    }
+}
+
 VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
-    std::lock_guard lock(g_validation_lock);
+    // The text is made before the lock (the layer may call from any thread, often under its own locks, and the command description takes the diagnostics' ring).
     const bool error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0, warning = !error && (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0;
-    if (error) ++g_validation.errors;
-    else if (warning) ++g_validation.warnings;
-    else ++g_validation.infos;
-    if (error || warning) {
-        // One text per distinct message id (VUID or the layer's own), with how often it came: a hundred draws that all miss the same state are one line, not twelve.
-        const std::string id = data && data->pMessageIdName ? data->pMessageIdName : "(no id)";
-        u64& count = g_validation.ids[std::string(error ? "error " : "warning ") + id];
-        if (count++ == 0) {
-            std::vector<std::string>& list = error ? g_validation.first_errors : g_validation.first_warnings;
-            if (list.size() < kFirstErrors) list.push_back(std::format("[{}] {}", id, data && data->pMessage ? data->pMessage : "(no text)"));
+    const std::string id = data && data->pMessageIdName ? data->pMessageIdName : "(no id)";
+    const std::string key = std::string(error ? "error " : warning ? "warning " : "info ") + id;
+    bool first = false;
+    {
+        std::lock_guard lock(g_validation_lock);
+        if (error) ++g_validation.errors;
+        else if (warning) ++g_validation.warnings;
+        else ++g_validation.infos;
+        u64& count = g_validation.ids[key];
+        first = count++ == 0;
+        if (!first) {
+            if (const auto it = g_record_index.find(key); it != g_record_index.end()) {
+                VkValidationRecord& r = g_validation.records[it->second];
+                ++r.count;
+                r.last_present = vk_diag_present_now();
+            }
+            return VK_FALSE;
         }
     }
+    // The first message of an id: everything the report keeps of it.
+    VkValidationRecord record;
+    record.id = id;
+    record.severity = error ? "error" : warning ? "warning" : "info";
+    record.count = 1;
+    record.first_present = record.last_present = vk_diag_present_now();
+    record.first_command = vk_diag_commands_noted();
+    record.first_command_text = vk_diag_describe_command(record.first_command);
+    record.first_message = data && data->pMessage ? data->pMessage : "(no text)";
+    if (data) {
+        for (u32 i = 0; i < data->objectCount; ++i) {
+            const VkDebugUtilsObjectNameInfoEXT& o = data->pObjects[i];
+            record.first_objects += std::format("{}{} 0x{:x}{}{}", i ? "; " : "", object_type_name(o.objectType), o.objectHandle, o.pObjectName ? " " : "", o.pObjectName ? o.pObjectName : "");
+        }
+        for (u32 i = 0; i < data->cmdBufLabelCount; ++i) record.first_labels += std::format("{}{}", i ? "; " : "", data->pCmdBufLabels[i].pLabelName ? data->pCmdBufLabels[i].pLabelName : "");
+        for (u32 i = 0; i < data->queueLabelCount; ++i) record.first_labels += std::format("{}queue: {}", record.first_labels.empty() ? "" : "; ", data->pQueueLabels[i].pLabelName ? data->pQueueLabels[i].pLabelName : "");
+    }
+    record.first_thread = static_cast<u32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    std::lock_guard lock(g_validation_lock);
+    if (error || warning) {
+        // One text per distinct message id (VUID or the layer's own), with how often it came: a hundred draws that all miss the same state are one line, not twelve.
+        std::vector<std::string>& list = error ? g_validation.first_errors : g_validation.first_warnings;
+        if (list.size() < kFirstErrors) list.push_back(std::format("[{}] {}", id, record.first_message));
+    }
+    g_record_index[key] = g_validation.records.size();
+    if (g_validation.records.size() <= 16) {  // the first message of each id also goes to the crash forensics file at once: a process that dies of the fault the layer was looking for keeps what it found
+        std::string line = std::format("VALIDATION [{}] {} present {} after command #{}: {}\n", record.severity, record.id, record.first_present, record.first_command, record.first_message.substr(0, 400));
+        std::replace(line.begin(), line.end() - 1, '\n', ' ');  // one line in the forensics file (the layer's text has several)
+        crash_ring_append(line.c_str());
+    }
+    g_validation.records.push_back(std::move(record));
     return VK_FALSE;
+}
+
+// The settings of the validation layer, set through VK_EXT_layer_settings (no environment variables, no settings file: the run's own flags decide). A setting's values stay in these
+// containers until vkCreateInstance returns.
+class LayerSettings {
+public:
+    void boolean(const char* name, bool value) {
+        bools_.push_back(value ? VK_TRUE : VK_FALSE);
+        list_.push_back({kValidationLayer, name, VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &bools_.back()});
+    }
+    void strings(const char* name, std::initializer_list<const char*> values) {
+        strings_.emplace_back(values);
+        list_.push_back({kValidationLayer, name, VK_LAYER_SETTING_TYPE_STRING_EXT, static_cast<u32>(strings_.back().size()), strings_.back().data()});
+    }
+    VkLayerSettingsCreateInfoEXT info() const {
+        VkLayerSettingsCreateInfoEXT i{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
+        i.settingCount = static_cast<u32>(list_.size());
+        i.pSettings = list_.data();
+        return i;
+    }
+    size_t count() const { return list_.size(); }
+
+private:
+    std::vector<VkLayerSettingEXT> list_;
+    std::deque<VkBool32> bools_;
+    std::deque<std::vector<const char*>> strings_;
+};
+
+// The settings of one validation mode. The layer's own presets (its manifest's "Standard", "Synchronization" and "GPU-Assisted") name the same sets; every setting is given, so that
+// a settings file or environment variable on the machine cannot change a mode.
+void validation_settings(LayerSettings& s, const std::string& mode) {
+    const bool core = mode == "core", sync = mode == "sync", gpuav = mode == "gpu-av";
+    // Every message reaches the callback (the counts by id are exact: the layer's default stops reporting an id after 10 times), and only the callback gets them (nothing on stdout,
+    // which carries the run's JSON, and nothing to OutputDebugString).
+    s.boolean("enable_message_limit", false);
+    s.strings("debug_action", {"VK_DBG_LAYER_ACTION_CALLBACK"});
+    s.strings("report_flags", {"error", "warn", "info"});
+    s.boolean("validate_core", core);
+    if (core) {
+        s.boolean("check_image_layout", true);
+        s.boolean("check_command_buffer", true);
+        s.boolean("check_object_in_use", true);
+        s.boolean("check_query", true);
+        s.boolean("check_shaders", true);
+        s.boolean("check_shaders_caching", true);
+    }
+    s.boolean("validate_sync", sync);
+    if (sync) {
+        s.boolean("syncval_submit_time_validation", true);
+        s.boolean("syncval_shader_accesses_heuristic", false);
+    }
+    s.boolean("stateless_param", core);
+    s.boolean("object_lifetime", core);
+    s.boolean("thread_safety", core || sync);
+    s.boolean("unique_handles", core || sync);
+    s.boolean("legacy_detection", false);
+    s.boolean("validate_best_practices", false);
+    s.boolean("gpuav_enable", gpuav);
+    if (gpuav) {
+        s.boolean("gpuav_shader_instrumentation", true);
+        s.boolean("gpuav_descriptor_checks", true);
+        s.boolean("gpuav_post_process_descriptor_indexing", true);
+        s.boolean("gpuav_buffer_address_oob", true);
+        s.boolean("gpuav_shader_sanitizer", true);
+        s.boolean("gpuav_shared_memory_data_race", true);
+        s.boolean("gpuav_buffers_validation", true);
+        s.boolean("gpuav_vertex_attribute_fetch_oob", true);
+        // Safe mode: the layer prevents an invalid buffer-address or descriptor access (a read gives 0, a write is skipped) and reports it, so a wild access is a message and not a
+        // device loss that takes the process, and the messages that were still to come, with it (the first gpu-av run of D1 lost the device at present 954 before any message arrived).
+        s.boolean("gpuav_safe_mode", true);
+    }
 }
 
 // What a candidate device lacks, in words.
@@ -258,7 +397,21 @@ void vk_init(const NvnOptions& options) {
         if (!found) fail("Vulkan: --vk-validation needs {} (the Vulkan SDK ships it; VULKAN_SDK is {})", kValidationLayer, std::getenv("VULKAN_SDK") ? std::getenv("VULKAN_SDK") : "not set");
         layers.push_back(kValidationLayer);
         instance_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        // The layer's settings go in through VK_EXT_layer_settings, which the layer itself provides: the instance extensions of the layer, not of the loader, say whether it is there.
+        u32 layer_extension_count = 0;
+        vkEnumerateInstanceExtensionProperties(kValidationLayer, &layer_extension_count, nullptr);
+        std::vector<VkExtensionProperties> layer_extensions(layer_extension_count);
+        vkEnumerateInstanceExtensionProperties(kValidationLayer, &layer_extension_count, layer_extensions.data());
+        const bool has_settings = std::any_of(layer_extensions.begin(), layer_extensions.end(), [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME) == 0; });
+        if (!has_settings) fail("Vulkan: {} does not offer {}: the validation modes (--vk-validation core|sync|gpu-av) cannot be set; update the Vulkan SDK (1.3.272 or newer)", kValidationLayer, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
+        instance_extensions.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
     }
+    const std::string validation_mode = options.vk_validation_mode.empty() ? "core" : options.vk_validation_mode;
+    if (v.validation && validation_mode != "core" && validation_mode != "sync" && validation_mode != "gpu-av") fail("Vulkan: unknown validation mode '{}': use core, sync or gpu-av", validation_mode);
+    v.validation_mode = v.validation ? validation_mode : std::string();
+    LayerSettings layer_settings;
+    if (v.validation) validation_settings(layer_settings, validation_mode);
+    VkLayerSettingsCreateInfoEXT layer_settings_info = layer_settings.info();
     for (const std::string& name : options.instance_extensions)  // the window's surface (ttyd); the strings are the options' own and outlive the call
         if (std::find_if(instance_extensions.begin(), instance_extensions.end(), [&](const char* have) { return name == have; }) == instance_extensions.end()) instance_extensions.push_back(name.c_str());
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -270,6 +423,7 @@ void vk_init(const NvnOptions& options) {
     instance_info.ppEnabledLayerNames = layers.data();
     instance_info.enabledExtensionCount = static_cast<u32>(instance_extensions.size());
     instance_info.ppEnabledExtensionNames = instance_extensions.data();
+    if (v.validation) instance_info.pNext = &layer_settings_info;
     if (const VkResult r = vkCreateInstance(&instance_info, nullptr, &v.instance); r != VK_SUCCESS) fail("Vulkan: vkCreateInstance failed ({})", static_cast<int>(r));
     volkLoadInstance(v.instance);
     if (v.validation) {
@@ -370,6 +524,8 @@ void vk_init(const NvnOptions& options) {
     v.maximal_reconvergence = chain->maximal.shaderMaximalReconvergence != VK_FALSE;
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_flow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
     VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    VkPhysicalDeviceDiagnosticsConfigFeaturesNV diag_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV};
+    VkDeviceDiagnosticsConfigCreateInfoNV diag_config{VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV};
     {
         u32 count = 0;
         vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, nullptr);
@@ -400,7 +556,21 @@ void vk_init(const NvnOptions& options) {
             *tail = &uniform_flow;
             tail = &uniform_flow.pNext;
         }
-        if (v.device_fault) *tail = &fault;
+        if (v.device_fault) {
+            *tail = &fault;
+            tail = &fault.pNext;
+        }
+        // run --nv-diagnostics (an evaluation): the driver's own crash tracking switches, which NVIDIA's Aftermath library reads. Without that library the only observable effect is
+        // what vkGetQueueCheckpointData*NV returns after a hang; the report says whether the device took them.
+        if (options.nv_diagnostics && names.contains(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
+            diag_features.diagnosticsConfig = VK_TRUE;
+            diag_config.flags = VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV |
+                                VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV;
+            *tail = &diag_features;
+            tail = &diag_features.pNext;
+            *tail = &diag_config;
+            v.nv_diagnostics = true;
+        }
     }
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.pNext = &chain->core;
@@ -419,6 +589,7 @@ void vk_init(const NvnOptions& options) {
         if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
         if (v.checkpoints) extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         if (v.device_fault) extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        if (v.nv_diagnostics) extensions.push_back(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
         if (options.present) {
             const bool swapchain = std::any_of(available.begin(), available.end(), [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0; });
             if (!swapchain) fail("Vulkan: {} has no {}: the window cannot be presented to", g_device_name, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -452,6 +623,7 @@ void vk_init(const NvnOptions& options) {
     if (v.occlusion_precise) v.features.emplace_back("occlusionQueryPrecise (optional: the samples-passed counter)");
     if (v.checkpoints) v.features.emplace_back("VK_NV_device_diagnostic_checkpoints (optional)");
     if (v.device_fault) v.features.emplace_back("VK_EXT_device_fault (optional)");
+    if (v.nv_diagnostics) v.features.emplace_back("VK_NV_device_diagnostics_config (run --nv-diagnostics: shader debug info, resource tracking, automatic checkpoints, shader error reporting)");
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -554,14 +726,23 @@ void vk_report(JsonWriter& json) {
     json.field("vram_used_bytes", use.used).field("vram_budget_bytes", use.budget).field("vram_peak_sampled_bytes", g_vram_peak.load());
     json.field("vram_usage_is_process_wide", std::find(v.extensions.begin(), v.extensions.end(), std::string(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) != v.extensions.end());
     const VkValidationCounts counts = vk_validation_counts();
-    json.key("validation").begin_object().field("enabled", v.validation).field("errors", counts.errors).field("warnings", counts.warnings).field("infos", counts.infos);
+    json.key("validation").begin_object().field("enabled", v.validation).field("mode", v.validation_mode).field("errors", counts.errors).field("warnings", counts.warnings).field("infos", counts.infos);
+    json.field("distinct_message_ids", static_cast<u64>(counts.records.size()));
     json.key("first_errors").begin_array();
     for (const std::string& e : counts.first_errors) json.value(e);
     json.end_array().key("first_warnings").begin_array();
     for (const std::string& e : counts.first_warnings) json.value(e);
     json.end_array().key("by_message_id").begin_object();
     for (const auto& [id, count] : counts.ids) json.field(id, count);
-    json.end_object().end_object();
+    json.end_object();
+    // Every distinct message id with its first occurrence in full: where in the run (present, the last command the back end had noted), which objects, what the layer said.
+    json.key("records").begin_array();
+    for (const VkValidationRecord& r : counts.records) {
+        json.begin_object().field("id", r.id).field("severity", r.severity).field("count", r.count).field("first_present", r.first_present).field("last_present", r.last_present);
+        json.field("first_command", r.first_command).field("first_command_text", r.first_command_text).field("first_thread", r.first_thread);
+        json.field("first_objects", r.first_objects).field("first_labels", r.first_labels).field("first_message", r.first_message).end_object();
+    }
+    json.end_array().end_object();
     json.end_object();
 }
 

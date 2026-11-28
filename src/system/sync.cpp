@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 
+#include "common/time_scale.h"
 #include "cpu/stop.h"
 #include "system/kernel.h"
 
@@ -315,7 +316,8 @@ u32 thread_block(std::unique_lock<std::mutex>& lock, KThread& t, s64 timeout_ns)
     t.wake.store(0, std::memory_order_relaxed);
     t.state.store(ThreadState::Blocked, std::memory_order_release);
     lock.unlock();
-    const auto deadline = timeout_ns >= 0 ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns) : std::chrono::steady_clock::time_point{};
+    // the guest's timeout, in the real time it takes on the host (run --time-scale: the guest's clock runs faster than the host's)
+    const auto deadline = timeout_ns >= 0 ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(guest_to_real_ns(static_cast<u64>(timeout_ns))) : std::chrono::steady_clock::time_point{};
     while (t.wake.load(std::memory_order_acquire) == 0) {
         if (timeout_ns < 0) {
             host_park(t.wake, 0, -1);

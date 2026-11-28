@@ -33,6 +33,27 @@ struct NvnOptions {
     bool selftest = false;           // a self-test runs instead of the game: its draws have no program to draw with, so they are counted and not executed
     fs::path shader_dir;             // data/local/shaders: the translated stages (index.tsv and <hash>.spv) the draws use
     bool vk_validation = false;      // run --vk-validation: the Khronos validation layer, its messages counted in the run report
+    // run --vk-validation core|sync|gpu-av (bare = core): which part of the layer is on, set through VK_EXT_layer_settings (vk_device.cpp). core: the layer's standard checks (object
+    // lifetime, state, SPIR-V); sync: synchronization validation only; gpu-av: GPU-assisted validation only (descriptor indexing and buffer device address bounds, in instrumented
+    // shaders). Empty with vk_validation on means core.
+    std::string vk_validation_mode;
+    // run --gpu-sync submit|command (vk_diag.h): wait for the GPU after every submit, or after every draw and dispatch, with a short limit, and stop naming the command that did
+    // not finish before the driver resets. gpu_sync_from: the first present the waiting starts at (earlier presents run as usual); gpu_sync_timeout_ms the limit.
+    // Submit: every submit is waited for. Command: also every draw and dispatch ends its command buffer and is waited for. BeforeDispatch and AfterDispatch: a submit is waited for, and a
+    // dispatch is preceded (or followed) by a command buffer end and a wait, draws are not: they tell whether a dispatch that follows the work of rendering scopes is the trigger.
+    enum class GpuSync : u8 { Off, Submit, Command, BeforeDispatch, AfterDispatch };
+    GpuSync gpu_sync = GpuSync::Off;
+    u32 gpu_sync_from = 0;
+    u32 gpu_sync_timeout_ms = 500;
+    // run --trace-commands <from>[-<to>] [--trace-stage <hash prefix>] (vk_diag.h): every draw and dispatch of those presents (of the stages whose hash starts with the prefix) is written, with the
+    // buffers and textures it binds and the first bytes of its uniform buffers, to data/local/reports/command-trace.txt. 0: off.
+    u32 trace_from = 0, trace_to = 0;
+    std::string trace_stage;
+    // run --lifetime-check [stop|count] (vk_lifetime.h): every finalized object is recorded dead and the real destruction of its GPU side is delayed; a later use stops the run by name
+    // (stop) or is counted in the report (count). 0 off, 1 stop, 2 count.
+    u32 lifetime_check = 0;
+    // run --nv-diagnostics: VK_NV_device_diagnostics_config with the checkpoint-related flags (an evaluation: the driver's own crash tracking, without NVIDIA's Aftermath library).
+    bool nv_diagnostics = false;
     bool robust_images = true;       // run --robust-images on|off: robustImageAccess2 when the device has it (off to measure its cost)
     // run --shader-guard <blocks>: a diagnostic, never on in accuracy runs. Every stage is the one translated with a hang guard (shader --translate --hang-guard <blocks>, written to
     // shader_guard_dir): an invocation that has run that many blocks sets a flag in a host-visible buffer and ends, so a loop that never ends is a reported stage and not a hung

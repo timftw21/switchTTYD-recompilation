@@ -43,6 +43,7 @@ struct VkContext {
     VkPhysicalDeviceMemoryProperties memory{};
     u64 host_pointer_alignment = 0x1000;  // VkPhysicalDeviceExternalMemoryHostPropertiesEXT::minImportedHostPointerAlignment
     bool validation = false;
+    std::string validation_mode;  // "core", "sync" or "gpu-av" when validation is on
     // The device guarantees that invocations that diverged reconverge at the merge of a branch (VK_KHR_shader_maximal_reconvergence: required, 816 compute stages need it), and
     // optionally that a subgroup operation in uniform control flow sees the whole subgroup (VK_KHR_shader_subgroup_uniform_control_flow, enabled when the device has it).
     bool maximal_reconvergence = false, subgroup_uniform_control_flow = false;
@@ -50,6 +51,7 @@ struct VkContext {
     // --robust-images off` is for measuring), the NVIDIA diagnostic checkpoints (the last command the GPU reached after a device loss) and VK_EXT_device_fault (the address of
     // a fault), each enabled when the device offers it.
     bool robust_images = false, checkpoints = false, device_fault = false;
+    bool nv_diagnostics = false;  // run --nv-diagnostics: VK_NV_device_diagnostics_config was enabled with its checkpoint and tracking flags
     bool occlusion_precise = false;   // occlusionQueryPrecise: the samples-passed counter's queries count samples, not "some or none"
     bool tess_domain_origin = false;  // extendedDynamicState3TessellationDomainOrigin: set per draw that has a tessellation stage (when the device lacks it, the origin is the default)
     // What a shader object's binary (vkGetShaderBinaryDataEXT) is valid for: it can be loaded again on a device with the same UUID and version.
@@ -70,10 +72,22 @@ void vk_init(const NvnOptions& options);
 void vk_report(JsonWriter& json);
 
 // Validation messages seen (VK_LAYER_KHRONOS_validation, with --vk-validation): by severity, and the text of the first few errors.
+struct VkValidationRecord {
+    std::string id, severity;       // the message id (a VUID or the layer's own id) and "error", "warning" or "info"
+    u64 count = 0;
+    u64 first_present = 0, last_present = 0;  // the present the back end was on at the first and the last message (a GPU-AV message can come after its command has run: it names the present of the check)
+    u64 first_command = 0;          // the number of the last command the back end had noted at the first message (vk_diag.h): the command being recorded, for a message at record time
+    std::string first_command_text; // that command, described (stages, counts)
+    std::string first_message;      // the layer's full text of the first message
+    std::string first_objects;      // the objects it names: type, handle and name
+    std::string first_labels;       // the debug labels active in the command buffer (the command notes, when the layer is on)
+    u32 first_thread = 0;
+};
 struct VkValidationCounts {
     u64 errors = 0, warnings = 0, infos = 0;
     std::vector<std::string> first_errors, first_warnings;  // the first text of each distinct message id, up to a dozen of each
     std::map<std::string, u64> ids;                         // "error <id>" or "warning <id>" -> how many times
+    std::vector<VkValidationRecord> records;                // one per distinct (severity, id), in order of first occurrence
 };
 VkValidationCounts vk_validation_counts();
 

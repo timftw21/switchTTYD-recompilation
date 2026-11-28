@@ -575,7 +575,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     u64 subgroup_stages = 0, lockstep_stages = 0;  // stages with SHFL or VOTE; of them the ones whose dispatcher holds the lanes together (they need maximal reconvergence)
     // bounds hardening (M4d): the sites the modules clamp, by kind, and the stages that have any (their modules differ from the unhardened ones)
     u64 sites_texture = 0, sites_local = 0, sites_shared = 0, stages_texture = 0, stages_local = 0, stages_shared = 0, stages_hardened = 0;
-    u64 exit_barrier_sites = 0, exit_barrier_unbalanced = 0, exit_barriers_added = 0, exit_barrier_stages = 0;  // conditional EXITs followed by barriers (Tx::exit_barriers)
+    u64 exit_barrier_sites = 0, exit_barrier_unbalanced = 0, exit_barriers_added = 0, exit_barrier_stages = 0, exit_sites_kept_alive = 0;  // conditional EXITs followed by barriers (Tx::exit_barriers)
+    u64 image_size_query_sites = 0, image_size_query_stages = 0;                                          // TXQs of image handles (op_txq, M4l)
     std::vector<std::string> invalid_messages, malformed_messages;
     std::map<std::string, std::pair<u64, std::string>> invalid_kinds;  // the first line of a validator message with its numbers replaced -> stages, the first one's hash
     double translate_seconds = 0, validate_seconds = 0;
@@ -761,7 +762,10 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                 exit_barrier_sites += r.iface.exit_barrier_sites;
                 exit_barrier_unbalanced += r.iface.exit_barrier_sites_unbalanced;
                 exit_barriers_added += r.iface.exit_barriers_added;
+                exit_sites_kept_alive += r.iface.exit_sites_kept_alive;
                 exit_barrier_stages += r.iface.exit_barrier_sites != 0;
+                image_size_query_sites += r.iface.image_size_query_sites;
+                image_size_query_stages += r.iface.image_size_query_sites != 0;
                 std::vector<u8> bytes(r.spirv.size() * 4);
                 std::memcpy(bytes.data(), r.spirv.data(), bytes.size());
                 row.spirv_bytes = bytes.size();
@@ -848,7 +852,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     result.key("dynamic_shared_memory_sites").begin_object().field("sites", sites_shared).field("stages", stages_shared).end_object();
     result.field("sampler_index_sites", 0).field("sampler_note", "a sampler index is the handle's top 12 bits: never past the 4,096 samplers");
     result.field("image_note", "SUST takes its image handle from a register (all 1,665 of the game's SUSTs): those sites are counted and clamped with the texture index sites").end_object();
-    result.key("exits_before_barriers").begin_object().field("stages", exit_barrier_stages).field("sites", exit_barrier_sites).field("barriers_added", exit_barriers_added).field("sites_whose_way_branches_left_as_they_were", exit_barrier_unbalanced).end_object();
+    result.key("exits_before_barriers").begin_object().field("stages", exit_barrier_stages).field("sites", exit_barrier_sites).field("sites_kept_alive", exit_sites_kept_alive).field("barriers_added_in_the_dispatcher_form", exit_barriers_added).field("sites_whose_way_branches_left_as_they_were", exit_barrier_unbalanced).end_object();
+    result.key("image_size_queries").begin_object().field("stages", image_size_query_stages).field("sites", image_size_query_sites).end_object();
     result.key("subgroup_operations").begin_object().field("stages_with_shfl_or_vote", subgroup_stages).field("of_them_dispatcher_stages_that_hold_the_lanes_together_and_need_maximal_reconvergence", lockstep_stages).end_object();
     result.key("timing").begin_object().field("translate_seconds", translate_seconds).field("validate_seconds", validate_seconds).field("total_seconds", total_seconds).field("instructions_translated_or_attempted", instructions_total);
     result.field("spirv_bytes", spirv_total).end_object();

@@ -460,6 +460,15 @@ void Tx::emit_barriers(u32 count) {
     for (u32 k = 0; k < count; ++k) m.op_void(spv::Op::OpControlBarrier, {cu(2), cu(2), cu(0x108)});  // as op_bar
 }
 
+void Tx::leave_alive(u32 condition) {
+    if (!alive_var) alive_var = m.local_variable(m.type_pointer(spv::StorageClass::Function, t_bool), c_true);
+    ++result.iface.exit_barrier_sites;
+    ++result.iface.exit_sites_kept_alive;
+    m.op_void(spv::Op::OpStore, {alive_var, band(alive_value(), bnot(condition))});
+}
+
+u32 Tx::alive_value() { return alive_var ? m.op(spv::Op::OpLoad, t_bool, {alive_var}) : c_true; }
+
 namespace {
 
 void op_s2r(Tx& t, const MxInst& i) {
@@ -977,8 +986,10 @@ void Tx::flow_block_start(u32 block) {
     alu_test_timeout_exit();
     m.ret();
     m.label(merge);
-    m.op_void(spv::Op::OpStore, {test_budget_var, isub(left, c1)});
-    m.op_void(spv::Op::OpStore, {test_path_var, mix(m.op(spv::Op::OpLoad, t_u32, {test_path_var}), cu(block + 1))});
+    // An invocation marked dead (Tx::leave_alive) walks the rest of the way only to meet the barriers: its path and budget stay as they were when it left, as when it returns.
+    const u32 alive = alive_value(), path = m.op(spv::Op::OpLoad, t_u32, {test_path_var});
+    m.op_void(spv::Op::OpStore, {test_budget_var, sel(alive, isub(left, c1), left)});
+    m.op_void(spv::Op::OpStore, {test_path_var, sel(alive, mix(path, cu(block + 1)), path)});
 }
 
 }  // namespace ttyd

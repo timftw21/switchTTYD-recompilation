@@ -441,14 +441,127 @@ Addresses are sdk offsets unless they name main.
     straight path to the end) before it returns. Only 2 stages (4 sites,
     12 barriers) have the shape, and none has a branch between the EXIT
     and a later barrier.
-  After both fixes, the transition passed in every run that followed. A
-  device loss is reported through a stall gate (no timeline progress for
-  750 ms: recording waits) and the checkpoints; after a hang the driver
-  sometimes never answers the `VK_EXT_device_fault` query.
+  After both fixes, resets went on in about 1 run in 4 to 7. A device loss
+  is reported through a stall gate (no timeline progress for 750 ms:
+  recording waits) and the checkpoints; after a hang the driver sometimes
+  never answers the `VK_EXT_device_fault` query.
+- **What the fault lines say (D1):** every reset since the first has the
+  same ESR words (`0x1c813b60`, `0x1174`). That held for two different
+  pinned stages, for gpu-av runs (every shader rebuilt by the layer), and
+  across three translator versions that changed the stage's code. So the
+  address identifies no shader. Most likely it is the driver's trap or
+  preemption handler, faulting while the hung channel is torn down: the MMU
+  fault follows a hang, it does not cause it. With `--gpu-sync submit` the
+  run stops by name at a 500 ms wait before the OS resets the GPU, and the
+  checkpoints pin the command. Five pins (core validation at 970, submit
+  mode at 984 three times and at 986) were a middle dispatch of the five
+  per present of the mip-chain stage `01f7b49eaaee`; one (985) was the
+  lighting stage `3b07dd70f145`. Waiting before every dispatch, or after
+  every command, never hung (0 of 5 runs).
+- **Image size queries (M4l):** GLSLC compiles `imageSize` to a TXQ of the
+  image handle (bank 2 at `0x120 + 8 i`). The translator sent every TXQ to
+  the sampled arrays and the type table, which the runtime fills only for
+  texture handles, so the size of every image was 0 (a null descriptor).
+  The mip-chain stage bounds its stores by those sizes, so it never wrote
+  mip levels 1 to 3 (it reads level 0 of a 128x128 RGBA8 texture and writes
+  levels 1, 2 and 3 through three image views). A TXQ of an image handle
+  now queries the storage image, whose array the image half of the type
+  table names; the runtime writes that word with the storage descriptor.
+  Image views are now made of one level (an NVN view of levels 1 to 3 bound
+  as an image accesses level 1), and an id whose view class changes gets a
+  null descriptor in its old array. Four stages (eight sites) have such a
+  TXQ. At present 970 the five textures' levels 1 to 3 now hold the
+  reduced image (they were all zero).
+- **Exits before barriers, again (M4m):** m4i.1 made the invocation that
+  leaves through a conditional EXIT execute copies of the barriers its
+  workgroup still had ahead, in its own branch. Those barriers sit in
+  divergent control flow, which SPIR-V leaves undefined; the driver may
+  compile them as aligned barriers that expect the whole warp, and in the
+  mip-chain stage the odd lanes of every warp leave. In the structured form
+  the leaving invocation is now marked dead (a function-local flag) and
+  goes on with the others: every instruction after the EXIT runs only
+  while the flag holds, and every invocation executes the stage's own
+  barriers in uniform control flow. All four sites take this form; the
+  dispatcher form still adds copies, and no game stage needs it.
+- **A trap while testing M4l and M4m:** the runtime's cache of driver
+  binaries names a binary by the game's stage hash and the translator
+  version, not by the module's content. Runs made under an unchanged
+  version used the old binaries, so the first series "with" the fixes (1
+  hang in 6, then 2 in 10) tested neither. The version now changes with
+  every change of module content (m4m.1).
+- **Open: the scene-change hang (2026-11-28, after m4m.1).** Status: likely
+  fixed, not proven.
+  - Measured: `--gpu-sync submit --gpu-sync-from 940` on the scripted path
+    to present 1,100 hung in 5 of 24 runs before m4m.1 (always at presents
+    970 to 986) and in 0 of 8 after it. Waiting before every dispatch or
+    after every command hung in 0 of 5 runs before m4m.1.
+  - Every pinned hang but one was a middle dispatch (the second, where the
+    index was checked) of the five mip-chain dispatches `01f7b49eaaee` of a
+    present, which read texture 4709 and its image ids 4551 to 4554. One
+    run (present 985) pinned the lighting stage `3b07dd70f145` (1600x900,
+    samples the open scope's colour and depth targets, four new 3D
+    textures and a cube; reads storage buffers through device addresses).
+    m4m.1 changed nothing in 3b07dd70f145, so if hangs come back there,
+    start with it.
+  - Ruled out by runs or by reading: per-command-buffer ring and descriptor
+    pool reuse (it waits for the slot's last submit), barriers between
+    commands (every command is fenced by a full memory barrier), deswizzle
+    and ASTC bounds, uploads and copies past their buffers, occlusion query
+    slots, a later bind of the image ids as textures (none in 7,014 and
+    9,352 parsed binds), core validation (no VUID before a loss), the
+    lifetime check (clean in one stop run to 1,100).
+  - If it recurs: run the series above (about 45 s a run; a hang stops by
+    name before the OS resets the GPU, and `vulkaninfoSDK` is run once
+    after it) and look at what the stop text pins. A hang that waits only
+    in submit mode and never in before-dispatch mode needs work recorded
+    ahead of the running dispatch: descriptor writes to other slots of the
+    update-after-bind set, deferred destroys on the completion thread,
+    shader object creation, memory allocation. Next experiments: (1)
+    `--lifetime-check` in submit mode, ten runs (it delays every destroy by
+    240 presents); (2) a mode that submits before each dispatch without
+    waiting, to tell the command-buffer boundary from the recording ahead;
+    (3) plain runs through the window, ten, to measure the rate the player
+    sees.
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present
   992 the driver did not answer in time.
+- **Debugging tools (D1, Sonnet):**
+  - `run --vk-validation core|sync|gpu-av` loads the Khronos layer with the
+    mode set through `VK_EXT_layer_settings`. `vulkan.validation.records`
+    lists each distinct message id with its count, presents, the command
+    being recorded, objects and text; the first messages also go to the
+    forensics file. gpu-av cannot instrument a shader made from a driver
+    binary, so that mode builds every shader from SPIR-V and runs the layer
+    in safe mode. No run so far has produced a VUID.
+  - `run --gpu-sync submit|command|before-dispatch|after-dispatch
+    [--gpu-sync-from <present>]` waits for the GPU at that granularity and
+    stops by name (stages, buffers by pool and offset, textures and images,
+    the driver's checkpoints) before the OS resets the GPU. Waiting changes
+    the timing of the recording, so it can make a hang vanish. Transfers,
+    uploads, rendering scopes and pool fills are noted as commands.
+  - `run --trace-commands <from>[-<to>] [--trace-stage <prefix>]` writes what
+    each draw and dispatch binds, with the first bytes of its buffers.
+  - `run --lifetime-check [stop|count]` records every finalized pool,
+    texture and descriptor pool as dead, delays the real destruction by 240
+    presents, and stops by name on (or counts) any later use.
+  - `run --time-scale <x>` runs the guest's clock x times as fast (counter,
+    sleeps, waits, vblank, audio, movie sync). Inputs keyed by present land
+    on the same scenes from about present 600. The opening movie cannot be
+    skipped by input, and at 4 most of its presents are late.
+  - `shader --check-enc` builds words from envytools' bit positions and
+    compares the translation with models of each instruction's intent. It
+    disagrees on forms the game does not use: `BAR.SYNC n` for n > 0 is read
+    as barrier 0, HSETP2 with FTZ and SUST dimension 1 (a buffer image) are
+    translated rather than declined, and the HADD2 and HSETP2 swizzle codes
+    0 and 1, the LOP result modes 1 and 2, the SHF.R signed bit and the F2F
+    and F2I immediates are read differently. It found the SHF.L error (m4j.1).
+  - A stop's text is read with checked reads. A fault inside a report, or a
+    report that blocks for 45 s, ends the process with a minimal run report
+    (`"degraded": true` and the phase). The host has debug info
+    (`build\release\*.pdb`): `llvm-symbolizer --obj=build\release\ttyd-tool.exe
+    --relative-address --demangle 0x<rva>` turns a forensics line's
+    `ttyd-tool.exe+0x<rva>` into a function and line.
 - **Bounds:** texture handles the runtime didn't write at a constant c2
   offset (6,511 sites in 2,672 stages) are clamped to a reserved null
   descriptor. Dynamic local-memory accesses (1,036 sites in 74 stages) and

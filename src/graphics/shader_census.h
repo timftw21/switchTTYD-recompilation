@@ -30,6 +30,7 @@ struct ShaderOptions {
     bool check_flow = false; // shader --check-flow: every translated stage with more than one block, structured against the forced dispatcher, on the GPU (shader_check_flow.cpp)
     bool check_mem = false;  // shader --check-mem: memory, shared memory, atomics and warp operations against a C++ evaluator (shader_check_mem.cpp)
     bool check_tex = false;  // shader --check-tex: the texture instructions on a synthetic texture (shader_check_tex.cpp)
+    bool check_enc = false;  // shader --check-enc: instruction words built from envytools' bit positions against models of the instruction's intent, and the barrier-after-exit programs (shader_check_enc.cpp)
     bool survey = false;     // shader --survey: which instruction bits the game's shaders use (a development report, local only)
     bool every_stage = false;  // shader --check-flow --every-stage: every stage, not one per control-flow shape
     bool full = false;         // --full: ignore the records of modules already validated, created or flow-tested (shader_record.h), and write them again

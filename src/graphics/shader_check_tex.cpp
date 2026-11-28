@@ -444,6 +444,27 @@ Program make_txq(Rng& r) {
     return p;
 }
 
+// TXQ of an image handle (bank 2 at 0x120, where the runtime writes image handles): the storage image's size at the level in Ra, relative to the image's own level, and one level
+// (M4l; the 16 by 16 storage image of SUST, id 5, whose class the image half of the type table holds).
+constexpr u32 kImageTxqWord = 0x120 / 4;
+Program make_txq_image(Rng& r) {
+    Program p;
+    const u32 mask = 1 + r.below(15);
+    const bool unbound = r.chance(30);  // the next image handle word (0x128) names id 6, under which nothing is bound: all zero
+    u32 rd = 12;
+    p.family = std::string(unbound ? "TXQI unbound" : "TXQI") + (pick_run_destination(r, rd) ? kMoved : "");
+    p.words.push_back(enc(MxOp::TXQ, MxForm::None) | rd | (u64{4} << 8) | (u64{1} << 22) | (u64{mask} << 31) | (u64{kImageTxqWord + (unbound ? 2 : 0)} << 36) | (u64{7} << 16));
+    p.init = [=](Rng& rr, u32, Lane& l) { l.r[4] = rr.below(6); };
+    p.expect = [=](const Lane& in, Lane& out) {
+        const u32 side = unbound ? 0 : level_size(16, in.r[4]);
+        const u32 values[4] = {side, side, unbound ? 0u : 1u, unbound ? 0u : 1u};
+        u32 at = rd;
+        for (u32 k = 0; k < 4; ++k)
+            if (mask & (1u << k)) out.r[at++] = values[k];
+    };
+    return p;
+}
+
 // TLD4S: the four texels of the footprint at a corner, one channel.
 Program make_tld4s(Rng& r) {
     Program p;
@@ -532,10 +553,12 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     VkSampler samplers[2] = {make_sampler(false), make_sampler(true)};
     gpu.write_sampler(0, samplers[0]);
     gpu.write_sampler(1, samplers[1]);
-    CheckGpu::Buffer table = gpu.make_buffer(64 * 4);
+    CheckGpu::Buffer table = gpu.make_buffer((u64{kSampledArrayCount} + 64) * 4);  // the texture ids' view types, then the image ids' storage arrays (shader_translate.h, binding 12)
     {
         u32* t = static_cast<u32*>(table.mapped);
+        std::memset(t, 0, (u64{kSampledArrayCount} + 64) * 4);
         for (u32 s = 0; s < 4; ++s) t[kTex[s].id] = kTex[s].dim;  // the view type: 0 1D, 1 2D, 2 2D array, 3 3D
+        t[kSampledArrayCount + 5] = 1;                           // the storage image of SUST (id 5) is in the 2D storage array
         vmaFlushAllocation(vk().vma, table.allocation, 0, VK_WHOLE_SIZE);
         gpu.write_type_table(table);
     }
@@ -553,6 +576,9 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     });
     gpu.write_storage_image(1, 5, storage.view);
     bank2[kSustHandle] = 5;
+    bank2[kImageTxqWord] = 5;
+    bank2[kImageTxqWord + 2] = 6;  // an image id nothing is bound under (TXQI unbound): its type-table word is 0 (the 1D array), where id 6 is a null descriptor
+    gpu.write_storage_image(0, 6, VK_NULL_HANDLE);
 
     struct Tally {
         u64 modules = 0, cases = 0, mismatches = 0, declined = 0, refused = 0;
@@ -583,7 +609,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         return true;
     };
 
-    const std::function<Program(Rng&)> makers[] = {make_tlds, make_texs, [](Rng& r) { return make_tex_full(r, false); }, [](Rng& r) { return make_tex_full(r, true); }, make_txq, make_tld4s, make_tld4};
+    const std::function<Program(Rng&)> makers[] = {make_tlds, make_texs, [](Rng& r) { return make_tex_full(r, false); }, [](Rng& r) { return make_tex_full(r, true); }, make_txq, make_txq_image, make_tld4s, make_tld4};
     for (const auto& make : makers) {
         for (u32 module = 0; module < kModules; ++module) {
             Program program = make(rng);

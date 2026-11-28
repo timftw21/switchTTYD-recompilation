@@ -57,6 +57,31 @@ void vk_diag_set_stalled(bool stalled);
 // The run report's "diagnostics" object: what is on (checkpoints, device fault, robust images, the guard), the commands noted and the last 24 of them.
 void vk_diag_report(JsonWriter& json);
 
+// The command number `seq` as text: its kind, present, stages and counts; with `buffers`, the buffers it bound (pool id, offset) and the textures vk_diag_detail kept for it.
+std::string vk_diag_describe_command(u64 seq, bool buffers = false);
+// What a command binds beyond the note's buffers (its textures and images), kept for the last 64 commands when --gpu-sync is on (the report of a command that did not finish).
+void vk_diag_detail(u64 seq, std::string text);
+
+// run --gpu-sync submit|command (nvn.h): the recording thread waits for the GPU after every submit, or after every draw and dispatch, with a limit of gpu_sync_timeout_ms. A command
+// that is not finished in time stops the run, from the recording thread and BEFORE the operating system resets the GPU (2 s), with the report below: the command, the commands since
+// the last wait, the buffers and textures they bound, and what the checkpoint extension says the driver reached. The deterministic version of the stall gate: it needs neither the
+// driver's answer to VK_EXT_device_fault nor a device loss to name the command.
+void vk_diag_gpu_sync_start(const NvnOptions& options);
+bool vk_diag_gpu_sync_on();        // a mode is on and the present it starts at has been reached
+bool vk_diag_gpu_sync_commands();  // command mode, and the present has been reached: each draw and dispatch ends its command buffer
+bool vk_diag_gpu_sync_before_dispatch();  // command or before-dispatch mode: the command buffer ends (and is waited for) before each dispatch
+bool vk_diag_gpu_sync_after_dispatch();   // after-dispatch mode: and after each dispatch
+u32 vk_diag_gpu_sync_timeout_ms();
+void vk_diag_gpu_sync_done();      // a wait ended in time: the commands up to the last one noted are known to have run
+[[noreturn]] void vk_diag_gpu_sync_timeout(u32 queue, u64 value, u64 reached, const char* where);
+bool vk_diag_gpu_hung();           // the sync report was made: the GPU is not waited for any more (vk_drain returns at once)
+void vk_diag_gpu_sync_note_wait(u64 microseconds);
+
+// run --trace-commands (nvn.h): while the present is in the traced range, vk_diag_trace_on() is true; vk_diag_trace(seq) writes the command (after its detail was kept: vk_diag_detail) to
+// data/local/reports/command-trace.txt when its stages match --trace-stage: stages, counts, bound buffers with their pools, the textures, and the first bytes of each buffer it reads.
+bool vk_diag_trace_on();
+void vk_diag_trace(u64 seq);  // a wait that ended in time took this long (the report's slowest wait)
+
 // The shader guard. vk_diag_guard_start allocates the host-visible flag buffer (4 words: a trip count, the tag of the last stage that tripped, its block and the lowest
 // invocation's thread); vk_diag_guard_address is what the push constants carry (0 when the guard is off); vk_diag_guard_check stops the run when a stage has tripped.
 void vk_diag_guard_start(u32 budget);

@@ -30,6 +30,8 @@
 #include "common/memory.h"
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
+#include "common/time_scale.h"
+#include "cpu/report_watchdog.h"
 #include "cpu/stop.h"
 #include "graphics/nvn.h"
 #include "system/bindings.h"
@@ -288,6 +290,8 @@ struct Ending {
 [[noreturn]] void finish(const Ending& ending) {
     Ending end = ending;
     if (!g_run.options.selftest.empty()) end.expected = end.reason == selftest_expected_end(g_run.options.selftest) && selftest_failures() == 0;
+    report_watchdog_start(end.reason.c_str(), end.message.c_str());  // a report that blocks or never ends still ends the process (report_watchdog.h)
+    report_watchdog_phase("the start of the run report");
     const MemoryUse memory = memory_use();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_run.started).count();
     const double cpu = host_process_cpu_seconds() - g_run.cpu_at_start;
@@ -319,6 +323,7 @@ struct Ending {
         json.field("sp", hex64(c.sp)).end_object();
         write_backtrace(json, "backtrace", end.address, c);
     }
+    report_watchdog_phase("the threads (backtraces read guest memory)");
     write_threads(json, end.reason == "hang");
 
     json.key("svcs").begin_array();
@@ -354,9 +359,11 @@ struct Ending {
     json.end_array();
     json.end_object();
 
+    report_watchdog_phase("the platform and graphics sections (the graphics layer waits for the GPU)");
     platform_report(json);
     if (g_run.options.selftest.empty() || g_run.options.selftest == "graphics" || g_run.options.selftest == "vulkan") nvn_report(json);
 
+    report_watchdog_phase("memory use");
     json.key("memory").begin_object();
     json.field("peak_private_bytes", memory.peak_private_bytes).field("private_bytes", memory.private_bytes).field("peak_working_set_bytes", memory.peak_working_set);
     u64 vram_final = 0;
@@ -365,9 +372,10 @@ struct Ending {
     json.field("limit_bytes", private_memory_limit()).field("limit_is_on", "host_bytes (private minus vram)").field("within_limit", g_peak_host.load() <= private_memory_limit());
     json.field("vram_limit_bytes", kVramLimit).field("vram_within_limit", g_peak_vram.load() <= kVramLimit);
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
-    json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu);
+    json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu).field("time_scale", g_run.options.time_scale_milli / 1000.0);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
 
+    report_watchdog_phase("the guest log");
     log_flush();
     json.key("guest_log").begin_object().field("file", display(g_run.paths.local / "reports" / "guest-log.txt"));
     json.field("bytes", log_bytes_written()).field("dropped_bytes", log_bytes_dropped()).key("last_lines").begin_array();
@@ -380,11 +388,13 @@ struct Ending {
     json.field("exceptions_enabled", g_run.exceptions_enabled.load()).end_object();
     json.end_object();
 
+    report_watchdog_phase("the run report file");
     const std::string text = json.text();
     try {
         write_text(g_run.paths.local / "reports" / "run.json", text);
     } catch (...) {
     }
+    report_watchdog_phase("standard output");
     std::print("{}", text);
     std::fflush(stdout);
     std::_Exit(end.expected ? 0 : 1);
@@ -500,6 +510,10 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     if (!g_run.start_function) fail("{} is not exported by the translated modules", kStartSymbol);
 
     stop_set_hook(on_stop);
+    {  // a report that cannot be finished still ends the process, with the minimal report in the run report's own file (report_watchdog.h)
+        static const std::string report_path = display(paths.local / "reports" / "run.json");
+        report_watchdog_configure(report_path.c_str(), 0, options.headless);
+    }
     std::println(stderr, "run: mapping the linked images into the guest arena");
     arena_reserve_or_restart();
     arena_map_images(tables, paths.local / "recompiler");
@@ -530,6 +544,19 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.shader_files = paths.knowledge / "shader_files.tsv";
         nvn.romfs_root = paths.local / "romfs";
         nvn.vk_validation = options.vk_validation;
+        nvn.vk_validation_mode = options.vk_validation_mode;
+        nvn.gpu_sync = options.gpu_sync == "submit"            ? NvnOptions::GpuSync::Submit
+                       : options.gpu_sync == "command"         ? NvnOptions::GpuSync::Command
+                       : options.gpu_sync == "before-dispatch" ? NvnOptions::GpuSync::BeforeDispatch
+                       : options.gpu_sync == "after-dispatch"  ? NvnOptions::GpuSync::AfterDispatch
+                                                                : NvnOptions::GpuSync::Off;
+        nvn.gpu_sync_from = options.gpu_sync_from;
+        nvn.gpu_sync_timeout_ms = options.gpu_sync_timeout_ms;
+        nvn.trace_from = options.trace_from;
+        nvn.trace_to = options.trace_to;
+        nvn.trace_stage = options.trace_stage;
+        nvn.lifetime_check = options.lifetime_check;
+        nvn.nv_diagnostics = options.nv_diagnostics;
         nvn.robust_images = options.robust_images;
         nvn.paced = !options.unpaced;
         nvn.shader_guard = options.shader_guard;
@@ -559,6 +586,10 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     audio_start(audio);
 
     g_run.started = std::chrono::steady_clock::now();
+    if (options.time_scale_milli != 1000) {  // run --time-scale: from here on the guest's clock runs faster than the host's (common/time_scale.h)
+        time_scale_set(options.time_scale_milli, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(g_run.started.time_since_epoch()).count()));
+        std::println(stderr, "run: the guest's clock runs {:.2f} times as fast as the host's", options.time_scale_milli / 1000.0);
+    }
     g_run.cpu_at_start = host_process_cpu_seconds();
     const u64 stack_base = memory_alloc_main_stack(config.main_stack_size);
     const u64 entry = options.selftest.empty() ? runtime_entry_address(kEntryStart) : selftest_install(options.selftest);

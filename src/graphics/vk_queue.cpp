@@ -10,6 +10,7 @@
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_lifetime.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_dump.h"
 #include "graphics/vk_png.h"
@@ -81,6 +82,22 @@ void wait_timeline(VkQueueData& q, u64 value, u64 timeout_ns) {
                                     timeline_value(q), report));
     }
     if (r != VK_SUCCESS && r != VK_TIMEOUT) vk_check(r, "vkWaitSemaphores");
+}
+
+// run --gpu-sync (vk_diag.h): the wait after a submit, with the short limit; a timeout is a stop that names the commands (before the operating system resets the GPU).
+void gpu_sync_wait(VkQueueData& q, u64 value) {
+    const auto started = std::chrono::steady_clock::now();
+    VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wait.semaphoreCount = 1;
+    wait.pSemaphores = &q.timeline;
+    wait.pValues = &value;
+    const VkResult r = vkWaitSemaphores(vk().device, &wait, u64{vk_diag_gpu_sync_timeout_ms()} * 1'000'000);
+    if (r == VK_TIMEOUT) vk_diag_gpu_sync_timeout(q.index, value, timeline_value(q), "the work just submitted did not finish within the limit");
+    // A device lost at this wait names the same commands: each wait covers only the commands since the one before it.
+    if (r == VK_ERROR_DEVICE_LOST) vk_diag_gpu_sync_timeout(q.index, value, 0, "the device was lost (VK_ERROR_DEVICE_LOST) while the work just submitted was waited for");
+    if (r != VK_SUCCESS) vk_check(r, "vkWaitSemaphores (--gpu-sync)");
+    vk_diag_gpu_sync_note_wait(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count()));
+    vk_diag_gpu_sync_done();
 }
 
 void completion_loop(VkQueueData* q) {
@@ -186,6 +203,13 @@ void barrier_all(VkCommandBuffer cb) {
 void end_rendering(VkQueueData& q) {
     RecordState& r = *q.record;
     if (!r.rendering) return;
+    {  // the scope is noted (and checkpointed) as a command: its occlusion query and its render targets are what a driver kernel at a scene change may be working on (D1)
+        VkDiagCommand note;
+        note.kind = "end rendering scope";
+        note.queue = q.index;
+        note.a = r.query_open ? r.query_slot : ~0u;
+        vk_diag_mark(q.cb, note);
+    }
     if (r.query_open) {
         vkCmdEndQuery(q.cb, q.occlusion->pool, r.query_slot);
         r.query_open = false;
@@ -264,6 +288,16 @@ void begin_rendering(Context& c, VkQueueData& q) {
     r.area = info.renderArea;
     r.layers = layers;
     vk_count(kVcRenderPasses);
+    {
+        VkDiagCommand note;
+        note.kind = "begin rendering scope";
+        note.queue = q.index;
+        note.a = query ? r.query_slot : ~0u;
+        note.b = static_cast<u32>(colors.size());
+        note.c = width;
+        note.d = height;
+        vk_diag_mark(q.cb, note);
+    }
 }
 
 VkClearRect clear_rect(const RecordState& r) {
@@ -413,11 +447,125 @@ Cmd kind_of(u32 opcode, std::string_view name) {
     return kind;
 }
 
+// ---- a colour clear with a partial channel mask ----
+// vkCmdClearAttachments writes every channel, so a clear that keeps some channels is a compute pass (src/graphics/shaders/masked_clear.comp) over the clear rectangle that
+// writes the masked channels only. It runs in a submission of its own after the work recorded so far (the open command buffer is submitted first, and the next command opens
+// a new one), so it leaves the game's bound state alone; the CPU waits for it (the game clears this way at scene changes, not per frame).
+const u32 kMaskedClearSpirv[] =
+#include "masked_clear.comp.spv.inc"
+    ;
+struct MaskedClearPush {
+    s32 rect[4];
+    float value[4];
+    u32 mask, layers, pad[2];
+};
+static_assert(sizeof(MaskedClearPush) == 48);
+struct MaskedClear {
+    std::mutex lock;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+} g_masked_clear;
+
+void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* value, u32 mask, Cmd kind) {
+    RecordState& r = *q.record;
+    VkContext& v = vk();
+    VkImageRec& img = vk_texture_image(*target.texture);
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(v.physical, img.format, &props);
+    // The four words go to the shader as floats whatever the command's form, as the full-mask path passes them (Vulkan reads a normalized or float target's clear value as
+    // float32: ClearColori and ClearColorui on such a target clear with those bit patterns, the hardware's 32-bit clear registers). An integer target would need an integer
+    // image: not built.
+    if (vk_format_is_integer(img.format) || img.info.compressed || !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+        vk_stop("ClearColor", std::format("a channel mask of 0x{:x} ({}) on a target of Vulkan format {}: the masked clear is built for float and normalized formats the device can store to", mask,
+                                          kind == Cmd::ClearColor ? "ClearColor" : kind == Cmd::ClearColori ? "ClearColori" : "ClearColorui", static_cast<int>(img.format)));
+    const VkClearRect rect = clear_rect(r);
+    if (!rect.rect.extent.width || !rect.rect.extent.height || !rect.layerCount) return;
+    end_rendering(q);
+    vk_texture_prepare(c, q, *target.texture, VkTexUse::RenderTarget, false);  // the image exists and has contents
+    vk_queue_flush(q);
+    vk_count(kVcSplits);
+    VkViewInfo view = target.view;  // the render target's level and layers, seen as a 2D array
+    view.attachment = false;
+    view.sampled = true;
+    view.target = 4;
+    view.level_count = 1;  // a storage view names one level
+    for (u32 i = 0; i < 4; ++i) view.swizzle[i] = 2 + i;
+    const VkImageView image_view = vk_texture_view(*target.texture, view);
+    std::lock_guard lock(g_masked_clear.lock);
+    MaskedClear& m = g_masked_clear;
+    if (!m.pipeline) {
+        VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        set_info.bindingCount = 1;
+        set_info.pBindings = &binding;
+        vk_check(vkCreateDescriptorSetLayout(v.device, &set_info, nullptr, &m.set_layout), "vkCreateDescriptorSetLayout (masked clear)");
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MaskedClearPush)};
+        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout_info.setLayoutCount = 1;
+        layout_info.pSetLayouts = &m.set_layout;
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &range;
+        vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &m.layout), "vkCreatePipelineLayout (masked clear)");
+        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module_info.codeSize = sizeof kMaskedClearSpirv;
+        module_info.pCode = kMaskedClearSpirv;
+        VkShaderModule module;
+        vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (masked clear)");
+        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+        info.layout = m.layout;
+        vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &m.pipeline), "vkCreateComputePipelines (masked clear)");
+        vkDestroyShaderModule(v.device, module, nullptr);
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
+        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        pool_info.maxSets = 1;
+        pool_info.poolSizeCount = 1;
+        pool_info.pPoolSizes = &size;
+        vk_check(vkCreateDescriptorPool(v.device, &pool_info, nullptr, &m.pool), "vkCreateDescriptorPool (masked clear)");
+    }
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = m.pool;
+    allocate.descriptorSetCount = 1;
+    allocate.pSetLayouts = &m.set_layout;
+    VkDescriptorSet set;
+    vk_check(vkAllocateDescriptorSets(v.device, &allocate, &set), "vkAllocateDescriptorSets (masked clear)");
+    VkDescriptorImageInfo image_info{VK_NULL_HANDLE, image_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write.pImageInfo = &image_info;
+    vkUpdateDescriptorSets(v.device, 1, &write, 0, nullptr);
+    MaskedClearPush push{};
+    push.rect[0] = rect.rect.offset.x;
+    push.rect[1] = rect.rect.offset.y;
+    push.rect[2] = static_cast<s32>(rect.rect.extent.width);
+    push.rect[3] = static_cast<s32>(rect.rect.extent.height);
+    std::memcpy(push.value, value, 16);
+    push.mask = mask & 0xF;
+    push.layers = rect.layerCount;
+    vk_immediate([&](VkCommandBuffer cb) {
+        barrier_all(cb);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.pipeline);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cb, m.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vkCmdDispatch(cb, (rect.rect.extent.width + 7) / 8, (rect.rect.extent.height + 7) / 8, rect.layerCount);
+        barrier_all(cb);
+    });
+    vk_check(vkFreeDescriptorSets(v.device, m.pool, 1, &set), "vkFreeDescriptorSets (masked clear)");
+    vk_count(kVcClears);
+}
+
 void clear_attachment(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     RecordState& r = *q.record;
     const u32 index = at[1];
-    if ((at[6] & 0xF) != 0xF) vk_stop("ClearColor", std::format("a channel mask of 0x{:x} (only RGBA, 0xF, is implemented: a partial mask needs a shader)", at[6]));
     if (index >= r.colors.size() || !r.colors[index].texture) vk_stop("ClearColor", std::format("render target {} is not set", index));
+    if ((at[6] & 0xF) == 0) return;  // no channel is written
+    if ((at[6] & 0xF) != 0xF) return masked_clear(c, q, r.colors[index], at + 2, at[6], kind);
     begin_rendering(c, q);
     VkClearAttachment a{};
     a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -722,11 +870,13 @@ void vk_begin_rendering(Context& c, VkQueueData& q) { begin_rendering(c, q); }
 void vk_barrier_all(VkCommandBuffer cb) { barrier_all(cb); }
 
 void gpu_use_note(GpuUse& use, const VkQueueData& queue, u64 value) {
+    if (vk_lifetime_on()) vk_lifetime_use_noted(use, queue.index, value);  // run --lifetime-check: a use of an object whose destruction is scheduled stops the run by name
     u64 seen = use.value[queue.index].load(std::memory_order_relaxed);
     while (value > seen && !use.value[queue.index].compare_exchange_weak(seen, value, std::memory_order_relaxed)) {}
 }
 
-void vk_defer_destroy(GpuUse& use, std::function<void()> destroy) {
+void vk_defer_destroy(GpuUse& use, std::function<void()> destroy, const char* what, u64 id, const VkImageRec* image) {
+    if (vk_lifetime_on()) destroy = vk_lifetime_wrap_destroy(use, what, id, image, std::move(destroy));  // run --lifetime-check: recorded dead now, destroyed late
     struct Shared {
         std::atomic<int> remaining{0};
         std::function<void()> fn;
@@ -887,6 +1037,7 @@ u64 vk_queue_flush(VkQueueData& q) {
     q.cb = VK_NULL_HANDLE;
     q.open_value = 0;
     q.waits.clear();
+    if (vk_diag_gpu_sync_on()) gpu_sync_wait(q, value);  // run --gpu-sync: the work just submitted must be done within the limit, or the run stops naming it
     return value;
 }
 
@@ -922,6 +1073,8 @@ void vk_submit_end(Context&, NvnQueue& nq) {
 void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, const u32* at, u32 words) {
     VkQueueData& q = *nq.vk;
     const Cmd kind = kind_of(opcode, name);
+    // run --gpu-sync before-dispatch (and command): the work recorded so far is finished before a dispatch is recorded
+    if (kind == Cmd::Dispatch && vk_diag_gpu_sync_before_dispatch() && q.cb) vk_queue_flush(q);
     switch (kind) {
         case Cmd::Unknown: vk_stop("command", std::format("nvnCommandBuffer{} has no Vulkan translation (and is not state a draw would use)", name));
         case Cmd::State:
@@ -1020,6 +1173,31 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         case Cmd::ReportValue: report_later(q, true, at[1], u64_at(at + 2)); break;
         case Cmd::ReportCounter: report_later(q, false, at[1], u64_at(at + 2)); break;
         case Cmd::ResetCounter: reset_counter(q, at[1]); break;
+    }
+    // A clear, copy, fill or update is noted (and checkpointed) as a command: the driver may run it as a kernel of its own, and a fault in one is then told from a fault in the draw
+    // that follows it in the same command buffer (D1: the faulting code of the scene-change resets is the same at every run, in every mode of the layer).
+    if (kind >= Cmd::ClearColor && kind <= Cmd::Update && q.cb) {
+        VkDiagCommand note;
+        note.queue = q.index;
+        u64 size = 0;
+        switch (kind) {
+            case Cmd::ClearColor: case Cmd::ClearColori: case Cmd::ClearColorui: note.kind = "clear color attachment"; break;
+            case Cmd::ClearDepthStencil: note.kind = "clear depth stencil attachment"; break;
+            case Cmd::ClearTexture: case Cmd::ClearTexturei: case Cmd::ClearTextureui: note.kind = "clear texture"; break;
+            case Cmd::ClearBuffer: note.kind = "fill buffer"; size = u64_at(at + 3); break;
+            case Cmd::CopyBB: note.kind = "copy buffer to buffer"; size = u64_at(at + 5); break;
+            case Cmd::CopyBT: note.kind = "copy buffer to texture"; break;
+            case Cmd::CopyTB: note.kind = "copy texture to buffer"; break;
+            case Cmd::CopyTT: note.kind = "copy texture to texture"; break;
+            default: note.kind = "update uniform buffer"; size = u64_at(at + 7); break;
+        }
+        note.a = static_cast<u32>(size);
+        note.b = static_cast<u32>(size >> 32);
+        vk_diag_mark(q.cb, note);
+    }
+    // run --gpu-sync command: each draw and dispatch is its own submit, waited for with the short limit (vk_queue_flush does the waiting); after-dispatch: only the dispatches
+    if (((kind == Cmd::Draw || kind == Cmd::Dispatch) && vk_diag_gpu_sync_commands()) || (kind == Cmd::Dispatch && vk_diag_gpu_sync_after_dispatch())) {
+        if (q.cb) vk_queue_flush(q);
     }
     if (vk_dump_recording()) {
         if (kind == Cmd::Draw && nvn_options().dump_draws) {  // run --dump-draws: the scope ends after each draw, so each draw's result is dumped, and the uniform buffers the draw had
@@ -1145,6 +1323,7 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     const bool wanted = std::binary_search(options.screenshots.begin(), options.screenshots.end(), static_cast<u32>(frame)) || (options.screenshot_every && frame % options.screenshot_every == 0);
     if (frame % 60 == 0) vk_vram_sample();
     vk_diag_present(frame);
+    vk_lifetime_present(frame);  // run --lifetime-check: the objects whose delayed destruction is due
     vk_diag_guard_check("present");
     if (!wanted) return;
     NvnTexture* texture = window.textures[index];
@@ -1206,6 +1385,7 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
 }
 
 void vk_drain() {
+    if (vk_diag_gpu_hung()) return;  // --gpu-sync found a command that does not finish: nothing is waited for any more
     for (u32 i = 0; i < vk_queue_count(); ++i)
         if (VkQueueData* q = vk_queue_registry(i)) vk_queue_finish(*q, 5'000'000'000ull);
     vk_png_flush();

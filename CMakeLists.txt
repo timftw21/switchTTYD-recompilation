@@ -26,6 +26,18 @@ else()
     set(TTYD_VULKAN_STRUCT_WARNINGS -Wno-missing-field-initializers)
 endif()
 
+# Debug info for the host side only (D1 item 6): a crash or a stack in the run's forensics can be symbolized (README.md, "Symbolizing a stack"). The runtime, the translator, the
+# system layer and the two executables' own sources (ttyd_core, ttyd-tool, ttyd) are compiled with CodeView debug info in their objects (/Z7, with type hashes for a fast link) and
+# the executables link a PDB. The optimization flags are untouched, and the ~100 MB of generated guest code (ttyd_guest, ttyd_guest_tests), the third-party libraries and the
+# vendored sources get none: their symbols are in the PDB as names only, as the linker finds them. TTYD_DEBUG_INFO=OFF (cmake -DTTYD_DEBUG_INFO=OFF) turns it off.
+option(TTYD_DEBUG_INFO "debug info (CodeView and a PDB) for the host-side objects" ON)
+set(TTYD_HOST_DEBUG "")
+set(TTYD_HOST_DEBUG_LINK "")
+if(TTYD_DEBUG_INFO AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(TTYD_HOST_DEBUG /Z7 /clang:-gcodeview-ghash)
+    set(TTYD_HOST_DEBUG_LINK /DEBUG:FULL)
+endif()
+
 # zstd 1.5.7, decompression only (third_party/zstd/VERSION.txt), for ttyd-tool's asset work.
 file(GLOB TTYD_ZSTD_SOURCES third_party/zstd/lib/common/*.c third_party/zstd/lib/decompress/*.c)
 add_library(zstd_decompress STATIC ${TTYD_ZSTD_SOURCES})
@@ -91,6 +103,7 @@ add_library(ttyd_core STATIC
     src/common/sha256.cpp
     src/cpu/arena.cpp
     src/cpu/dispatch.cpp
+    src/cpu/report_watchdog.cpp
     src/cpu/runtime.cpp
     src/cpu/runtime_crypto.cpp
     src/cpu/runtime_fp.cpp
@@ -145,6 +158,7 @@ add_library(ttyd_core STATIC
     src/graphics/nvn_texture.cpp
     src/graphics/nvn_window.cpp
     src/graphics/shader_alu_check.cpp
+    src/graphics/shader_check_enc.cpp
     src/graphics/shader_check_flow.cpp
     src/graphics/shader_check_gpu.cpp
     src/graphics/shader_check_mem.cpp
@@ -166,6 +180,7 @@ add_library(ttyd_core STATIC
     src/graphics/vk_diag.cpp
     src/graphics/vk_draw.cpp
     src/graphics/vk_dump.cpp
+    src/graphics/vk_lifetime.cpp
     src/graphics/vk_png.cpp
     src/graphics/vk_queue.cpp
     src/graphics/vk_resources.cpp
@@ -209,7 +224,7 @@ target_include_directories(ttyd_core PUBLIC src)
 target_include_directories(ttyd_core SYSTEM PUBLIC third_party/vma third_party/stb third_party/spirv)
 target_include_directories(ttyd_core PRIVATE "${TTYD_SHADER_DIR}")
 target_compile_definitions(ttyd_core PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
-target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS})
+target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
 target_link_libraries(ttyd_core PRIVATE zstd_decompress)
 if(TARGET ffmpeg)
     target_link_libraries(ttyd_core PUBLIC ffmpeg)
@@ -220,8 +235,8 @@ add_dependencies(ttyd_core ttyd_shaders)
 set_source_files_properties(src/graphics/vk_vma.cpp src/graphics/vk_png.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_THIRD_PARTY_WARNINGS}")
 # Vulkan's C structs are written VkFoo info{VK_STRUCTURE_TYPE_FOO}: the rest zero, as the API intends; the files that fill them do not warn about it.
 set_source_files_properties(src/graphics/vk_checks.cpp src/graphics/vk_device.cpp src/graphics/vk_queue.cpp src/graphics/vk_resources.cpp src/graphics/vk_texture.cpp
-                            src/graphics/vk_draw.cpp src/graphics/vk_dump.cpp src/graphics/vk_diag.cpp src/graphics/vk_shaders.cpp src/graphics/shader_create.cpp src/graphics/shader_alu_check.cpp src/graphics/shader_check_gpu.cpp
-                            src/graphics/shader_check_flow.cpp src/graphics/shader_check_mem.cpp src/graphics/shader_check_tex.cpp
+                            src/graphics/vk_draw.cpp src/graphics/vk_dump.cpp src/graphics/vk_diag.cpp src/graphics/vk_lifetime.cpp src/graphics/vk_shaders.cpp src/graphics/shader_create.cpp src/graphics/shader_alu_check.cpp src/graphics/shader_check_gpu.cpp
+                            src/graphics/shader_check_enc.cpp src/graphics/shader_check_flow.cpp src/graphics/shader_check_mem.cpp src/graphics/shader_check_tex.cpp
                             PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")
 if(NOT WIN32)
     target_link_libraries(ttyd_core PUBLIC ${CMAKE_DL_LIBS} pthread)
@@ -230,11 +245,11 @@ endif()
 # ttyd-tool: install, recompilation and diagnostics (DESIGN.txt sections 8 and 9).
 add_executable(ttyd-tool src/tool.cpp)
 target_link_libraries(ttyd-tool PRIVATE ttyd_core)
-target_compile_options(ttyd-tool PRIVATE ${TTYD_WARNINGS})
+target_compile_options(ttyd-tool PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
 if(WIN32)
     # The guest arena sits at a fixed address (src/cpu/layout.h). High-entropy ASLR scatters stacks and heaps
     # across the first terabyte and collides with it in about one launch in three; without it they stay low.
-    target_link_options(ttyd-tool PRIVATE /HIGHENTROPYVA:NO)
+    target_link_options(ttyd-tool PRIVATE /HIGHENTROPYVA:NO ${TTYD_HOST_DEBUG_LINK})
 endif()
 
 # ttyd: the game with its settings (DESIGN.txt sections 8 and 9). SDL3 (third_party/sdl3: headers, import library, DLL) and Dear ImGui (third_party/imgui: core, SDL3 and Vulkan backends,
@@ -257,8 +272,8 @@ if(WIN32)
     target_link_libraries(ttyd PRIVATE ttyd_core imgui "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib")
     target_include_directories(ttyd PRIVATE "${TTYD_SHADER_DIR}")  # display_blit.comp.spv.inc
     add_dependencies(ttyd ttyd_shaders)
-    target_compile_options(ttyd PRIVATE ${TTYD_WARNINGS})
-    target_link_options(ttyd PRIVATE /HIGHENTROPYVA:NO)
+    target_compile_options(ttyd PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
+    target_link_options(ttyd PRIVATE /HIGHENTROPYVA:NO ${TTYD_HOST_DEBUG_LINK})
     add_custom_command(TARGET ttyd POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/bin/SDL3.dll" "$<TARGET_FILE_DIR:ttyd>")
 endif()
 

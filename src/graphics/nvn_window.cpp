@@ -19,6 +19,7 @@
 
 #include <set>
 
+#include "common/time_scale.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
@@ -32,13 +33,15 @@ namespace ttyd {
 namespace {
 
 constexpr double kVblankSeconds = 1.0 / 60.0;
+// The vblank in real time: the 60 Hz of the guest's clock (run --time-scale makes the guest's clock faster than the host's, common/time_scale.h)
+inline double vblank_real_seconds() { return kVblankSeconds * 1000.0 / time_scale_milli(); }
 
 struct Display {
     std::mutex lock;
     std::chrono::steady_clock::time_point epoch;
     bool paced = true;
     bool started = false;
-    u64 flips = 0;
+    u64 flips = 0, late_flips = 0;
 } g_display;
 
 // ttyd's display hook (vk_display.h): null in every headless run.
@@ -51,7 +54,7 @@ std::mutex g_held_lock;
 std::set<NvnWindow*> g_held_windows;
 
 u64 vblank_at(std::chrono::steady_clock::time_point t) {
-    return static_cast<u64>(std::chrono::duration<double>(t - g_display.epoch).count() / kVblankSeconds);
+    return static_cast<u64>(std::chrono::duration<double>(t - g_display.epoch).count() / vblank_real_seconds());
 }
 
 // One window's queue of presents, oldest first: the texture index and the vblank it flips at. Held in the window's own spare words so a
@@ -142,6 +145,11 @@ u64 nvn_display_flips() {
     return g_display.flips;
 }
 
+u64 nvn_display_late_flips() {
+    std::lock_guard lock(g_display.lock);
+    return g_display.late_flips;
+}
+
 void nvn_window_present(NvnWindow& window, u32 index) {
     std::lock_guard lock(g_display.lock);
     if (!g_display.started) {
@@ -153,6 +161,7 @@ void nvn_window_present(NvnWindow& window, u32 index) {
     const u32 interval = std::max<u32>(window.present_interval, 1);
     const u64 previous = pending.count ? pending.vblank[pending.count - 1] : pending.last_flip;
     const u64 target = g_display.paced ? std::max(now + 1, previous + interval) : now;
+    if (g_display.paced && now + 1 > previous + interval && previous != 0) ++g_display.late_flips;  // the vblank this flip was due at is past
     if (pending.count < 4) {
         pending.index[pending.count] = index;
         pending.vblank[pending.count] = target;
@@ -189,7 +198,7 @@ u32 nvn_window_acquire(NvnWindow& window) {
             // display's: look again in a millisecond.
             const PendingFlips& pending = g_pending[&window];
             const u64 due = pending.count ? pending.vblank[0] : vblank_at(now) + 1;
-            wake = g_display.epoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(due) * kVblankSeconds));
+            wake = g_display.epoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(due) * vblank_real_seconds()));
             if (held && wake > now + std::chrono::milliseconds(1)) wake = now + std::chrono::milliseconds(1);
         }
         std::this_thread::sleep_until(wake);

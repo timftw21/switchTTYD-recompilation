@@ -6,9 +6,13 @@
 #include <cstdlib>
 #include <thread>
 
+#include <format>
+
 #include "common/file.h"
 #include "common/json.h"
 #include "cpu/dispatch.h"
+#include "cpu/report_watchdog.h"
+#include "system/host.h"
 
 namespace ttyd {
 
@@ -105,37 +109,64 @@ std::string stop_report_json(const Context& c, StopReason reason, u64 address, u
     return json.text();
 }
 
+namespace {
+
+// The text a stop carries, copied with checked reads: a pointer the guest handed over may point anywhere (D1 item 6: the report must not fault on it). Up to 16 KiB, read page by page
+// where memory is readable.
+std::string copy_text(const char* from) {
+    if (!from) return {};
+    const u64 base = reinterpret_cast<u64>(from);
+    std::string out;
+    for (size_t i = 0; i < 16384; ++i) {
+        const u64 at = base + i;
+        if ((i == 0 || (at & 0xFFF) == 0) && !host_readable(at, 1)) {
+            if (i == 0) return std::format("(unreadable text pointer 0x{:x})", base);
+            out += " ...(the text runs into unreadable memory)";
+            return out;
+        }
+        if (from[i] == 0) break;
+        out += from[i];
+    }
+    return out;
+}
+
+}  // namespace
+
 void guest_stop(Context& c, StopReason reason, u64 address, u64 arg, const char* text) {
     // One stop wins; a second thread stopping at the same time waits for the process to end. A fault inside the winning stop's own report comes back here on the same thread: it
-    // must not wait for itself (M4h: a run that sat for minutes with every thread parked), so it ends the process with what it has. A waiting thread also gives up after 60 s.
+    // must not wait for itself (M4h: a run that sat for minutes with every thread parked), so it ends the process with what it has (report_watchdog.h). A waiting thread also
+    // gives up after 60 s, and a report that blocks is ended by the watchdog thread that the winning stop starts.
     static thread_local bool t_stopping = false;
     if (t_stopping) {
-        std::fprintf(stderr, "{\"guest_stop_report_failed\": {\"note\": \"a fault inside the stop's own report\", \"first_reason\": \"%s\", \"first_text\": \"%s\", \"second_reason\": \"%s\"}}\n",
-                     stop_reason_name(g_info.reason), g_first_text, stop_reason_name(reason));
-        std::fflush(stderr);
-        std::_Exit(kStopExitCode);
+        char what[256];
+        std::snprintf(what, sizeof what, "a fault inside the stop's own report (the second stop: %s)", stop_reason_name(reason));
+        report_fail_exit(what, kStopExitCode);
     }
     if (g_stopping.exchange(true)) {
         for (int waited = 0; waited < 60; ++waited) std::this_thread::sleep_for(std::chrono::seconds(1));
-        std::fprintf(stderr, "{\"guest_stop_report_failed\": {\"note\": \"the stop's report did not finish within 60 s\", \"first_reason\": \"%s\", \"first_text\": \"%s\"}}\n", stop_reason_name(g_info.reason), g_first_text);
-        std::fflush(stderr);
-        std::_Exit(kStopExitCode);
+        report_fail_exit("the stop's report did not finish within 60 s", kStopExitCode);
     }
     t_stopping = true;
-    std::snprintf(g_first_text, sizeof g_first_text, "%s", text ? text : "");
+    const std::string safe_text = copy_text(text);
+    std::snprintf(g_first_text, sizeof g_first_text, "%s", safe_text.c_str());
     for (char* p = g_first_text; *p; ++p)
-        if (*p == '"' || *p == '\\' || static_cast<unsigned char>(*p) < 0x20) *p = '\'';  // kept printable inside the JSON line above
-    g_info = {reason, address, arg, text ? text : "", c.thread_id};
-    const std::string report = stop_report_json(c, reason, address, arg, text);
+        if (*p == '"' || *p == '\\' || static_cast<unsigned char>(*p) < 0x20) *p = '\'';  // kept printable inside the JSON line of a failed report
+    report_watchdog_start(stop_reason_name(reason), g_first_text);
+    g_info = {reason, address, arg, safe_text, c.thread_id};
+    report_watchdog_phase("the stop's report");
+    const std::string report = stop_report_json(c, reason, address, arg, text ? safe_text.c_str() : nullptr);
+    report_watchdog_phase("standard error");
     std::fprintf(stderr, "%s\n", report.c_str());
     std::fflush(stderr);
     if (!g_report_file.empty()) {
+        report_watchdog_phase("the stop's report file");
         try {
             write_text(utf8_path(g_report_file), report);
         } catch (...) {
             // The report on stderr is authoritative.
         }
     }
+    report_watchdog_phase("the hook");
     if (g_hook) g_hook(report);
     std::fflush(stdout);
     std::_Exit(kStopExitCode);

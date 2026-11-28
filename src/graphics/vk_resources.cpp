@@ -4,6 +4,7 @@
 
 #include "diagnostics/crash_ring.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_lifetime.h"
 
 #include <algorithm>
 #include <chrono>
@@ -137,7 +138,19 @@ void watch_device_pool(const NvnPool& pool) {
 void fill_device_pool(VkPoolData& d) {
     NvnPool& pool = *d.pool;
     const std::vector<std::pair<u64, u64>> runs = nonzero_blocks(pool);
-    vk_immediate([&](VkCommandBuffer cb) { vkCmdFillBuffer(cb, d.buffer, 0, VK_WHOLE_SIZE, 0); });
+    // The fill and the copies below are kernels the driver may run itself, over buffers of up to hundreds of MB: noted and checkpointed as commands (vk_diag.h).
+    auto note_pool_job = [&](VkCommandBuffer cb, const char* kind, u64 bytes) {
+        VkDiagCommand note;
+        note.kind = kind;
+        note.a = static_cast<u32>(pool.id);
+        note.b = static_cast<u32>(bytes);
+        note.c = static_cast<u32>(bytes >> 32);
+        vk_diag_mark(cb, note);
+    };
+    vk_immediate([&](VkCommandBuffer cb) {
+        vkCmdFillBuffer(cb, d.buffer, 0, VK_WHOLE_SIZE, 0);
+        note_pool_job(cb, "fill pool", pool.size);
+    });
     u64 total = 0;
     for (const auto& r : runs) total += r.second;
     if (total == 0) {
@@ -161,7 +174,10 @@ void fill_device_pool(VkPoolData& d) {
                 done_in_run = 0;
             }
         }
-        vk_immediate([&](VkCommandBuffer cb) { vkCmdCopyBuffer(cb, staging.buffer, d.buffer, static_cast<u32>(copies.size()), copies.data()); });
+        vk_immediate([&](VkCommandBuffer cb) {
+            vkCmdCopyBuffer(cb, staging.buffer, d.buffer, static_cast<u32>(copies.size()), copies.data());
+            note_pool_job(cb, "copy pool contents", filled);
+        });
     }
     vk_destroy_buffer(staging);
     vk_count(kVcPoolInitialBytes, total);
@@ -258,12 +274,13 @@ void vk_pool_destroy(NvnPool& pool) {
             if (d->imported) vkFreeMemory(v.device, d->imported, nullptr);
         }
         delete d;
-    });
+    }, "memory pool", pool.id);
 }
 
 VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what) {
     NvnPool* pool = nvn_pool_at_gpu(gpu_address);
     if (!pool) vk_stop(what, std::format("the GPU address 0x{:x} is in no memory pool ({})", gpu_address, nvn_describe_address(gpu_address)));
+    if (vk_lifetime_on()) vk_lifetime_pool_resolved(*pool, gpu_address, size, what);  // run --lifetime-check: a finalized pool is a use after the end of its life
     const u64 offset = gpu_address - pool->gpu_base;
     if (offset + size > pool->size) vk_stop(what, std::format("the range 0x{:x}+0x{:x} runs past the end of its memory pool", gpu_address, size));
     VkPoolData& d = vk_pool_data(*pool);

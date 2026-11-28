@@ -12,6 +12,7 @@
 #include "graphics/vk_device.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_dump.h"
+#include "graphics/vk_lifetime.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
 #include "graphics/vk_shaders.h"
@@ -75,6 +76,8 @@ void nvn_start(const NvnOptions& options) {
     // The one back end: Vulkan 1.3 on the discrete GPU, headless. A machine that lacks anything it needs stops here, with one message that lists it all.
     vk_init(options);
     vk_texture_init();
+    vk_diag_gpu_sync_start(options);  // run --gpu-sync (off by default)
+    vk_lifetime_start(options);       // run --lifetime-check (off by default)
     if (!options.selftest && !options.shader_dir.empty()) {  // the game's translated stages: what `ttyd-tool shader --translate` wrote (a self-test has no game shaders)
         std::string why;
         // --shader-guard: the stages translated with the hang guard (`shader --translate --hang-guard <n>`), and the flag buffer their push constants point at
@@ -105,7 +108,7 @@ void nvn_report(JsonWriter& json) {
     if (vk_ready()) vk_drain();  // everything submitted has completed and its screenshots are written before the report lists them
     json.key("nvn").begin_object();
     capture_snapshot();
-    json.field("frames_presented", capture_frames()).field("flips", nvn_display_flips());
+    json.field("frames_presented", capture_frames()).field("flips", nvn_display_flips()).field("late_flips", nvn_display_late_flips());
     json.key("diagnostics").begin_object().field("counters_zero", nvn_options().zero_counters).field("deepest_call_commands_nesting", nvn_deepest_call());
     nvn_zeroed_counter_report(json);
     json.end_object();
@@ -113,6 +116,7 @@ void nvn_report(JsonWriter& json) {
     nvn_device_report(json);
     nvn_objects_report(json);
     nvn_address_space_report(json);
+    vk_lifetime_report(json);
     capture_report(json);
     nvn_shader_matches_report(json);
     if (vk_ready()) vk_queue_report(json);

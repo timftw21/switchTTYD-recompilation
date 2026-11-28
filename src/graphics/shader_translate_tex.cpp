@@ -446,11 +446,56 @@ void op_txq(Tx& t, const MxInst& i) {
     }
     t.m.capability(spv::Capability::ImageQuery);
     Seq a{i.ra()};
-    const u32 handle = bindless ? t.ld_reg(a.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    const u32 offset = bindless ? 0 : field(i, 36, 13) * 4;
+    const u32 handle = bindless ? t.ld_reg(a.take()) : t.cbuf_word(2, offset);
     const u32 lod = t.ld_reg(a.take());
     const u32 mask = field(i, 31, 4);
     u32 outputs[4];
     for (u32& o : outputs) o = t.m.local_variable(t.p_func_u32, t.c0);
+    // An image handle (bank 2 at 0x120 + 8 i, where the runtime writes them: vk_draw.cpp handles_used) names a storage image: GLSLC's imageSize is a TXQ of it. Its size is the
+    // storage image's (OpImageQuerySize: an image view of one level, the NVN image's), at the level in Ra relative to it, and its levels are 1; the array that holds it is the
+    // image half of the type table. Before M4l the query went to the sampled arrays, which hold nothing under an image id: every size was 0 (the curtain scene's mip-chain
+    // stage 01f7b49eaaee then wrote none of its levels).
+    if (!bindless && offset >= 0x120 && offset < 0x320 && (offset - 0x120) % 8 == 0) {
+        ++t.result.iface.image_size_query_sites;
+        const u32 image_type = type_of_texture(t, t.m.op(spv::Op::OpIAdd, t.t_u32, {t.and_(handle, t.cu(0xFFFFF)), t.cu(kSampledArrayCount)}));
+        const u32 merge = t.m.new_id(), fallback = t.m.new_id();
+        u32 labels[5];
+        for (u32& l : labels) l = t.m.new_id();
+        t.m.selection_merge(merge);
+        std::vector<u32> switch_ops{image_type, fallback};
+        for (u32 k = 0; k < 5; ++k) {
+            switch_ops.push_back(k);
+            switch_ops.push_back(labels[k]);
+        }
+        t.m.op_void(spv::Op::OpSwitch, switch_ops);
+        for (u32 k = 0; k < 5; ++k) {  // storage arrays 0 1D, 1 2D, 2 2D array, 3 3D, 4 cube as 2D array (shader_translate_mem.cpp storage_image_of)
+            t.m.label(labels[k]);
+            const u32 parts = k == 0 ? 1 : k == 1 ? 2 : 3;
+            const u32 scaled = k == 0 ? 1 : k == 3 ? 3 : 2;  // the components a level halves (not the layers of an array)
+            const u32 size = t.m.op(spv::Op::OpImageQuerySize, parts == 1 ? t.t_s32 : parts == 2 ? t.t_v2s32 : t.t_v3s32, {t.storage_image_of(k, handle)});
+            const u32 width = t.as_u(parts == 1 ? size : t.m.op(spv::Op::OpCompositeExtract, t.t_s32, {size, 0u}));
+            const u32 bound = t.ine(width, t.c0);  // a null descriptor (nothing bound under the id) has size 0 and no levels, as an unbound image has
+            for (u32 c = 0; c < 3; ++c) {
+                u32 v = c < parts ? t.as_u(parts == 1 ? size : t.m.op(spv::Op::OpCompositeExtract, t.t_s32, {size, c})) : (c == 2 && parts == 2 ? t.c1 : t.c0);
+                if (c < scaled) v = t.sel(bound, t.ext(41, t.t_u32, {t.shr(v, lod), t.c1}), t.c0);  // UMax: a level is at least one texel across
+                else if (c >= parts) v = t.sel(bound, v, t.c0);
+                t.m.op_void(spv::Op::OpStore, {outputs[c], v});
+            }
+            t.m.op_void(spv::Op::OpStore, {outputs[3], t.sel(bound, t.c1, t.c0)});
+            t.m.branch(merge);
+        }
+        t.m.label(fallback);
+        t.m.branch(merge);
+        t.m.label(merge);
+        u32 rd = i.rd();
+        for (u32 k = 0; k < 4; ++k) {
+            if (!(mask & (1u << k))) continue;
+            if (rd == kMxRZ) break;
+            t.st_reg(rd++, t.m.op(spv::Op::OpLoad, t.t_u32, {outputs[k]}));
+        }
+        return;
+    }
     const u32 type = type_of_texture(t, t.and_(handle, t.cu(0xFFFFF)));
     const u32 merge = t.m.new_id();
     std::vector<u32> labels(6);

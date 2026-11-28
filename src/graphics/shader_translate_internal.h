@@ -191,6 +191,13 @@ struct Tx {
     // Cfg::barriers_to_end found (~0: the way branches, nothing is added and the site is counted as unbalanced) and returns how many to emit.
     u32 exit_barriers(u32 count_to_end);
     void emit_barriers(u32 count);
+    // M4m, the structured form: an invocation that leaves through such an EXIT does not return there. It is marked dead (alive_var, a function-local bool that starts true)
+    // and goes on along the straight way to the end with the others; every instruction after the first such EXIT runs only `if (alive)`, except BAR, which every
+    // invocation executes in uniform control flow. Before M4m the leaving invocation executed copies of the barriers in its own branch: barriers in divergent control flow,
+    // which SPIR-V leaves undefined (a GPU hang in the curtain scene's mip-chain stage 01f7b49eaaee, 1 run in 6). The dispatcher form still adds the copies.
+    u32 alive_var = 0;
+    void leave_alive(u32 condition);  // alive = alive && !condition
+    u32 alive_value();                 // the current alive flag (true when no such EXIT was translated)
     u32 test_buffer = 0, test_base = 0;
     u32 alu_test_prologue();   // declares the test buffer, loads the registers, predicates and flags of this invocation
     void alu_test_epilogue();  // stores them back

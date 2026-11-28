@@ -22,6 +22,7 @@
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_lifetime.h"
 #include "graphics/vk_resources.h"
 
 namespace ttyd {
@@ -205,6 +206,7 @@ NVN_FN(MemoryPoolFinalize) {
         g_space.retiring[pool->gpu_base] = {pool, vk_diag_present_now()};  // its addresses still resolve for a while (kRetirePresents); nvn_pools_retire frees it
     }
     nvn_unregister_object(*pool);
+    vk_lifetime_pool_finalized(*pool, vk_diag_present_now(), c.x[30]);  // run --lifetime-check (additive: records the pool dead, changes nothing above)
     nvn_set_object<NvnPool>(storage, nullptr);
 }
 

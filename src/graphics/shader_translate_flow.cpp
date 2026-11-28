@@ -617,6 +617,7 @@ struct SNode {
     int t = -1, f = -1;   // conditional: successors when the guard holds and when it does not
     bool conditional = false;
     bool is_return = false;
+    bool alive_exit = false;  // a conditional EXIT with barriers after it: the leaving invocations are marked dead and go on to `uncond` (Tx::leave_alive)
     u32 guard_inst = ~0u; // the instruction whose predicate (and condition code) decides
     std::vector<int> preds;
     std::vector<int> succs() const {
@@ -715,7 +716,11 @@ bool Structurizer::build_nodes() {
                 break;
             }
             case Term::Exit:
-                if (cond && blk.fall != ~0u) {
+                if (const u32 ahead = cond && blk.fall != ~0u ? cfg_.barriers_to_end(blk.fall) : 0; ahead != 0 && ahead != ~0u) {
+                    n.alive_exit = true;
+                    n.uncond = static_cast<int>(blk.fall);
+                    n.guard_inst = blk.last;
+                } else if (cond && blk.fall != ~0u) {
                     SNode stub;
                     stub.is_return = true;
                     stub.block = ~0u;
@@ -965,6 +970,15 @@ bool Structurizer::emit_terminator(int n) {
         t.emit_pixel_epilogue();
         t.m.ret();
         return true;
+    }
+    if (node.alive_exit) {  // the leaving invocations are marked dead and go on with the others (Tx::leave_alive)
+        const MxInst& g = in[node.guard_inst];
+        t.inst = &g;
+        t.guard_done = false;
+        u32 condition = g.predicated() ? t.guard() : t.c_true;
+        if ((g.word & 0x1F) != 0xF) condition = t.band(condition, t.cc_test(static_cast<u32>(g.word & 0x1F)));
+        t.leave_alive(condition);
+        return branch_to(node.uncond, false);
     }
     if (!node.conditional) return branch_to(node.uncond, false);
     // the guard
@@ -1291,16 +1305,35 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
             return false;
         }
         // the instructions of a block, pushes dropped (the stack is resolved statically)
+        // After a conditional EXIT with barriers ahead (Tx::leave_alive), the instructions run in `if (alive)` regions and the barriers between them for every invocation.
         std::function<void(u32)> body = [&](u32 b) {
             const Block& blk = cfg.blocks[b];
             t.forget_registers();
             t.flow_block_start(b);
+            u32 region_merge = 0;
+            auto close_region = [&] {
+                if (!region_merge) return;
+                t.m.branch(region_merge);
+                t.m.label(region_merge);
+                region_merge = 0;
+                t.forget_registers();  // what the region wrote is known only on the path through it
+            };
             for (u32 i = blk.first; i <= blk.last; ++i) {
                 const MxInst& x = stage.code.insts[i];
                 if (i == blk.last && blk.term != Term::None) break;
                 if (is_push(x)) continue;
+                if (t.alive_var && x.op != MxOp::BAR && !region_merge) {
+                    const u32 alive = t.alive_value(), then_label = t.m.new_id();
+                    region_merge = t.m.new_id();
+                    t.m.selection_merge(region_merge);
+                    t.m.branch_conditional(alive, then_label, region_merge);
+                    t.m.label(then_label);
+                } else if (x.op == MxOp::BAR) {
+                    close_region();
+                }
                 translate_instruction(t, x);
             }
+            close_region();
         };
         Structurizer s(t, cfg, resolved, body);
         if (!s.run(reason)) {

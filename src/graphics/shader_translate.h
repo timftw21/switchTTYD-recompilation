@@ -19,7 +19,9 @@
 //       binding 4  sampled images, cube        binding 10 storage images, 3D
 //       binding 5  sampled images, cube array  binding 11 storage images, cube (as 2D array)
 //                                              binding 12 the type table: a storage buffer of one u32 per NVN texture id, the id's view type (0 1D, 1 2D, 2 2D array, 3 3D,
-//                                                         4 cube, 5 cube array); TXQ has no dimension field of its own and reads the table to say which array holds the image
+//                                                         4 cube, 5 cube array); TXQ has no dimension field of its own and reads the table to say which array holds the image.
+//                                                         Then one u32 per image id (at kSampledArrayCount + id): the storage array (0 to 4) its image view is in, for
+//                                                         the TXQ of an image handle (M4l)
 //     A texture or surface instruction names its object by a handle word: for an immediate form the word at byte (13-bit index) * 4 of constant bank 2, for a bindless form a
 //     register. Bits 0 to 19 are the NVN texture id (the image array of the instruction's dimension, indexed non-uniformly), bits 20 and up the sampler id (binding 6); a
 //     surface instruction uses the low 20 bits as the NVN image id in storage arrays 7 to 11. The sampled image arrays have a float sampled type and are declared with the
@@ -75,9 +77,10 @@
 
 namespace ttyd {
 
-// The translator's version, in the key of the records of work done on its modules (shader_record.h). A module's own hash already says everything about its content; this says
-// "the translator that made it still means what it meant": change it with a change of meaning that no module shows (a fix of a check, a different flow test).
-inline constexpr const char* kShaderTranslatorVersion = "m4j.1";  // m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
+// The translator's version, in the key of the records of work done on its modules (shader_record.h) and in the key of the runtime's cache of driver binaries (vk_shaders.cpp
+// cache_key). That cache names a binary by the game's stage hash, not by the module's content, so change the version with EVERY change of what a module contains, not only
+// with a change of meaning no module shows: under an old version a run keeps using the binaries of the old modules (M4l's fix ran in no game run until m4m.1 for that reason).
+inline constexpr const char* kShaderTranslatorVersion = "m4m.1";  // m4m.1: (M4m) an invocation that leaves through a conditional EXIT with barriers ahead stays, marked dead, and executes the stage's own barriers with the others in uniform control flow (structured form; no barrier copies in divergent control flow); (M4l) a TXQ of an image handle (bank 2 at 0x120 + 8 i) queries the storage image through the image half of the type table, not the sampled arrays, which hold nothing under an image id (every such size was 0); m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
 
 // The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
 // an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
@@ -139,6 +142,8 @@ struct ShaderInterface {
     // memory access with a register base is dynamic: an index past the array reads 0 and a store or atomic is not made. Surface (SUST) handles are always constant offsets of bank 2.
     u32 untrusted_texture_sites = 0, dynamic_local_sites = 0, dynamic_shared_sites = 0;
     u32 exit_barrier_sites = 0, exit_barrier_sites_unbalanced = 0, exit_barriers_added = 0;  // conditional EXITs with barriers after them (Tx::exit_barriers)
+    u32 exit_sites_kept_alive = 0;  // of those, the ones whose invocations stay, marked dead, to execute the barriers with the others (Tx::leave_alive, M4m)
+    u32 image_size_query_sites = 0;  // TXQs of an image handle (bank 2 at 0x120 + 8 i): size queries of a storage image (op_txq)
     std::vector<std::string> assumptions;  // per stage, for M4 (attribute types)
     std::vector<Unsupported> unsupported;  // empty when the stage translated
 };

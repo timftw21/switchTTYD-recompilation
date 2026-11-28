@@ -70,8 +70,12 @@ const char* bounds_kind_name(u32 kind) {
 std::string describe(const Note& n) {
     const VkDiagCommand& c = n.command;
     std::string text = std::format("#{} {} (present {}, queue {})", n.seq, c.kind, n.present, c.queue);
-    if (std::string_view(c.kind) == "dispatch") {
+    const std::string_view kind(c.kind);
+    if (kind == "dispatch") {
         text += std::format(": compute stage {}, {}x{}x{} groups", stage_name(c.stages[0]), c.a, c.b, c.c);
+    } else if (kind.starts_with("texture") || kind.starts_with("copy") || kind.starts_with("clear") || kind.starts_with("fill") || kind.starts_with("update") || kind.starts_with("begin") || kind.starts_with("end")) {  // a transfer: a, b, c, d say what (vk_texture.cpp, vk_queue.cpp)
+        if (kind.starts_with("texture")) text += std::format(": texture {} (NVN format {}, {} levels, {} layers)", c.a, c.c, c.b, c.d);
+        else text += std::format(": words {} {} {} {}", c.a, c.b, c.c, c.d);
     } else {
         text += std::format(": vertex stage {}, fragment stage {}, {} {} and {} instance(s), base vertex {}, topology {}", stage_name(c.stages[0]), stage_name(c.stages[1]), c.a,
                             std::string_view(c.kind) == "draw indexed" ? "indices" : "vertices", c.b, static_cast<s32>(c.c), c.d);
@@ -112,6 +116,12 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
     n.seq = seq;
     n.command = command;
     n.present = g_present.load(std::memory_order_relaxed);
+    if (vk().validation && vkCmdInsertDebugUtilsLabelEXT) {  // the layer names the command in a message that carries the command buffer's labels (--vk-validation)
+        const std::string name = std::format("command #{} {} present {} vs={} fs={}", seq, command.kind, n.present, stage_name(command.stages[0]), stage_name(command.stages[1]));
+        VkDebugUtilsLabelEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
+        label.pLabelName = name.c_str();
+        vkCmdInsertDebugUtilsLabelEXT(cb, &label);
+    }
     if (crash_ring_active()) {  // the crash forensics file keeps the last 256: a snprintf into the slot and one store, no allocation
         auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
         char text[kCrashRingRecordBytes];
@@ -137,6 +147,166 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
 }
 
 u64 vk_diag_commands_noted() { return g_seq.load(std::memory_order_relaxed); }
+
+// ---- naming a command, and --gpu-sync ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr u32 kDetailRing = 64;
+struct GpuSyncState {
+    NvnOptions::GpuSync mode = NvnOptions::GpuSync::Off;
+    u32 from = 0, timeout_ms = 500;
+    std::atomic<u64> synced_seq{0};  // the last command known to have run (the commands after it are the suspects of a wait that times out)
+    std::atomic<u64> waits{0}, slowest_us{0};
+    std::atomic<u64> slowest_seq{0};
+    std::atomic<bool> hung{false};
+    std::mutex detail_lock;
+    std::array<std::pair<u64, std::string>, kDetailRing> detail;
+} g_sync;
+
+}  // namespace
+
+void vk_diag_detail(u64 seq, std::string text) {
+    std::lock_guard lock(g_sync.detail_lock);
+    g_sync.detail[seq % kDetailRing] = {seq, std::move(text)};
+}
+
+std::string vk_diag_describe_command(u64 seq, bool buffers) {
+    if (seq == 0 || seq > g_seq.load()) return "(no command noted yet)";
+    const Note n = g_ring[seq % kRing];
+    if (n.seq != seq) return std::format("#{} (no longer in the ring of the last {})", seq, kRing);
+    std::string text = describe(n);
+    if (!buffers) return text;
+    const VkDiagCommand& c = n.command;
+    for (u32 i = 0; i < c.storage_count; ++i) text += std::format("; storage buffer {} 0x{:x}+0x{:x}: {}", c.storage[i].index, c.storage[i].address, c.storage[i].size, nvn_describe_address(c.storage[i].address));
+    for (u32 i = 0; i < c.uniform_count; ++i) text += std::format("; uniform buffer (bank c{}) 0x{:x}+0x{:x}: {}", c.uniform[i].index, c.uniform[i].address, c.uniform[i].size, nvn_describe_address(c.uniform[i].address));
+    std::lock_guard lock(g_sync.detail_lock);
+    if (g_sync.detail[seq % kDetailRing].first == seq) text += "; " + g_sync.detail[seq % kDetailRing].second;
+    return text;
+}
+
+namespace {
+struct TraceState {
+    u32 from = 0, to = 0;
+    std::string stage;
+    std::mutex lock;
+    std::FILE* file = nullptr;
+} g_trace;
+
+std::string words_hex(u64 gpu_address, u64 size) {
+    const u64 n = std::min<u64>(size, 128) & ~u64{3};
+    const void* host = n ? nvn_gpu_memory(gpu_address, n) : nullptr;
+    if (!host) return "(no host memory behind the address)";
+    std::string text;
+    for (u64 i = 0; i < n / 4; ++i) {
+        u32 word;
+        std::memcpy(&word, static_cast<const u8*>(host) + 4 * i, 4);
+        text += std::format("{}{:08x}", i ? " " : "", word);
+    }
+    return text;
+}
+}  // namespace
+
+void vk_diag_gpu_sync_start(const NvnOptions& options) {
+    g_sync.mode = options.gpu_sync;
+    g_sync.from = options.gpu_sync_from;
+    g_sync.timeout_ms = options.gpu_sync_timeout_ms;
+    g_trace.from = options.trace_from;
+    g_trace.to = options.trace_to;
+    g_trace.stage = options.trace_stage;
+    if (g_trace.from) g_trace.file = std::fopen(display(options.crash_file.parent_path() / "command-trace.txt").c_str(), "wb");
+}
+
+bool vk_diag_trace_on() {
+    const u64 present = g_present.load(std::memory_order_relaxed);
+    return g_trace.from != 0 && g_trace.file && present >= g_trace.from && present <= g_trace.to;
+}
+
+void vk_diag_trace(u64 seq) {
+    if (!vk_diag_trace_on() || seq == 0) return;
+    const Note n = g_ring[seq % kRing];
+    if (n.seq != seq) return;
+    const VkDiagCommand& c = n.command;
+    if (!g_trace.stage.empty()) {
+        bool match = false;
+        for (const ShaderRow* row : c.stages) match |= row && row->hash.starts_with(g_trace.stage);
+        if (!match) return;
+    }
+    std::string text = vk_diag_describe_command(seq, true) + "\n";
+    for (u32 i = 0; i < c.uniform_count; ++i) text += std::format("    uniform bank c{} first words: {}\n", c.uniform[i].index, words_hex(c.uniform[i].address, c.uniform[i].size));
+    for (u32 i = 0; i < c.storage_count; ++i) text += std::format("    storage buffer {} first words: {}\n", c.storage[i].index, words_hex(c.storage[i].address, c.storage[i].size));
+    std::lock_guard lock(g_trace.lock);
+    std::fputs(text.c_str(), g_trace.file);
+    std::fflush(g_trace.file);
+}
+bool vk_diag_gpu_sync_on() { return g_sync.mode != NvnOptions::GpuSync::Off && g_present.load(std::memory_order_relaxed) >= g_sync.from; }
+bool vk_diag_gpu_sync_commands() { return g_sync.mode == NvnOptions::GpuSync::Command && g_present.load(std::memory_order_relaxed) >= g_sync.from; }
+bool vk_diag_gpu_sync_before_dispatch() { return (g_sync.mode == NvnOptions::GpuSync::BeforeDispatch || g_sync.mode == NvnOptions::GpuSync::Command) && g_present.load(std::memory_order_relaxed) >= g_sync.from; }
+bool vk_diag_gpu_sync_after_dispatch() { return g_sync.mode == NvnOptions::GpuSync::AfterDispatch && g_present.load(std::memory_order_relaxed) >= g_sync.from; }
+const char* gpu_sync_mode_name(NvnOptions::GpuSync mode) {
+    switch (mode) {
+        case NvnOptions::GpuSync::Submit: return "submit";
+        case NvnOptions::GpuSync::Command: return "command";
+        case NvnOptions::GpuSync::BeforeDispatch: return "before-dispatch";
+        case NvnOptions::GpuSync::AfterDispatch: return "after-dispatch";
+        default: return "off";
+    }
+}
+u32 vk_diag_gpu_sync_timeout_ms() { return g_sync.timeout_ms; }
+void vk_diag_gpu_sync_done() { g_sync.synced_seq.store(g_seq.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+bool vk_diag_gpu_hung() { return g_sync.hung.load(std::memory_order_relaxed); }
+
+// The checkpoint report from a thread of its own with a limit: the driver of a hung GPU may not answer, and the report must not keep the process from ending.
+[[noreturn]] void vk_diag_gpu_sync_timeout(u32 queue, u64 value, u64 reached, const char* where) {
+    g_sync.hung.store(true);
+    const u64 last = g_seq.load(), first = g_sync.synced_seq.load();
+    std::string text = std::format("--gpu-sync {}: {} (queue {}, timeline value {}, limit {} ms, the queue had reached {}), at present {}. A timeout comes before the operating system resets the GPU. Commands noted "
+                                   "since the last wait that ended in time (#{} to #{}; the guilty one is among them, the last first):",
+                                   gpu_sync_mode_name(g_sync.mode), where, queue, value, g_sync.timeout_ms, reached, g_present.load(), first + 1, last);
+    u32 listed = 0;
+    for (u64 seq = last; seq > first && listed < 12; --seq, ++listed) text += std::format("\n  {}", vk_diag_describe_command(seq, listed < 3));
+    if (last > first + 12) text += std::format("\n  ... and {} earlier ones", last - first - 12);
+    // What the driver reached: the checkpoints (the markers are command numbers), asked from a helper thread with a limit of 1.5 s.
+    struct Answer {
+        std::mutex lock;
+        std::condition_variable done;
+        std::string text;
+        bool ready = false;
+    };
+    auto answer = std::make_shared<Answer>();
+    std::thread([answer] {
+        std::string report = vk_diag_device_lost_report();
+        std::lock_guard lock(answer->lock);
+        answer->text = std::move(report);
+        answer->ready = true;
+        answer->done.notify_all();
+    }).detach();
+    {
+        std::unique_lock lock(answer->lock);
+        if (answer->done.wait_for(lock, std::chrono::milliseconds(1500), [&] { return answer->ready; })) text += "\nthe driver's checkpoints and device fault report:" + answer->text;
+        else text += "\nthe driver did not answer the checkpoint query within 1.5 s";
+    }
+    text += "\n";
+    crash_ring_append(text.c_str(), true);  // to stderr and the forensics file first: the stop below may be slow on a hung device
+    vk_stop("gpu-sync", text);
+}
+
+namespace {
+
+void sync_report(JsonWriter& json) {
+    json.key("gpu_sync").begin_object().field("mode", gpu_sync_mode_name(g_sync.mode));
+    json.field("from_present", g_sync.from).field("timeout_ms", g_sync.timeout_ms).field("waits", g_sync.waits.load()).field("slowest_wait_us", g_sync.slowest_us.load()).field("slowest_wait_command", g_sync.slowest_seq.load());
+    json.field("timed_out", g_sync.hung.load()).end_object();
+}
+
+}  // namespace
+
+void vk_diag_gpu_sync_note_wait(u64 microseconds) {
+    g_sync.waits.fetch_add(1, std::memory_order_relaxed);
+    u64 seen = g_sync.slowest_us.load(std::memory_order_relaxed);
+    while (microseconds > seen && !g_sync.slowest_us.compare_exchange_weak(seen, microseconds, std::memory_order_relaxed)) {}
+    if (microseconds >= seen) g_sync.slowest_seq.store(g_seq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
 
 std::string vk_diag_note_device_lost(const char* where) {
     // Before anything asks the driver: recording waits at its next command (the stall gate), and the file says the loss was seen, in case the report below never returns
@@ -208,7 +378,8 @@ void vk_diag_report(JsonWriter& json) {
     const u64 total = g_seq.load();
     json.key("diagnostics").begin_object();
     json.field("checkpoints", v.checkpoints).field("device_fault_report", v.device_fault).field("robust_image_access", v.robust_images).field("shader_guard_blocks", g_guard_budget);
-    json.field("commands_noted", total);
+    json.field("commands_noted", total).field("nv_device_diagnostics_config", v.nv_diagnostics);
+    sync_report(json);
     if (g_guard.mapped) {
         vmaInvalidateAllocation(v.vma, g_guard.allocation, 0, 64);
         const volatile u32* words = static_cast<const volatile u32*>(g_guard.mapped);

@@ -15,6 +15,7 @@
 #include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_lifetime.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
 #include "graphics/vk_state.h"
@@ -35,7 +36,7 @@ constexpr u32 kSetsPerSlot = 2048;
 struct Stats {
     std::mutex lock;
     u64 draws = 0, indexed = 0, instanced = 0, dispatches = 0, skipped_empty = 0, state_commands = 0;
-    u64 nonzero_base_vertex = 0, nonzero_base_instance = 0, texture_descriptor_writes = 0, slots_of_recreated_textures = 0, sampler_creates = 0, set_allocations = 0, render_passes_split_for_textures = 0, descriptor_waits = 0;
+    u64 nonzero_base_vertex = 0, nonzero_base_instance = 0, texture_descriptor_writes = 0, slots_of_recreated_textures = 0, descriptor_class_changes = 0, sampler_creates = 0, set_allocations = 0, render_passes_split_for_textures = 0, descriptor_waits = 0;
     std::map<std::string, std::map<u32, u64>> values;  // the values the game's state commands carry, by field
     std::map<std::string, u64> shader_binds;
 };
@@ -123,9 +124,9 @@ Globals& globals() {
         allocate.descriptorSetCount = 1;
         allocate.pSetLayouts = &layout;
         vk_check(vkAllocateDescriptorSets(v.device, &allocate, &g->set), "vkAllocateDescriptorSets (global)");
-        // the table of view types: one word per texture id (shader_translate.h, binding 12)
+        // the table of view types: one word per texture id, then one per image id (shader_translate.h, binding 12)
         VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        buffer_info.size = u64{kSampledCount} * 4;
+        buffer_info.size = (u64{kSampledCount} + kStorageCount) * 4;
         buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         VmaAllocationCreateInfo allocation{};
         allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
@@ -263,6 +264,7 @@ Registered registered_texture(DrawState& d, u32 id, const char* what) {
     Registered r;
     r.texture = nvn_object_at<NvnTexture>(entry.object);
     if (!r.texture) vk_stop("texture", std::format("{} names texture id {}, whose texture was finalized", what, id));
+    if (vk_lifetime_on()) vk_lifetime_texture_resolved(*pool, id, *r.texture, what);  // run --lifetime-check: the entry still names the texture it was registered for
     const ViewState v = decode_view_state(entry.state);
     r.view.sampled = true;
     if (v.has_levels) {
@@ -505,18 +507,29 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
         }
         for (auto& [r, image] : textures) vk_texture_prepare(c, q, *r.texture, image ? VkTexUse::Dest : VkTexUse::Source, false);
     }
-    // Every image this command reads or writes is in use until the command has run, prepared now or not: a texture the game finalizes right after it submitted this command
-    // keeps its image until then. (Only vk_texture_prepare noted the use before, so an image whose last upload was frames ago could be destroyed under a frame that still
-    // sampled it: the GPU resets at scene changes, M4j.)
-    {
-        const u64 value = vk_queue_open_value(q);
-        for (auto& [r, image] : textures) gpu_use_note(vk_texture_image(*r.texture).use, q, value);
-    }
     for (size_t i = 0; i < textures.size(); ++i) {
-        const Registered& r = textures[i].first;
+        Registered r = textures[i].first;
         const u32 id = items[i].id;
         const bool image = textures[i].second;
+        // An image reads and writes one level, the view's first (SPIR-V's storage image access names no level): its view is made of that level alone. The NVN view can span
+        // more (the curtain scene's mip-chain stage binds the views of levels 1-3, 2-3 and 3 as images); a storage descriptor of several levels is legal but unusual.
+        if (image) r.view.level_count = 1;
         TexSlot& slot = (image ? g.storage : g.sampled)[id];
+        if (vk_lifetime_on()) {  // run --lifetime-check: the slot must hold the view this command's texture resolves to now (a stale hit is a descriptor of another or a dead image)
+            VkLifetimeBind bind;
+            bind.image = image;
+            bind.id = id;
+            bind.texture = r.texture;
+            bind.slot_texture = slot.texture;
+            bind.slot_texture_id = slot.serial;
+            bind.slot_view = slot.view;
+            bind.view = vk_texture_view(*r.texture, r.view);
+            bind.image_rec = &vk_texture_image(*r.texture);
+            bind.cache_hit = slot.texture == r.texture && slot.key == r.key && slot.view;
+            bind.value = vk_queue_open_value(q);
+            bind.queue = q.index;
+            vk_lifetime_bind(bind);
+        }
         if (slot.texture == r.texture && slot.key == r.key && slot.view) {
             slot.used_value = vk_queue_open_value(q);
             slot.used_queue = q.index;
@@ -529,16 +542,47 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
             ++stats().slots_of_recreated_textures;
         }
         if (slot.view) settle_entry(q, slot.used_value, slot.used_queue);  // another texture goes under an id (see settle_entry)
+        // An id's descriptor is in the array of its view's class only. When the class changes, the old class's entry would keep the old view, whose image can be destroyed after
+        // its last use: a shader that names the id with the other dimension would reach freed memory instead of a null descriptor. So the old entry becomes null.
+        const bool class_changed = slot.view && slot.cls != cls;
+        const u32 old_cls = slot.cls;
         slot = {r.texture, r.key, view, cls, 0, 0, r.texture->id};
         if (image) {
             if (cls >= 4) vk_stop("texture", "a cube map bound as an image is not implemented");
+            if (class_changed) write_image_descriptor(g, 7 + old_cls, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE);
             write_image_descriptor(g, 7 + cls, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, view);
+            g.type_table_mapped[kSampledCount + id] = cls;  // the image half of the type table: the TXQ of an image handle (shader_translate.h, M4l)
         } else {
+            if (class_changed) write_image_descriptor(g, old_cls, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_NULL_HANDLE);
             write_image_descriptor(g, cls, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, view);
             g.type_table_mapped[id] = cls;
         }
+        if (class_changed) {
+            std::lock_guard lock(stats().lock);
+            ++stats().descriptor_class_changes;
+        }
         slot.used_value = vk_queue_open_value(q);
         slot.used_queue = q.index;
+    }
+    // The command is recorded into the command buffer that is open NOW. A settle_entry above submits the open one when it rewrites a slot that buffer used, so stamps taken
+    // earlier in this function can name a buffer this command is not in. Every sampler, texture and image slot this command uses, and every image's use, is therefore stamped
+    // here with the final value: an earlier stamp let a later rewrite of the slot, or the destruction of a texture the game finalized right after this command, go ahead while
+    // this command still ran (M4j's resets at scene changes, in a narrower window; found by Sonnet reading bind_handles). Before M4j only vk_texture_prepare noted image uses.
+    {
+        const u64 value = vk_queue_open_value(q);
+        for (size_t i = 0; i < textures.size(); ++i) {
+            TexSlot& slot = (textures[i].second ? g.storage : g.sampled)[items[i].id];
+            slot.used_value = value;
+            slot.used_queue = q.index;
+            gpu_use_note(vk_texture_image(*textures[i].first.texture).use, q, value);
+        }
+        for (size_t s = 0; s < stages.size(); ++s)
+            for (const u32 h : handles_used(*stages[s], *rows[s]).textures) {
+                SamplerSlot& slot = g.samplers[h >> 20];
+                if (!slot.sampler) continue;
+                slot.used_value = value;
+                slot.used_queue = q.index;
+            }
     }
 }
 
@@ -578,6 +622,48 @@ std::string describe_work(DrawState& d, const std::vector<const StageBinding*>& 
         }
     }
     return text;
+}
+
+// run --gpu-sync: what a command binds besides the buffers of its note, as text for the report of a command that did not finish: the render targets and the textures and images of
+// each stage (creation id : NVN format : NVN target : size : levels, and the sampler id of a texture).
+std::string sync_detail(VkQueueData& q, DrawState& d, const std::vector<const StageBinding*>& stages, const std::vector<const ShaderRow*>& rows) {
+    std::string text;
+    const RecordState& r = *q.record;
+    for (size_t i = 0; i < r.colors.size(); ++i)
+        if (r.colors[i].texture) {
+            const NvnTexture& t = *r.colors[i].texture;
+            text += std::format("{}render target {}: texture {} f{} {}x{}x{} l{}", text.empty() ? "" : "; ", i, t.id, t.format, t.width, t.height, t.depth, t.levels);
+        }
+    if (r.depth.texture) text += std::format("{}depth target: texture {} f{} {}x{}", text.empty() ? "" : "; ", r.depth.texture->id, r.depth.texture->format, r.depth.texture->width, r.depth.texture->height);
+    for (size_t s = 0; s < stages.size(); ++s) {
+        const StageUse use = handles_used(*stages[s], *rows[s]);
+        for (const bool image : {false, true}) {
+            const std::vector<u32>& list = image ? use.images : use.textures;
+            if (list.empty()) continue;
+            text += std::format("{}{} {}:", text.empty() ? "" : "; ", rows[s]->kind == ShaderKind::Vertex ? "vertex stage" : rows[s]->kind == ShaderKind::Pixel ? "pixel stage" : rows[s]->kind == ShaderKind::Compute ? "compute stage" : "stage", image ? "images" : "textures");
+            for (const u32 h : list) {
+                const Registered reg = registered_texture(d, h & 0xFFFFF, "a handle");
+                const NvnTexture& t = *reg.texture;
+                text += std::format(" id{}=texture {} f{} t{} {}x{}x{} l{} (view: level {}+{}, layer {}+{}){}", h & 0xFFFFF, t.id, reg.view.format ? reg.view.format : t.format, t.target, t.width, t.height, t.depth, t.levels, reg.view.base_level, reg.view.level_count ? reg.view.level_count : t.levels - reg.view.base_level,
+                                reg.view.base_layer, reg.view.layer_count, image ? "" : std::format(" sampler {}", h >> 20));
+                if (image && vk_diag_trace_on()) {
+                    // A size query (TXQ) on an image handle goes through the SAMPLED arrays and the type table, which the runtime writes only for texture handles: what is there under this id
+                    // (the texture an earlier draw left, or nothing).
+                    const u32 id = h & 0xFFFFF;
+                    Globals& g = globals();
+                    std::string held = "nothing (no sampled descriptor was ever written under this id)";
+                    if (id < g.sampled.size() && g.sampled[id].view) {
+                        const TexSlot& slot = g.sampled[id];
+                        bool live = false;
+                        nvn_textures_for_each([&](const NvnTexture& other) { live |= &other == slot.texture && other.id == slot.serial; });
+                        held = std::format("texture {} (class {}, written for a texture handle by a draw at some time), that texture is {}", slot.serial, slot.cls, live ? "alive, its image exists" : "FINALIZED: the descriptor holds a view of a destroyed or dead image");
+                    }
+                    text += std::format(" [TXQ path of image id {}: type table says {}; sampled array holds {}]", id, id < kSampledCount ? g.type_table_mapped[id] : 0u, held);
+                }
+            }
+        }
+    }
+    return text.empty() ? "no render target, texture or image" : text;
 }
 
 // ---- the driver's banks, the uniform buffers and the per-stage descriptor sets ------------------------------------------------------
@@ -1436,7 +1522,9 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         note.d = draw.mode;
         note.queue = q.index;
         note_bindings(note, d, 0, vertex);
-        vk_diag_mark(cb, note);
+        const u64 seq = vk_diag_mark(cb, note);
+        if (vk_diag_gpu_sync_on() || vk_diag_trace_on()) vk_diag_detail(seq, sync_detail(q, d, bindings, rows));
+        vk_diag_trace(seq);
     }
     if (draw.indexed) {
         VkIndexType type;
@@ -1491,7 +1579,9 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
         note.c = at[3];
         note.queue = q.index;
         note_bindings(note, d, 5, compute);
-        vk_diag_mark(cb, note);
+        const u64 seq = vk_diag_mark(cb, note);
+        if (vk_diag_gpu_sync_on() || vk_diag_trace_on()) vk_diag_detail(seq, sync_detail(q, d, {&d.stage[5]}, {&compute}));
+        vk_diag_trace(seq);
     }
     vkCmdDispatch(cb, at[1], at[2], at[3]);
     vk_barrier_all(cb);
@@ -1533,7 +1623,7 @@ void vk_draw_report(JsonWriter& json) {
     std::lock_guard lock(s.lock);
     json.key("draws").begin_object().field("rendered", s.draws).field("indexed", s.indexed).field("instanced", s.instanced).field("empty_skipped", s.skipped_empty).field("dispatches", s.dispatches);
     json.field("state_commands_recorded", s.state_commands).field("draws_with_a_base_vertex", s.nonzero_base_vertex).field("draws_with_a_base_instance", s.nonzero_base_instance);
-    json.field("texture_descriptor_writes", s.texture_descriptor_writes).field("descriptor_slots_of_textures_made_again_at_the_same_address", s.slots_of_recreated_textures).field("samplers_created", s.sampler_creates).field("bank_sets_allocated", s.set_allocations).field("render_passes_split_for_textures", s.render_passes_split_for_textures).field("descriptor_rewrites_that_waited", s.descriptor_waits);
+    json.field("texture_descriptor_writes", s.texture_descriptor_writes).field("descriptor_slots_of_textures_made_again_at_the_same_address", s.slots_of_recreated_textures).field("descriptor_ids_whose_view_class_changed", s.descriptor_class_changes).field("samplers_created", s.sampler_creates).field("bank_sets_allocated", s.set_allocations).field("render_passes_split_for_textures", s.render_passes_split_for_textures).field("descriptor_rewrites_that_waited", s.descriptor_waits);
     json.end_object();
     json.key("state_values").begin_object();
     for (const auto& [field, values] : s.values) {

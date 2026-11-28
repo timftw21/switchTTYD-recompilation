@@ -233,8 +233,14 @@ void crash_ring_pool(u64 base, u64 size, bool added) {
 
 void crash_ring_append(const char* text, bool to_stderr) {
     if (to_stderr) {
-        std::fputs(text, stderr);
-        std::fflush(stderr);
+        // The standard handle, not stdio: a dying thread may be one that another thread's stdio lock (or a stopped thread's) would block, and this is the line that must get out.
+#ifdef _WIN32
+        DWORD written = 0;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
+#else
+        const ssize_t ignored = write(2, text, std::strlen(text));
+        (void)ignored;
+#endif
     }
     area_write(text, std::strlen(text));
     if (g_map && std::strchr(text, '\n') == nullptr) area_write("\n", 1);

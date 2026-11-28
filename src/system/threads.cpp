@@ -10,6 +10,7 @@
 
 #include <algorithm>
 
+#include "common/time_scale.h"
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
 #include "cpu/stop.h"
@@ -130,7 +131,7 @@ u32 start_thread(u32 handle) {
 
 u32 sleep_thread(s64 nanoseconds) {
     if (nanoseconds <= 0) host_yield();  // 0, -1 and -2 are the three kinds of yield
-    else host_sleep_ns(static_cast<u64>(nanoseconds));
+    else host_sleep_ns(guest_to_real_ns(static_cast<u64>(nanoseconds)));  // the guest's sleep in real time (run --time-scale)
     return result::kSuccess;
 }
 

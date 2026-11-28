@@ -13,6 +13,8 @@
 #include "graphics/astc.h"
 #include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
+#include "graphics/vk_diag.h"
+#include "graphics/vk_lifetime.h"
 
 namespace ttyd {
 
@@ -415,6 +417,7 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     if ((t.flags & kFlagCompressible) || rough >= (4u << 20)) allocation.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     vk_check(vmaCreateImage(v.vma, &ci, &allocation, &img->image, &img->allocation, nullptr), "vmaCreateImage");
     img->users.push_back(&t);
+    vk_lifetime_image_created(img, t);  // run --lifetime-check
     vk_count(kVcImagesCreated);
     if (info.astc) vk_count(kVcAstcImages);
     std::string layout_why;
@@ -699,7 +702,7 @@ void vk_texture_detach(NvnTexture& texture) {
                     }
             }
         }
-        if (last) vk_defer_destroy(img->use, [img] { destroy_image(img); });
+        if (last) vk_defer_destroy(img->use, [img] { destroy_image(img); }, "image of texture", texture.id, img);
     }
     delete d;
 }
@@ -755,6 +758,22 @@ bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32
     return true;
 }
 
+// A texture upload or clear is a transfer the driver may run as a kernel of its own, in the same command buffer as the draw that needs it: it is noted (and checkpointed) as a command, so
+// that a fault in it is told from one in the draw after it (D1: the faulting code of the scene-change resets is the same at every run, in every mode of the layer).
+static void note_transfer(VkQueueData& q, VkCommandBuffer cb, const char* kind, const NvnTexture& t, const VkImageRec& img, u64 source_address, u64 bytes) {
+    VkDiagCommand note;
+    note.kind = kind;
+    note.queue = q.index;
+    note.a = t.id;
+    note.b = img.levels;
+    note.c = t.format;
+    note.d = img.layers;
+    const u64 seq = vk_diag_mark(cb, note);
+    if (vk_diag_gpu_sync_on())
+        vk_diag_detail(seq, std::format("texture {} (NVN target {}, format {}, {}x{}x{}, {} levels, {} layers{}{}) from pool {} at offset 0x{:x} (source address 0x{:x}, {} bytes moved)", t.id, t.target, t.format, t.width, t.height, t.depth,
+                                        img.levels, img.layers, img.info.astc ? ", ASTC decoded" : "", (t.flags & kFlagLinear) ? ", pitch-linear" : "", t.pool ? t.pool->id : 0, t.offset, source_address, bytes));
+}
+
 void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use, bool overwrites_all) {
     (void)c;
     VkImageRec& img = *ensure(t);
@@ -773,13 +792,17 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
     const bool upload = needs_upload(img, t, use, overwrites_all, pool, &version);
     if (upload) {
         record_upload(q, cb, value, img, t, pool);
+        note_transfer(q, cb, "texture upload", t, img, pool.address + t.offset, img.layout.staging_bytes);  // a marker after the upload: after a device loss the checkpoints say whether it was reached
         img.uploaded = true;
         img.uploaded_version = version;
         img.seen_gpu_writes = pool.gpu_writes.load(std::memory_order_relaxed);
         vk_count(kVcUploads);
     } else if (fresh) {
         // a defined start: nothing uploaded, nothing rendered yet (a compressed image cannot be cleared; it is uploaded before anything reads it)
-        if (!overwrites_all && !img.info.compressed) clear_zero(cb, img);
+        if (!overwrites_all && !img.info.compressed) {
+            clear_zero(cb, img);
+            note_transfer(q, cb, "texture first clear", t, img, 0, 0);
+        }
     }
     if (use != VkTexUse::Source) img.rendered = true;
 }
@@ -878,6 +901,7 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
     VkImageView created;
     vk_check(vkCreateImageView(vk().device, &info, nullptr, &created), "vkCreateImageView");
     img.views[key] = created;
+    vk_lifetime_view_created(created, &img, t);  // run --lifetime-check
     return created;
 }
 

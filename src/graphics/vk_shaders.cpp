@@ -173,8 +173,12 @@ void make_object(Shaders& s, ShaderRow& row) {
     u64 binary_read = 0;
     const fs::path bin = binary_path(s, row);
     std::error_code ignored;
-    const bool probe = !nvn_options().probe_stage.empty() && row.base_hash.empty() && row.hash.starts_with(nvn_options().probe_stage);  // run --probe: never from or into the cache
-    if (!probe && fs::exists(bin, ignored)) {
+    // run --probe: never from or into the cache. run --vk-validation gpu-av: GPU-assisted validation instruments the SPIR-V of a shader object and skips the ones made from a driver
+    // binary (and every shader made from SPIR-V once one binary is seen), so every object is made from SPIR-V; and the binary of an instrumented object must never be kept as the
+    // stage's cache file, so none is written either.
+    const bool probe = !nvn_options().probe_stage.empty() && row.base_hash.empty() && row.hash.starts_with(nvn_options().probe_stage);
+    const bool no_cache = probe || vk().validation_mode == "gpu-av";
+    if (!no_cache && fs::exists(bin, ignored)) {
         try {
             const std::vector<u8> data = read_file(bin);
             // The file is a 16-byte header and then the driver's binary: vkCreateShadersEXT wants a binary's pointer aligned to 16 bytes (VUID-VkShaderCreateInfoEXT-pCode-08492), and a
@@ -212,7 +216,7 @@ void make_object(Shaders& s, ShaderRow& row) {
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     u64 written = 0;
-    if (ok && !from_binary && !probe) {  // keep the driver's binary for the next run
+    if (ok && !from_binary && !no_cache) {  // keep the driver's binary for the next run
         std::vector<u8> binary;
         if (s.creator->binary_of(object, binary)) {
             try {

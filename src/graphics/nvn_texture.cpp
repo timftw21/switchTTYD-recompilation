@@ -18,6 +18,8 @@
 
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
+#include "graphics/vk_diag.h"
+#include "graphics/vk_lifetime.h"
 #include "graphics/vk_texture.h"
 #include "system/bindings.h"
 
@@ -155,6 +157,7 @@ NVN_FN(TextureFinalize) {
         std::lock_guard lock(g_texture_lock);
         g_textures.erase(texture);
     }
+    vk_lifetime_texture_finalized(*texture, vk_diag_present_now(), c.x[30]);  // run --lifetime-check: dead from here on
     vk_texture_detach(*texture);  // the image goes when no queue uses it any more (and no other texture shares it)
     nvn_unregister_object(*texture);
     nvn_set_object<NvnTexture>(storage, nullptr);
@@ -452,6 +455,7 @@ void initialize_descriptor_pool(Context& c, NvnKind kind) {
 void finalize_descriptor_pool(Context& c) {
     const u64 storage = arg(c, 0);
     NvnDescriptorPool* pool = nvn_object_at<NvnDescriptorPool>(storage);
+    vk_lifetime_descriptor_pool_finalized(*pool, vk_diag_present_now(), c.x[30]);  // run --lifetime-check
     nvn_unregister_object(*pool);
     nvn_set_object<NvnDescriptorPool>(storage, nullptr);
     delete pool;
@@ -477,6 +481,7 @@ static void register_texture(Context& c) {
     entry.object = arg(c, 2);
     std::memset(entry.state, 0, sizeof entry.state);
     if (arg(c, 3)) std::memcpy(entry.state, arg_ptr<const u8>(c, 3), 16);  // a texture view is 16 bytes (sdk 0x45eb00)
+    if (vk_lifetime_on()) vk_lifetime_texture_registered(pool, arg32(c, 1), arg(c, 2) ? nvn_object_at<NvnTexture>(arg(c, 2)) : nullptr, c.x[30]);  // run --lifetime-check
 }
 NVN_FN(TexturePoolRegisterTexture) { register_texture(c); }
 NVN_FN(TexturePoolRegisterImage) { register_texture(c); }

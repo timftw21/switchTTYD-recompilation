@@ -48,6 +48,15 @@ struct RunOptions {
     bool zero_counters = false; // --counters zero: a report of a counter that counts rendering (samples passed, ...) writes 0 instead of stopping the run.
                                 // A diagnostic for surveying frames before step 4 renders; the run report says it was on.
     bool vk_validation = false; // --vk-validation: the Khronos validation layer, its messages counted in the run report
+    std::string vk_validation_mode;  // --vk-validation core|sync|gpu-av (see nvn.h)
+    std::string gpu_sync;       // --gpu-sync submit|command (see nvn.h)
+    u32 gpu_sync_from = 0;      // --gpu-sync-from <present>
+    u32 gpu_sync_timeout_ms = 500;  // --gpu-sync-timeout <ms>
+    u32 trace_from = 0, trace_to = 0;  // --trace-commands <from>[-<to>]
+    std::string trace_stage;        // --trace-stage <hash prefix>
+    u32 lifetime_check = 0;     // --lifetime-check [stop|count]: 1 stop, 2 count
+    bool nv_diagnostics = false;  // --nv-diagnostics
+    u32 time_scale_milli = 1000;  // --time-scale <x>: the guest's clock runs x times as fast as the host's (common/time_scale.h); 1000 = 1.0, the default
     std::string inputs;         // --inputs <file>: a scripted controller timeline (system/input.h)
     bool robust_images = true;  // --robust-images on|off
     bool unpaced = false;       // --unpaced: the window does not wait for the 60 Hz virtual vblank (a benchmark: the game runs as fast as it renders; never in accuracy runs)

@@ -37,7 +37,9 @@ struct GpuUse {
 };
 void gpu_use_note(GpuUse& use, const VkQueueData& queue, u64 value);
 // Runs `destroy` when no queue uses the resource any more: at once when none ever did, else on a completion thread after the last use.
-void vk_defer_destroy(GpuUse& use, std::function<void()> destroy);
+// `what`, `id` and `image` name the object for run --lifetime-check (vk_lifetime.h); `image` is the VkImageRec of an image.
+struct VkImageRec;
+void vk_defer_destroy(GpuUse& use, std::function<void()> destroy, const char* what = "object", u64 id = 0, const VkImageRec* image = nullptr);
 
 struct RecordState;  // vk_queue.cpp: the render targets, scissors and viewports the commands in a submit set
 struct VkOcclusion;  // vk_queue.cpp: the queries behind the samples-passed counter

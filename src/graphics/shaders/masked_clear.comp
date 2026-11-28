@@ -1,0 +1,25 @@
+#version 450
+#extension GL_EXT_shader_image_load_formatted : require
+// A colour clear with a partial channel mask (NVN's ClearColor with a mask other than RGBA, src/graphics/vk_queue.cpp): vkCmdClearAttachments writes every channel, so this
+// pass reads each texel of the clear rectangle and writes the clear value into the masked channels only. The target is the render target's own view as a storage image, read
+// and written without a format qualifier (the image's format converts, as a clear would).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform image2DArray target;
+
+layout(push_constant) uniform Parameters {
+    ivec4 rect;   // x, y, width, height in texels
+    vec4 value;   // the clear colour
+    uint mask;    // bit 0 R, 1 G, 2 B, 3 A
+    uint layers;  // the render target's layers (the clear covers all of them)
+} p;
+
+void main() {
+    const ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (id.x >= p.rect.z || id.y >= p.rect.w || id.z >= int(p.layers)) return;
+    const ivec3 at = ivec3(p.rect.x + id.x, p.rect.y + id.y, id.z);
+    const vec4 old = imageLoad(target, at);
+    const bvec4 m = bvec4((p.mask & 1u) != 0u, (p.mask & 2u) != 0u, (p.mask & 4u) != 0u, (p.mask & 8u) != 0u);
+    imageStore(target, at, mix(old, p.value, m));
+}
