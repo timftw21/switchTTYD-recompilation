@@ -28,6 +28,7 @@
 #include "recompiler/recompile.h"
 #include "system/boot.h"
 #include "system/input.h"
+#include "system/movie.h"
 #include "system/save_tree.h"
 #include "system/settings.h"
 
@@ -239,6 +240,7 @@ int command_selftest(JsonWriter& result) {
     }
     compare_selftest(check);
     input_selftest(check);
+    movie_selftest(check);
     save_tree_selftest(check);
     audio_ring_selftest(check);
     crash_ring_selftest(fs::temp_directory_path() / "ttyd-crash-selftest", check);  // starts child processes of this executable that die by a deliberate fault
@@ -264,6 +266,21 @@ int command_selftest(JsonWriter& result) {
     result.field("sha256_hardware", cpu_has_sha()).field("aes_ni", cpu_has_aes());
     result.field("ok", failures == 0);
     return failures == 0 ? 0 : 1;
+}
+
+// movie --probe <path inside the RomFS>: opens the file of the extracted RomFS (data/local/romfs) through the movie player's custom AVIOContext and decodes it all (src/system/movie.h).
+// Not in the usage text. The decoded pictures and sound are neither printed nor saved; the report holds counts, times and fingerprints only.
+int command_movie(const InstallPaths& paths, const fs::path& romfs_path, u32 threads, JsonWriter& result) {
+    const fs::path root = fs::weakly_canonical(paths.local / "romfs");
+    const fs::path file = fs::weakly_canonical(root / romfs_path);
+    const fs::path relative = file.lexically_relative(root);
+    if (romfs_path.is_absolute() || relative.empty() || *relative.begin() == fs::path("..")) throw Failure(std::format("{} is not a path inside the RomFS", display(romfs_path)));
+    if (!fs::is_regular_file(file)) throw Failure(std::format("{} is not in the extracted RomFS ({}); run extract first", display(romfs_path), display(root)));
+    MovieProbeOptions options;
+    options.threads = threads;
+    const bool ok = movie_probe(file, options, result);
+    result.field("ok", ok);
+    return ok ? 0 : 1;
 }
 
 int command_census(const InstallPaths& paths, JsonWriter& result) {
@@ -323,6 +340,7 @@ int main(int argc, char** argv) {
     BootOptions boot_options;
     ShaderOptions shader_options;
     CompareCommand compare_command;
+    fs::path movie_path;         // movie --probe <path inside the RomFS> (hidden: not in the usage text)
     std::string inspect_shader;  // inspect --shader <hash>
     fs::path crash_file;         // crash-report --file
     std::string crash_child_mode;  // crash-test --child <own|other|lost> <file>: the deliberate fault of the crash ring's self-test (not in the usage text)
@@ -469,6 +487,8 @@ int main(int argc, char** argv) {
             }
             run_options.dump_pixel_x = static_cast<u32>(std::atoi(text.substr(0, comma).c_str()));
             run_options.dump_pixel_y = static_cast<u32>(std::atoi(text.substr(comma + 1).c_str()));
+        } else if (arg == "--probe" && command == "movie") {  // movie --probe <path inside the RomFS>, for example movie/opening.webm
+            movie_path = value;
         } else if (arg == "--probe") {  // <stage hash prefix>:<address in hex>:<register>
             const std::string text = display(value);
             const size_t a = text.find(':'), b = a == std::string::npos ? a : text.find(':', a + 1);
@@ -528,6 +548,10 @@ int main(int argc, char** argv) {
         std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>, or --shader <hash>\n" : "unexpected argument\n", kUsage);
         return 2;
     }
+    if (command == "movie" && movie_path.empty()) {
+        std::print(stderr, "movie needs --probe <path inside the RomFS>, for example movie/opening.webm\n");
+        return 2;
+    }
     if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex &&
         !shader_options.survey) {
         std::print(stderr, "shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex or --survey\n{}", kUsage);
@@ -567,6 +591,7 @@ int main(int argc, char** argv) {
         else if (command == "inspect") code = inspect_shader_mode ? command_inspect_shader(paths, inspect_shader, result) : command_inspect(paths, positional[0], positional[1], window, result);
         else if (command == "shader") code = command_shader(paths, shader_options, result);
         else if (command == "compare") code = command_compare(paths, compare_command, result);
+        else if (command == "movie") code = command_movie(paths, movie_path, shader_options.threads, result);
         else if (command == "crash-report") {
             code = crash_ring_read(crash_file.empty() ? paths.local / "reports" / "crash-forensics.bin" : crash_file, result) ? 0 : 1;
             result.field("ok", code == 0);

@@ -33,6 +33,18 @@ target_include_directories(zstd_decompress PUBLIC third_party/zstd/lib)
 target_compile_definitions(zstd_decompress PRIVATE ZSTD_DISABLE_ASM=1 ZSTD_LEGACY_SUPPORT=0)
 target_compile_options(zstd_decompress PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
 
+# FFmpeg 8.1.3 (third_party/ffmpeg/VERSION.txt): LGPL 2.1 static libraries for the movie player, linked into the core because headless runs play movies too. Only libavformat, libavcodec,
+# libavutil and libswresample, built by third_party/ffmpeg/build.cmd with the dynamic C runtime; the system libraries are what those libraries import. Windows only so far (Linux waits).
+if(WIN32)
+    set(TTYD_FFMPEG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg")
+    add_library(ffmpeg INTERFACE)
+    target_include_directories(ffmpeg SYSTEM INTERFACE "${TTYD_FFMPEG_DIR}/include")
+    target_link_libraries(ffmpeg INTERFACE
+        "${TTYD_FFMPEG_DIR}/lib/avformat.lib" "${TTYD_FFMPEG_DIR}/lib/avcodec.lib" "${TTYD_FFMPEG_DIR}/lib/swresample.lib" "${TTYD_FFMPEG_DIR}/lib/avutil.lib"
+        bcrypt ole32 user32)
+    target_compile_definitions(ffmpeg INTERFACE TTYD_HAVE_FFMPEG=1)
+endif()
+
 # Vulkan (DESIGN.txt section 4). volk loads the Vulkan loader at run time (VK_NO_PROTOTYPES everywhere, so nothing links vulkan-1); VMA is
 # header only, its implementation is src/graphics/vk_vma.cpp; stb_image and stb_image_write (src/graphics/vk_png.cpp) write and read the
 # screenshots. The runtime's own compute shaders (src/graphics/shaders/*.comp) are GLSL compiled to SPIR-V at build time by the Vulkan SDK's
@@ -184,6 +196,7 @@ add_library(ttyd_core STATIC
     src/system/kernel.cpp
     src/system/log.cpp
     src/system/memory.cpp
+    src/system/movie.cpp
     src/system/platform_config.cpp
     src/system/save_tree.cpp
     src/system/selftest.cpp
@@ -197,6 +210,9 @@ target_include_directories(ttyd_core PRIVATE "${TTYD_SHADER_DIR}")
 target_compile_definitions(ttyd_core PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS})
 target_link_libraries(ttyd_core PRIVATE zstd_decompress)
+if(TARGET ffmpeg)
+    target_link_libraries(ttyd_core PUBLIC ffmpeg)
+endif()
 target_link_libraries(ttyd_core PUBLIC volk)
 add_dependencies(ttyd_core ttyd_shaders)
 # The library code of other people's headers (VMA's implementation, stb) is built without our warnings.

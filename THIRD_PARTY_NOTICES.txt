@@ -60,6 +60,14 @@ Dear ImGui 1.93.0 (core, SDL3 and Vulkan backends)
   Licence:  MIT (third_party/imgui/LICENSE.txt)
   Used by:  ttyd (settings UI); not linked by ttyd-tool
 
+FFmpeg 8.1.3 (libavformat, libavcodec, libavutil and libswresample as static libraries; a minimal LGPL build)
+  Location: third_party/ffmpeg (VERSION.txt: source, SHA-256, the exact configure line, toolchain, build recipe and the size of each library; COPYING.LGPLv2.1; build.cmd and build.sh)
+  Source:   https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz, SHA-256 7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3; the source is unmodified
+  Licence:  LGPL 2.1 or later (third_party/ffmpeg/COPYING.LGPLv2.1); built without --enable-gpl, --enable-version3 and --enable-nonfree. Copyright the FFmpeg developers.
+  Linking:  static, into ttyd and ttyd-tool. The full source (the tarball above) and the build recipe (the configure line, the toolchain and the scripts) are recorded in this repository, so that
+            anyone can rebuild the libraries, with changes of their own, and relink; everyone builds the project from source anyway (Install.cmd).
+  Used by:  ttyd and ttyd-tool (the core), to demux and decode the game's WebM movies (Matroska container, VP9 video, Opus and Vorbis audio)
+
 Vulkan SDK tools (not in the repository and not redistributed)
   glslc builds the runtime's own GLSL shaders to SPIR-V at build time. ttyd-tool loads SPIRV-Tools
   (SPIRV-Tools-shared.dll, Apache-2.0) from the SDK at run time to validate translated shaders.

@@ -161,8 +161,8 @@ translated code.
 - vi, oe, applet: display, focus and operation-mode messages, docked and
   handheld modes (verify the game's render sizes in each), performance mode.
 - audio: the AudioRenderer (section 5).
-- codec: Opus decoding (the hardware Opus service) natively, with libopus.
-- movie: main's 26 movie:: imports (WebM extractor and decoder) on native VP9,
+- codec: Opus decoding (the hardware Opus service) natively, with FFmpeg's Opus decoder.
+- movie: main's 26 movie:: imports (WebM extractor and decoder) on FFmpeg's VP9,
   Opus and Vorbis decoding.
 - settings, time, account, err, nifm: system language and region, clock, one
   local user, error display and an offline network state.
@@ -441,7 +441,9 @@ Dependencies:
 - Unicorn, in ttyd-tool only;
 - zstd 1.5.7 (decompression only, vendored in third_party/zstd), for RomFS
   assets;
-- libvpx, libopus and a Vorbis decoder, for movies and Opus streams.
+- FFmpeg 8.1.3 (LGPL 2.1, static, built from source by third_party/ffmpeg/build.cmd:
+  only the Matroska demuxer and the VP9, Opus and Vorbis decoders, plus
+  swresample), for movies and Opus streams.
 Pin exact versions and list them in THIRD_PARTY_NOTICES.txt. Add others only
 for proven needs. Keep caches bounded. The project's own code is MIT licensed
 (LICENSE); third-party code keeps its own licences.

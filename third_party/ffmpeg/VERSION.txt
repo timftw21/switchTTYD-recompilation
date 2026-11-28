@@ -1,0 +1,47 @@
+FFmpeg 8.1.3 (libavformat 62.12.103, libavcodec 62.28.103, libavutil 60.26.103, libswresample 6.3.103), a minimal static LGPL build for the movie player
+Source: https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz (the official release tarball)
+Size: 11,732,036 bytes
+SHA-256: 7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
+Provenance: fetched over HTTPS from ffmpeg.org on 2026-11-28 (the detached .asc signature was not fetched: only the tarball was approved). The tarball is not in the repository:
+  save it as data/local/downloads/ffmpeg/ffmpeg-8.1.3.tar.xz; build.cmd checks its SHA-256 before it extracts anything.
+Licence: LGPL 2.1 or later (COPYING.LGPLv2.1, copied unchanged from the tarball: 26,517 bytes, SHA-256 246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30).
+  Never built with --enable-gpl, --enable-version3 or --enable-nonfree: configure prints "License: LGPL version 2.1 or later", every library's licence() call says so, and ttyd-tool selftest
+  checks avcodec_license() and that the configuration string holds none of the three options.
+Use: ttyd and ttyd-tool (the core), to demux and decode the game's WebM movies (Matroska container, VP9 video, Opus or Vorbis audio). Linked statically; the bytes come from a custom
+  AVIOContext (src/system/movie.cpp), so no protocol is built. Windows x64 only so far (Linux waits for the Windows build to be stable).
+
+Build recipe (third_party/ffmpeg/build.cmd, which runs build.sh; the libraries, headers and licence in this folder are its output, copied by its last step)
+  1. checks the tarball's SHA-256, extracts it into data/local/ffmpeg/src (a fresh tree every time);
+  2. sets up the MSVC environment (vcvars64, as Build.cmd does) and runs build.sh under the msys2 shell that vcpkg keeps (bash, make, sed, gawk, grep, diffutils; nothing is downloaded) with
+     nasm on PATH: configure, make -j3, make install into data/local/ffmpeg/install;
+  3. copies include/ (the four libraries' public headers, avconfig.h and ffversion.h) and lib/ (avcodec.lib, avformat.lib,
+     avutil.lib and swresample.lib) here.
+  The configure line (build.sh; <work> is data/local/ffmpeg):
+    ../src/configure --prefix=<work>/install --toolchain=msvc --arch=x86_64 --target-os=win32 --cc=clang-cl --host-cc=clang-cl --cxx=clang-cl --ld=lld-link --nm=llvm-nm --windres=rc.exe
+      --ar="ar-lib llvm-lib" --ranlib=: --disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect --disable-debug --enable-static --disable-shared
+      --disable-avdevice --disable-avfilter --disable-swscale --enable-avcodec --enable-avformat --enable-avutil --enable-swresample --enable-w32threads --extra-cflags=-MD
+      --enable-decoder=vp9 --enable-decoder=opus --enable-decoder=vorbis --enable-demuxer=matroska --enable-parser=vp9 --enable-parser=opus --enable-parser=vorbis
+  What is in the build (configure's summary): decoders opus, vorbis and vp9; parsers opus, vorbis and vp9; demuxer matroska (it is also the "webm" demuxer: one demuxer named
+  "matroska,webm"); bitstream filter vp9_superframe_split (selected by the vp9 decoder); no encoders, muxers, protocols, filters, hardware acceleration or external libraries.
+  Added to the brief's list for a proven need: --enable-w32threads (VP9 decodes in frame and slice threads; 1 thread takes 4.3 s for the 108 s opening, 3 threads 1.4 s), nasm
+  (the x86 assembly of the VP9 and Opus decoders; the instruction set is chosen at run time), --extra-cflags=-MD (the dynamic C runtime, which the project's own Release build uses;
+  clang-cl's default -MT does not link with it), --toolchain=msvc with clang-cl, lld-link, llvm-nm and llvm-lib (through automake's ar-lib wrapper: configure only knows Microsoft's
+  lib.exe by its banner), --windres=rc.exe (the Windows SDK's; unused for static libraries), --disable-avdevice, --disable-avfilter and --disable-swscale (libraries the player does not use;
+  the planes are converted by the player's own code).
+  The system libraries these static libraries import, named in CMakeLists.txt: bcrypt, ole32 and user32.
+Toolchain: clang-cl and LLD 23.1.6 (llvm-project 5b10d2d74929eae78912771222c9855af97496f4), llvm-lib and llvm-nm of the same LLVM, MSVC toolset 14.52.37025 and Windows SDK 10.0.28000.0
+  (Visual Studio 18 Community, for the C runtime headers and libraries), NASM 2.16.03, msys2 (vcpkg's cached tree: bash 5.2.37, GNU Make 4.4.1, sed, gawk, grep, diffutils, automake 1.17's ar-lib,
+  a GPL script that is a build tool only and is not part of the libraries). x86-64 baseline code with runtime CPU detection.
+vcpkg's ffmpeg port (version 7.1.2) was not used: its patches were checked and none is needed for this configuration, and none was applied (the tarball is built as released).
+  0001 (names the static libraries *.lib and lets static and shared builds coexist; FFmpeg 8.1.3 already names them avcodec.lib and so on for the msvc toolchain, and only a static build is made) and 0007 (the name of the lame library)
+  concern naming; 0002 (nasm -g for debug builds), 0003 (fftools programs), 0005 (32-bit x86 assembly placeholders), 0013 (Media Foundation), 0043 (a header of libavfilter), 0041 (the OpenGL
+  output device) and 0044 (the Vulkan hardware context) concern code that is not built here; 0004 (configure's probes of bzip2, lame, openmpt, snappy and soxr), 0020 (aarch64 libswscale),
+  0024 (macOS host C11), 0040 (an API addition for Chromium) and 0042 (aarch64 Linux version script) concern external libraries, other architectures or other systems.
+
+Libraries (bytes, SHA-256; lib/)
+  avcodec.lib     3,863,052   a18e988f6d92983acd6b37ad6679978fabe9c2f81864b5efd2a2e1ccc8db2bdc
+  avformat.lib      786,800   332bc2015eefb663afaedab357cdf2b6d665622fc880f0652767a8040a367212
+  avutil.lib      1,757,306   604cf4621c681fdc93e992e47de4672f5df7958f3c3b612cceb3990cbbaf76df
+  swresample.lib    282,088   9980bb5c0e47feab42b8e53f78212115099d8dcbc48eba9f6c9ebb2ee819f1da
+Headers (include/): 133 files, 1,197,805 bytes.
+Rebuilding from the tarball gives libraries of the same sizes but other hashes (the archive members carry the build time): the hashes above are those of the files in this folder.
