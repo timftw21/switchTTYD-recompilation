@@ -22,8 +22,10 @@ namespace ttyd {
 
 namespace {
 
-constexpr u64 bit(unsigned n) { return u64{1} << n; }
+constexpr unsigned kNoBit = 64;  // "this form has no such flag": never reaches mx_bits or a shift (bit() and flag() treat it as absent)
+constexpr u64 bit(unsigned n) { return n >= 64 ? 0 : u64{1} << n; }
 constexpr u64 span(unsigned lo, unsigned n) { return ((u64{1} << n) - 1) << lo; }
+bool flag(const MxInst& i, unsigned n) { return n < 64 && mx_bits(i.word, n, 1) != 0; }
 
 // The bits that hold B (and, in the mixed forms, the third source) of a form.
 u64 operand_mask(MxForm form) {
@@ -78,25 +80,52 @@ u32 fin(Tx& t, u32 f, bool neg, bool abs, bool ftz) {
     return f;
 }
 
+// A register operand: its flush is skipped where the register holds a flushed value already (Tx::reg_flushed).
+u32 fin_reg(Tx& t, u32 reg, bool neg, bool abs, bool ftz) {
+    u32 f = t.ld_reg_f(reg);
+    const bool known = t.tracking() && reg < kMxRZ && t.reg_flushed[reg];
+    if (ftz && !known) f = t.ftz(f);  // (RZ is a constant: folded)
+    if (abs) f = t.fabs_(f);
+    if (neg) f = t.fneg(f);
+    return f;
+}
+
+// B of the forms: a register (tracked), or a constant or immediate (folded at translation time when its value is known, else flushed).
+u32 fin_b(Tx& t, const MxInst& i, bool neg, bool abs, bool ftz) {
+    if (i.form == MxForm::Reg) return fin_reg(t, i.rb(), neg, abs, ftz);
+    return fin(t, t.bits_to_f(operand_b(t, i, true)), neg, abs, ftz);
+}
+
 void write_f(Tx& t, const MxInst& i, u32 f, bool ftz, bool sat, bool cc) {
     if (ftz) f = t.ftz(f);
     if (sat) f = t.fsat(f);
     t.st_reg_f(i.rd(), f);
-    if (cc) {
-        const u32 bits = t.f_to_bits(f);
-        t.st_cc(t.ieq(t.and_(bits, t.c0x7FFFFFFF), t.c0), t.ine(t.and_(bits, t.c0x80000000), t.c0), t.c_false, t.c_false);
-    }
+    if (ftz) t.set_flushed(i.rd());
+    // A flag set from a float result cannot say whether the result was a NaN (Tx::cc_test): not modelled, and the game has no such word.
+    if (cc) t.note_unsupported(shader_op_name(i) + ".CC (flags from a float result)");
 }
 
 }  // namespace
 
-// .FTZ: a magnitude below the smallest normal float becomes a zero of the same sign (f * 0.0 is that for a finite f; NaN and infinity are not below it).
+// .FTZ: a magnitude below the smallest normal float becomes a zero of the same sign (f * 0.0 is that for a finite f; NaN and infinity are not below it). A value known to be
+// flushed already (a normal or zero constant, or the result of this function) is returned as it is, and a constant that is denormal is folded to its zero.
 u32 Tx::ftz(u32 f) {
+    if (tracking()) {
+        if (flushed_f.count(f)) return f;
+        if (const auto it = float_const.find(f); it != float_const.end()) {
+            const u32 bits = it->second;
+            return (bits & 0x7F800000u) != 0 || (bits & 0x7FFFFFFFu) == 0 ? f : cf(std::bit_cast<float>(bits & 0x80000000u));
+        }
+    }
     const u32 small = m.op(spv::Op::OpFOrdLessThan, t_bool, {fabs_(f), cf(1.17549435e-38f)});
-    return selb_f(small, m.op(spv::Op::OpFMul, t_f32, {f, f_zero}), f);  // no NoContraction needed: nothing is added to a product with zero
+    const u32 result = selb_f(small, m.op(spv::Op::OpFMul, t_f32, {f, f_zero}), f);  // no NoContraction needed: nothing is added to a product with zero
+    if (tracking()) flushed_f.insert(result);
+    return result;
 }
 
-u32 Tx::fsat(u32 f) { return ext(GLSLstd450NClamp, t_f32, {f, f_zero, f_one}); }
+// Saturate: NaN is 0 as on Maxwell. GLSL.std.450's NClamp says so too (NMax(NaN, 0) is 0), but the driver does not keep to it: one stage of the game (`--check-flow`) got 1.0 for the same
+// NaN in its dispatcher form and 0 in its structured form, so the NaN is selected out explicitly and FClamp (defined for every other value) does the rest.
+u32 Tx::fsat(u32 f) { return selb_f(m.op(spv::Op::OpIsNan, t_bool, {f}), f_zero, ext(GLSLstd450FClamp, t_f32, {f, f_zero, f_one})); }
 
 // -x for a mode of 0 RN; the other modes correct the nearest result by one unit when the exact residual says the true value lies on the other side.
 namespace {
@@ -185,17 +214,17 @@ void op_fadd(Tx& t, const MxInst& i) {
     unsigned neg_a = 45, abs_a = 46, neg_b = 48, abs_b = 49, sat = 50, ftz = 44, cc = 47;
     u64 mask;
     if (wide) {
-        neg_a = 56; abs_a = 54; neg_b = 53; abs_b = 57; sat = 99; ftz = 55; cc = 52;
+        neg_a = 56; abs_a = 54; neg_b = 53; abs_b = 57; sat = kNoBit; ftz = 55; cc = 52;
         mask = operand_mask(i.form) | bit(neg_a) | bit(abs_a) | bit(neg_b) | bit(abs_b) | bit(ftz) | bit(cc);
     } else {
         mask = operand_mask(i.form) | span(39, 2) | bit(neg_a) | bit(abs_a) | bit(neg_b) | bit(abs_b) | bit(sat) | bit(ftz) | bit(cc);
     }
     if (!t.bits_ok(i, mask)) return;
-    const bool f = mx_bits(i.word, ftz, 1) != 0;
+    const bool f = flag(i, ftz);
     const u32 rnd = wide ? 0 : static_cast<u32>(mx_bits(i.word, 39, 2));
-    const u32 a = fin(t, t.ld_reg_f(i.ra()), mx_bits(i.word, neg_a, 1), mx_bits(i.word, abs_a, 1), f);
-    const u32 b = fin(t, t.bits_to_f(operand_b(t, i, true)), mx_bits(i.word, neg_b, 1), mx_bits(i.word, abs_b, 1), f);
-    write_f(t, i, t.round_fadd(a, b, rnd), f, !wide && mx_bits(i.word, sat, 1), mx_bits(i.word, cc, 1));
+    const u32 a = fin_reg(t, i.ra(), flag(i, neg_a), flag(i, abs_a), f);
+    const u32 b = fin_b(t, i, flag(i, neg_b), flag(i, abs_b), f);
+    write_f(t, i, t.round_fadd(a, b, rnd), f, flag(i, sat), flag(i, cc));
 }
 
 void op_fmul(Tx& t, const MxInst& i) {
@@ -203,7 +232,7 @@ void op_fmul(Tx& t, const MxInst& i) {
     u64 mask;
     unsigned cc = 47, neg = 48, sat = 50, fmz_lo = 44;
     if (wide) {
-        cc = 52; sat = 55; fmz_lo = 53; neg = 99;
+        cc = 52; sat = 55; fmz_lo = 53; neg = kNoBit;
         mask = operand_mask(i.form) | bit(cc) | bit(sat) | span(53, 2);
     } else {
         mask = operand_mask(i.form) | span(39, 2) | span(41, 3) | span(44, 2) | bit(cc) | bit(neg) | bit(sat);
@@ -213,8 +242,8 @@ void op_fmul(Tx& t, const MxInst& i) {
     const bool ftz = fmz_mode != 0, fmz = fmz_mode == 2;
     const u32 rnd = wide ? 0 : static_cast<u32>(mx_bits(i.word, 39, 2));
     const u32 scale = wide ? 0 : static_cast<u32>(mx_bits(i.word, 41, 3));
-    u32 a = fin(t, t.ld_reg_f(i.ra()), !wide && mx_bits(i.word, neg, 1), false, ftz);
-    u32 b = fin(t, t.bits_to_f(operand_b(t, i, true)), false, false, ftz);
+    u32 a = fin_reg(t, i.ra(), flag(i, neg), false, ftz);
+    u32 b = fin_b(t, i, false, false, ftz);
     u32 finite_inputs = 0;
     if (scale) {
         // The factor is a power of two applied before the rounding and the flush: on an operand, which is exact unless the result is out of range anyway. A factor that
@@ -229,22 +258,33 @@ void op_fmul(Tx& t, const MxInst& i) {
         b = scaled_b;
     }
     const u32 r = fmz_mul(t, a, b, rnd, fmz, finite_inputs);
-    write_f(t, i, r, ftz, mx_bits(i.word, sat, 1), mx_bits(i.word, cc, 1));
+    write_f(t, i, r, ftz, flag(i, sat), flag(i, cc));
 }
 
 void op_ffma(Tx& t, const MxInst& i) {
     const bool wide = i.op == MxOp::FFMA32I;
     unsigned cc = 47, neg_p = 48, neg_c = 49, sat = 50, rnd_lo = 51, fmz_lo = 53;
-    if (wide) { cc = 52; fmz_lo = 53; neg_p = 55; neg_c = 56; sat = 57; rnd_lo = 99; }
+    if (wide) { cc = 52; fmz_lo = 53; neg_p = 55; neg_c = 56; sat = 57; rnd_lo = kNoBit; }
     const u64 mask = operand_mask(i.form) | bit(cc) | bit(neg_p) | bit(neg_c) | bit(sat) | span(fmz_lo, 2) | (wide ? 0 : span(rnd_lo, 2)) | (wide ? 0 : span(39, 8));
-    if (!t.bits_ok(i, mask & ~(wide ? 0 : 0))) return;
+    if (!t.bits_ok(i, mask)) return;
     const u32 fmz_mode = static_cast<u32>(mx_bits(i.word, fmz_lo, 2));
     const bool ftz = fmz_mode != 0, fmz = fmz_mode == 2;
     const u32 rnd = wide ? 0 : static_cast<u32>(mx_bits(i.word, rnd_lo, 2));
     const Srcs s = srcs3(t, i, true);
-    u32 a = fin(t, t.bits_to_f(s.a), mx_bits(i.word, neg_p, 1), false, ftz);
-    const u32 b = fin(t, t.bits_to_f(s.b), false, false, ftz);
-    const u32 c = fin(t, t.bits_to_f(s.c), mx_bits(i.word, neg_c, 1), false, ftz);
+    // which of the three come from registers (their flush is tracked): A always; B and C by the form (Reg: Rb and Rc; "rc": B is the register at 39 and C the constant; the
+    // 32-bit immediate form: C is Rd; the others: B is a constant or immediate and C is Rc)
+    const u32 none = 0xFFFF;
+    const u32 b_reg = i.form == MxForm::Reg ? i.rb() : (i.form == MxForm::RegCbuf ? i.rc() : none);
+    const u32 c_reg = i.form == MxForm::RegCbuf ? none : (i.form == MxForm::Imm32 ? i.rd() : i.rc());
+    auto src = [&](u32 bits, u32 reg, bool neg) {
+        u32 f = t.bits_to_f(bits);
+        const bool known = t.tracking() && reg < kMxRZ && t.reg_flushed[reg];
+        if (ftz && !known) f = t.ftz(f);
+        return neg ? t.fneg(f) : f;
+    };
+    u32 a = src(s.a, i.ra(), flag(i, neg_p));
+    const u32 b = src(s.b, b_reg, false);
+    const u32 c = src(s.c, c_reg, flag(i, neg_c));
     u32 r;
     if (fmz) {
         // the product with FMZ semantics, then the add (a fused result is only exact when no factor is zero)
@@ -253,14 +293,14 @@ void op_ffma(Tx& t, const MxInst& i) {
     } else {
         r = t.round_ffma(a, b, c, rnd);
     }
-    write_f(t, i, r, ftz, mx_bits(i.word, sat, 1), mx_bits(i.word, cc, 1));
+    write_f(t, i, r, ftz, flag(i, sat), flag(i, cc));
 }
 
 void op_fmnmx(Tx& t, const MxInst& i) {
     if (!t.bits_ok(i, operand_mask(i.form) | span(39, 4) | span(44, 7) | bit(48) | bit(49))) return;
     const bool ftz = mx_bits(i.word, 44, 1);
-    const u32 a = fin(t, t.ld_reg_f(i.ra()), mx_bits(i.word, 45, 1), mx_bits(i.word, 46, 1), ftz);
-    const u32 b = fin(t, t.bits_to_f(operand_b(t, i, true)), mx_bits(i.word, 48, 1), mx_bits(i.word, 49, 1), ftz);
+    const u32 a = fin_reg(t, i.ra(), mx_bits(i.word, 45, 1), mx_bits(i.word, 46, 1), ftz);
+    const u32 b = fin_b(t, i, mx_bits(i.word, 48, 1), mx_bits(i.word, 49, 1), ftz);
     const u32 p = t.ld_pred(static_cast<u32>(mx_bits(i.word, 39, 3)), mx_bits(i.word, 42, 1));
     const u32 r = t.selb_f(p, t.ext(GLSLstd450NMin, t.t_f32, {a, b}), t.ext(GLSLstd450NMax, t.t_f32, {a, b}));
     write_f(t, i, r, ftz, false, mx_bits(i.word, 47, 1));
@@ -296,12 +336,13 @@ void op_fset(Tx& t, const MxInst& i) {
     // FSET Rd, Ra, B: bop predicate 39..41 (negate 42), neg a 43, abs b 44, bop 45..46, cc 47, cmp 48..51, bf 52, neg b 53, abs a 54, ftz 55
     if (!t.bits_ok(i, operand_mask(i.form) | span(39, 17) | span(52, 4))) return;
     const bool ftz = mx_bits(i.word, 55, 1);
-    const u32 a = fin(t, t.ld_reg_f(i.ra()), mx_bits(i.word, 43, 1), mx_bits(i.word, 54, 1), ftz);
-    const u32 b = fin(t, t.bits_to_f(operand_b(t, i, true)), mx_bits(i.word, 53, 1), mx_bits(i.word, 44, 1), ftz);
+    const u32 a = fin_reg(t, i.ra(), mx_bits(i.word, 43, 1), mx_bits(i.word, 54, 1), ftz);
+    const u32 b = fin_b(t, i, mx_bits(i.word, 53, 1), mx_bits(i.word, 44, 1), ftz);
     const u32 c = fcompare(t, static_cast<u32>(mx_bits(i.word, 48, 4)), a, b);
     const u32 pass = bool_op(t, static_cast<u32>(mx_bits(i.word, 45, 2)), c, t.ld_pred(static_cast<u32>(mx_bits(i.word, 39, 3)), mx_bits(i.word, 42, 1)));
     const u32 value = t.sel(pass, mx_bits(i.word, 52, 1) ? t.cu(0x3F800000u) : t.cffff_ffff, t.c0);
     t.st_reg(i.rd(), value);
+    t.set_flushed(i.rd());  // 0, 1.0 or all ones (a NaN)
     if (mx_bits(i.word, 47, 1)) t.st_cc(t.ieq(value, t.c0), t.ine(t.and_(value, t.c0x80000000), t.c0), t.c_false, t.c_false);
 }
 
@@ -309,8 +350,8 @@ void op_fsetp(Tx& t, const MxInst& i) {
     // FSETP Pd, Pd2, Ra, B, Pc: Pd2 0..2, Pd 3..5, neg b 6, abs a 7, bop predicate 39..41 (negate 42), neg a 43, abs b 44, bop 45..46, ftz 47, cmp 48..51
     if (!t.bits_ok(i, operand_mask(i.form) | span(0, 8) | span(39, 13))) return;
     const bool ftz = mx_bits(i.word, 47, 1);
-    const u32 a = fin(t, t.ld_reg_f(i.ra()), mx_bits(i.word, 43, 1), mx_bits(i.word, 7, 1), ftz);
-    const u32 b = fin(t, t.bits_to_f(operand_b(t, i, true)), mx_bits(i.word, 6, 1), mx_bits(i.word, 44, 1), ftz);
+    const u32 a = fin_reg(t, i.ra(), mx_bits(i.word, 43, 1), mx_bits(i.word, 7, 1), ftz);
+    const u32 b = fin_b(t, i, mx_bits(i.word, 6, 1), mx_bits(i.word, 44, 1), ftz);
     const u32 c = fcompare(t, static_cast<u32>(mx_bits(i.word, 48, 4)), a, b);
     const u32 pc = t.ld_pred(static_cast<u32>(mx_bits(i.word, 39, 3)), mx_bits(i.word, 42, 1));
     const u32 op = static_cast<u32>(mx_bits(i.word, 45, 2));
@@ -342,7 +383,7 @@ void op_mufu(Tx& t, const MxInst& i) {
     // MUFU.<fn> Rd, Ra: function 20..23, abs a 46, neg a 48, saturate 50
     if (!t.bits_ok(i, span(20, 4) | bit(46) | bit(48) | bit(50))) return;
     const u32 fn = static_cast<u32>(mx_bits(i.word, 20, 4));
-    u32 x = fin(t, t.ld_reg_f(i.ra()), mx_bits(i.word, 48, 1), mx_bits(i.word, 46, 1), true);
+    u32 x = fin_reg(t, i.ra(), mx_bits(i.word, 48, 1), mx_bits(i.word, 46, 1), true);
     u32 r;
     switch (fn) {
         case 0: r = t.ext(GLSLstd450Cos, t.t_f32, {t.fmul(x, t.cf(6.2831853071795864769f))}); break;
@@ -390,10 +431,7 @@ void op_f2i(Tx& t, const MxInst& i) {
     const u32 low_value = t.cu(is_signed ? static_cast<u32>(static_cast<s32>(lo)) : 0u);
     const u32 high_value = t.cu(static_cast<u32>(is_signed ? static_cast<s32>(hi) : static_cast<s64>(hi)));
     converted = t.sel(below, low_value, t.sel(above, high_value, converted));
-    converted = t.sel(nan, t.c0, converted);
-    if (hi < 4294967295.0 && is_signed) {
-        // 8 and 16 bit signed results are sign-extended in the register already (the limits are)
-    }
+    converted = t.sel(nan, t.c0, converted);  // the 8 and 16 bit signed limits are sign-extended already
     t.st_reg(i.rd(), converted);
     if (mx_bits(i.word, 47, 1)) t.st_cc(t.ieq(converted, t.c0), t.ine(t.and_(converted, t.c0x80000000), t.c0), t.c_false, t.c_false);
 }
@@ -435,6 +473,7 @@ void op_i2f(Tx& t, const MxInst& i) {
         f = t.bits_to_f(t.sel(want_lower_mag, t.isub(bits, t.c1), t.sel(want_higher_mag, t.iadd(bits, t.c1), bits)));
     }
     write_f(t, i, f, false, false, mx_bits(i.word, 47, 1));
+    t.set_flushed(i.rd());  // a converted integer is zero or a normal number
 }
 
 void op_i2i(Tx& t, const MxInst& i) {
@@ -521,42 +560,43 @@ void set_cc_logic(Tx& t, u32 value) { set_cc_result(t, value, t.c_false, t.c_fal
 void op_iadd(Tx& t, const MxInst& i) {
     // IADD Rd, Ra, B: extend (carry in) 43, cc 47, neg b 48, neg a 49, saturate 50. IADD32I: cc 52, extend 53, saturate 54, neg a 56.
     const bool wide = i.op == MxOp::IADD32I;
-    const unsigned x_bit = wide ? 53 : 43, cc_bit = wide ? 52 : 47, sat_bit = wide ? 54 : 50, neg_a_bit = wide ? 56 : 49, neg_b_bit = wide ? 99 : 48;
-    if (!t.bits_ok(i, operand_mask(i.form) | bit(x_bit) | bit(cc_bit) | bit(sat_bit) | bit(neg_a_bit) | (wide ? 0 : bit(neg_b_bit)))) return;
+    const unsigned x_bit = wide ? 53 : 43, cc_bit = wide ? 52 : 47, sat_bit = wide ? 54 : 50, neg_a_bit = wide ? 56 : 49, neg_b_bit = wide ? kNoBit : 48;
+    if (!t.bits_ok(i, operand_mask(i.form) | bit(x_bit) | bit(cc_bit) | bit(sat_bit) | bit(neg_a_bit) | bit(neg_b_bit))) return;
     u32 a = t.ld_reg(i.ra()), b = t.src_b_u32(), cin = t.c0;
-    if (mx_bits(i.word, neg_a_bit, 1)) {
+    if (flag(i, neg_a_bit)) {
         a = t.not_(a);
         cin = t.iadd(cin, t.c1);
     }
-    if (!wide && mx_bits(i.word, neg_b_bit, 1)) {
+    if (flag(i, neg_b_bit)) {
         b = t.not_(b);
         cin = t.iadd(cin, t.c1);
     }
-    if (mx_bits(i.word, x_bit, 1)) cin = t.iadd(cin, t.sel(t.ld_cc(2), t.c1, t.c0));
+    if (flag(i, x_bit)) cin = t.iadd(cin, t.sel(t.ld_cc(2), t.c1, t.c0));
     const Sum s = add_with_carry(t, a, b, cin);
     u32 result = s.value;
-    if (mx_bits(i.word, sat_bit, 1)) {
+    if (flag(i, sat_bit)) {
         // signed saturation of the true sum: an overflow takes the limit on the side of the operands' sign
         const u32 limit = t.sel(t.slt(t.ld_reg(i.ra()), t.c0), t.c0x80000000, t.c0x7FFFFFFF);
         result = t.sel(s.overflow, limit, result);
     }
     t.st_reg(i.rd(), result);
-    if (mx_bits(i.word, cc_bit, 1)) set_cc_result(t, result, s.carry, s.overflow);
+    if (flag(i, cc_bit)) set_cc_result(t, result, s.carry, s.overflow);
 }
 
 void op_iadd3(Tx& t, const MxInst& i) {
-    // IADD3 Rd, Ra, B, Rc: the register form of the game's shaders has bits 49 and 50 set in every word (read here as part of the opcode), cc 47, extend 48
-    if (i.form != MxForm::Reg || mx_bits(i.word, 49, 2) != 3) {
-        t.note_unsupported(shader_op_name(i) + " (form or bits 49-50 other than the register form with both set)");
+    // IADD3 Rd, [-]Ra, [-]B, [-]Rc: negate A at 51, B at 50 and C at 49 (the public encoding tables and Ryujinx's decoder agree; the game's 5,305 register words all have Ra = RZ
+    // and bits 49 and 50 set: Rd = -(Rb + Rc), which M3a had read as plain Rb + Rc). B is a register, or the 20-bit immediate. The extend (48), the carry out (47), the shift
+    // (37 to 38) and the half selects (31 to 36) are not built: none of the game's words has one.
+    if (i.form != MxForm::Reg && i.form != MxForm::Imm) {
+        t.note_unsupported(shader_op_name(i));
         return;
     }
-    if (!t.bits_ok(i, span(20, 8) | span(39, 8) | bit(47) | bit(48) | span(49, 2))) return;
-    const Srcs s = srcs3(t, i, false);
-    u32 cin = mx_bits(i.word, 48, 1) ? t.sel(t.ld_cc(2), t.c1, t.c0) : t.c0;
-    const Sum first = add_with_carry(t, s.a, s.b, cin);
-    const Sum second = add_with_carry(t, first.value, s.c, t.c0);
-    t.st_reg(i.rd(), second.value);
-    if (mx_bits(i.word, 47, 1)) set_cc_result(t, second.value, t.bor(first.carry, second.carry), t.bor(first.overflow, second.overflow));
+    if (!t.bits_ok(i, operand_mask(i.form) | span(39, 8) | span(49, 3))) return;
+    u32 a = t.ld_reg(i.ra()), b = t.src_b_u32(), c = t.ld_reg(i.rc());
+    if (flag(i, 51)) a = t.neg(a);
+    if (flag(i, 50)) b = t.neg(b);
+    if (flag(i, 49)) c = t.neg(c);
+    t.st_reg(i.rd(), t.iadd(t.iadd(a, b), c));
 }
 
 void op_iscadd(Tx& t, const MxInst& i) {
@@ -672,6 +712,8 @@ void op_mov(Tx& t, const MxInst& i) {
             return;
         }
         t.st_reg(i.rd(), t.cu(i.imm32()));
+        if ((i.imm32() & 0x7F800000u) != 0 || (i.imm32() & 0x7FFFFFFFu) == 0) t.set_flushed(i.rd());  // a normal number, or a zero
+        t.set_known(i.rd(), i.imm32());
         return;
     }
     if (!t.bits_ok(i, operand_mask(i.form) | span(39, 4))) return;
@@ -679,7 +721,12 @@ void op_mov(Tx& t, const MxInst& i) {
         t.note_unsupported("MOV with a lane mask");
         return;
     }
+    const bool source_flushed = i.form == MxForm::Reg && i.rb() < kMxRZ && t.reg_flushed[i.rb()];
+    u32 known = 0;
+    const bool source_known = i.form == MxForm::Reg ? t.known_value(i.rb(), known) : i.form == MxForm::Imm && ((known = static_cast<u32>(i.imm20())), true);
     t.st_reg(i.rd(), t.src_b_u32());
+    if (source_flushed) t.set_flushed(i.rd());
+    if (source_known) t.set_known(i.rd(), known);
 }
 
 u32 lop_combine(Tx& t, u32 op, u32 a, u32 b) {
@@ -829,11 +876,9 @@ void op_shf(Tx& t, const MxInst& i) {
     const bool left = i.op == MxOp::SHF_L, hi = mx_bits(i.word, 48, 1), wrap = mx_bits(i.word, 50, 1), is_signed = mx_bits(i.word, 51, 1);
     t.m.capability(spv::Capability::Int64);
     if (!t.t_u64) t.t_u64 = t.m.type_int(64, false);
-    const u32 lo = t.ld_reg(i.ra()), hi_word = i.form == MxForm::Imm ? t.ld_reg(i.rc()) : t.ld_reg(i.rc());
+    const u32 lo = t.ld_reg(i.ra()), hi_word = t.ld_reg(i.rc());
     u32 n = t.src_b_u32();
     n = wrap ? t.and_(n, t.cu(63)) : t.sel(t.ult(n, t.cu(64)), n, t.cu(64));
-    const u32 value = t.or_(t.c0, t.c0);  // placeholder keeps the helpers below simple
-    (void)value;
     const u32 wide = t.m.op(spv::Op::OpBitwiseOr, t.t_u64,
                             {t.m.op(spv::Op::OpShiftLeftLogical, t.t_u64, {t.m.op(spv::Op::OpUConvert, t.t_u64, {hi_word}), t.cu(32)}), t.m.op(spv::Op::OpUConvert, t.t_u64, {lo})});
     u32 shifted;
@@ -1157,25 +1202,27 @@ bool Tx::translate_alu(const MxInst& i) {
 // condition flags Z, S, C, O; the shader loads them first and stores them last.
 u32 Tx::alu_test_prologue() {
     const u32 n = options.test_register_count;
-    const u32 stride = n + 11;
+    const u32 stride = n + 11 + 3;
     const u32 array = m.type_runtime_array(t_u32);
     m.decorate(array, spv::Decoration::ArrayStride, {4});
     const u32 block = m.type_struct({array});
     m.decorate(block, spv::Decoration::Block);
     m.member_decorate(block, 0, spv::Decoration::Offset, {0});
     test_buffer = m.global_variable(m.type_pointer(spv::StorageClass::StorageBuffer, block), spv::StorageClass::StorageBuffer);
-    m.decorate(test_buffer, spv::Decoration::DescriptorSet, {0});
+    m.decorate(test_buffer, spv::Decoration::DescriptorSet, {7});
     m.decorate(test_buffer, spv::Decoration::Binding, {0});
-    const u32 v3 = m.type_vector(t_u32, 3);
-    const u32 group = m.global_variable(m.type_pointer(spv::StorageClass::Input, v3), spv::StorageClass::Input);
-    m.decorate(group, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::WorkgroupId)});
-    interface_ids.push_back(group);
-    const u32 gid = m.op(spv::Op::OpCompositeExtract, t_u32, {m.op(spv::Op::OpLoad, v3, {group}), 0});
+    const u32 gid = m.op(spv::Op::OpCompositeExtract, t_u32, {builtin_uvec3(spv::BuiltIn::GlobalInvocationId, global_id_var), 0});
     test_base = imul(gid, cu(stride));
     auto slot = [&](u32 index) { return m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::StorageBuffer, t_u32), {test_buffer, c0, iadd(test_base, cu(index))}); };
     for (u32 r = 0; r < n; ++r) m.op_void(spv::Op::OpStore, {reg_ptr(r), m.op(spv::Op::OpLoad, t_u32, {slot(r)})});
     for (u32 p = 0; p < 7; ++p) m.op_void(spv::Op::OpStore, {pred_ptr(p), ine(m.op(spv::Op::OpLoad, t_u32, {slot(n + p)}), c0)});
     for (u32 f = 0; f < 4; ++f) m.op_void(spv::Op::OpStore, {cc_ptr(f), ine(m.op(spv::Op::OpLoad, t_u32, {slot(n + 7 + f)}), c0)});
+    if (options.flow_test) {
+        test_sink_var = m.local_variable(p_func_u32, c0);
+        test_timeout_var = m.local_variable(p_func_u32, c0);
+        test_path_var = m.local_variable(p_func_u32, c0);
+        test_budget_var = m.local_variable(p_func_u32, cu(options.test_budget ? options.test_budget : 4096));
+    }
     return test_base;
 }
 
@@ -1185,6 +1232,21 @@ void Tx::alu_test_epilogue() {
     for (u32 r = 0; r < n; ++r) m.op_void(spv::Op::OpStore, {slot(r), m.op(spv::Op::OpLoad, t_u32, {reg_ptr(r)})});
     for (u32 p = 0; p < 7; ++p) m.op_void(spv::Op::OpStore, {slot(n + p), sel(m.op(spv::Op::OpLoad, t_bool, {pred_ptr(p)}), c1, c0)});
     for (u32 f = 0; f < 4; ++f) m.op_void(spv::Op::OpStore, {slot(n + 7 + f), sel(m.op(spv::Op::OpLoad, t_bool, {cc_ptr(f)}), c1, c0)});
+    if (options.flow_test) {
+        m.op_void(spv::Op::OpStore, {slot(n + 11), m.op(spv::Op::OpLoad, t_u32, {test_sink_var})});
+        m.op_void(spv::Op::OpStore, {slot(n + 12), m.op(spv::Op::OpLoad, t_u32, {test_timeout_var})});
+        m.op_void(spv::Op::OpStore, {slot(n + 13), m.op(spv::Op::OpLoad, t_u32, {test_path_var})});  // the hash of the sequence of blocks the invocation executed
+    }
+}
+
+// A stage that has run out of its block budget stores only these three words (the registers stay as the buffer had them): the epilogue is repeated at every block start, so
+// it has to be short for the module to be of a size the driver compiles in reasonable time.
+void Tx::alu_test_timeout_exit() {
+    const u32 n = options.test_register_count;
+    auto slot = [&](u32 index) { return m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::StorageBuffer, t_u32), {test_buffer, c0, iadd(test_base, cu(index))}); };
+    m.op_void(spv::Op::OpStore, {slot(n + 11), m.op(spv::Op::OpLoad, t_u32, {test_sink_var})});
+    m.op_void(spv::Op::OpStore, {slot(n + 12), c1});
+    m.op_void(spv::Op::OpStore, {slot(n + 13), m.op(spv::Op::OpLoad, t_u32, {test_path_var})});
 }
 
 }  // namespace ttyd

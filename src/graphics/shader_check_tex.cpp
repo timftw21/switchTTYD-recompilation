@@ -1,0 +1,709 @@
+// ttyd-tool shader --check-tex: the differential test of the translator's texture and surface instructions (shader_census.h, DESIGN.txt step 4 M3b).
+//
+// The tool makes its own textures (a 1D, a 2D with four levels, a 2D array of three layers and a 3D, all RGBA32F, every texel a distinct small integer valued float of its
+// coordinates, so a result names the texel it came from), two samplers (nearest and linear, clamp to edge, nearest mip filter) and a storage image, binds them through set 0 as
+// the interface says (shader_translate.h) and writes the handles into constant bank 2 where the instructions read them. Compute modules (the translator's test mode: 32
+// invocations a workgroup, four workgroups) run one texture instruction each over random coordinates, and a C++ evaluator, written apart from the emitter, says which texel
+// each invocation must have read and into which registers it goes. What is compared exactly: TLD and TLDS (every texel by coordinate, level, array layer and offset), TEXS
+// and TEX at texel centres with the nearest sampler and with the linear one (the linear filter at a texel centre is the texel), TLD4S gather, TXQ sizes, and SUST (the image is
+// read back and every texel compared). What the tool does not state: the filtered values between texel centres (the device's own), depth-compare sampling, cube maps, and
+// implicit-level samples (a compute stage has no derivatives: the translator samples level 0, which is what these check).
+//
+// Game shader words are never used here.
+
+#pragma clang fp contract(off)
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <functional>
+#include <map>
+#include <print>
+#include <random>
+#include <string>
+
+#include "graphics/shader_census.h"
+#include "graphics/shader_check_gpu.h"
+#include "graphics/shader_translate.h"
+
+namespace ttyd {
+
+namespace {
+
+constexpr u32 kRegs = 16;
+constexpr u32 kStride = kRegs + 14;
+constexpr u32 kGroups = 4;
+constexpr u32 kLanes = 32;
+constexpr u32 kModules = 24;  // modules per family
+
+struct Rng {
+    std::mt19937_64 gen;
+    explicit Rng(u64 seed) : gen(seed) {}
+    u64 next() { return gen(); }
+    u32 below(u32 n) { return static_cast<u32>(next() % n); }
+    bool chance(u32 percent) { return below(100) < percent; }
+};
+
+// ---- the synthetic textures -------------------------------------------------------------------------------------------------------------------------------
+
+enum Dim : u32 { T1D, T2D, T2A, T3D };
+struct Tex {
+    u32 id;      // the texture id in set 0
+    u32 dim;     // the descriptor array (set 0 binding): 0 1D, 1 2D, 2 2D array, 3 3D
+    u32 w, h, d, layers, levels;
+};
+const Tex kTex[4] = {{1, 0, 8, 1, 1, 1, 3}, {2, 1, 16, 16, 1, 1, 4}, {3, 2, 8, 8, 1, 3, 3}, {4, 3, 8, 8, 4, 1, 2}};
+u32 level_size(u32 base, u32 level) { return std::max(1u, base >> level); }
+
+// The value of a texel: distinct for every (x, y, z, layer, level, channel) and an integer below 2^24, so that it is exact as a float and through any filter at a centre.
+float texel(u32 x, u32 y, u32 z, u32 layer, u32 level, u32 channel) { return static_cast<float>((channel + 1) + 8 * (x + 16 * y + 256 * z + 2048 * layer + 8192 * level)); }
+u32 bits(float f) { return std::bit_cast<u32>(f); }
+float as_f(u32 v) { return std::bit_cast<float>(v); }
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
+void transition(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, u32 layers, u32 levels) {
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cb, &dep);
+}
+
+Image make_image(VkImageType type, VkImageViewType view_type, VkExtent3D extent, u32 layers, u32 levels, VkImageUsageFlags usage) {
+    Image out;
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = type;
+    info.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    info.extent = extent;
+    info.mipLevels = levels;
+    info.arrayLayers = layers;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo alloc{};
+    alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    vk_check(vmaCreateImage(vk().vma, &info, &alloc, &out.image, &out.allocation, nullptr), "check image");
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = out.image;
+    view.viewType = view_type;
+    view.format = info.format;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
+    vk_check(vkCreateImageView(vk().device, &view, nullptr, &out.view), "check image view");
+    return out;
+}
+
+void destroy_image(Image& i) {
+    vkDestroyImageView(vk().device, i.view, nullptr);
+    vmaDestroyImage(vk().vma, i.image, i.allocation);
+    i = Image{};
+}
+
+Image make_texture(CheckGpu& gpu, const Tex& t) {
+    static const VkImageType types[4] = {VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D};
+    static const VkImageViewType views[4] = {VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_3D};
+    Image image = make_image(types[t.dim], views[t.dim], {t.w, t.h, t.d}, t.layers, t.levels, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    // the texels of every level and layer, level by level
+    u64 total = 0;
+    for (u32 l = 0; l < t.levels; ++l) total += u64{level_size(t.w, l)} * level_size(t.h, l) * level_size(t.d, l) * t.layers * 16;
+    CheckGpu::Buffer staging = gpu.make_buffer(total);
+    std::vector<VkBufferImageCopy> copies;
+    float* at = static_cast<float*>(staging.mapped);
+    u64 offset = 0;
+    for (u32 l = 0; l < t.levels; ++l) {
+        const u32 lw = level_size(t.w, l), lh = level_size(t.h, l), ld = level_size(t.d, l);
+        VkBufferImageCopy c{};
+        c.bufferOffset = offset;
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, t.layers};
+        c.imageExtent = {lw, lh, ld};
+        copies.push_back(c);
+        for (u32 layer = 0; layer < t.layers; ++layer)
+            for (u32 z = 0; z < ld; ++z)
+                for (u32 y = 0; y < lh; ++y)
+                    for (u32 x = 0; x < lw; ++x)
+                        for (u32 ch = 0; ch < 4; ++ch) *at++ = texel(x, y, z, layer, l, ch);
+        offset += u64{lw} * lh * ld * t.layers * 16;
+    }
+    vmaFlushAllocation(vk().vma, staging.allocation, 0, VK_WHOLE_SIZE);
+    gpu.immediate([&](VkCommandBuffer cb) {
+        transition(cb, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t.layers, t.levels);
+        vkCmdCopyBufferToImage(cb, staging.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(copies.size()), copies.data());
+        transition(cb, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, t.layers, t.levels);
+    });
+    gpu.destroy(staging);
+    return image;
+}
+
+VkSampler make_sampler(bool linear) {
+    VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    info.magFilter = info.minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.minLod = 0;
+    info.maxLod = 16;
+    VkSampler s;
+    vk_check(vkCreateSampler(vk().device, &info, nullptr, &s), "check sampler");
+    return s;
+}
+
+// ---- the words ------------------------------------------------------------------------------------------------------------------------------------------------
+
+u64 enc(MxOp op, MxForm form = MxForm::None) {
+    for (const MxEncoding& e : mx_encodings())
+        if (e.op == op && e.form == form) return u64{e.value} << 48;
+    return 0;
+}
+
+struct Lane {
+    u32 r[kRegs] = {};
+};
+struct Program {
+    std::string family;
+    std::vector<u64> words;
+    std::function<void(Rng&, u32 index, Lane&)> init;     // the registers of one invocation (index = its global number)
+    std::function<void(const Lane& in, Lane& out)> expect;  // the registers after the instruction
+    std::vector<std::pair<u32, u32>> sets;                  // registers the program's own MOV32I words leave constants in
+};
+
+// handle table in bank 2: word s * 2 + k = texture id (s + 1) with sampler k
+u32 handle_index(u32 slot, u32 sampler) { return slot * 2 + sampler; }
+u32 handle_value(u32 slot, u32 sampler) { return kTex[slot].id | (sampler << 20); }
+constexpr u32 kSustHandle = 20;  // bank 2 word 20: the storage image id
+
+u64 mov32i(u32 rd, u32 value) { return enc(MxOp::MOV32I, MxForm::Imm32) | rd | (u64{0xF} << 12) | (u64{value} << 20) | (u64{7} << 16); }
+
+// The destination registers of TEXS and TLDS: one table for Rd2 = RZ, one for the three and four channel forms.
+std::vector<std::pair<u32, u32>> compact_results(u32 select, u32 rd, u32 rd2) {  // (register, channel)
+    static const std::vector<u32> one[8] = {{0}, {1}, {2}, {3}, {0, 1}, {0, 3}, {1, 3}, {2, 3}};
+    static const std::vector<u32> many[5] = {{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}, {0, 1, 2, 3}};
+    std::vector<std::pair<u32, u32>> out;
+    const std::vector<u32>& channels = rd2 == 255 ? one[select] : many[select];
+    for (u32 k = 0; k < channels.size(); ++k) out.push_back({k < 2 ? rd + k : rd2 + (k - 2), channels[k]});
+    return out;
+}
+void pick_channels(Rng& r, u32& select, u32& rd2) {
+    if (r.chance(50)) {
+        select = r.below(8);
+        rd2 = 255;
+    } else {
+        select = r.below(5);
+        rd2 = 14;
+    }
+}
+
+// A texture, a level and a coordinate for one invocation, in range with room for an offset of one texel either way.
+struct Pick {
+    u32 x, y, z, layer, level;
+};
+Pick pick_texel(Rng& r, const Tex& t, bool room, u32 level_limit) {
+    Pick p{};
+    p.level = r.below(std::min(t.levels, level_limit));
+    auto coordinate = [&](u32 size) { return room && size >= 3 ? 1 + r.below(size - 2) : r.below(size); };
+    p.x = coordinate(level_size(t.w, p.level));
+    p.y = coordinate(level_size(t.h, p.level));
+    p.z = coordinate(level_size(t.d, p.level));
+    p.layer = r.below(t.layers);
+    return p;
+}
+float centre(u32 i, u32 size) { return (static_cast<float>(i) + 0.5f) / static_cast<float>(size); }
+
+// ---- the families ------------------------------------------------------------------------------------------------------------------------------------------
+
+// TLDS Rd, Rd2, Ra, Rb: the compact fetch.
+Program make_tlds(Rng& r) {
+    Program p;
+    static const u32 modes[] = {0, 1, 2, 4, 5, 7, 8, 12};
+    const u32 mode = modes[r.below(8)];
+    const u32 slot = mode <= 1 ? 0 : (mode == 7 ? 3 : (mode == 8 ? 2 : 1));
+    const Tex t = kTex[slot];
+    const bool offsets = mode == 4 || mode == 12;
+    const s32 ox = offsets ? static_cast<s32>(r.below(3)) - 1 : 0, oy = offsets ? static_cast<s32>(r.below(3)) - 1 : 0;
+    const u32 packed = static_cast<u32>(ox & 15) | (static_cast<u32>(oy & 15) << 4);
+    u32 select, rd2;
+    pick_channels(r, select, rd2);
+    p.family = "TLDS";
+    if (offsets) {
+        p.words.push_back(mov32i(mode == 4 ? 8 : 9, packed));
+        p.sets.push_back({mode == 4 ? 8 : 9, packed});
+    }
+    p.words.push_back(enc(MxOp::TLDS) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_index(slot, 0)} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) | (u64{7} << 16));
+    p.init = [=](Rng& rr, u32, Lane& l) {
+        const Pick k = pick_texel(rr, t, offsets, offsets ? 3 : 4);
+        switch (mode) {
+            case 0: l.r[4] = k.x; break;
+            case 1: l.r[4] = k.x; l.r[8] = k.level; break;
+            case 2: l.r[4] = k.x; l.r[8] = k.y; break;
+            case 4: l.r[4] = k.x; l.r[5] = k.y; break;
+            case 5: l.r[4] = k.x; l.r[5] = k.y; l.r[8] = k.level; break;
+            case 7: l.r[4] = k.x; l.r[5] = k.y; l.r[8] = k.z; break;
+            case 8: l.r[4] = k.layer; l.r[8] = k.x; l.r[9] = k.y; break;
+            default: l.r[4] = k.x; l.r[5] = k.y; l.r[8] = k.level; break;  // 12
+        }
+    };
+    p.expect = [=](const Lane& in, Lane& out) {
+        u32 x = 0, y = 0, z = 0, layer = 0, level = 0;
+        switch (mode) {
+            case 0: x = in.r[4]; break;
+            case 1: x = in.r[4]; level = in.r[8]; break;
+            case 2: x = in.r[4]; y = in.r[8]; break;
+            case 4: x = in.r[4]; y = in.r[5]; break;
+            case 5: x = in.r[4]; y = in.r[5]; level = in.r[8]; break;
+            case 7: x = in.r[4]; y = in.r[5]; z = in.r[8]; break;
+            case 8: layer = in.r[4]; x = in.r[8]; y = in.r[9]; break;
+            default: x = in.r[4]; y = in.r[5]; level = in.r[8]; break;
+        }
+        x = static_cast<u32>(static_cast<s32>(x) + ox);
+        y = static_cast<u32>(static_cast<s32>(y) + oy);
+        for (const auto& [reg, channel] : compact_results(select, 12, rd2)) out.r[reg] = bits(texel(x, y, z, layer, level, channel));
+    };
+    return p;
+}
+
+// TEXS Rd, Rd2, Ra, Rb: the compact sample, at texel centres, with the nearest and with the linear sampler.
+Program make_texs(Rng& r) {
+    Program p;
+    static const u32 modes[] = {0, 1, 2, 3, 7, 8, 10, 11};
+    const u32 mode = modes[r.below(8)];
+    const u32 slot = mode == 0 ? 0 : (mode >= 10 ? 3 : (mode >= 7 ? 2 : 1));
+    const Tex t = kTex[slot];
+    const u32 sampler = r.below(2);
+    u32 select, rd2;
+    pick_channels(r, select, rd2);
+    p.family = "TEXS";
+    p.words.push_back(enc(MxOp::TEXS) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_index(slot, sampler)} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) |
+                      (u64{7} << 16));
+    // the explicit level of mode 3; the other modes sample level 0 here (lz, or implicit in a compute stage)
+    p.init = [=](Rng& rr, u32, Lane& l) {
+        const Pick k = pick_texel(rr, t, false, mode == 3 ? 4 : 1);
+        const u32 w = level_size(t.w, k.level), h = level_size(t.h, k.level), d = level_size(t.d, k.level);
+        switch (mode) {
+            case 0: l.r[4] = bits(centre(k.x, w)); break;
+            case 1:
+            case 2: l.r[4] = bits(centre(k.x, w)); l.r[8] = bits(centre(k.y, h)); break;
+            case 3: l.r[4] = bits(centre(k.x, w)); l.r[5] = bits(centre(k.y, h)); l.r[8] = bits(static_cast<float>(k.level)); break;
+            case 7:
+            case 8: l.r[4] = k.layer; l.r[5] = bits(centre(k.x, w)); l.r[8] = bits(centre(k.y, h)); break;
+            default: l.r[4] = bits(centre(k.x, w)); l.r[5] = bits(centre(k.y, h)); l.r[8] = bits(centre(k.z, d)); break;  // 10, 11
+        }
+    };
+    p.expect = [=](const Lane& in, Lane& out) {
+        u32 x = 0, y = 0, z = 0, layer = 0, level = 0;
+        auto index = [&](u32 reg, u32 size) { return static_cast<u32>(as_f(in.r[reg]) * static_cast<float>(size)); };
+        switch (mode) {
+            case 0: x = index(4, t.w); break;
+            case 1:
+            case 2: x = index(4, t.w); y = index(8, t.h); break;
+            case 3: level = static_cast<u32>(as_f(in.r[8])); x = index(4, level_size(t.w, level)); y = index(5, level_size(t.h, level)); break;
+            case 7:
+            case 8: layer = in.r[4]; x = index(5, t.w); y = index(8, t.h); break;
+            default: x = index(4, t.w); y = index(5, t.h); z = index(8, t.d); break;
+        }
+        for (const auto& [reg, channel] : compact_results(select, 12, rd2)) out.r[reg] = bits(texel(x, y, z, layer, level, channel));
+    };
+    return p;
+}
+
+// TEX and TLD, the full forms (immediate handle: the index at 36; bindless: the handle in the first Rb register).
+Program make_tex_full(Rng& r, bool fetch) {
+    Program p;
+    const bool bindless = r.chance(40);
+    static const u32 slots[] = {0, 1, 1, 2, 3};
+    const u32 slot = slots[r.below(5)];
+    const Tex t = kTex[slot];
+    const u32 sampler = r.below(2);
+    const u32 mask = 1 + r.below(15);
+    const bool has_lod = fetch ? r.chance(60) : r.chance(50);  // TEX: level 0 (lz) or an explicit level; TLD: level 0 or a level in Rb
+    const bool offsets = t.dim == T2D && r.chance(40);
+    const s32 ox = offsets ? static_cast<s32>(r.below(3)) - 1 : 0, oy = offsets ? static_cast<s32>(r.below(3)) - 1 : 0;
+    const u32 packed = static_cast<u32>(ox & 15) | (static_cast<u32>(oy & 15) << 4);
+    p.family = std::string(fetch ? "TLD" : "TEX") + (bindless ? "B" : "");
+    // Rb: [handle (bindless)], [level], [offsets]
+    u32 rb_next = 8;
+    const u32 handle_reg = bindless ? rb_next++ : 0;
+    const u32 lod_reg = has_lod ? rb_next++ : 0;
+    const u32 offset_reg = offsets ? rb_next++ : 0;
+    if (offsets) {
+        p.words.push_back(mov32i(offset_reg, packed));
+        p.sets.push_back({offset_reg, packed});
+    }
+    const u32 dim_code = t.dim == T1D ? 0 : (t.dim == T2D ? 2 : (t.dim == T2A ? 3 : 4));
+    u64 w = enc(fetch ? MxOp::TLD : MxOp::TEX, bindless ? MxForm::Bindless : MxForm::None) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{dim_code} << 28) | (u64{mask} << 31) | (u64{7} << 51) | (u64{7} << 16);
+    if (fetch) {
+        if (offsets) w |= u64{1} << 35;
+        if (has_lod) w |= u64{1} << 55;
+        if (!bindless) w |= u64{handle_index(slot, sampler)} << 36;
+    } else {
+        // level mode: 1 level 0, 3 explicit level
+        const u64 mode = has_lod ? 3 : 1;
+        if (bindless) {
+            w |= (mode << 37) | (offsets ? u64{1} << 36 : 0);
+        } else {
+            w |= (mode << 55) | (offsets ? u64{1} << 54 : 0) | (u64{handle_index(slot, sampler)} << 36);
+        }
+    }
+    p.words.push_back(w);
+    const u32 handle = handle_value(slot, sampler);
+    p.init = [=](Rng& rr, u32, Lane& l) {
+        const Pick k = pick_texel(rr, t, offsets, has_lod ? (offsets ? 3 : t.levels) : 1);
+        u32 a = 4;
+        if (t.dim == T2A) l.r[a++] = k.layer;
+        const u32 count = t.dim == T1D ? 1 : (t.dim == T3D ? 3 : 2);
+        const u32 coordinates[3] = {k.x, k.y, k.z};
+        const u32 w_ = level_size(t.w, k.level), h_ = level_size(t.h, k.level), d_ = level_size(t.d, k.level);
+        const u32 sizes[3] = {w_, h_, d_};
+        for (u32 c = 0; c < count; ++c) l.r[a++] = fetch ? coordinates[c] : bits(centre(coordinates[c], sizes[c]));
+        if (bindless) l.r[handle_reg] = handle;
+        if (has_lod) l.r[lod_reg] = fetch ? k.level : bits(static_cast<float>(k.level));
+    };
+    p.expect = [=](const Lane& in, Lane& out) {
+        u32 a = 4, layer = 0;
+        if (t.dim == T2A) layer = in.r[a++];
+        const u32 count = t.dim == T1D ? 1 : (t.dim == T3D ? 3 : 2);
+        const u32 level = has_lod ? (fetch ? in.r[lod_reg] : static_cast<u32>(as_f(in.r[lod_reg]))) : 0;
+        const u32 sizes[3] = {level_size(t.w, level), level_size(t.h, level), level_size(t.d, level)};
+        u32 c3[3] = {0, 0, 0};
+        for (u32 c = 0; c < count; ++c) c3[c] = fetch ? in.r[a++] : static_cast<u32>(as_f(in.r[a++]) * static_cast<float>(sizes[c]));
+        c3[0] = static_cast<u32>(static_cast<s32>(c3[0]) + ox);
+        c3[1] = static_cast<u32>(static_cast<s32>(c3[1]) + oy);
+        u32 rd = 12;
+        for (u32 ch = 0; ch < 4; ++ch)
+            if (mask & (1u << ch)) out.r[rd++] = bits(texel(c3[0], c3[1], c3[2], layer, level, ch));
+    };
+    return p;
+}
+
+// TXQ: the size of a level and the number of levels.
+Program make_txq(Rng& r) {
+    Program p;
+    const bool bindless = r.chance(40);
+    const u32 slot = r.below(4);
+    const Tex t = kTex[slot];
+    const u32 mask = 1 + r.below(15);
+    p.family = bindless ? "TXQB" : "TXQ";
+    u64 w = enc(MxOp::TXQ, bindless ? MxForm::Bindless : MxForm::None) | 12 | (u64{4} << 8) | (u64{1} << 22) | (u64{mask} << 31) | (u64{7} << 16);
+    if (!bindless) w |= u64{handle_index(slot, 0)} << 36;
+    p.words.push_back(w);
+    const u32 handle = handle_value(slot, 0);
+    p.init = [=](Rng& rr, u32, Lane& l) {
+        const u32 level = rr.below(t.levels);
+        if (bindless) {
+            l.r[4] = handle;
+            l.r[5] = level;
+        } else {
+            l.r[4] = level;
+        }
+    };
+    p.expect = [=](const Lane& in, Lane& out) {
+        const u32 level = in.r[bindless ? 5 : 4];
+        // x the width, y the height, z the depth or the layers (1 for a 2D image), w the number of levels; a 1D image has no height or depth
+        u32 values[4] = {level_size(t.w, level), t.dim == T1D ? 0 : level_size(t.h, level), t.dim == T1D ? 0 : (t.dim == T2A ? t.layers : (t.dim == T3D ? level_size(t.d, level) : 1)), t.levels};
+        u32 rd = 12;
+        for (u32 k = 0; k < 4; ++k)
+            if (mask & (1u << k)) out.r[rd++] = values[k];
+    };
+    return p;
+}
+
+// TLD4S: the four texels of the footprint at a corner, one channel.
+Program make_tld4s(Rng& r) {
+    Program p;
+    const u32 component = r.below(4), sampler = r.below(2);
+    const u32 rd2 = r.chance(70) ? 14 : 255;
+    p.family = "TLD4S";
+    p.words.push_back(enc(MxOp::TLD4S) | 12 | (u64{4} << 8) | (u64{5} << 20) | (u64{rd2} << 28) | (u64{handle_index(1, sampler)} << 36) | (u64{component} << 52) | (u64{7} << 16));  // bit 55 clear: f32
+    p.init = [](Rng& rr, u32, Lane& l) {
+        const u32 i = rr.below(15), j = rr.below(15);  // the footprint covers texels i, i + 1 and j, j + 1: the coordinate is the corner between them
+        l.r[4] = bits(static_cast<float>(i + 1) / 16.0f);
+        l.r[5] = bits(static_cast<float>(j + 1) / 16.0f);
+    };
+    p.expect = [=](const Lane& in, Lane& out) {
+        const u32 i = static_cast<u32>(as_f(in.r[4]) * 16.0f) - 1, j = static_cast<u32>(as_f(in.r[5]) * 16.0f) - 1;
+        // the gather order of the API: (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j)
+        const float v[4] = {texel(i, j + 1, 0, 0, 0, component), texel(i + 1, j + 1, 0, 0, 0, component), texel(i + 1, j, 0, 0, 0, component), texel(i, j, 0, 0, 0, component)};
+        out.r[12] = bits(v[0]);
+        out.r[13] = bits(v[1]);
+        if (rd2 != 255) {
+            out.r[14] = bits(v[2]);
+            out.r[15] = bits(v[3]);
+        }
+    };
+    return p;
+}
+
+// TLD4 with per-texel offsets (PTP) and without: the gather of the four texels around a corner, each texel j shifted by offset j (four signed bytes x0 y0 x1 y1 | x2 y2 x3 y3).
+Program make_tld4(Rng& r) {
+    Program p;
+    const u32 component = r.below(4), sampler = r.below(2), mask = 1 + r.below(15);
+    const bool ptp = r.chance(70);
+    s32 ox[4] = {}, oy[4] = {};
+    u32 packed[2] = {};
+    if (ptp)
+        for (u32 j = 0; j < 4; ++j) {
+            ox[j] = static_cast<s32>(r.below(9)) - 4;
+            oy[j] = static_cast<s32>(r.below(9)) - 4;
+            packed[j >> 1] |= (static_cast<u32>(ox[j]) & 0xFF) << ((j & 1) * 16) | (static_cast<u32>(oy[j]) & 0xFF) << ((j & 1) * 16 + 8);
+        }
+    p.family = ptp ? "TLD4.PTP" : "TLD4";
+    if (ptp) {
+        p.words.push_back(mov32i(8, packed[0]));
+        p.words.push_back(mov32i(9, packed[1]));
+        p.sets.push_back({8, packed[0]});
+        p.sets.push_back({9, packed[1]});
+    }
+    // TLD4 Rd, Ra, Rb: Ra the coordinates, Rb the offsets; dim 2D at 28, the channels at 31, the handle at 36, nodep 49, the always-true predicate result at 51, the offset mode
+    // (0 none, 2 PTP) at 54 and the component at 56
+    p.words.push_back(enc(MxOp::TLD4) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{2} << 28) | (u64{mask} << 31) | (u64{handle_index(1, sampler)} << 36) | (u64{1} << 49) | (u64{7} << 51) |
+                      (u64{ptp ? 2u : 0u} << 54) | (u64{component} << 56) | (u64{7} << 16));
+    p.init = [](Rng& rr, u32, Lane& l) {
+        const u32 i = rr.below(15), j = rr.below(15);
+        l.r[4] = bits(static_cast<float>(i + 1) / 16.0f);
+        l.r[5] = bits(static_cast<float>(j + 1) / 16.0f);
+    };
+    p.expect = [=](const Lane& in, Lane& out) {
+        const s32 i = static_cast<s32>(as_f(in.r[4]) * 16.0f) - 1, j = static_cast<s32>(as_f(in.r[5]) * 16.0f) - 1;
+        // texel k of the footprint: (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j), plus its offset, clamped to the edge of the 16 by 16 image
+        const s32 fx[4] = {i, i + 1, i + 1, i}, fy[4] = {j + 1, j + 1, j, j};
+        float v[4];
+        for (u32 k = 0; k < 4; ++k) {
+            const s32 x = std::min(std::max(fx[k] + ox[k], 0), 15), y = std::min(std::max(fy[k] + oy[k], 0), 15);
+            v[k] = texel(static_cast<u32>(x), static_cast<u32>(y), 0, 0, 0, component);
+        }
+        u32 rd = 12;
+        for (u32 ch = 0; ch < 4; ++ch)
+            if (mask & (1u << ch)) out.r[rd++] = bits(v[ch]);
+    };
+    return p;
+}
+
+}  // namespace
+
+int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, JsonWriter& result) {
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    CheckGpu gpu;
+    Rng rng(0x7E57F00D);
+    // textures, samplers, the type table, the handles of bank 2
+    Image images[4];
+    for (u32 s = 0; s < 4; ++s) {
+        images[s] = make_texture(gpu, kTex[s]);
+        gpu.write_sampled(kTex[s].dim, kTex[s].id, images[s].view);
+    }
+    VkSampler samplers[2] = {make_sampler(false), make_sampler(true)};
+    gpu.write_sampler(0, samplers[0]);
+    gpu.write_sampler(1, samplers[1]);
+    CheckGpu::Buffer table = gpu.make_buffer(64 * 4);
+    {
+        u32* t = static_cast<u32*>(table.mapped);
+        for (u32 s = 0; s < 4; ++s) t[kTex[s].id] = kTex[s].dim;  // the view type: 0 1D, 1 2D, 2 2D array, 3 3D
+        vmaFlushAllocation(vk().vma, table.allocation, 0, VK_WHOLE_SIZE);
+        gpu.write_type_table(table);
+    }
+    u32* bank2 = gpu.bank_words(2);
+    for (u32 s = 0; s < 4; ++s)
+        for (u32 k = 0; k < 2; ++k) bank2[handle_index(s, k)] = handle_value(s, k);
+    // the storage image of SUST: 2D, 16 by 16, id 5 in the 2D storage array
+    Image storage = make_image(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, {16, 16, 1}, 1, 1, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    CheckGpu::Buffer readback = gpu.make_buffer(16 * 16 * 16);
+    gpu.immediate([&](VkCommandBuffer cb) {
+        transition(cb, storage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 1, 1);
+        VkClearColorValue zero{};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, storage.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+    });
+    gpu.write_storage_image(1, 5, storage.view);
+    bank2[kSustHandle] = 5;
+
+    struct Tally {
+        u64 modules = 0, cases = 0, mismatches = 0, declined = 0, refused = 0;
+        std::string example;
+    };
+    std::map<std::string, Tally> by_family;
+    u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0;
+    auto run_module = [&](const std::vector<u64>& words, Tally& tally, std::vector<u32>& spirv_out, std::string& note) -> bool {
+        ShaderStage stage;
+        stage.kind = ShaderKind::Compute;
+        u32 offset = 8;
+        for (u64 w : words) {
+            stage.code.insts.push_back(mx_decode(w, offset));
+            offset += 8;
+        }
+        stage.code.insts.push_back(mx_decode(0xE30000000007000Full, offset));
+        TranslateOptions topt;
+        topt.alu_test = true;
+        topt.test_register_count = kRegs;
+        const TranslateResult tr = translate_shader(stage, topt);
+        if (!tr.ok) {
+            ++tally.declined;
+            ++total_declined;
+            note = "the translator declined: " + (tr.iface.unsupported.empty() ? tr.error : tr.iface.unsupported[0].what);
+            return false;
+        }
+        spirv_out = tr.spirv;
+        return true;
+    };
+
+    const std::function<Program(Rng&)> makers[] = {make_tlds, make_texs, [](Rng& r) { return make_tex_full(r, false); }, [](Rng& r) { return make_tex_full(r, true); }, make_txq, make_tld4s, make_tld4};
+    for (const auto& make : makers) {
+        for (u32 module = 0; module < kModules; ++module) {
+            Program program = make(rng);
+            if (!options.only.empty() && program.family.find(options.only) == std::string::npos) continue;
+            Tally& tally = by_family[program.family];
+            ++tally.modules;
+            std::vector<u32> spirv;
+            std::string note;
+            if (!run_module(program.words, tally, spirv, note)) {
+                if (tally.example.empty()) tally.example = note;
+                continue;
+            }
+            std::vector<Lane> lanes(kGroups * kLanes);
+            u32* mapped = gpu.test_words();
+            for (u32 index = 0; index < lanes.size(); ++index) {
+                Lane& l = lanes[index];
+                for (u32 i = 0; i < kRegs; ++i) l.r[i] = static_cast<u32>(rng.next());
+                program.init(rng, index, l);
+                u32* at = mapped + u64{index} * kStride;
+                for (u32 i = 0; i < kRegs; ++i) at[i] = l.r[i];
+                for (u32 i = 0; i < 11; ++i) at[kRegs + i] = 0;
+            }
+            std::string error;
+            if (!gpu.run(spirv, kGroups, error)) {
+                ++tally.refused;
+                ++total_refused;
+                if (tally.example.empty()) tally.example = error;
+                continue;
+            }
+            for (u32 index = 0; index < lanes.size(); ++index) {
+                Lane want = lanes[index];
+                program.expect(lanes[index], want);
+                for (const auto& [reg, value] : program.sets) want.r[reg] = value;
+                const u32* at = mapped + u64{index} * kStride;
+                ++tally.cases;
+                ++total_cases;
+                for (u32 i = 0; i < kRegs; ++i) {
+                    if (at[i] == want.r[i]) continue;
+                    ++tally.mismatches;
+                    ++total_mismatches;
+                    if (tally.example.empty())
+                        tally.example = std::format("{}: lane {} R{}: gpu 0x{:08x}, expected 0x{:08x}; word {:016x}; inputs R4 {:08x} R5 {:08x} R8 {:08x} R9 {:08x}", program.family, index, i, at[i], want.r[i], program.words.back(),
+                                                    lanes[index].r[4], lanes[index].r[5], lanes[index].r[8], lanes[index].r[9]);
+                    break;
+                }
+            }
+        }
+    }
+
+    // SUST: every invocation writes four floats of its own to the texel (index mod 16, index / 16) of the storage image; the image is read back and compared.
+    {
+        Tally& tally = by_family["SUST"];
+        for (u32 module = 0; module < kModules / 4; ++module) {
+            ++tally.modules;
+            const u64 word = enc(MxOp::SUST) | 8 | (u64{4} << 8) | (u64{0xF} << 20) | (u64{3} << 33) | (u64{kSustHandle} << 36) | (u64{7} << 16);
+            // SUST [Ra], Rd: the coordinates at Ra (x) and Ra+1 (y), the four values at Rd
+            std::vector<u32> spirv;
+            std::string note;
+            if (!run_module({word}, tally, spirv, note)) {
+                if (tally.example.empty()) tally.example = note;
+                continue;
+            }
+            std::vector<Lane> lanes(kGroups * kLanes);
+            u32* mapped = gpu.test_words();
+            for (u32 index = 0; index < lanes.size(); ++index) {
+                Lane& l = lanes[index];
+                for (u32 i = 0; i < kRegs; ++i) l.r[i] = static_cast<u32>(rng.next()) & 0xBFFFFFFFu;  // values that are not NaN
+                l.r[4] = index % 16;
+                l.r[5] = index / 16;
+                u32* at = mapped + u64{index} * kStride;
+                for (u32 i = 0; i < kRegs; ++i) at[i] = l.r[i];
+                for (u32 i = 0; i < 11; ++i) at[kRegs + i] = 0;
+            }
+            // the previous module's texels must not leak into this one
+            gpu.immediate([&](VkCommandBuffer cb) {
+                VkClearColorValue zero{};
+                VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(cb, storage.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            });
+            std::string error;
+            if (!gpu.run(spirv, kGroups, error)) {
+                ++tally.refused;
+                ++total_refused;
+                if (tally.example.empty()) tally.example = error;
+                continue;
+            }
+            gpu.immediate([&](VkCommandBuffer cb) {
+                VkBufferImageCopy c{};
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.imageExtent = {16, 16, 1};
+                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(cb, &dep);
+                vkCmdCopyImageToBuffer(cb, storage.image, VK_IMAGE_LAYOUT_GENERAL, readback.buffer, 1, &c);
+            });
+            vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);
+            const u32* texels = static_cast<const u32*>(readback.mapped);
+            for (u32 y = 0; y < 16; ++y) {
+                for (u32 x = 0; x < 16; ++x) {
+                    const u32 index = y * 16 + x;
+                    ++tally.cases;
+                    ++total_cases;
+                    const bool written = index < lanes.size();
+                    bool same = true;
+                    for (u32 c = 0; c < 4; ++c) same &= texels[index * 4 + c] == (written ? lanes[index].r[8 + c] : 0u);
+                    if (same) continue;
+                    ++tally.mismatches;
+                    ++total_mismatches;
+                    if (tally.example.empty()) tally.example = std::format("SUST: texel ({}, {}): gpu {:08x} {:08x} {:08x} {:08x}", x, y, texels[index * 4], texels[index * 4 + 1], texels[index * 4 + 2], texels[index * 4 + 3]);
+                }
+            }
+        }
+    }
+
+    gpu.destroy(readback);
+    gpu.destroy(table);
+    destroy_image(storage);
+    for (Image& i : images) destroy_image(i);
+    for (VkSampler s : samplers) vkDestroySampler(vk().device, s, nullptr);
+    const bool ok = total_mismatches == 0 && total_declined == 0 && total_refused == 0;
+    result.field("mode", "check_tex").field("ok", ok);
+    result.field("families", by_family.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_declined).field("modules_the_driver_refused", total_refused);
+    result.field("seconds", std::chrono::duration<double>(Clock::now() - started).count());
+    result.key("not_stated").begin_array();
+    result.value("filtered values between texel centres (the device's own)");
+    result.value("depth-compare sampling");
+    result.value("cube maps and cube arrays");
+    result.value("implicit-level and bias samples (a compute stage has no derivatives)");
+    result.end_array();
+    result.key("families_detail").begin_array();
+    for (const auto& [name, t] : by_family) {
+        result.begin_object().field("family", name).field("modules", t.modules).field("cases", t.cases).field("mismatches", t.mismatches).field("declined", t.declined).field("refused", t.refused);
+        if (!t.example.empty()) result.field("first_problem", t.example);
+        result.end_object();
+    }
+    result.end_array();
+    std::println(stderr, "shader check-tex: {} families, {} cases, {} mismatches, {} modules declined, {} refused by the driver", by_family.size(), total_cases, total_mismatches, total_declined, total_refused);
+    return ok ? 0 : 1;
+}
+
+}  // namespace ttyd

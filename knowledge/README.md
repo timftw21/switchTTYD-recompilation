@@ -219,8 +219,13 @@ Addresses are sdk offsets unless they name main.
   - The stage's constant bank c1 runs from that boundary to the blob's end.
 - **Control section:** all 63,794 control sections are byte-identical (288
   bytes, magic 0x98761234, type 16). They carry no register count, memory
-  size or binding map. A compute stage's group size and shared-memory size are
-  not in the blob either; the BNSH reflection data is the likely place.
+  size or binding map.
+- **Compute group size:** it is not in the blob, the control section or the
+  dispatch call. Words 48–50 of the BNSH stage record (byte 0xC0) hold it for
+  519 of the 861 compute stages: 16×16×1 for 506 and 32×1×1 for 13, and each
+  stage's thread-id reads agree. The other 342 records are zero there, and no
+  record word tracks the shared-memory size: both are still to be found in
+  the BNSH reflection data.
 - **Stage numbers:** NVN numbers stages vertex 0, fragment 1, geometry 2,
   tessellation control 3, tessellation evaluation 4, compute 5 (0xb3896c,
   0x46a1b4).
@@ -282,25 +287,52 @@ Addresses are sdk offsets unless they name main.
     appear in one fixed form each.
   - Branches test condition codes T and NEU only: NEU in 478 BRA and all
     2,848 CSETP words.
-  - The meaning of VMNMX (129 stages, 1,034 words), VMAD and VSETP is not
-    established yet.
+  - All 1,034 VMNMX words (129 stages) are full-word unsigned min-then-min
+    (1,029) or max-then-max (5): a three-way minimum or maximum. VMAD and
+    VSETP appear only in the two tessellation stages.
+  - IADD3's bits 51, 50 and 49 negate A, B and C (envytools agrees). All
+    5,305 register-form words have A = RZ with B and C negated, so they
+    compute −(B + C); M3a had read those two bits as opcode.
+  - SSY and PBK have no guard: the guard field is zero in all 18,349 SSY and
+    1,865 PBK words.
+  - TLD4 with per-texel offsets packs one signed byte per offset (x0 y0 x1
+    y1, then x2 y2 x3 y3). TLD4S with bit 55 clear returns 32-bit floats.
 - **System values:** the vertex id is attribute 0x2fc and the instance id
   0x2f8. 647 translated vertex stages read the first and 21 the second.
-- **Shader translation so far:**
-  - 2,126 of the 10,675 stages translate with arithmetic, control flow,
-    constant banks and attributes alone (2,090 vertex, 36 pixel). All of them
-    pass spirv-val, and the driver accepts them.
-  - The rest wait on texture sampling (TEXS in 8,495 stages), global memory
-    (LDG in 4,184), compute stages (861), shared memory and warp operations.
-  - 1,672 of the translated stages are structured; 454 use the dispatcher
-    loop, 451 of them for BRX.
+- **Pixel input map:** the pixel SPH lists each generic input component's
+  interpolation in 2 bits from bit 192 (0 unused, 1 constant, 2 perspective,
+  3 screen-linear). It agrees with all 99,134 generic IPA words, and it, not
+  the IPA mode, decides the interpolation.
+- **Warp operations:** 817 stages use SHFL, VOTE or FSWZADD. In 816 of them,
+  all compute, some run in divergent code, and all 816 need the dispatcher
+  loop. That loop keeps the lanes in step, and the modules ask for
+  `VK_KHR_shader_maximal_reconvergence`, which the reference GPU offers.
+- **Shader translation:**
+  - 10,673 of the 10,675 stages translate (2,593 vertex, 7,219 pixel, 861
+    compute). All pass spirv-val, and the driver accepts them.
+  - 3,173 are one block, 4,641 are structured and 2,859 use the dispatcher
+    loop: 1,447 for BRX, 1,227 for loops with two exits and 185 for
+    irregular merges.
   - BRX jump tables are in c1, loaded by `LDC c[1][R+imm]`. Code that only a
     BRX reaches can lie after the last EXIT, so c1 starts at the first 0x100
     boundary where every table names instructions before it.
+  - The structured and dispatcher forms agree on every one of the 4,641
+    stages both can build. The 545 distinct branch shapes cover the same
+    stages, so a check of one stage per shape is enough after a change.
+- **Tessellation evaluation (the 2 untranslated stages):** Mesa's NAK
+  compiler (MIT) gives the meaning. Per-vertex input `v` is read through
+  ALD with a vertex handle from ISBERD of `b0 × b2 + v`, where b0 and b2 are
+  bytes 0 and 2 of system register 0x1d (invocation info). ALD bit 31 marks a
+  patch attribute and bit 32 an output. The tessellation coordinate is an
+  output-flagged ALD of 0x2f0 indexed by the lane id.
 - **Denormals on the reference GPU:** the driver (621.40) offers neither the
   flush nor the preserve mode for 32-bit floats, and in practice flushes
-  everywhere. `.FTZ` is written out in each module, which makes up about half
-  of a module's SPIR-V.
-- **Driver compile time:** building the 2,126 stages (325 MB of SPIR-V) takes
-  238 s cold, 112 ms per stage, but 7.6 s once NVIDIA's own disk cache holds
-  them.
+  everywhere. `.FTZ` is written out in each module. Skipping flushes of
+  values already known to be flushed saves 25 % of the SPIR-V (1.60 GB
+  instead of 2.14 GB) and 26 % of driver time.
+- **Driver compile time:** building all 10,673 stages from scratch takes
+  1,771 s on one thread (150 ms each) and 741 s on three. NVIDIA's disk cache
+  does not keep a set this large. ttyd-tool records which modules passed,
+  keyed by their hash, the translator, the validator and the driver, so a
+  rerun takes about 20 s and builds only what changed (plus a fixed 1-in-32
+  sample).

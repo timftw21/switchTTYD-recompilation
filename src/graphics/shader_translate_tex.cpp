@@ -1,0 +1,547 @@
+// The translator's texture instructions (shader_translate_mem.cpp's dispatcher calls translate_texture): TEXS and TLDS (the compact forms, 8,495 and 1,074 stages of the
+// game), TEX and TLD with an immediate or a bindless handle, TLD4S, TXQ and TMML. Layouts and operand orders are those of the public Maxwell tables (envytools' gm107
+// disassembler) and of Ryujinx's translator (both MIT), checked against the game's words with `shader --survey`.
+//
+// The handle. A texture instruction names its texture and sampler by a handle word: for an immediate form the word at byte (13-bit index at bit 36) * 4 of constant bank 2, for
+// a bindless form a register. The handle is `texture id | sampler id << 20` (knowledge/README.md). The texture id indexes the descriptor array of the instruction's dimension
+// in set 0, the sampler id the sampler array (shader_translate.h).
+
+#include <GLSL.std.450.h>
+
+#include <algorithm>
+#include <format>
+#include <vector>
+
+#include "graphics/shader_translate_internal.h"
+
+namespace ttyd {
+
+namespace {
+
+constexpr u64 bit(unsigned n) { return n >= 64 ? 0 : u64{1} << n; }
+constexpr u64 span(unsigned lo, unsigned n) { return ((u64{1} << n) - 1) << lo; }
+bool flag(const MxInst& i, unsigned n) { return n < 64 && mx_bits(i.word, n, 1) != 0; }
+u32 field(const MxInst& i, unsigned lo, unsigned n) { return static_cast<u32>(mx_bits(i.word, lo, n)); }
+
+enum : u32 { D1, D2, D2A, D3, DC, DCA };  // the descriptor arrays of set 0, by binding
+
+// Registers are read in sequence from a base: R(base), R(base + 1), ... ; the zero register stays the zero register.
+struct Seq {
+    u32 reg;
+    u32 take() {
+        const u32 r = reg;
+        if (reg != kMxRZ) ++reg;
+        return r;
+    }
+};
+
+enum class Lod { Implicit, Zero, Level, Bias };
+
+struct Request {
+    u32 dim = D2;
+    bool fetch = false;
+    u32 handle = 0;                    // the handle word (id)
+    std::vector<u32> coords;           // float ids for a sample, uint ids for a fetch (the array layer included, last)
+    u32 dref = 0;                      // a float id (depth compare)
+    Lod lod_mode = Lod::Implicit;
+    u32 lod = 0;                       // float id for a sample's level or bias, uint id for a fetch's level
+    std::vector<u32> offsets;          // int ids, one per coordinate (not the layer): offsets from a register that is not a known constant (a gather only; Vulkan wants a constant)
+    std::vector<s32> const_offsets;    // the same, known at translation time (the register came from an immediate in this block)
+    bool gather = false;
+    u32 component = 0;                 // the gather component (0 to 3)
+};
+
+// The float or int vector of the coordinate list.
+u32 make_coord(Tx& t, const Request& r) {
+    const u32 count = static_cast<u32>(r.coords.size());
+    std::vector<u32> parts;
+    for (u32 k = 0; k < count; ++k) {
+        const u32 v = r.coords[k];
+        // a fetch's integers are the registers' words; a sample's are floats already (the array layer is an integer register: converted by the caller)
+        parts.push_back(r.fetch ? t.as_s(v) : v);
+    }
+    if (count == 1) return parts[0];
+    const u32 type = r.fetch ? (count == 2 ? t.t_v2s32 : t.m.type_vector(t.t_s32, count)) : (count == 2 ? t.t_v2f32 : (count == 3 ? t.t_v3f32 : t.t_v4f32));
+    return t.m.op(spv::Op::OpCompositeConstruct, type, parts);
+}
+
+// The constant offset operand (ConstOffset, a constant expression: what Vulkan allows for every image instruction), or 0 when there is none.
+u32 make_const_offset(Tx& t, const Request& r) {
+    if (r.const_offsets.empty()) return 0;
+    std::vector<u32> parts;
+    for (const s32 v : r.const_offsets) parts.push_back(t.m.constant_s32(v));
+    if (parts.size() == 1) return parts[0];
+    return t.m.constant_composite(parts.size() == 2 ? t.t_v2s32 : t.t_v3s32, parts);
+}
+
+// The dynamic offset operand (Offset: Vulkan allows it for the gather instructions only), or 0.
+u32 make_offset(Tx& t, const Request& r) {
+    if (r.offsets.empty()) return 0;
+    t.m.capability(spv::Capability::ImageGatherExtended);
+    if (r.offsets.size() == 1) return r.offsets[0];
+    return t.m.op(spv::Op::OpCompositeConstruct, r.offsets.size() == 2 ? t.t_v2s32 : t.t_v3s32, r.offsets);
+}
+
+// The sample, fetch or gather: a vec4 of floats (a depth-compare result is replicated into all four lanes).
+u32 emit(Tx& t, const Request& r) {
+    const u32 coord = make_coord(t, r);
+    const u32 const_offset = make_const_offset(t, r);
+    const u32 offset = r.gather ? make_offset(t, r) : 0;
+    if (!r.offsets.empty() && !r.gather) {
+        // Only a gather takes an offset that is not a constant: the offset came from a register whose value this translator does not know.
+        t.note_unsupported(std::format("{}: a texture offset from a register that is not a known constant", shader_op_name(*t.inst)));
+        return t.m.constant_composite(t.t_v4f32, {t.f_zero, t.f_zero, t.f_zero, t.f_zero});
+    }
+    if (r.fetch) {
+        const u32 image = t.image_of(r.dim, r.handle);
+        std::vector<u32> ops{image, coord, 0x2u | (const_offset ? 0x8u : 0u), r.lod ? r.lod : t.c0};
+        if (const_offset) ops.push_back(const_offset);
+        return t.m.op(spv::Op::OpImageFetch, t.t_v4f32, ops);
+    }
+    const u32 combined = t.sampled_image_of(r.dim, r.handle);
+    if (r.gather) {
+        std::vector<u32> ops{combined, coord};
+        if (r.dref) ops.push_back(r.dref);
+        else ops.push_back(t.cu(r.component));
+        if (const_offset || offset) {
+            ops.push_back(const_offset ? 0x8u : 0x10u);
+            ops.push_back(const_offset ? const_offset : offset);
+        }
+        return t.m.op(r.dref ? spv::Op::OpImageDrefGather : spv::Op::OpImageGather, t.t_v4f32, ops);
+    }
+    const bool fragment = t.stage.kind == ShaderKind::Pixel;
+    Lod mode = r.lod_mode;
+    u32 lod = r.lod;
+    // Implicit levels and bias need derivatives, which only a fragment stage has (SPIR-V allows no implicit-lod sample elsewhere): the other stages sample level 0, or the bias
+    // as the level.
+    if (!fragment && (mode == Lod::Implicit || mode == Lod::Bias)) {
+        lod = mode == Lod::Bias ? r.lod : t.f_zero;
+        mode = Lod::Level;
+    }
+    if (mode == Lod::Zero) {
+        lod = t.f_zero;
+        mode = Lod::Level;
+    }
+    std::vector<u32> ops{combined, coord};
+    if (r.dref) ops.push_back(r.dref);
+    const bool explicit_lod = mode == Lod::Level;
+    u32 mask = (mode == Lod::Bias ? 0x1u : 0u) | (explicit_lod ? 0x2u : 0u) | (const_offset ? 0x8u : 0u);
+    if (mask) ops.push_back(mask);
+    if (mode == Lod::Bias || explicit_lod) ops.push_back(lod);
+    if (const_offset) ops.push_back(const_offset);
+    const spv::Op op = r.dref ? (explicit_lod ? spv::Op::OpImageSampleDrefExplicitLod : spv::Op::OpImageSampleDrefImplicitLod)
+                              : (explicit_lod ? spv::Op::OpImageSampleExplicitLod : spv::Op::OpImageSampleImplicitLod);
+    const u32 result = t.m.op(op, r.dref ? t.t_f32 : t.t_v4f32, ops);
+    if (!r.dref) return result;
+    return t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {result, result, result, result});
+}
+
+// Packed offsets: 4-bit signed fields, one per coordinate, from one register (bit 0 x, bit 4 y, bit 8 z): constants when the register holds a known immediate (the usual case),
+// else computed (usable by a gather only).
+void take_offsets(Tx& t, Request& r, u32 reg, u32 count) {
+    u32 known = 0;
+    if (t.known_value(reg, known)) {
+        for (u32 k = 0; k < count; ++k) r.const_offsets.push_back(static_cast<s32>((known >> (4 * k)) & 0xF) - (((known >> (4 * k)) & 8) ? 16 : 0));
+        return;
+    }
+    const u32 packed = t.ld_reg(reg);
+    for (u32 k = 0; k < count; ++k) r.offsets.push_back(t.as_s(t.bit_extract_s(packed, t.cu(4 * k), t.cu(4))));
+}
+
+u32 layer_to_float(Tx& t, u32 layer_bits) { return t.m.op(spv::Op::OpConvertUToF, t.t_f32, {layer_bits}); }
+
+void write_components(Tx& t, u32 rd, u32 mask, u32 vec4) {
+    for (u32 k = 0; k < 4; ++k) {
+        if (!(mask & (1u << k))) continue;
+        if (rd == kMxRZ) break;
+        t.st_reg_f(rd++, t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {vec4, k}));
+    }
+}
+
+// TEXS and TLDS name their channels in a 3-bit field with the second destination register (Rd2 at 28..35): with Rd2 = RZ one or two channels go to Rd and Rd+1 (r, g, b, a, rg, ra,
+// ga, ba); otherwise three or four, the first two to Rd and Rd+1 and the rest to Rd2 and Rd2+1 (rgb, rga, rba, gba, rgba).
+bool write_compact(Tx& t, const MxInst& i, u32 vec4) {
+    static const std::vector<u32> one[8] = {{0}, {1}, {2}, {3}, {0, 1}, {0, 3}, {1, 3}, {2, 3}};
+    static const std::vector<u32> many[5] = {{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}, {0, 1, 2, 3}};
+    const u32 select = field(i, 50, 3), rd2 = field(i, 28, 8);
+    std::vector<u32> channels;
+    if (rd2 == kMxRZ) {
+        channels = one[select];
+    } else {
+        if (select > 4) {
+            t.note_unsupported(std::format("{} channel selection {} with a second destination", shader_op_name(i), select));
+            return false;
+        }
+        channels = many[select];
+    }
+    for (u32 k = 0; k < channels.size(); ++k) {
+        const u32 reg = k < 2 ? (i.rd() == kMxRZ ? kMxRZ : i.rd() + k) : (rd2 == kMxRZ ? kMxRZ : rd2 + (k - 2));
+        if (reg != kMxRZ) t.st_reg_f(reg, t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {vec4, channels[k]}));
+    }
+    return true;
+}
+
+// ---- TEXS: the compact sample --------------------------------------------------------------------------------------------------------------------------
+
+void op_texs(Tx& t, const MxInst& i) {
+    // TEXS.<mode> Rd, Rd2, Ra, Rb: the texture handle at constant bank 2 byte (13-bit index at 36) * 4; the mode 53..56 names the dimension and what Ra and Rb hold; the
+    // channels 50..52 and Rd2 28..35 say where the results go; bit 59 clear is the half-float variant (results packed in pairs), not built (every word of the game has it set,
+    // so its results are 32-bit floats). Registers are read in sequence (Ra, Ra+1, ...; Rb, Rb+1, ...).
+    if (!t.bits_ok(i, span(20, 8) | span(28, 8) | span(36, 13) | span(49, 4) | span(53, 4) | bit(59))) return;
+    if (!flag(i, 59)) {
+        t.note_unsupported("TEXS with half-float results");
+        return;
+    }
+    Request r;
+    r.handle = t.cbuf_word(2, field(i, 36, 13) * 4);
+    Seq a{i.ra()}, b{i.rb()};
+    auto fa = [&] { return t.ld_reg_f(a.take()); };
+    auto fb = [&] { return t.ld_reg_f(b.take()); };
+    auto layer = [&] { return layer_to_float(t, t.ld_reg(a.take())); };
+    switch (field(i, 53, 4)) {
+        case 0: r.dim = D1; r.coords = {fa()}; r.lod_mode = Lod::Zero; break;
+        case 1: r.dim = D2; r.coords = {fa(), fb()}; break;
+        case 2: r.dim = D2; r.coords = {fa(), fb()}; r.lod_mode = Lod::Zero; break;
+        case 3: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.lod_mode = Lod::Level; r.lod = fb(); break; }
+        case 4: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.dref = fb(); break; }
+        case 5: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.dref = fb(); r.lod_mode = Lod::Level; r.lod = fb(); break; }
+        case 6: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.dref = fb(); r.lod_mode = Lod::Zero; break; }
+        case 7: { r.dim = D2A; const u32 l = layer(); const u32 x = fa(); const u32 y = fb(); r.coords = {x, y, l}; break; }
+        case 8: { r.dim = D2A; const u32 l = layer(); const u32 x = fa(); const u32 y = fb(); r.coords = {x, y, l}; r.lod_mode = Lod::Zero; break; }
+        case 9: { r.dim = D2A; const u32 l = layer(); const u32 x = fa(); const u32 y = fb(); r.coords = {x, y, l}; r.dref = fb(); r.lod_mode = Lod::Zero; break; }
+        case 10: { r.dim = D3; const u32 x = fa(), y = fa(); r.coords = {x, y, fb()}; break; }
+        case 11: { r.dim = D3; const u32 x = fa(), y = fa(); r.coords = {x, y, fb()}; r.lod_mode = Lod::Zero; break; }
+        case 12: { r.dim = DC; const u32 x = fa(), y = fa(); r.coords = {x, y, fb()}; break; }
+        case 13: { r.dim = DC; const u32 x = fa(), y = fa(); r.coords = {x, y, fb()}; r.lod_mode = Lod::Level; r.lod = fb(); break; }
+        default: t.note_unsupported(std::format("TEXS target {}", field(i, 53, 4))); return;
+    }
+    // The sample is made for every invocation (it needs the quad's derivatives); the registers keep their values where the guard is false (st_reg's select).
+    write_compact(t, i, emit(t, r));
+}
+
+// ---- TLDS: the compact fetch -----------------------------------------------------------------------------------------------------------------------
+
+void op_tlds(Tx& t, const MxInst& i) {
+    // TLDS.<mode> Rd, Rd2, Ra, Rb: like TEXS with integer coordinates and an explicit level; mode 53..56: 0 1D level 0, 1 1D with a level, 2 2D level 0, 4 2D level 0 with an
+    // offset, 5 2D with a level, 6 2D multisample, 7 3D level 0, 8 2D array level 0, 12 2D with a level and an offset. Bit 59 as in TEXS.
+    if (!t.bits_ok(i, span(20, 8) | span(28, 8) | span(36, 13) | span(49, 4) | span(53, 4) | bit(59))) return;
+    if (!flag(i, 59)) {
+        t.note_unsupported("TLDS with half-float results");
+        return;
+    }
+    Request r;
+    r.fetch = true;
+    r.handle = t.cbuf_word(2, field(i, 36, 13) * 4);
+    Seq a{i.ra()}, b{i.rb()};
+    auto ra = [&] { return t.ld_reg(a.take()); };
+    auto rb = [&] { return t.ld_reg(b.take()); };
+    switch (field(i, 53, 4)) {
+        case 0: r.dim = D1; r.coords = {ra()}; break;
+        case 1: r.dim = D1; r.coords = {ra()}; r.lod = rb(); break;
+        case 2: r.dim = D2; r.coords = {ra(), rb()}; break;
+        case 4: { r.dim = D2; const u32 x = ra(), y = ra(); r.coords = {x, y}; take_offsets(t, r, b.take(), 2); break; }
+        case 5: { r.dim = D2; const u32 x = ra(), y = ra(); r.coords = {x, y}; r.lod = rb(); break; }
+        case 7: { r.dim = D3; const u32 x = ra(), y = ra(); r.coords = {x, y, rb()}; break; }
+        case 8: { r.dim = D2A; const u32 y = rb(), z = rb(); const u32 l = ra(); r.coords = {y, z, l}; break; }
+        case 12: { r.dim = D2; const u32 x = ra(), y = ra(); r.coords = {x, y}; r.lod = rb(); take_offsets(t, r, b.take(), 2); break; }
+        default: t.note_unsupported(std::format("TLDS target {}", field(i, 53, 4))); return;
+    }
+    write_compact(t, i, emit(t, r));
+}
+
+// ---- TEX, TLD with their bindless forms ----------------------------------------------------------------------------------------------------------------
+
+bool dimension_of(Tx& t, const MxInst& i, u32 code, Request& r) {
+    switch (code) {
+        case 0: r.dim = D1; return true;
+        case 2: r.dim = D2; return true;
+        case 3: r.dim = D2A; return true;
+        case 4: r.dim = D3; return true;
+        case 6: r.dim = DC; return true;
+        case 7: r.dim = DCA; return true;
+        default: t.note_unsupported(std::format("{} of dimension {}", shader_op_name(i), code)); return false;
+    }
+}
+
+void op_tex(Tx& t, const MxInst& i) {
+    // TEX.<lod> Rd, Ra, Rb (immediate handle: 13-bit index at 36) and TEXB (bindless: the handle is the first of the Rb registers). dim 28..30 (0 1D, 2 2D, 3 2D array, 4 3D, 6
+    // cube, 7 cube array), channels 31..34 (one destination register per set bit, from Rd), dc 50 (depth compare), predicate result 51..53 (not built), offsets (aoffi: 54
+    // for TEX, 36 for TEXB), the level mode (TEX: 55..57, TEXB: 37..39): 0 implicit, 1 level 0, 2 bias, 3 level, 6 and 7 not built. Ra holds the array index (first) and the
+    // coordinates; Rb the level or bias, then the packed offsets, then the compare reference. The game's words: 2D and cube, implicit, bias, level, level 0, with offsets.
+    const bool bindless = i.form == MxForm::Bindless;
+    if (!t.bits_ok(i, bindless ? (span(20, 21) | span(49, 5)) : (span(20, 39)))) return;
+    const unsigned lod_bit = bindless ? 37 : 55, offset_bit = bindless ? 36 : 54;
+    if (flag(i, 35) || field(i, 51, 3) != kMxPT || flag(i, bindless ? 40 : 58)) {
+        t.note_unsupported(std::format("{} with ndv, a predicate result or a level clamp", shader_op_name(i)));
+        return;
+    }
+    Request r;
+    if (!dimension_of(t, i, field(i, 28, 3), r)) return;
+    const u32 mode = field(i, lod_bit, 3);
+    Seq a{i.ra()}, b{i.rb()};
+    r.handle = bindless ? t.ld_reg(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    u32 layer = 0;
+    if (r.dim == D2A || r.dim == DCA) layer = layer_to_float(t, t.ld_reg(a.take()));
+    const u32 count = r.dim == D1 ? 1 : (r.dim == D2 || r.dim == D2A ? 2 : 3);
+    for (u32 k = 0; k < count; ++k) r.coords.push_back(t.ld_reg_f(a.take()));
+    if (layer) r.coords.push_back(layer);
+    switch (mode) {
+        case 0: break;
+        case 1: r.lod_mode = Lod::Zero; break;
+        case 2: r.lod_mode = Lod::Bias; r.lod = t.ld_reg_f(b.take()); break;
+        case 3: r.lod_mode = Lod::Level; r.lod = t.ld_reg_f(b.take()); break;
+        default: t.note_unsupported(std::format("{} level mode {}", shader_op_name(i), mode)); return;
+    }
+    if (flag(i, offset_bit)) {
+        if (r.dim == DC || r.dim == DCA) {
+            t.note_unsupported("a texture offset on a cube");
+            return;
+        }
+        take_offsets(t, r, b.take(), count);
+    }
+    if (flag(i, 50)) r.dref = t.ld_reg_f(b.take());
+    write_components(t, i.rd(), field(i, 31, 4), emit(t, r));
+}
+
+void op_tld(Tx& t, const MxInst& i) {
+    // TLD.<lod> Rd, Ra, Rb (immediate handle) and TLDB (bindless): integer coordinates; dim 28..30 and channels 31..34 as TEX; toff 35 (packed offsets), ms 50 (a sample index:
+    // not built, set 0 has no multisampled images), cl 54 (a level clamp: not built), the level bit 55 (set: the level is in Rb). Ra is the array index (first) and the
+    // coordinates, Rb the (bindless handle first), the level, then the offsets.
+    const bool bindless = i.form == MxForm::Bindless;
+    if (!t.bits_ok(i, bindless ? (span(20, 16) | span(35, 1) | span(49, 7)) : span(20, 36))) return;
+    if (flag(i, 50) || flag(i, 54) || field(i, 51, 3) != kMxPT) {
+        t.note_unsupported(std::format("{} with a multisample index, a level clamp or a predicate result", shader_op_name(i)));
+        return;
+    }
+    Request r;
+    r.fetch = true;
+    if (!dimension_of(t, i, field(i, 28, 3), r)) return;
+    if (r.dim == DC || r.dim == DCA) {
+        t.note_unsupported("TLD of a cube");
+        return;
+    }
+    Seq a{i.ra()}, b{i.rb()};
+    r.handle = bindless ? t.ld_reg(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    u32 layer = 0;
+    if (r.dim == D2A) layer = t.ld_reg(a.take());
+    const u32 count = r.dim == D1 ? 1 : (r.dim == D2 || r.dim == D2A ? 2 : 3);
+    for (u32 k = 0; k < count; ++k) r.coords.push_back(t.ld_reg(a.take()));
+    if (r.dim == D2A) r.coords.push_back(layer);  // the layer is the last coordinate
+    if (flag(i, 55)) r.lod = t.ld_reg(b.take());
+    if (flag(i, 35)) take_offsets(t, r, b.take(), count);
+    write_components(t, i.rd(), field(i, 31, 4), emit(t, r));
+}
+
+// ---- TLD4: the gather ---------------------------------------------------------------------------------------------------------------------------------
+
+void op_tld4(Tx& t, const MxInst& i) {
+    // TLD4.<R|G|B|A>[.PTP] Rd, Ra, Rb: the immediate-handle form (the handle at bank 2, index at 36), a 2D gather of one component (56..57) of the four texels around the
+    // coordinates (Ra, Ra+1), the channels 31..34 written to registers from Rd in order. The offset mode at 54..55 is 0 none, 1 AOFFI, 2 PTP: per-texel offsets, four (x, y)
+    // pairs in the two registers Rb and Rb+1, one signed byte each, in the order x0 y0 x1 y1, x2 y2 x3 y3 (read so, the game's offsets form a cross of four texels at
+    // distance 4; read as nibbles they are noise); offset j belongs to texel j of the gather, as GLSL's textureGatherOffsets has it. Not built, because the game has none: AOFFI (the
+    // packing of its single register is not settled), a depth compare, arrays, other dimensions, the bindless form (its fields are elsewhere), ndv.
+    if (i.form != MxForm::None) {
+        t.note_unsupported(std::format("{} (the bindless form)", shader_op_name(i)));
+        return;
+    }
+    if (!t.bits_ok(i, span(20, 8) | span(28, 8) | span(36, 13) | span(49, 2) | span(51, 7))) return;
+    const u32 offset_mode = field(i, 54, 2);
+    if (field(i, 28, 3) != 2 || flag(i, 35) || flag(i, 50) || field(i, 51, 3) != kMxPT || (offset_mode != 0 && offset_mode != 2)) {
+        t.note_unsupported(std::format("TLD4 of dimension {}, with ndv {}, a depth compare {} or offset mode {}", field(i, 28, 3), flag(i, 35), flag(i, 50), offset_mode));
+        return;
+    }
+    Request r;
+    r.dim = D2;
+    r.handle = t.cbuf_word(2, field(i, 36, 13) * 4);
+    const u32 component = field(i, 56, 2);
+    const u32 x = t.ld_reg_f(i.ra()), y = t.ld_reg_f(i.ra() == kMxRZ ? kMxRZ : i.ra() + 1);
+    const u32 coord = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2f32, {x, y});
+    const u32 combined = t.sampled_image_of(D2, r.handle);
+    u32 result;
+    if (offset_mode == 0) {
+        result = t.m.op(spv::Op::OpImageGather, t.t_v4f32, {combined, coord, t.cu(component)});
+    } else {
+        t.m.capability(spv::Capability::ImageGatherExtended);
+        u32 texel[4];
+        for (u32 j = 0; j < 4; ++j) {
+            // the signed byte of the offset (x for even, y for odd entries 2j and 2j + 1), six bits wide
+            const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
+            const u32 ox = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6))), oy = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)));
+            const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
+            const u32 gathered = t.m.op(spv::Op::OpImageGather, t.t_v4f32, {combined, coord, t.cu(component), 0x10u, offset});
+            texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, j});
+        }
+        result = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {texel[0], texel[1], texel[2], texel[3]});
+    }
+    write_components(t, i.rd(), field(i, 31, 4), result);
+}
+
+// ---- TLD4S: the compact gather ----------------------------------------------------------------------------------------------------------------------
+
+void op_tld4s(Tx& t, const MxInst& i) {
+    // TLD4S Rd, Rd2, Ra, Rb: a 2D gather of one component (52..53) with the handle at (13-bit index at 36) * 4; dc 50 (compare reference in Rb), aoffi 51 (not built), results
+    // for the four texels in Rd, Rd+1 and (when Rd2 at 28 is not RZ) Rd2, Rd2+1, as 32-bit floats. Bit 55 set is the half-float variant of newer chips (envytools: "f16", SM60 only;
+    // not built): the game's words have it clear, and the code after them uses the four results as separate 32-bit floats.
+    if (!t.bits_ok(i, span(20, 8) | span(28, 8) | span(36, 13) | span(49, 5) | bit(55))) return;
+    if (flag(i, 55) || flag(i, 51)) {
+        t.note_unsupported("TLD4S with half-float results or offsets");
+        return;
+    }
+    Request r;
+    r.gather = true;
+    r.dim = D2;
+    r.handle = t.cbuf_word(2, field(i, 36, 13) * 4);
+    r.component = field(i, 52, 2);
+    Seq a{i.ra()}, b{i.rb()};
+    if (flag(i, 50)) {
+        const u32 x = t.ld_reg_f(a.take()), y = t.ld_reg_f(a.take());
+        r.coords = {x, y};
+        r.dref = t.ld_reg_f(b.take());
+    } else {
+        const u32 x = t.ld_reg_f(a.take()), y = t.ld_reg_f(b.take());
+        r.coords = {x, y};
+    }
+    const u32 result = emit(t, r);
+    const u32 rd2 = field(i, 28, 8);
+    auto put = [&](u32 reg, u32 channel) {
+        if (reg != kMxRZ) t.st_reg_f(reg, t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {result, channel}));
+    };
+    put(i.rd(), 0);
+    if (i.rd() != kMxRZ) put(i.rd() + 1, 1);
+    if (rd2 != kMxRZ) {
+        put(rd2, 2);
+        put(rd2 + 1, 3);
+    }
+}
+
+// ---- TXQ and TMML ---------------------------------------------------------------------------------------------------------------------------------
+
+// The view type of every texture id (0 1D, 1 2D, 2 2D array, 3 3D, 4 cube, 5 cube array) as set 0 binding 12 holds it: a size query has no dimension field, and the descriptor
+// arrays are by dimension.
+u32 type_of_texture(Tx& t, u32 texture_id) {
+    if (!t.type_table_var) {
+        const u32 array = t.m.type_runtime_array(t.t_u32);
+        t.m.decorate(array, spv::Decoration::ArrayStride, {4});
+        const u32 block = t.m.type_struct({array});
+        t.m.decorate(block, spv::Decoration::Block);
+        t.m.member_decorate(block, 0, spv::Decoration::Offset, {0});
+        t.m.member_decorate(block, 0, spv::Decoration::NonWritable);
+        t.type_table_var = t.m.global_variable(t.m.type_pointer(spv::StorageClass::StorageBuffer, block), spv::StorageClass::StorageBuffer);
+        t.m.decorate(t.type_table_var, spv::Decoration::DescriptorSet, {0});
+        t.m.decorate(t.type_table_var, spv::Decoration::Binding, {12});
+        t.interface_ids.push_back(t.type_table_var);
+    }
+    const u32 chain = t.m.op(spv::Op::OpAccessChain, t.m.type_pointer(spv::StorageClass::StorageBuffer, t.t_u32), {t.type_table_var, t.c0, texture_id});
+    return t.m.op(spv::Op::OpLoad, t.t_u32, {chain});
+}
+
+void op_txq(Tx& t, const MxInst& i) {
+    // TXQ.<DIMENSION> Rd, [Ra]: the query at 22..27 (1: the size), the channels at 31..34 (x width, y height, z depth or layers, w the number of levels); the handle is at bank 2
+    // (13-bit index at 36) or, bindless, in Ra, then the level in Ra (the next register for a bindless handle). The texture's dimension comes from the type table.
+    const bool bindless = i.form == MxForm::Bindless;
+    if (!t.bits_ok(i, span(22, 6) | span(31, 4) | (bindless ? 0 : span(36, 13)) | bit(49))) return;
+    if (field(i, 22, 6) != 1) {
+        t.note_unsupported(std::format("TXQ query {}", field(i, 22, 6)));
+        return;
+    }
+    t.m.capability(spv::Capability::ImageQuery);
+    Seq a{i.ra()};
+    const u32 handle = bindless ? t.ld_reg(a.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    const u32 lod = t.ld_reg(a.take());
+    const u32 mask = field(i, 31, 4);
+    u32 outputs[4];
+    for (u32& o : outputs) o = t.m.local_variable(t.p_func_u32, t.c0);
+    const u32 type = type_of_texture(t, t.and_(handle, t.cu(0xFFFFF)));
+    const u32 merge = t.m.new_id();
+    std::vector<u32> labels(6);
+    for (u32& l : labels) l = t.m.new_id();
+    const u32 fallback = t.m.new_id();
+    t.m.selection_merge(merge);
+    std::vector<u32> switch_ops{type, fallback};
+    for (u32 k = 0; k < 6; ++k) {
+        switch_ops.push_back(k);
+        switch_ops.push_back(labels[k]);
+    }
+    t.m.op_void(spv::Op::OpSwitch, switch_ops);
+    for (u32 k = 0; k < 6; ++k) {
+        t.m.label(labels[k]);
+        const u32 image = t.image_of(k, handle);
+        const u32 size = t.m.op(spv::Op::OpImageQuerySizeLod, k == D1 ? t.t_s32 : ((k == D2 || k == DC) ? t.t_v2s32 : t.t_v3s32), {image, t.as_s(lod)});
+        const u32 parts = k == D1 ? 1 : ((k == D2 || k == DC) ? 2 : 3);
+        for (u32 c = 0; c < 3; ++c) {
+            u32 v = t.c0;
+            if (c < parts) v = t.as_u(parts == 1 ? size : t.m.op(spv::Op::OpCompositeExtract, t.t_s32, {size, c}));
+            else if (c == 2 && parts == 2) v = t.c1;
+            t.m.op_void(spv::Op::OpStore, {outputs[c], v});
+        }
+        t.m.op_void(spv::Op::OpStore, {outputs[3], t.m.op(spv::Op::OpImageQueryLevels, t.t_u32, {image})});
+        t.m.branch(merge);
+    }
+    t.m.label(fallback);
+    t.m.branch(merge);
+    t.m.label(merge);
+    u32 rd = i.rd();
+    for (u32 k = 0; k < 4; ++k) {
+        if (!(mask & (1u << k))) continue;
+        if (rd == kMxRZ) break;
+        t.st_reg(rd++, t.m.op(spv::Op::OpLoad, t.t_u32, {outputs[k]}));
+    }
+}
+
+void op_tmml(Tx& t, const MxInst& i) {
+    // TMML.LOD Rd, Ra, [Rb]: the level of detail a sample at the coordinates would use (a fragment stage's derivatives): the channels 31..34, dim 28..30 as TEX, the handle at bank
+    // 2 (13-bit index at 36) or bindless (the first of the Rb registers); Ra holds the coordinates. The results are the two levels (the clamped and the unclamped) in fixed
+    // point with eight fractional bits, the unclamped first (Ryujinx reads them that way).
+    const bool bindless = i.form == MxForm::Bindless;
+    if (!t.bits_ok(i, span(20, 8) | span(28, 8) | (bindless ? 0 : span(36, 13)) | bit(35) | bit(49))) return;
+    if (t.stage.kind != ShaderKind::Pixel) {
+        t.note_unsupported("TMML outside a pixel stage");
+        return;
+    }
+    if (flag(i, 35)) {
+        t.note_unsupported("TMML with ndv");
+        return;
+    }
+    Request r;
+    if (!dimension_of(t, i, field(i, 28, 3), r)) return;
+    if (r.dim == D2A || r.dim == DCA) {
+        t.note_unsupported("TMML of an array");
+        return;
+    }
+    Seq a{i.ra()}, b{i.rb()};
+    r.handle = bindless ? t.ld_reg(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    const u32 count = r.dim == D1 ? 1 : (r.dim == D2 ? 2 : 3);
+    for (u32 k = 0; k < count; ++k) r.coords.push_back(t.ld_reg_f(a.take()));
+    t.m.capability(spv::Capability::ImageQuery);
+    const u32 lod = t.m.op(spv::Op::OpImageQueryLod, t.t_v2f32, {t.sampled_image_of(r.dim, r.handle), make_coord(t, r)});
+    const u32 x = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 0}), y = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 1});
+    const u32 scale = t.cf(256.0f);
+    const u32 first = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(y, scale)})), second = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(x, scale)}));
+    u32 rd = i.rd();
+    const u32 mask = field(i, 31, 4);
+    u32 slot = 0;
+    for (u32 k = 0; k < 4; ++k) {
+        if (!(mask & (1u << k))) continue;
+        if (rd == kMxRZ) break;
+        t.st_reg(rd++, slot == 0 ? first : (slot == 1 ? second : t.c0));
+        ++slot;
+    }
+}
+
+}  // namespace
+
+bool translate_texture(Tx& t, const MxInst& i) {
+    switch (i.op) {
+        case MxOp::TEXS: op_texs(t, i); return true;
+        case MxOp::TLDS: op_tlds(t, i); return true;
+        case MxOp::TEX: op_tex(t, i); return true;
+        case MxOp::TLD: op_tld(t, i); return true;
+        case MxOp::TLD4: op_tld4(t, i); return true;
+        case MxOp::TLD4S: op_tld4s(t, i); return true;
+        case MxOp::TXQ: op_txq(t, i); return true;
+        case MxOp::TMML: op_tmml(t, i); return true;
+        default: return false;
+    }
+}
+
+}  // namespace ttyd

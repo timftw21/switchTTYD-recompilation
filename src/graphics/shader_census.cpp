@@ -661,6 +661,8 @@ void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(c
         b.file = v.file;
         b.bnsh_offset = v.bnsh_offset;
         b.bytes.assign(blob, blob + v.stage.code_size);
+        b.control.assign(v.bnsh + v.stage.control_offset, v.bnsh + v.stage.control_offset + 0x120);
+        b.record.assign(v.bnsh + v.stage.stage_offset, v.bnsh + v.stage.stage_offset + 0x100);
         visit(b);
         return true;
     });
@@ -714,7 +716,10 @@ int command_shader(const InstallPaths& paths, const ShaderOptions& options, Json
     if (options.translate) return command_shader_translate(paths, options, result);
     if (options.survey) return command_shader_survey(paths, options, result);
     if (options.check_alu) return command_shader_check_alu(paths, options, result);
-    if (!options.census) fail("shader needs a mode: --census, --translate, --check-alu or --survey");
+    if (options.check_flow) return command_shader_check_flow(paths, options, result);
+    if (options.check_mem) return command_shader_check_mem(paths, options, result);
+    if (options.check_tex) return command_shader_check_tex(paths, options, result);
+    if (!options.census) fail("shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex or --survey");
     std::println(stderr, "shader census: reading the shader files");
     Census census;
     run_census(paths, census);

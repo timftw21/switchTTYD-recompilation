@@ -43,6 +43,9 @@ void Tx::init_types() {
     t_v2f32 = m.type_vector(t_f32, 2);
     t_v4f32 = m.type_vector(t_f32, 4);
     t_v4u32 = m.type_vector(t_u32, 4);
+    t_v2s32 = m.type_vector(t_s32, 2);
+    t_v3s32 = m.type_vector(t_s32, 3);
+    t_v3f32 = m.type_vector(t_f32, 3);
     p_func_u32 = m.type_pointer(spv::StorageClass::Function, t_u32);
     p_func_bool = m.type_pointer(spv::StorageClass::Function, t_bool);
     glsl = m.ext_inst_import("GLSL.std.450");
@@ -60,6 +63,20 @@ void Tx::init_types() {
     f_half = cf(0.5f);
     c_true = m.constant_bool(true);
     c_false = m.constant_bool(false);
+}
+
+u32 Tx::bits_to_f(u32 u) {
+    const u32 id = m.op(spv::Op::OpBitcast, t_f32, {u});
+    if (const auto it = const_value.find(u); it != const_value.end()) {
+        float_const[id] = it->second;
+        if ((it->second & 0x7F800000u) != 0 || (it->second & 0x7FFFFFFFu) == 0) flushed_f.insert(id);  // normal, infinity, NaN or a zero: flushing changes nothing
+    }
+    return id;
+}
+
+void Tx::set_flushed(u32 r) {
+    if (r >= kMxRZ) return;
+    reg_flushed[r] = inst && inst->predicated() ? previous_flushed : true;
 }
 
 u32 Tx::cf(float v) {
@@ -119,6 +136,9 @@ u32 Tx::guard() {
 }
 void Tx::st_reg(u32 r, u32 value) {
     if (r >= kMxRZ) return;
+    previous_flushed = reg_flushed[r];
+    reg_flushed[r] = false;  // set_flushed says otherwise right after, for the writers that know
+    reg_known[r] = false;    // and set_known
     const u32 var = reg_ptr(r);
     if (inst->predicated()) value = sel(guard(), value, m.op(spv::Op::OpLoad, t_u32, {var}));
     m.op_void(spv::Op::OpStore, {var, value});
@@ -153,7 +173,7 @@ u32 Tx::bank_variable(u32 bank) {
     }
     const u32 var = m.global_variable(m.type_pointer(spv::StorageClass::Uniform, bank_block), spv::StorageClass::Uniform);
     const u32 set = 1 + static_cast<u32>(stage.kind);
-    m.decorate(var, spv::Decoration::DescriptorSet, {options.alu_test ? 1u : set});
+    m.decorate(var, spv::Decoration::DescriptorSet, {set});
     m.decorate(var, spv::Decoration::Binding, {bank});
     bank_var[bank] = var;
     result.iface.banks_used |= 1u << bank;
@@ -309,15 +329,57 @@ u32 Tx::input_component(u32 address) {
             }
             return m.op(spv::Op::OpLoad, t_u32, {var});
         }
-        case Attr::Position: {
-            if (stage.kind != ShaderKind::Pixel) break;
-            iface.reads_frag_coord = true;
-            return c0;  // handled by IPA
-        }
-        default: break;
+        default: break;  // a pixel stage reads its position and its inputs with IPA, never with ALD
     }
     note_unsupported(std::format("ALD [0x{:x}] in a {} stage", address, shader_kind_name(stage.kind)));
     return c0;
+}
+
+// The pixel program header's map of generic inputs: 2 bits per component, 8 bits per vector, from bit 192 of the header (found by scoring every start bit against the IPA
+// words of all 7,219 pixel stages: only 192 agrees with all 99,134 generic IPAs). 0 the component is not an input, 1 constant, 2 perspective, 3 screen-linear.
+u32 Tx::imap_value(u32 location, u32 component) const {
+    const u32 at = 192 + 8 * location + 2 * component;
+    if (location >= 32) return 0;
+    return (stage.sph.words[at / 32] >> (at % 32)) & 3u;
+}
+
+// The component of FragCoord, with y following the window origin as the render parameters say.
+u32 Tx::frag_coord_component(u32 component) {
+    result.iface.reads_frag_coord = true;
+    if (!frag_coord_in) {
+        frag_coord_in = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_v4f32), spv::StorageClass::Input);
+        m.decorate(frag_coord_in, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::FragCoord)});
+        interface_ids.push_back(frag_coord_in);
+    }
+    const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {frag_coord_in, cu(component)});
+    u32 value = m.op(spv::Op::OpLoad, t_f32, {ptr});
+    if (component == 1) {
+        // y origin: the window's origin may be the upper left (Vulkan's) or the lower left; the render parameters say which (y flip -1 means lower left).
+        const u32 height = bits_to_f(render_param(2)), flip = bits_to_f(render_param(3));
+        value = selb_f(m.op(spv::Op::OpFOrdLessThan, t_bool, {flip, f_zero}), fsub(height, value), value);
+    }
+    return value;
+}
+
+// Before the code runs: the clip distance output is sized to the highest index any AST of the stage writes plus one (an element a Vulkan stage does not write is undefined, and
+// an undefined element can clip), and every element is set to 0.0 so that one written on only some paths is defined on all.
+void Tx::prepare_outputs() {
+    if (stage.kind != ShaderKind::Vertex) return;
+    for (const MxInst& i : stage.code.insts) {
+        if (i.op != MxOp::AST || !i.known()) continue;
+        const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1, address = static_cast<u32>(mx_bits(i.word, 20, 10));
+        for (u32 w = 0; w < words; ++w) {
+            const u32 at = address + 4 * w;
+            if (at >= 0x2c0 && at < 0x2e0) clip_count = std::max(clip_count, (at - 0x2c0) / 4 + 1);
+        }
+    }
+    if (!clip_count) return;
+    m.capability(spv::Capability::ClipDistance);
+    const u32 array = m.type_array(t_f32, cu(clip_count));
+    clip_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, array), spv::StorageClass::Output);
+    m.decorate(clip_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::ClipDistance)});
+    interface_ids.push_back(clip_out);
+    for (u32 k = 0; k < clip_count; ++k) m.op_void(spv::Op::OpStore, {m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {clip_out, cu(k)}), f_zero});
 }
 
 void Tx::output_component(u32 address, u32 value_bits) {
@@ -364,12 +426,9 @@ void Tx::output_component(u32 address, u32 value_bits) {
         }
         case Attr::ClipDistance: {
             iface.clip_distances |= 1u << a.component;
-            if (!clip_out) {
-                m.capability(spv::Capability::ClipDistance);
-                const u32 array = m.type_array(t_f32, m.constant_u32(8));
-                clip_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, array), spv::StorageClass::Output);
-                m.decorate(clip_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::ClipDistance)});
-                interface_ids.push_back(clip_out);
+            if (!clip_out || a.component >= clip_count) {  // prepare_outputs sized the array from every AST of the stage
+                note_unsupported("a clip distance written outside the prepared array");
+                return;
             }
             const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {clip_out, cu(a.component)});
             m.op_void(spv::Op::OpStore, {ptr, bits_to_f(value_bits)});
@@ -399,29 +458,13 @@ void Tx::output_component(u32 address, u32 value_bits) {
 // the interpolated w), 2 constant, 3 screen-linear. Position (0x70 to 0x7c) is the fragment coordinate: y follows the window origin through the render
 // parameters.
 u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
-    (void)rb_bits;
     const Attr a = classify_attribute(address);
     ShaderInterface& iface = result.iface;
     if (stage.kind != ShaderKind::Pixel) {
         note_unsupported("IPA outside a pixel stage");
         return c0;
     }
-    if (a.kind == Attr::Position) {
-        iface.reads_frag_coord = true;
-        if (!frag_coord_in) {
-            frag_coord_in = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_v4f32), spv::StorageClass::Input);
-            m.decorate(frag_coord_in, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::FragCoord)});
-            interface_ids.push_back(frag_coord_in);
-        }
-        const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {frag_coord_in, cu(a.component)});
-        u32 value = m.op(spv::Op::OpLoad, t_f32, {ptr});
-        if (a.component == 1) {
-            // y origin: the window's origin may be the upper left (Vulkan's) or the lower left; the render parameters say which (y flip -1 means lower left).
-            const u32 height = bits_to_f(render_param(2)), flip = bits_to_f(render_param(3));
-            value = selb_f(m.op(spv::Op::OpFOrdLessThan, t_bool, {flip, f_zero}), fsub(height, value), value);
-        }
-        return f_to_bits(value);
-    }
+    if (a.kind == Attr::Position) return f_to_bits(frag_coord_component(a.component));
     if (a.kind == Attr::FrontFacing) {
         iface.reads_front_facing = true;
         if (!front_facing_in) {
@@ -445,11 +488,18 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
         note_unsupported(std::format("IPA [0x{:x}]", address));
         return c0;
     }
-    // interpolation class from the use: constant -> flat, screen-linear (pass or SC) -> noperspective, multiply -> perspective
-    u32 klass = mode == 2 ? 2u : (mode == 1 ? 0u : 1u);
+    // The interpolation of a generic input comes from the program header's input map (imap_value: authoritative), not from the IPA word: 1 constant (flat), 2 perspective, 3
+    // screen-linear (noperspective). The IPA mode then says what the word asks for: PASS the interpolated attribute as the hardware has it, MUL that times Rb, CONSTANT the
+    // constant. For a perspective input the hardware interpolates attribute/w across the primitive (that is PASS); Vulkan's varying is the perspective-correct attribute, which
+    // is PASS divided by the interpolated 1/w, so PASS = varying * FragCoord.w and MUL = PASS * Rb (the game's Rb is w: the product is the varying itself, up to rounding).
+    const u32 imap = imap_value(a.location, a.component);
+    if (imap == 0) {
+        note_unsupported(std::format("IPA of a component the program header does not list as an input (location {})", a.location));
+        return c0;
+    }
+    const u32 klass = imap == 1 ? 2u : (imap == 2 ? 0u : 1u);
     u32& seen = pixel_in_decoration[a.location];
     if (!(seen & 0x80)) seen = 0x80 | klass | (sample_mode == 1 ? 0x10u : 0u) | (sample_mode == 2 ? 0x20u : 0u);
-    else if ((seen & 3) != klass) seen = (seen & ~3u) | std::min(seen & 3, klass);  // a mixed use: the more specific class wins (see the report)
     auto it = std::find_if(iface.inputs.begin(), iface.inputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; });
     if (it == iface.inputs.end()) {
         iface.inputs.push_back({a.location, 0, 0});
@@ -458,7 +508,19 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
     it->component_mask |= 1u << a.component;
     const u32 var = io_var(generic_in, a.location, true, false, false, false);  // decorated when the module is finished (finish_pixel_inputs)
     const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {var, cu(a.component)});
-    return f_to_bits(m.op(spv::Op::OpLoad, t_f32, {ptr}));
+    const u32 varying = m.op(spv::Op::OpLoad, t_f32, {ptr});
+    if (imap == 1) {
+        if (mode != 2) note_unsupported(std::format("IPA mode {} of a constant input", mode));
+        return f_to_bits(varying);
+    }
+    if (mode == 2 || (imap == 3 && mode == 1)) {
+        note_unsupported(std::format("IPA mode {} of a {} input", mode, imap == 2 ? "perspective" : "screen-linear"));
+        return f_to_bits(varying);
+    }
+    if (imap == 3) return f_to_bits(varying);  // PASS or SC of a screen-linear input: the value as interpolated
+    const u32 pass = fmul(varying, frag_coord_component(3));
+    if (mode == 1) return f_to_bits(fmul(pass, bits_to_f(rb_bits)));
+    return f_to_bits(pass);
 }
 
 // ---- the push constant block (render parameters) -----------------------------------------------------------------------------------------------

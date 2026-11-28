@@ -5,16 +5,29 @@
 //
 // THE RESOURCE INTERFACE (fixed here so that M4 binds against it; the translator, the shader-object creation in ttyd-tool and the check tool all use it)
 //
-//   Set 0, shared by every stage, bound once per frame (descriptor indexing: PARTIALLY_BOUND, UPDATE_AFTER_BIND, VARIABLE_DESCRIPTOR_COUNT on the last
-//   binding of each array):
+//   ONE PIPELINE LAYOUT FOR EVERY STAGE. Every shader object is made with the same seven descriptor set layouts, in this order, and the same push constant range
+//   (shader_create.cpp makes them; ShaderObjectCreator::global_layout, bank_layout and push_range hand them out): set 0 the global arrays, then sets 1 to 6 the constant banks
+//   of the vertex, tessellation control, tessellation evaluation, geometry, pixel and compute stage (a module reads the set of its own stage), and 128 bytes of push constants
+//   visible to all stages. M4 binds with this one pipeline layout (a vertex and a pixel stage drawn together always have compatible layouts, set by set).
+//
+//   Set 0, shared by every stage, bound once per frame (descriptor indexing: every binding PARTIALLY_BOUND and UPDATE_AFTER_BIND; fixed counts: 65,536 per sampled image
+//   array, 4,096 samplers, 4,096 per storage image array):
 //       binding 0  sampled images, 1D          binding 6  samplers, indexed by the NVN sampler id
 //       binding 1  sampled images, 2D          binding 7  storage images, 1D           (indexed by the NVN image id)
 //       binding 2  sampled images, 2D array    binding 8  storage images, 2D
 //       binding 3  sampled images, 3D          binding 9  storage images, 2D array
 //       binding 4  sampled images, cube        binding 10 storage images, 3D
 //       binding 5  sampled images, cube array  binding 11 storage images, cube (as 2D array)
-//     The sampled image arrays are indexed by the NVN texture id (the id in the texture pool); float sampled type; `Unknown` format storage images
-//     (shaderStorageImage{Read,Write}WithoutFormat). Nothing in M3a uses set 0: a module declares a binding only when an instruction reads it.
+//                                              binding 12 the type table: a storage buffer of one u32 per NVN texture id, the id's view type (0 1D, 1 2D, 2 2D array, 3 3D,
+//                                                         4 cube, 5 cube array); TXQ has no dimension field of its own and reads the table to say which array holds the image
+//     A texture or surface instruction names its object by a handle word: for an immediate form the word at byte (13-bit index) * 4 of constant bank 2, for a bindless form a
+//     register. Bits 0 to 19 are the NVN texture id (the image array of the instruction's dimension, indexed non-uniformly), bits 20 and up the sampler id (binding 6); a
+//     surface instruction uses the low 20 bits as the NVN image id in storage arrays 7 to 11. The sampled image arrays have a float sampled type and are declared with the
+//     image depth "no indication", so that one declaration serves plain and depth-compare sampling of the same descriptor (the sampler says which: M4 pairs a depth texture
+//     with a compare sampler). An integer-format texture (SINT or UINT views) cannot be read through them: M4 binds none (the game's textures are float or depth formats).
+//     Storage images have the `Unknown` format (shaderStorageImage{Read,Write}WithoutFormat). A module declares a binding only when an instruction reads it.
+//     Sampling away from a fragment stage: there are no derivatives, so an implicit-level sample reads level 0 and a bias is the level. A texture offset must be a constant
+//     of the translation (a register holding a MOV32I immediate of the same block); a gather takes a dynamic one. Cube maps and cube arrays are declared (SampledCubeArray).
 //   Set 1 + stage index (vertex 0, tessellation control 1, tessellation evaluation 2, geometry 3, pixel 4, compute 5): the stage's constant banks as
 //       uniform buffers, binding = the bank number: 0 and 2 to 17 (c1 is the stage's own constant data, baked into the code). Each is one block with a
 //       single member `uint data[16384]` (64 KiB, scalar block layout), so c[b][R+imm] indexes words. Banks the stage reads are declared; a bank that is
@@ -23,7 +36,30 @@
 //       5 notequal, 6 gequal, 7 always: NVN's compare enum minus 1 is what M4 writes), 4 alpha reference (float bits), 8 render target height (float
 //       bits), 12 y flip (float bits, 1.0 or -1.0), 16 to 127 free for M4 (the draw's base vertex and base instance are the first of them: see below).
 //   Vertex inputs: location = NVN generic attribute index, declared vec4 float (assumption recorded per stage; M4 handles integer attribute formats when
-//       the game binds any). Outputs: location = generic slot, vec4 float. Fragment inputs and outputs the same way; outputs location = render target.
+//       the game binds any). Outputs: location = generic slot, vec4 float. Fragment inputs and outputs the same way; outputs location = render target. A fragment
+//       input's interpolation is the program header's own word (the SPH's imap: perspective, screen-linear or constant per component; the IPA modes of the code agree).
+//
+//   Compute stages. The workgroup size and the shared memory size are not in a compute blob (it has no program header) and not in the control section the game passes to
+//   nvnProgramSetShaders (all 861 alike): they are specialization constants of the module, ids 0, 1 and 2 (x, y, z; 8 by 8 by 1 until M4 says otherwise) and id 3 (the shared
+//   memory in words; 8192, 32 KiB, what Vulkan guarantees). M4 sets them when it makes the shader object. Where they are: the BNSH stage record (the 0x100 bytes the census
+//   keeps) holds the workgroup size in its words 48, 49 and 50 (byte 0xC0) for 519 of the 861 compute stages (16 by 16 by 1 for 506, 32 by 1 by 1 for 13; every one of the 506
+//   reads the thread id's y and none of the 13 does); the other 342 records have zeros there (329 of them read the thread id's y), their size is somewhere else in the BNSH
+//   (reflection data that the census does not parse yet): M4 reads it from the BNSH of the program it is given. The shared memory size is in no word of the record that
+//   differs between stages in a way that tracks the code's shared accesses (unresolved). Subgroup size: 32 is required (VK_EXT_subgroup_size_control, set on
+//   the shader object by ShaderObjectCreator), because SHFL, VOTE, FSWZADD and the lane masks of S2R are written for Maxwell's warp of 32.
+//   Which lanes are active. A warp operation is run by the lanes that reach it with their guard true, and by no others (a guarded SHFL or VOTE sits in a branch of its own); a
+//   shuffle from a lane that is not running gives an unspecified value, as on the hardware. The lanes that diverged at a branch must be one subgroup again where the paths meet,
+//   as Maxwell's reconvergence stack makes them: a module that uses SHFL or VOTE asks for SPV_KHR_maximal_reconvergence (`TranslateOptions::maximal_reconvergence`, on by default;
+//   the device has VK_KHR_shader_maximal_reconvergence, and vk_device.cpp enables it when it is there), and the structurizer's structured control flow then keeps them together.
+//   The dispatcher of such a stage (every BRX stage, 800 of the game's compute stages) lets only the lanes at the lowest block number run a turn and the others wait, with a
+//   subgroup minimum (hence the arithmetic subgroup operation among the device requirements): without that a merge block would run twice, each time for some of the lanes (`shader
+//   --check-mem` shows it: [dispatcher, lanes not held together]). Such a module requires the device's maximal reconvergence (`ShaderInterface::requires_maximal_reconvergence`). Local memory (LDL, STL) is a private
+//   array sized from the program header (a graphics stage) or from the highest static offset of the code, at least 64 bytes; shared memory (LDS, STS, ATOMS) is workgroup memory.
+//
+//   Global memory. LDG and STG take the 64-bit address of their register pair and read or write it through a PhysicalStorageBuffer64 pointer: the address in the register must
+//   be a Vulkan buffer device address. The NVN addresses the game holds today are our own bump-allocated GPU addresses (nvn_memory.cpp: nvnMemoryPoolGetBufferAddress,
+//   nvnBufferGetAddress and nvnTextureGetTextureAddress are native, and the pool's gpu_base comes from the allocator, not from Vulkan). M4 makes them equal: a pool's GPU
+//   address is the device address of the buffer that holds the pool (vk_pool_create already gets it), taken before the pool is entered in the address map.
 //
 // Vertex id and instance id. Maxwell's ALD of attribute 0x2fc (the vertex id) and 0x2f8 (the instance id) are the values the hardware counts from the draw's
 // first vertex and first instance. The translator reads Vulkan's VertexIndex and InstanceIndex for them, which agree with Maxwell for a draw without a base
@@ -38,6 +74,10 @@
 #include "graphics/maxwell_decode.h"
 
 namespace ttyd {
+
+// The translator's version, in the key of the records of work done on its modules (shader_record.h). A module's own hash already says everything about its content; this says
+// "the translator that made it still means what it meant": change it with a change of meaning that no module shows (a fix of a check, a different flow test).
+inline constexpr const char* kShaderTranslatorVersion = "m3b.2";
 
 enum class ShaderKind : u8 { Vertex, TessControl, TessEval, Geometry, Pixel, Compute };
 inline constexpr u32 kShaderKindCount = 6;
@@ -74,6 +114,8 @@ struct ShaderInterface {
     u32 banks_used = 0;      // bit b: constant bank b is read (other than bank 1)
     bool reads_c1 = false, indirect_c1 = false;
     bool writes_depth = false, writes_sample_mask = false, kills = false, reads_frag_coord = false, reads_front_facing = false, reads_point_coord = false;
+    bool subgroup_ops = false;  // the stage ballots, votes or shuffles (SHFL, VOTE): what it computes depends on which lanes are active there (TranslateOptions::maximal_reconvergence)
+    bool requires_maximal_reconvergence = false;  // the module needs VK_KHR_shader_maximal_reconvergence (the dispatcher's lockstep does): a device without it cannot take the module
     bool writes_position = false, writes_point_size = false, writes_layer = false, writes_viewport = false, reads_vertex_id = false, reads_instance_id = false;
     u32 clip_distances = 0;  // bit i: clip distance i is written
     u32 color_targets = 0;   // pixel: bit i: render target i is written
@@ -86,8 +128,27 @@ struct ShaderInterface {
 
 struct TranslateOptions {
     bool force_dispatcher = false;  // for tests: use the universal fallback even where the structurizer would do
-    bool alu_test = false;          // the check tool's mode: see shader_alu_check.cpp
-    u32 test_register_count = 0;    // alu_test: registers R0 to R(n-1) are loaded from and stored to the test buffer (set 0, binding 0), then the predicates and flags
+    // The check tools' mode: a compute module of 32 invocations per workgroup over a test buffer (set 7, binding 0): invocation g = GlobalInvocationId.x owns the words from
+    // g * stride (stride = test_register_count + 14): registers R0 to R(test_register_count - 1), then P0 to P6 (0 or 1), the flags Z S C O, then (flow_test) the sink word, the
+    // timeout flag and the path hash (a hash of the numbers of the blocks the invocation executed, in order). An invocation that runs out of its block budget stores only those
+    // three words (a loop that never ends is a stage the random inputs cannot end).
+    // The module loads them first and stores them last; the stage's banks and the global descriptor set are the real interface (banks at set 6).
+    bool alu_test = false;
+    u32 test_register_count = 0;
+    // For whole game stages (shader --check-flow): every instruction that reads or writes anything outside the registers (attributes, textures, memory, warp operations) is
+    // replaced by a hash of its operands (reads) or an update of the sink word (writes), so that two translations of one stage can be compared on the GPU; KIL sets a flag. The
+    // hash takes each register with every NaN as one NaN and -0 as +0 (the payload of a NaN and the sign of a zero are the compiler's choice and would be amplified by a hash).
+    // A stage that has not ended after test_budget block executions ends there (0: 4096), in the structurizer and the dispatcher alike.
+    bool flow_test = false;
+    u32 test_budget = 0;
+    bool no_flush_tracking = false;  // emit every .FTZ flush instead of skipping the inputs already known to be flushed (the check compares the two)
+    // A module that uses SHFL or VOTE asks for maximal reconvergence (SPV_KHR_maximal_reconvergence: the lanes that diverged at a branch are one subgroup again at its merge,
+    // as Maxwell's reconvergence stack makes them): the device must offer VK_KHR_shader_maximal_reconvergence (this one does; vk_device.cpp enables it when it is there).
+    bool maximal_reconvergence = true;
+    // The dispatcher of a stage with SHFL or VOTE runs the lanes at the lowest block number together and the others wait (see emit_dispatcher); false is the plain switch, which runs
+    // a merge block in pieces (kept to show what that does: `shader --check-mem`).
+    bool dispatcher_lockstep = true;
+    u32 cache_salt = 0;            // the generator word of the module header: a nonzero value makes the module differ from the same module without it (a driver's shader cache misses)
 };
 
 struct TranslateResult {
@@ -102,6 +163,18 @@ TranslateResult translate_shader(const ShaderStage& stage, const TranslateOption
 // True when the control-flow graph of the stage can be built (every branch lands in the code and every BRX's jump table, read from the stage's constants, names
 // instruction slots). shader_blob_to_stage uses it to find where a stage's constant data starts when code that only a BRX reaches lies behind the last EXIT.
 bool shader_flow_builds(const ShaderStage& stage);
+
+// The control-flow shape of a stage: every token of its block graph that either control-flow emitter reads (blocks, terminators, guards and condition-code fields, SSY, PBK and
+// PCNT pushes, BRX tables), not the instructions inside the blocks. Two stages with equal shapes get the same control structure from the structurizer or the dispatcher; the
+// bodies go through the same instruction translation in both. Empty when the graph cannot be built.
+std::vector<u32> shader_flow_shape(const ShaderStage& stage);
+
+// The warp operations of a stage (SHFL, VOTE, FSWZADD) and how many of them can run with only some of a warp's lanes active (see shader_warp_use in the translator).
+struct WarpUse {
+    u32 ops = 0, divergent = 0;
+    bool resolved = true;
+};
+WarpUse shader_warp_use(const ShaderStage& stage);
 
 // The mnemonic and form of an instruction as the queue names it ("FADD.reg").
 std::string shader_op_name(const MxInst& inst);

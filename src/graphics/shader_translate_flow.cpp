@@ -30,29 +30,45 @@ void Tx::end_guarded() {
     m.branch(guarded_merge);
     m.label(guarded_merge);
     guarded_merge = 0;
+    forget_registers();  // what the region wrote is known only on the path through it
 }
 
+// The condition code field of BRA, EXIT, KIL, SYNC and CSETP is five bits. Codes 0 to 15 are the comparison family (F, LT, EQ, LE, GT, NE, GE, NUM, NAN, then the
+// unordered LTU, EQU, LEU, GTU, NEU, GEU, and T); 16 and above are the flag family (OFF, LO, SFF, LS, HI, SFT, HS, OFT, ...). The game uses only 15 (T) and 13 (NEU).
+//
+// Where the flags come from: the setters this translator models write Z (result is zero), S (sign), C (carry) and O (overflow). The setters it accepts all leave an integer
+// (IADD, ISCADD, LOP, SHL, SHR and the others with .CC, ISET, FSET, F2I): an integer is never a NaN, so there is no NaN state to keep and the ordered and the unordered codes
+// read the same flags (EQ and EQU are Z, NE and NEU are "Z clear", LT and LTU are S != O, and so on); NUM is true and NAN is false. NEU, the game's code (478 BRA words and
+// all 2,848 CSETP words), is therefore "Z is clear". After FSET.CC, the float compare has already been made when the flag is set (the result is all ones when it held, and
+// 0 when it did not or when a NaN operand made it false), so NEU there is "the compare held". A float arithmetic .CC (FADD, FMUL, FFMA, FMNMX, F2F, I2F) would leave a
+// float result that can be NaN, and Z and S do not tell a NaN from a number: those setters are unsupported (the game has none), so no flag can come from one.
+// The flag-family codes that this model can state (OFF, SFF, SFT, OFT: the overflow and sign flags; LO, LS, HI, HS: carry-based, with C set by a + ~b + 1 as in the
+// extended compares) are modelled; the CSM and RLE and RGT codes are not (note_unsupported).
 u32 Tx::cc_test(u32 code) {
     const u32 z = ld_cc(0), s = ld_cc(1), c = ld_cc(2), o = ld_cc(3);
     const u32 lt = bxor(s, o);
-    (void)c;
-    switch (code & 15) {
+    switch (code & 31) {
         case 0: return c_false;
-        case 1: return lt;
-        case 2: return z;
-        case 3: return bor(lt, z);
-        case 4: return bnot(bor(lt, z));
-        case 5: return bnot(z);
-        case 6: return bnot(lt);
-        case 7: return c_true;     // NUM: no NaN flags are kept
+        case 1: case 9: return lt;
+        case 2: case 10: return z;
+        case 3: case 11: return bor(lt, z);
+        case 4: case 12: return bnot(bor(lt, z));
+        case 5: case 13: return bnot(z);
+        case 6: case 14: return bnot(lt);
+        case 7: return c_true;     // NUM: no NaN is ever left in the flags
         case 8: return c_false;    // NAN
-        case 9: return lt;         // the unordered forms test the same flags
-        case 10: return z;
-        case 11: return bor(lt, z);
-        case 12: return bnot(bor(lt, z));
-        case 13: return bnot(z);
-        case 14: return bnot(lt);
-        default: return c_true;
+        case 15: return c_true;
+        case 16: return bnot(o);                     // OFF
+        case 17: return bnot(c);                     // LO: a carry out says no borrow, so lower is "no carry"
+        case 18: return bnot(s);                     // SFF
+        case 19: return bor(bnot(c), z);             // LS
+        case 20: return band(c, bnot(z));            // HI
+        case 21: return s;                           // SFT
+        case 22: return c;                           // HS
+        case 23: return o;                           // OFT
+        default:
+            note_unsupported(std::format("condition code {}", code & 31));
+            return c_false;
     }
 }
 
@@ -173,17 +189,6 @@ bool translate_io_inner(Tx& t, const MxInst& i) {
             t.m.label(merge);
             return true;
         }
-        case MxOp::S2R: {
-            // S2R Rd, SR: the register number in bits 20..27
-            if (!t.bits_ok(i, u64{0xFF} << 20)) return true;
-            const u32 sr = static_cast<u32>(mx_bits(i.word, 20, 8));
-            if (sr == 0x12) {  // SR_Y_DIRECTION: the sign the clip-space y is multiplied by (the render parameters' y flip)
-                t.st_reg(i.rd(), t.render_param(3));
-                return true;
-            }
-            t.note_unsupported(std::format("S2R SR 0x{:02x}", sr));
-            return true;
-        }
         case MxOp::NOP:
         case MxOp::DEPBAR: return true;  // pipeline scheduling: no semantics
         default: return false;
@@ -201,8 +206,10 @@ void translate_instruction(Tx& tx, const MxInst& inst) {
         tx.note_unsupported("an undecodable word");
         return;
     }
+    if (tx.options.flow_test && tx.flow_external(inst)) return;
     if (tx.translate_alu(inst)) return;
     if (tx.translate_io(inst)) return;
+    if (tx.translate_mem(inst)) return;
     tx.note_unsupported(shader_op_name(inst));
 }
 
@@ -981,13 +988,35 @@ bool emit_dispatcher(Tx& t, const Cfg& cfg, std::string& why) {
     t.m.loop_merge(merge, cont);
     t.m.branch(switch_label);
     t.m.label(switch_label);
-    const u32 selector = load(cur);
+    u32 selector = load(cur);
+    // Lockstep. Maxwell keeps the lanes of a warp together: lanes that took different paths meet again where the paths do (the reconvergence stack), so a block that several paths
+    // lead to is run once by all the lanes that are in it. Here every lane has its own block number in `cur`, and a plain switch would run a merge block twice (once for the lanes
+    // that came by the short way, once for the lanes that took the arm), each time with only some of the lanes active: a ballot or a shuffle in it would see the wrong lanes. A stage
+    // with SHFL or VOTE therefore lets only the lanes at the lowest block number of the active ones run a turn, and the others wait (code order puts a merge after the arms that lead
+    // to it, and a loop's body before its exit); this needs the lanes to be one subgroup again at the top of the loop, which SPV_KHR_maximal_reconvergence guarantees: the module asks
+    // for it (ShaderInterface::requires_maximal_reconvergence). The flow test replaces the warp operations, so it keeps the plain switch.
+    bool lockstep = false;
+    if (t.options.dispatcher_lockstep && !t.options.flow_test)
+        for (const MxInst& x : in) lockstep |= x.known() && (x.op == MxOp::SHFL || x.op == MxOp::VOTE);
+    const u32 wait_label = lockstep ? t.m.new_id() : 0;
+    if (lockstep) {
+        t.subgroup_capabilities(false, false);
+        t.m.capability(spv::Capability::GroupNonUniformArithmetic);
+        const u32 lowest = t.m.op(spv::Op::OpGroupNonUniformUMin, t.t_u32, {t.cu(3), 0, selector});  // Subgroup scope, Reduce (the group operation is a literal)
+        selector = t.sel(t.ieq(selector, lowest), selector, t.cu(blocks));
+        t.result.iface.subgroup_ops = true;
+        t.result.iface.requires_maximal_reconvergence = true;
+    }
     t.m.selection_merge(switch_merge);
     {
         std::vector<u32> ops{selector, default_label};
         for (u32 b = 0; b < blocks; ++b) {
             ops.push_back(b);
             ops.push_back(case_labels[b]);
+        }
+        if (lockstep) {
+            ops.push_back(blocks);
+            ops.push_back(wait_label);
         }
         t.m.op_void(spv::Op::OpSwitch, ops);
     }
@@ -1015,6 +1044,8 @@ bool emit_dispatcher(Tx& t, const Cfg& cfg, std::string& why) {
     for (u32 b = 0; b < blocks; ++b) {
         const Block& blk = cfg.blocks[b];
         t.m.label(case_labels[b]);
+        t.forget_registers();
+        t.flow_block_start(b);
         for (u32 i = blk.first; i <= blk.last; ++i) {
             const MxInst& x = in[i];
             if (i == blk.last && blk.term != Term::None) break;
@@ -1022,15 +1053,15 @@ bool emit_dispatcher(Tx& t, const Cfg& cfg, std::string& why) {
                 translate_instruction(t, x);
                 continue;
             }
-            // SSY, PBK, PCNT: push (kind, target block); a guard false leaves the stack as it was
-            t.inst = &x;
-            t.guard_done = false;
+            // SSY, PBK, PCNT: push (kind, target block), always: these instructions have no guard (the bits where the guard of other instructions sits are zero in every one of the
+            // game's SSY and PBK words, 18,349 and 1,865 of them, which a decoder reads as "@P0": they are not a predicate, and the structurizer, which resolves the stack at
+            // translation time, does not read them either)
             const s64 target_inst = cfg.target_index(mx_branch_target(x));
             const u32 entry = t.cu((push_kind(x) << 30) | cfg.block_of[static_cast<size_t>(target_inst)]);
             const u32 depth = load(sp);
             const u32 index = t.sel(t.ult(depth, t.cu(kStackDepth)), depth, t.cu(kStackDepth - 1));
             store(stack_slot(index), entry);
-            store(sp, x.predicated() ? t.sel(t.guard(), t.iadd(depth, t.c1), depth) : t.iadd(depth, t.c1));
+            store(sp, t.iadd(depth, t.c1));
         }
         const MxInst& last = in[blk.last];
         t.inst = &last;
@@ -1122,6 +1153,10 @@ bool emit_dispatcher(Tx& t, const Cfg& cfg, std::string& why) {
         }
         t.m.branch(switch_merge);
     }
+    if (lockstep) {  // a lane that is not at the lowest block waits for its turn
+        t.m.label(wait_label);
+        t.m.branch(switch_merge);
+    }
     t.m.label(default_label);
     t.m.ret();
     t.m.label(switch_merge);
@@ -1144,6 +1179,7 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
     Tx t(stage, options, result);
     t.init_types();
     SpvModule& m = t.m;
+    m.set_generator(options.cache_salt);
     m.capability(spv::Capability::Shader);
     m.memory_model(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
 
@@ -1163,6 +1199,7 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
 
     // test mode (the check tool): the registers come from the buffer and go back at the end
     const u32 test_state = options.alu_test ? t.alu_test_prologue() : 0;
+    t.prepare_outputs();
 
     if (structured) {
         Resolved resolved;
@@ -1178,6 +1215,8 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
         // the instructions of a block, pushes dropped (the stack is resolved statically)
         std::function<void(u32)> body = [&](u32 b) {
             const Block& blk = cfg.blocks[b];
+            t.forget_registers();
+            t.flow_block_start(b);
             for (u32 i = blk.first; i <= blk.last; ++i) {
                 const MxInst& x = stage.code.insts[i];
                 if (i == blk.last && blk.term != Term::None) break;
@@ -1211,7 +1250,12 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
     const bool pixel = stage.kind == ShaderKind::Pixel;
     if (options.alu_test) {
         m.entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
-        m.execution_mode(main_fn, spv::ExecutionMode::LocalSize, {1, 1, 1});
+        m.execution_mode(main_fn, spv::ExecutionMode::LocalSize, {32, 1, 1});
+    } else if (stage.kind == ShaderKind::Compute) {
+        // The workgroup size is not in the program (shader_translate.h): three specialization constants, ids 0, 1 and 2 (x, y, z), 8 x 8 x 1 until M4 says otherwise.
+        const u32 size = m.spec_constant_composite(m.type_vector(m.u32_type(), 3), {m.spec_constant_u32(8, 0), m.spec_constant_u32(8, 1), m.spec_constant_u32(1, 2)});
+        m.decorate(size, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::WorkgroupSize)});
+        m.entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
     } else {
         m.entry_point(pixel ? spv::ExecutionModel::Fragment : spv::ExecutionModel::Vertex, main_fn, "main", iface);
         if (pixel) {
@@ -1223,6 +1267,10 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
     // device offers neither flush nor preserve for 32-bit floats, so .FTZ is written out where an instruction has it (Tx::ftz).
     m.capability(spv::Capability::SignedZeroInfNanPreserve);
     m.execution_mode(main_fn, spv::ExecutionMode::SignedZeroInfNanPreserve, {32});
+    if ((options.maximal_reconvergence && result.iface.subgroup_ops) || result.iface.requires_maximal_reconvergence) {
+        m.extension("SPV_KHR_maximal_reconvergence");
+        m.execution_mode(main_fn, spv::ExecutionMode::MaximallyReconvergesKHR);
+    }
     result.spirv = m.finish();
     result.ok = t.unsupported.empty();
     for (auto& [what, u] : t.unsupported) result.iface.unsupported.push_back(u);
@@ -1236,10 +1284,112 @@ bool shader_flow_builds(const ShaderStage& stage) {
     return cfg.build();
 }
 
+// The shape: every token the two emitters read from the graph. Per block: the kind of its terminator, the blocks it can go to (taken, fall-through), the terminator's opcode, its
+// guard (predicate number and sense) and condition-code field, the SSY, PBK and PCNT pushes the block holds (kind and target block, in order), and for a BRX the table's base,
+// offsets and target blocks. The bodies are not part of it: both emitters send every body instruction through the same translate_instruction, and the structurizer drops the pushes
+// (it resolves the stack statically) where the dispatcher executes them, which the push tokens cover.
+std::vector<u32> shader_flow_shape(const ShaderStage& stage) {
+    Cfg cfg(stage);
+    if (!cfg.build()) return {};
+    const auto& in = cfg.insts();
+    std::vector<u32> t;
+    t.push_back(static_cast<u32>(cfg.blocks.size()));
+    for (const Block& b : cfg.blocks) {
+        const MxInst& last = in[b.last];
+        t.push_back(static_cast<u32>(b.term));
+        t.push_back(b.taken);
+        t.push_back(b.fall);
+        if (b.term != Term::None) {
+            t.push_back(static_cast<u32>(last.op));
+            t.push_back(static_cast<u32>(mx_bits(last.word, 16, 4)));
+            t.push_back(static_cast<u32>(last.word & 0x1F));
+        }
+        std::vector<u32> pushes;
+        for (u32 i = b.first; i <= b.last; ++i) {
+            if (!is_push(in[i])) continue;
+            pushes.push_back(push_kind(in[i]));
+            pushes.push_back(cfg.block_of[static_cast<size_t>(cfg.target_index(mx_branch_target(in[i])))]);
+        }
+        t.push_back(static_cast<u32>(pushes.size()));
+        t.insert(t.end(), pushes.begin(), pushes.end());
+        if (b.term == Term::Brx) {
+            t.push_back(b.brx_base);
+            t.push_back(static_cast<u32>(b.brx_offsets.size()));
+            t.insert(t.end(), b.brx_offsets.begin(), b.brx_offsets.end());
+            t.insert(t.end(), b.brx_targets.begin(), b.brx_targets.end());
+        }
+    }
+    return t;
+}
+
+// Where a stage's warp operations are: SHFL, VOTE and FSWZADD instructions, and how many of them run in code that only some of the lanes of a warp reach. An instruction is
+// divergent when it has a guard (a predicated-off lane is not part of it), or when its block does not lie on every path from the entry to an exit (a branch, or a conditional
+// EXIT, sends some lanes around it). The paths follow the reconvergence stack where it resolves statically; `resolved` is false when it does not (BRX, or a stack that differs
+// between paths) and the stage's operations are then counted as divergent.
+WarpUse shader_warp_use(const ShaderStage& stage) {
+    WarpUse use;
+    Cfg cfg(stage);
+    if (!cfg.build()) return use;
+    const auto& in = cfg.insts();
+    std::vector<u32> sites;  // instruction indices
+    for (u32 i = 0; i < in.size(); ++i)
+        if (in[i].known() && cfg.block_of[i] != ~0u && (in[i].op == MxOp::SHFL || in[i].op == MxOp::VOTE || in[i].op == MxOp::FSWZADD)) sites.push_back(i);
+    use.ops = static_cast<u32>(sites.size());
+    if (sites.empty()) return use;
+    Resolved resolved;
+    std::string why;
+    use.resolved = !cfg.has_brx && resolve_stack(cfg, resolved, why);
+    const u32 n = static_cast<u32>(cfg.blocks.size()), exit_node = n;
+    std::vector<std::vector<u32>> successors(n);
+    if (use.resolved) {
+        for (u32 b = 0; b < n; ++b) {
+            const Block& blk = cfg.blocks[b];
+            const MxInst& last = in[blk.last];
+            auto add = [&](u32 target) {
+                if (target != ~0u) successors[b].push_back(target);
+            };
+            switch (blk.term) {
+                case Term::None: add(blk.fall); break;
+                case Term::Bra: add(blk.taken); add(blk.fall); break;
+                case Term::Exit: successors[b].push_back(exit_node); add(blk.fall); break;
+                case Term::Pop: add(cfg.block_of[resolved.pop_target.at(blk.last)]); add(blk.fall); break;
+                case Term::Brx: break;
+            }
+            (void)last;
+        }
+    }
+    for (const u32 site : sites) {
+        const u32 block = cfg.block_of[site];
+        bool divergent = in[site].predicated() || !use.resolved;
+        if (!divergent && block != 0) {
+            // is the exit reachable from the entry without passing through this block?
+            std::vector<char> seen(n + 1, 0);
+            std::vector<u32> work{0};
+            seen[0] = 1;
+            while (!work.empty() && !divergent) {
+                const u32 b = work.back();
+                work.pop_back();
+                if (b == exit_node) {
+                    divergent = true;
+                    break;
+                }
+                for (const u32 s : successors[b]) {
+                    if (s != block && s <= exit_node && !seen[s]) {
+                        seen[s] = 1;
+                        work.push_back(s);
+                    }
+                }
+            }
+        }
+        if (divergent) ++use.divergent;
+    }
+    return use;
+}
+
 TranslateResult translate_shader(const ShaderStage& stage, const TranslateOptions& options) {
     TranslateResult result;
     std::string why;
-    if (!options.alu_test && stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::Pixel) {
+    if (!options.alu_test && stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::Pixel && stage.kind != ShaderKind::Compute) {
         // Not a stage M3a translates (compute, tessellation, geometry): the stage itself is the first blocker, and a scan of its instructions names the M3b
         // instructions it needs too (control flow is not followed: every instruction is looked at once).
         TranslateOptions scan = options;

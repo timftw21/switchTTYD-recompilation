@@ -37,11 +37,17 @@ struct VkContext {
     VkPhysicalDeviceMemoryProperties memory{};
     u64 host_pointer_alignment = 0x1000;  // VkPhysicalDeviceExternalMemoryHostPropertiesEXT::minImportedHostPointerAlignment
     bool validation = false;
+    // Optional: the device guarantees that invocations that diverged reconverge at the merge of a branch (VK_KHR_shader_maximal_reconvergence), and that a subgroup operation in
+    // uniform control flow sees the whole subgroup (VK_KHR_shader_subgroup_uniform_control_flow). Enabled when the device has them; the translator asks for the first.
+    bool maximal_reconvergence = false, subgroup_uniform_control_flow = false;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     std::vector<std::string> extensions, features;  // what was enabled, for the report
 };
 
 VkContext& vk();  // valid after vk_init
+// What a driver's answer about a module (it compiles, it runs this way) depends on: the device, the driver's version and its pipeline cache UUID (which changes with the driver's
+// compiler). The key of the records in shader_record.h.
+std::string vk_driver_key();
 bool vk_ready();
 
 // Loads Vulkan and creates the device. Throws Failure naming everything the machine lacks. Options: validation (--vk-validation).

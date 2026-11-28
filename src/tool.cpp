@@ -72,10 +72,20 @@ commands:
              and form, stage types, control flow, constant banks and handle fields, undecodable words, and the structure checks
              --translate: every distinct stage to SPIR-V (data/local/shaders/<sha256>.spv and index.tsv), validated with the Vulkan SDK's
              SPIRV-Tools; the ranked list of what blocks the rest is in data/local/reports/shader.json. --create also makes a VkShaderEXT
-             for each valid stage on the GPU. --only <hash prefix> limits the run to the stages it names
+             for each valid stage on the GPU. --only <hash prefix> limits the run to the stages it names. --salt <n> puts n in the header of
+             every module (the driver's shader cache misses: a cold compile time; a salted run writes no files and no records);
+             --full ignores the records of modules already validated, created or flow-tested (data/local/shaders/*.tsv: a run sends the driver and
+             the validator only what the record lacks, plus a fixed one in 32 of the rest); --threads <1 to 3> compile threads (default 3) for
+             --create and --check-flow; --flush-compare also translates every stage without the
+             .FTZ tracking and reports bytes (and with --create the driver's time) for both
              --check-alu: the differential ALU test: generated instruction words run through the translator on the GPU against a C++ evaluator
                (--only <text>: only the forms whose name contains it)
-             --survey: which instruction bits the game's shaders use (development report, local only; --only a,b: the forms whose name contains a or b)
+             --check-flow: one stage per distinct control-flow shape (--every-stage: every stage) with more than one block, structured against the
+               forced dispatcher (same random registers, external reads replaced by hashes), compared on the GPU; --check-mem: LDS, STS, ATOMS, LDL, STL, LDG, STG, SHFL, VOTE, FSWZADD
+               and S2R against a C++ evaluator; --check-tex: TLD, TLDS, TEX, TEXS, TLD4, TXQ on a synthetic texture
+             --survey: which instruction bits the game's shaders use (development report, local only; --only a,b: the forms whose name contains a or b;
+               --only "form@lo-hi,lo-hi": the values of those bit ranges of the form; --only imap: the pixel program header's input map against the IPA modes;
+               --only control: the words of the control sections and stage records that differ between stages, and the compute stages' record words against their code)
   inspect <module> <offset-hex | symbol>
              the function around an address: seeds, instructions (ours and LLVM's), bytes, symbols
                <module> is rtld, main, subsdk0 or sdk; the offset is relative to the module base
@@ -282,8 +292,26 @@ int main(int argc, char** argv) {
             shader_options.census = true;
             continue;
         }
-        if (arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--survey") {
-            (arg == "--translate" ? shader_options.translate : arg == "--create" ? shader_options.create : arg == "--check-alu" ? shader_options.check_alu : shader_options.survey) = true;
+        if (arg == "--flush-compare") {
+            shader_options.flush_compare = true;
+            continue;
+        }
+        if (arg == "--every-stage") {
+            shader_options.every_stage = true;
+            continue;
+        }
+        if (arg == "--full") {
+            shader_options.full = true;
+            continue;
+        }
+        if (arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--survey") {
+            (arg == "--translate"    ? shader_options.translate
+             : arg == "--create"     ? shader_options.create
+             : arg == "--check-alu"  ? shader_options.check_alu
+             : arg == "--check-flow" ? shader_options.check_flow
+             : arg == "--check-mem"  ? shader_options.check_mem
+             : arg == "--check-tex"  ? shader_options.check_tex
+                                     : shader_options.survey) = true;
             continue;
         }
         if (arg == "--smoke" || arg == "--unicorn" || arg == "--unicorn-functions") {
@@ -304,6 +332,8 @@ int main(int argc, char** argv) {
         else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
         else if (arg == "--only") cpu_options.only = shader_options.only = display(value);
         else if (arg == "--shader") inspect_shader = display(value);
+        else if (arg == "--salt") shader_options.salt = static_cast<u32>(std::strtoul(display(value).c_str(), nullptr, 0));
+        else if (arg == "--threads") shader_options.threads = static_cast<u32>(std::clamp<long>(std::atol(display(value).c_str()), 1, 3));
         else if (arg == "--cases") cpu_options.cases = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--seconds") run_options.seconds = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--selftest") run_options.selftest = display(value);
@@ -340,8 +370,9 @@ int main(int argc, char** argv) {
         std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>, or --shader <hash>\n" : "unexpected argument\n", kUsage);
         return 2;
     }
-    if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.survey) {
-        std::print(stderr, "shader needs a mode: --census, --translate, --check-alu or --survey\n{}", kUsage);
+    if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex &&
+        !shader_options.survey) {
+        std::print(stderr, "shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex or --survey\n{}", kUsage);
         return 2;
     }
     if (shader_options.create && !shader_options.translate) {

@@ -128,8 +128,15 @@ add_library(ttyd_core STATIC
     src/graphics/nvn_texture.cpp
     src/graphics/nvn_window.cpp
     src/graphics/shader_alu_check.cpp
+    src/graphics/shader_check_flow.cpp
+    src/graphics/shader_check_gpu.cpp
+    src/graphics/shader_check_mem.cpp
+    src/graphics/shader_check_tex.cpp
+    src/graphics/shader_translate_mem.cpp
+    src/graphics/shader_translate_tex.cpp
     src/graphics/shader_census.cpp
     src/graphics/shader_create.cpp
+    src/graphics/shader_record.cpp
     src/graphics/shader_tool.cpp
     src/graphics/shader_translate.cpp
     src/graphics/shader_translate_alu.cpp
@@ -183,7 +190,8 @@ add_dependencies(ttyd_core ttyd_shaders)
 set_source_files_properties(src/graphics/vk_vma.cpp src/graphics/vk_png.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_THIRD_PARTY_WARNINGS}")
 # Vulkan's C structs are written VkFoo info{VK_STRUCTURE_TYPE_FOO}: the rest zero, as the API intends; the files that fill them do not warn about it.
 set_source_files_properties(src/graphics/vk_checks.cpp src/graphics/vk_device.cpp src/graphics/vk_queue.cpp src/graphics/vk_resources.cpp src/graphics/vk_texture.cpp
-                            src/graphics/shader_create.cpp src/graphics/shader_alu_check.cpp
+                            src/graphics/shader_create.cpp src/graphics/shader_alu_check.cpp src/graphics/shader_check_gpu.cpp
+                            src/graphics/shader_check_flow.cpp src/graphics/shader_check_mem.cpp src/graphics/shader_check_tex.cpp
                             PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")
 if(NOT WIN32)
     target_link_libraries(ttyd_core PUBLIC ${CMAKE_DL_LIBS} pthread)

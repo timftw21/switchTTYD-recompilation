@@ -30,15 +30,15 @@
 #include <random>
 
 #include "graphics/shader_census.h"
+#include "graphics/shader_check_gpu.h"
 #include "graphics/shader_translate.h"
-#include "graphics/vk_device.h"
 
 namespace ttyd {
 
 namespace {
 
 constexpr u32 kRegs = 8;
-constexpr u32 kStride = kRegs + 11;
+constexpr u32 kStride = kRegs + 11 + 3;  // registers, predicates, flags, then the flow test's sink and timeout words (unused here)
 constexpr u32 kCases = 256;       // invocations per module
 constexpr u32 kModules = 40;      // modules (instruction words) per form
 constexpr u32 kBank = 3;
@@ -300,6 +300,27 @@ void evaluate_half(u64 w, bool is_add, int form, State& s) {
     }
 }
 
+// A video operand: the part of a register the 3-bit selector names (0 to 3 a byte, 4 the low half, 5 the high half, 6 the whole word), sign- or zero-extended to 32 bits.
+u32 video_part(u32 v, u32 selector, bool is_signed) {
+    switch (selector) {
+        case 0: case 1: case 2: case 3: {
+            const u32 b = (v >> (8 * selector)) & 0xFF;
+            return is_signed ? static_cast<u32>(static_cast<s32>(static_cast<s8>(b))) : b;
+        }
+        case 4: return is_signed ? static_cast<u32>(static_cast<s32>(static_cast<s16>(v & 0xFFFF))) : (v & 0xFFFF);
+        case 5: return is_signed ? static_cast<u32>(static_cast<s32>(static_cast<s16>(v >> 16))) : (v >> 16);
+        default: return v;
+    }
+}
+// A of the video forms is Ra (selector 36..38, sign 48); B is Rb (selector 28..30, sign 49) when bit 50 is set, else the 16-bit immediate at 20..35.
+void video_operands(const State& s, u64 w, u32& a, u32& b, bool& sa, bool& sb) {
+    sa = field(w, 48, 1) != 0;
+    sb = field(w, 49, 1) != 0;
+    a = video_part(reg(s, static_cast<u32>(field(w, 8, 8))), static_cast<u32>(field(w, 36, 3)), sa);
+    if (field(w, 50, 1)) b = video_part(reg(s, static_cast<u32>(field(w, 20, 8))), static_cast<u32>(field(w, 28, 3)), sb);
+    else b = sb ? static_cast<u32>(static_cast<s32>(static_cast<s16>(field(w, 20, 16)))) : static_cast<u32>(field(w, 20, 16));
+}
+
 // Evaluates one instruction word on the state. `kind` is the form: 0 reg, 1 cbuf, 2 imm20, 3 imm32 (-1: not applicable).
 void evaluate(u64 w, const char* op, int form, State& s) {
     const std::string_view name(op);
@@ -515,10 +536,12 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         return;
     }
     if (name == "IADD3") {
-        const Carry c1 = add3(a, reg(s, static_cast<u32>(field(w, 20, 8))), fl(48) ? (s.cc[2] ? 1 : 0) : 0);
-        const Carry c2 = add3(c1.value, reg(s, static_cast<u32>(field(w, 39, 8))), 0);
-        set_reg(s, rd, c2.value);
-        if (fl(47)) write_cc_int(s, c2.value, c1.carry || c2.carry, c1.overflow || c2.overflow);
+        // Rd = +-Ra +- B +- Rc, the negations at bits 51 (A), 50 (B) and 49 (C); no flags, no carry in
+        u32 x = a, y = operand_b(s, w, form), z = reg(s, static_cast<u32>(field(w, 39, 8)));
+        if (fl(51)) x = 0u - x;
+        if (fl(50)) y = 0u - y;
+        if (fl(49)) z = 0u - z;
+        set_reg(s, rd, x + y + z);
         return;
     }
     if (name == "ISCADD") {
@@ -710,26 +733,99 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         return;
     }
     if (name == "CSETP") {
+        // The five-bit code: 0 to 15 the comparison family (the flags come from integer results, so an unordered code reads as its ordered twin and NUM and NAN are
+        // true and false), 16 to 23 the flag family. (Codes 24 to 31 are not modelled: the translator declines them, and the declined-forms test below says so.)
         const u32 code = static_cast<u32>(field(w, 8, 5));
-        const bool z = s.cc[0], sg = s.cc[1], o = s.cc[3];
+        const bool z = s.cc[0], sg = s.cc[1], cy = s.cc[2], o = s.cc[3];
         const bool lt = sg != o;
         bool c;
-        switch (code & 15) {
-            case 0: c = false; break;
-            case 1: case 9: c = lt; break;
-            case 2: case 10: c = z; break;
-            case 3: case 11: c = lt || z; break;
-            case 4: case 12: c = !(lt || z); break;
-            case 5: case 13: c = !z; break;
-            case 6: case 14: c = !lt; break;
-            case 7: c = true; break;
-            case 8: c = false; break;
-            default: c = true; break;
+        if (code < 16) {
+            switch (code) {
+                case 0: c = false; break;
+                case 1: case 9: c = lt; break;
+                case 2: case 10: c = z; break;
+                case 3: case 11: c = lt || z; break;
+                case 4: case 12: c = !(lt || z); break;
+                case 5: case 13: c = !z; break;
+                case 6: case 14: c = !lt; break;
+                case 7: c = true; break;
+                case 8: c = false; break;
+                default: c = true; break;
+            }
+        } else {
+            switch (code) {
+                case 16: c = !o; break;
+                case 17: c = !cy; break;
+                case 18: c = !sg; break;
+                case 19: c = !cy || z; break;
+                case 20: c = cy && !z; break;
+                case 21: c = sg; break;
+                case 22: c = cy; break;
+                default: c = o; break;
+            }
         }
         const bool pc = pred(s, static_cast<u32>(field(w, 39, 3)), fl(42));
         const u32 op = static_cast<u32>(field(w, 45, 2));
         set_pred(s, static_cast<u32>(field(w, 3, 3)), bop(op, c, pc));
         set_pred(s, static_cast<u32>(field(w, 0, 3)), bop(op, !c, pc));
+        return;
+    }
+    if (name == "VMNMX") {
+        // the minimum or maximum (bit 56) of the two operands, then combined with Rc by the operation at 51..53: 0 to 3 insert the low 16 bits at bit 16, the low 16 at 0,
+        // the low 8 at 0, the low 8 at 16 into Rc; 4 add; 5 min; 6 max; 7 the first result alone. The second operation compares as signed when bit 54 is set.
+        u32 x, y;
+        bool sa, sb;
+        video_operands(s, w, x, y, sa, sb);
+        const bool second_signed = fl(54);
+        const u32 first = fl(56) ? (sa ? static_cast<u32>(std::max(static_cast<s32>(x), static_cast<s32>(y))) : std::max(x, y)) : (sa ? static_cast<u32>(std::min(static_cast<s32>(x), static_cast<s32>(y))) : std::min(x, y));
+        const u32 c = reg(s, static_cast<u32>(field(w, 39, 8)));
+        auto insert = [&](unsigned offset, unsigned count) {
+            const u32 mask = (count == 32 ? 0xFFFFFFFFu : ((1u << count) - 1)) << offset;
+            return (c & ~mask) | ((first << offset) & mask);
+        };
+        u32 v;
+        switch (field(w, 51, 3)) {
+            case 0: v = insert(16, 16); break;
+            case 1: v = insert(0, 16); break;
+            case 2: v = insert(0, 8); break;
+            case 3: v = insert(16, 8); break;
+            case 4: v = first + c; break;
+            case 5: v = second_signed ? static_cast<u32>(std::min(static_cast<s32>(first), static_cast<s32>(c))) : std::min(first, c); break;
+            case 6: v = second_signed ? static_cast<u32>(std::max(static_cast<s32>(first), static_cast<s32>(c))) : std::max(first, c); break;
+            default: v = first; break;
+        }
+        set_reg(s, rd, v);
+        return;
+    }
+    if (name == "VMAD") {
+        // (A * B + Rc) in 64 bits (a negated Rc for mode 1, a negated product for mode 2, plus one for mode 3), shifted right by 7 or 15 (scale 1 or 2); the low 32 bits
+        u32 x, y;
+        bool sa, sb;
+        video_operands(s, w, x, y, sa, sb);
+        const u64 a64 = sa ? static_cast<u64>(static_cast<s64>(static_cast<s32>(x))) : u64{x};
+        const u64 b64 = sb ? static_cast<u64>(static_cast<s64>(static_cast<s32>(y))) : u64{y};
+        u64 product = a64 * b64;
+        u32 c = reg(s, static_cast<u32>(field(w, 39, 8)));
+        const u32 mode = static_cast<u32>(field(w, 53, 2));
+        if (mode == 1) c = 0u - c;
+        if (mode == 2) product = 0 - product;
+        u64 sum = product + c;
+        if (mode == 3) sum += 1;
+        const u32 scale = static_cast<u32>(field(w, 51, 2));
+        if (scale == 1) sum = static_cast<u64>(static_cast<s64>(sum) >> 7);
+        if (scale == 2) sum = static_cast<u64>(static_cast<s64>(sum) >> 15);
+        set_reg(s, rd, static_cast<u32>(sum));
+        return;
+    }
+    if (name == "VSETP") {
+        u32 x, y;
+        bool sa, sb;
+        video_operands(s, w, x, y, sa, sb);
+        const bool c = icompare(static_cast<u32>(field(w, 43, 2)) | (fl(47) ? 4u : 0u), sa, x, y);
+        const bool pc = pred(s, static_cast<u32>(field(w, 39, 3)), fl(42));
+        const u32 bop_code = static_cast<u32>(field(w, 45, 2));
+        set_pred(s, static_cast<u32>(field(w, 3, 3)), bop(bop_code, c, pc));
+        set_pred(s, static_cast<u32>(field(w, 0, 3)), bop(bop_code, !c, pc));
         return;
     }
     if (name == "R2P") {
@@ -849,11 +945,11 @@ std::vector<Spec> make_specs() {
     const MxForm three[3] = {MxForm::Reg, MxForm::Cbuf, MxForm::Imm};
     const int three_code[3] = {0, 1, 2};
     for (int k = 0; k < 3; ++k) {
-        add("FADD", MxOp::FADD, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) { return (r.bits(2) << 39) | flag(r, 44, 50) | flag(r, 45) | flag(r, 46) | flag(r, 47, 10) | flag(r, 48) | flag(r, 49) | flag(r, 50); });
+        add("FADD", MxOp::FADD, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) { return (r.bits(2) << 39) | flag(r, 44, 50) | flag(r, 45) | flag(r, 46) | flag(r, 48) | flag(r, 49) | flag(r, 50); });
         add("FMUL", MxOp::FMUL, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) {
-            return (r.bits(2) << 39) | (u64{pick(r, {0, 0, 1, 2, 3, 5, 6, 7})} << 41) | (u64{pick(r, {0, 1, 2})} << 44) | flag(r, 47, 10) | flag(r, 48) | flag(r, 50);
+            return (r.bits(2) << 39) | (u64{pick(r, {0, 0, 1, 2, 3, 5, 6, 7})} << 41) | (u64{pick(r, {0, 1, 2})} << 44) | flag(r, 48) | flag(r, 50);
         });
-        add("FMNMX", MxOp::FMNMX, three[k], three_code[k], Judge::Sat, true, [](Rng& r) { return (r.bits(3) << 39) | flag(r, 42) | flag(r, 44, 50) | flag(r, 45) | flag(r, 46) | flag(r, 47, 10) | flag(r, 48) | flag(r, 49); });
+        add("FMNMX", MxOp::FMNMX, three[k], three_code[k], Judge::Sat, true, [](Rng& r) { return (r.bits(3) << 39) | flag(r, 42) | flag(r, 44, 50) | flag(r, 45) | flag(r, 46) | flag(r, 48) | flag(r, 49); });
         add("FSET", MxOp::FSET, three[k], three_code[k], Judge::Exact, true, [](Rng& r) {
             return (r.bits(3) << 39) | flag(r, 42) | flag(r, 43) | flag(r, 44) | (r.bits(2) % 3 << 45) | flag(r, 47, 10) | (r.bits(4) << 48) | flag(r, 52, 50) | flag(r, 53) | flag(r, 54) | flag(r, 55, 60);
         });
@@ -878,20 +974,20 @@ std::vector<Spec> make_specs() {
         add("POPC", MxOp::POPC, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return flag(r, 40); });
         add("FLO", MxOp::FLO, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return flag(r, 40, 20) | flag(r, 41) | flag(r, 48); });
         add("F2I", MxOp::F2I, three[k], three_code[k], Judge::Exact, true, [](Rng& r) { return (u64{r.below(3)} << 8) | (u64{2} << 10) | flag(r, 12, 60) | (r.bits(2) << 39) | flag(r, 44, 60) | flag(r, 45) | flag(r, 47, 10) | flag(r, 49); });
-        add("I2F", MxOp::I2F, three[k], three_code[k], Judge::FloatExact, false, [](Rng& r) { return (u64{2} << 8) | (u64{r.below(3)} << 10) | flag(r, 13, 60) | (r.bits(2) << 39) | (r.bits(2) << 41) | flag(r, 45) | flag(r, 47, 10) | flag(r, 49); });
+        add("I2F", MxOp::I2F, three[k], three_code[k], Judge::FloatExact, false, [](Rng& r) { return (u64{2} << 8) | (u64{r.below(3)} << 10) | flag(r, 13, 60) | (r.bits(2) << 39) | (r.bits(2) << 41) | flag(r, 45) | flag(r, 49); });
         add("I2I", MxOp::I2I, three[k], three_code[k], Judge::Exact, false, [](Rng& r) { return (u64{r.below(3)} << 8) | (u64{r.below(3)} << 10) | flag(r, 12) | flag(r, 13) | (r.bits(2) << 41) | flag(r, 45) | flag(r, 47, 10) | flag(r, 49) | flag(r, 50); });
-        add("F2F", MxOp::F2F, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) { return (u64{2} << 8) | (u64{2} << 10) | (r.bits(2) << 39) | (r.chance(60) ? u64{1} << 42 : 0) | flag(r, 44, 60) | flag(r, 45) | flag(r, 47, 10) | flag(r, 49) | flag(r, 50); });
+        add("F2F", MxOp::F2F, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) { return (u64{2} << 8) | (u64{2} << 10) | (r.bits(2) << 39) | (r.chance(60) ? u64{1} << 42 : 0) | flag(r, 44, 60) | flag(r, 45) | flag(r, 49) | flag(r, 50); });
         add("RRO", MxOp::RRO, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) { return flag(r, 39) | flag(r, 45) | flag(r, 49); });
         add("R2P", MxOp::R2P, three[k], three_code[k], Judge::Exact, false, [](Rng& r) { return u64{r.below(4)} << 41; });
     }
-    add("FADD32I", MxOp::FADD32I, MxForm::Imm32, 3, Judge::FloatExact, true, [](Rng& r) { return flag(r, 52, 10) | flag(r, 53) | flag(r, 54) | flag(r, 55, 60) | flag(r, 56) | flag(r, 57); });
-    add("FMUL32I", MxOp::FMUL32I, MxForm::Imm32, 3, Judge::FloatExact, true, [](Rng& r) { return flag(r, 52, 10) | (u64{pick(r, {0, 1, 2})} << 53) | flag(r, 55); });
+    add("FADD32I", MxOp::FADD32I, MxForm::Imm32, 3, Judge::FloatExact, true, [](Rng& r) { return flag(r, 53) | flag(r, 54) | flag(r, 55, 60) | flag(r, 56) | flag(r, 57); });
+    add("FMUL32I", MxOp::FMUL32I, MxForm::Imm32, 3, Judge::FloatExact, true, [](Rng& r) { return (u64{pick(r, {0, 1, 2})} << 53) | flag(r, 55); });
     add("IADD32I", MxOp::IADD32I, MxForm::Imm32, 3, Judge::Exact, false, [](Rng& r) { return flag(r, 52, 30) | flag(r, 53) | flag(r, 54, 10) | flag(r, 56); });
     add("LOP32I", MxOp::LOP32I, MxForm::Imm32, 3, Judge::Exact, false, [](Rng& r) { return flag(r, 52, 30) | (r.bits(2) << 53) | flag(r, 55) | flag(r, 56); });
-    add("FFMA", MxOp::FFMA, MxForm::Reg, 0, Judge::FloatExact, true, [](Rng& r) { return flag(r, 47, 10) | flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
-    add("FFMA", MxOp::FFMA, MxForm::Imm, 2, Judge::FloatExact, true, [](Rng& r) { return flag(r, 47, 10) | flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
-    add("FFMA", MxOp::FFMA, MxForm::CbufReg, 4, Judge::FloatExact, true, [](Rng& r) { return flag(r, 47, 10) | flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
-    add("FFMA", MxOp::FFMA, MxForm::RegCbuf, 3, Judge::FloatExact, true, [](Rng& r) { return flag(r, 47, 10) | flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
+    add("FFMA", MxOp::FFMA, MxForm::Reg, 0, Judge::FloatExact, true, [](Rng& r) { return flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
+    add("FFMA", MxOp::FFMA, MxForm::Imm, 2, Judge::FloatExact, true, [](Rng& r) { return flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
+    add("FFMA", MxOp::FFMA, MxForm::CbufReg, 4, Judge::FloatExact, true, [](Rng& r) { return flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
+    add("FFMA", MxOp::FFMA, MxForm::RegCbuf, 3, Judge::FloatExact, true, [](Rng& r) { return flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
     add("ICMP", MxOp::ICMP, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return flag(r, 48) | (r.bits(3) << 49); });
     add("ICMP", MxOp::ICMP, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return flag(r, 48) | (r.bits(3) << 49); });
     add("ICMP", MxOp::ICMP, MxForm::CbufReg, 4, Judge::Exact, false, [](Rng& r) { return flag(r, 48) | (r.bits(3) << 49); });
@@ -913,7 +1009,7 @@ std::vector<Spec> make_specs() {
                (r.bits(2) << 47) | flag(r, 53, 60);
     });
     s[s.size() - 3].half_inputs = s[s.size() - 2].half_inputs = s[s.size() - 1].half_inputs = true;
-    add("IADD3", MxOp::IADD3, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return flag(r, 47, 20) | flag(r, 48) | (u64{3} << 49); });
+    for (int k : {0, 2}) add("IADD3", MxOp::IADD3, k == 0 ? MxForm::Reg : MxForm::Imm, k, Judge::Exact, false, [](Rng& r) { return flag(r, 49, 50) | flag(r, 50, 50) | flag(r, 51, 50); });
     add("SHF_L", MxOp::SHF_L, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50); });
     add("SHF_R", MxOp::SHF_R, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50) | flag(r, 51); });
     add("SHF_L", MxOp::SHF_L, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50); });
@@ -928,7 +1024,22 @@ std::vector<Spec> make_specs() {
     add("PSET", MxOp::PSET, MxForm::None, -1, Judge::Exact, false, [](Rng& r) {
         return (r.bits(3) << 12) | flag(r, 15) | (u64{r.below(3)} << 24) | (r.bits(3) << 29) | flag(r, 32) | (r.bits(3) << 39) | flag(r, 42) | flag(r, 44) | (u64{r.below(3)} << 45) | flag(r, 47, 20);
     });
-    add("CSETP", MxOp::CSETP, MxForm::None, -1, Judge::Exact, false, [](Rng& r) { return (r.bits(3) << 0) | (r.bits(3) << 3) | (u64{r.below(16)} << 8) | (r.bits(3) << 39) | flag(r, 42) | (u64{r.below(3)} << 45); });
+    add("CSETP", MxOp::CSETP, MxForm::None, -1, Judge::Exact, false, [](Rng& r) { return (r.bits(3) << 0) | (r.bits(3) << 3) | (u64{r.below(24)} << 8) | (r.bits(3) << 39) | flag(r, 42) | (u64{r.below(3)} << 45); });
+    // The video forms: A's selector (36..38, never 7) and the sign of both operands (48, 49: the translator declines mixed signedness), B a register with its selector
+    // (bit 50 set: Rb at 20, selector 28..30) or a 16-bit immediate, and for VMNMX and VMAD the third register at 39.
+    auto video = [](Rng& r, bool with_rc) -> u64 {
+        u64 w = r.chance(50) ? (u64{3} << 48) : 0;
+        w |= u64{r.below(7)} << 36;
+        if (with_rc) w |= u64{r.chance(8) ? 255 : r.below(kRegs)} << 39;
+        if (r.chance(70)) w |= (u64{1} << 50) | (u64{r.chance(8) ? 255 : r.below(kRegs)} << 20) | (u64{r.below(7)} << 28);
+        else w |= r.bits(16) << 20;
+        return w;
+    };
+    add("VMNMX", MxOp::VMNMX, MxForm::None, -1, Judge::Exact, false, [video](Rng& r) { return video(r, true) | (u64{r.below(8)} << 51) | flag(r, 54) | flag(r, 56); });
+    add("VMAD", MxOp::VMAD, MxForm::None, -1, Judge::Exact, false, [video](Rng& r) { return video(r, true) | (u64{r.below(3)} << 51) | (u64{r.below(4)} << 53); });
+    add("VSETP", MxOp::VSETP, MxForm::None, -1, Judge::Exact, false, [video](Rng& r) {
+        return video(r, false) | (r.bits(3) << 0) | (r.bits(3) << 3) | (r.bits(3) << 39) | flag(r, 42) | (u64{r.below(4)} << 43) | (u64{r.below(3)} << 45) | flag(r, 47);
+    });
     for (u32 fn : {0u, 1u, 2u, 3u, 4u, 5u, 8u}) {
         s.push_back({"MUFU", MxOp::MUFU, MxForm::None, -1, fn < 2 ? Judge::MufuTrig : (fn == 3 ? Judge::MufuLog : Judge::Mufu), true, [fn](Rng& r) { return (u64{fn} << 20) | flag(r, 46) | flag(r, 48) | flag(r, 50, 10); }});
     }
@@ -940,143 +1051,6 @@ u16 opcode_value(MxOp op, MxForm form) {
         if (e.op == op && e.form == form) return e.value;
     return 0;
 }
-
-// The Vulkan side: descriptor layouts, the test buffer, a compute shader object per module.
-struct Gpu {
-    VkDescriptorSetLayout set0 = VK_NULL_HANDLE, set1 = VK_NULL_HANDLE;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet sets[2] = {};
-    struct HostBuffer {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VmaAllocation allocation = nullptr;
-        void* mapped = nullptr;
-    };
-    HostBuffer state, bank;
-    VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
-
-    Gpu() {
-        VkDevice d = vk().device;
-        VkDescriptorSetLayoutBinding b0{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo l0{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        l0.bindingCount = 1;
-        l0.pBindings = &b0;
-        vk_check(vkCreateDescriptorSetLayout(d, &l0, nullptr, &set0), "set layout 0");
-        VkDescriptorSetLayoutBinding b1{kBank, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo l1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        l1.bindingCount = 1;
-        l1.pBindings = &b1;
-        vk_check(vkCreateDescriptorSetLayout(d, &l1, nullptr, &set1), "set layout 1");
-        VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
-        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = 2;
-        pi.poolSizeCount = 2;
-        pi.pPoolSizes = sizes;
-        vk_check(vkCreateDescriptorPool(d, &pi, nullptr, &pool), "descriptor pool");
-        VkDescriptorSetLayout layouts[2] = {set0, set1};
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = pool;
-        ai.descriptorSetCount = 2;
-        ai.pSetLayouts = layouts;
-        vk_check(vkAllocateDescriptorSets(d, &ai, sets), "descriptor sets");
-        // the test buffer is read back: a host-visible buffer with storage usage (the owned-buffer kinds of vk_resources.h are transfer-only)
-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = u64{kCases} * kStride * 4;
-        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        VmaAllocationCreateInfo ci{};
-        ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-        ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocationInfo info{};
-        vk_check(vmaCreateBuffer(vk().vma, &bi, &ci, &state.buffer, &state.allocation, &info), "state buffer");
-        state.mapped = info.pMappedData;
-        VkBufferCreateInfo ub{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ub.size = 65536;
-        ub.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        VmaAllocationInfo uinfo{};
-        vk_check(vmaCreateBuffer(vk().vma, &ub, &ci, &bank.buffer, &bank.allocation, &uinfo), "bank buffer");
-        bank.mapped = uinfo.pMappedData;
-        VkDescriptorBufferInfo sb{state.buffer, 0, VK_WHOLE_SIZE}, bb{bank.buffer, 0, 65536};
-        VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-        writes[0].dstSet = sets[0];
-        writes[0].dstBinding = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[0].pBufferInfo = &sb;
-        writes[1].dstSet = sets[1];
-        writes[1].dstBinding = kBank;
-        writes[1].descriptorCount = 1;
-        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[1].pBufferInfo = &bb;
-        vkUpdateDescriptorSets(d, 2, writes, 0, nullptr);
-        VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        cp.queueFamilyIndex = vk().queue_family;
-        vk_check(vkCreateCommandPool(d, &cp, nullptr, &cmd_pool), "command pool");
-        VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        ca.commandPool = cmd_pool;
-        ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ca.commandBufferCount = 1;
-        vk_check(vkAllocateCommandBuffers(d, &ca, &cmd), "command buffer");
-        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        vk_check(vkCreateFence(d, &fi, nullptr, &fence), "fence");
-    }
-
-    // Runs the module over the cases and returns false when the driver refuses it.
-    bool run(const std::vector<u32>& spirv, std::string& error) {
-        VkDevice d = vk().device;
-        VkDescriptorSetLayout layouts[2] = {set0, set1};
-        VkShaderCreateInfoEXT si{VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
-        si.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        si.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
-        si.codeSize = spirv.size() * 4;
-        si.pCode = spirv.data();
-        si.pName = "main";
-        si.setLayoutCount = 2;
-        si.pSetLayouts = layouts;
-        VkShaderEXT shader = VK_NULL_HANDLE;
-        if (const VkResult r = vkCreateShadersEXT(d, 1, &si, nullptr, &shader); r != VK_SUCCESS) {
-            error = std::format("vkCreateShadersEXT returned {}", static_cast<int>(r));
-            return false;
-        }
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 2;
-        pl.pSetLayouts = layouts;
-        VkPipelineLayout layout;
-        vk_check(vkCreatePipelineLayout(d, &pl, nullptr, &layout), "pipeline layout");
-        vkResetCommandBuffer(cmd, 0);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
-        const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        vkCmdBindShadersEXT(cmd, 1, &stage, &shader);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets, 0, nullptr);
-        vkCmdDispatch(cmd, kCases, 1, 1);
-        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        dep.memoryBarrierCount = 1;
-        dep.pMemoryBarriers = &mb;
-        vkCmdPipelineBarrier2(cmd, &dep);
-        vkEndCommandBuffer(cmd);
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &cmd;
-        vkResetFences(d, 1, &fence);
-        {
-            std::lock_guard lock(vk().queue_lock);
-            vk_check(vkQueueSubmit(vk().queue, 1, &submit, fence), "vkQueueSubmit");
-        }
-        vk_check(vkWaitForFences(d, 1, &fence, VK_TRUE, ~u64{0}), "vkWaitForFences");
-        vmaInvalidateAllocation(vk().vma, state.allocation, 0, VK_WHOLE_SIZE);
-        vkDestroyPipelineLayout(d, layout, nullptr);
-        vkDestroyShaderEXT(d, shader, nullptr);
-        return true;
-    }
-};
 
 // Ulp distance between two finite floats on the ordered-integer line.
 s64 ordered(u32 v) { return (v & 0x80000000u) ? -static_cast<s64>(v & 0x7FFFFFFFu) : static_cast<s64>(v); }
@@ -1093,6 +1067,9 @@ bool float_close(u32 gpu, u32 ref, Judge judge, u32 mode_hint) {
     if (std::isnan(g) || std::isnan(r)) return false;
     if ((gpu & 0x7FFFFFFFu) == 0 && (ref & 0x7FFFFFFFu) == 0) return true;  // the sign of a zero
     if ((gpu & 0x7F800000u) == 0 && (ref & 0x7F800000u) == 0) return true;  // both denormal or zero: the device may flush where the word has no .FTZ
+    // A directed rounding whose exact result is a hair below the smallest normal float: the emulation (from the residual of the operation, which the device flushes when it is below
+    // the smallest denormal) answers the smallest normal where the exact rounding is the largest denormal, which .FTZ turns into zero. One ulp away, before the flush.
+    if (mode_hint != 0 && (ref & 0x7F800000u) == 0 && (gpu & 0x7FFFFFFFu) == 0x00800000u) return true;
     if (judge == Judge::MufuTrig) return std::fabs(g - r) <= 1e-4f;
     const s64 distance = std::llabs(ordered(gpu) - ordered(ref));
     if (judge == Judge::MufuLog) return distance <= 8 || std::fabs(g - r) <= 4.8e-7f;  // log2 near 1 is accurate in absolute terms (2^-21), not in ulps
@@ -1117,9 +1094,7 @@ bool half_pair_close(u32 gpu, u32 ref) {
 int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, JsonWriter& result) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
-    NvnOptions nvn;
-    vk_init(nvn);
-    Gpu gpu;
+    CheckGpu gpu;
     const std::vector<Spec> specs = make_specs();
     struct Tally {
         u64 cases = 0, mismatches = 0, translate_failures = 0, driver_failures = 0, modules = 0, flush_only = 0;
@@ -1154,6 +1129,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
             // the conversions have no Ra: bits 8 to 13 hold their formats; XMAD's immediate form has a 16-bit immediate and no bit 56
             if (spec.op == MxOp::F2F || spec.op == MxOp::F2I || spec.op == MxOp::I2F || spec.op == MxOp::I2I) word &= ~(u64{0xFF} << 8);
             if (spec.op == MxOp::XMAD && spec.form == MxForm::Imm) word &= ~(u64{1} << 56) & ~(u64{7} << 36);
+            if (spec.op == MxOp::CSETP) word &= ~(u64{0xFF} << 8);  // the condition code is at 8..12, not a register
             word |= spec.modifiers(rng);
             if (spec.op == MxOp::SHF_L || spec.op == MxOp::SHF_R) {
                 word &= ~(u64{0xFF} << 39);
@@ -1177,7 +1153,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
             }
             // inputs
             std::vector<State> states(kCases);
-            u32* mapped = static_cast<u32*>(gpu.state.mapped);
+            u32* mapped = gpu.test_words();
             for (u32 c = 0; c < kCases; ++c) {
                 State& s = states[c];
                 for (u32 r = 0; r < kRegs; ++r) s.r[r] = spec.half_inputs ? special_half(rng) : (spec.float_inputs ? special_float(rng) : special_int(rng));
@@ -1198,7 +1174,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
             }
             // one bank for the whole dispatch: the cases share it, so every case uses case 0's bank contents
             for (u32 c = 1; c < kCases; ++c) std::memcpy(states[c].cbuf, states[0].cbuf, sizeof states[0].cbuf);
-            std::memcpy(gpu.bank.mapped, states[0].cbuf, sizeof states[0].cbuf);
+            std::memcpy(gpu.bank_words(kBank), states[0].cbuf, sizeof states[0].cbuf);
             for (u32 c = 0; c < kCases; ++c) {
                 u32* at = mapped + u64{c} * kStride;
                 for (u32 r = 0; r < kRegs; ++r) at[r] = states[c].r[r];
@@ -1206,7 +1182,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
                 for (u32 f = 0; f < 4; ++f) at[kRegs + 7 + f] = states[c].cc[f];
             }
             std::string error;
-            if (!gpu.run(tr.spirv, error)) {
+            if (!gpu.run(tr.spirv, kCases / 32, error)) {
                 ++tally.driver_failures;
                 ++total_driver;
                 if (tally.unsupported.empty()) tally.unsupported = error;
@@ -1271,14 +1247,41 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
         }
     }
 
+    // Forms the translator must decline rather than guess: the flags of a float result (they cannot say a NaN from a number) and the condition codes 24 to 31 of CSETP.
+    u64 declined_checked = 0, declined_accepted = 0;
+    {
+        struct Case {
+            MxOp op;
+            MxForm form;
+            u64 extra;
+        };
+        std::vector<Case> cases = {{MxOp::FADD, MxForm::Reg, u64{1} << 47}, {MxOp::FMUL, MxForm::Reg, u64{1} << 47}, {MxOp::FFMA, MxForm::Reg, u64{1} << 47}, {MxOp::FMNMX, MxForm::Reg, u64{1} << 47},
+                                   {MxOp::F2F, MxForm::Reg, (u64{2} << 8) | (u64{2} << 10) | (u64{1} << 47)}, {MxOp::I2F, MxForm::Reg, (u64{2} << 8) | (u64{1} << 47)},
+                                   {MxOp::FADD32I, MxForm::Imm32, u64{1} << 52}, {MxOp::FMUL32I, MxForm::Imm32, u64{1} << 52}};
+        for (u64 code = 24; code < 32; ++code) cases.push_back({MxOp::CSETP, MxForm::None, code << 8});
+        for (const Case& c : cases) {
+            ShaderStage stage;
+            stage.kind = ShaderKind::Compute;
+            stage.code.insts.push_back(mx_decode((u64{opcode_value(c.op, c.form)} << 48) | (u64{7} << 16) | 0x01 | (c.form == MxForm::Reg ? u64{2} << 20 : 0) | c.extra, 8));
+            stage.code.insts.push_back(mx_decode(0xE30000000007000Full, 16));
+            TranslateOptions topt;
+            topt.alu_test = true;
+            topt.test_register_count = kRegs;
+            ++declined_checked;
+            if (translate_shader(stage, topt).ok) ++declined_accepted;
+        }
+        total_mismatches += declined_accepted;
+    }
+
     result.field("mode", "check_alu").field("ok", total_mismatches == 0 && total_driver == 0);
+    result.field("declined_forms_checked", declined_checked).field("declined_forms_accepted_wrongly", declined_accepted);
     result.field("forms_tested", by_form.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_unsupported).field("modules_the_driver_refused", total_driver);
     result.field("cases_matching_only_the_device_flush_behaviour", total_flush_only);
     result.field("seconds", std::chrono::duration<double>(Clock::now() - started).count());
     result.key("float_bounds").begin_object();
     result.field("fadd_fmul_ffma_fmnmx_fset_fcmp_conversions", "exact (a zero of either sign, any NaN and a pair of denormal or zero results match each other)");
     result.field("denormals", "an instruction without .FTZ may match the flush-everywhere behaviour of the device instead (shaderDenormPreserveFloat32 is false): counted in cases_matching_only_the_device_flush_behaviour");
-    result.field("ffma_and_i2f_directed_rounding", "1 ulp").field("mufu_ex2_rcp_rsq_sqrt", "8 ulp").field("mufu_lg2", "8 ulp or 4.8e-7 absolute").field("mufu_sin_cos", "absolute 1e-4 for arguments up to 4 revolutions");
+    result.field("ffma_and_i2f_directed_rounding", "1 ulp (and the smallest normal where the exact rounding is the largest denormal, which .FTZ flushes)").field("mufu_ex2_rcp_rsq_sqrt", "8 ulp").field("mufu_lg2", "8 ulp or 4.8e-7 absolute").field("mufu_sin_cos", "absolute 1e-4 for arguments up to 4 revolutions");
     result.field("half_precision", "each lane equal, both NaN, or both zero or denormal").end_object();
     result.key("forms").begin_array();
     for (const auto& [name, t] : by_form) {

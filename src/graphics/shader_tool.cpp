@@ -3,16 +3,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <memory>
 #include <print>
 #include <set>
 #include <unordered_map>
 
 #include "common/memory.h"
-#include <memory>
-
 #include "graphics/shader_census.h"
 #include "graphics/shader_create.h"
+#include "graphics/shader_record.h"
 #include "graphics/shader_translate.h"
 #include "graphics/spirv_tools.h"
 #include "graphics/vk_device.h"
@@ -30,13 +31,64 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         std::map<u64, u64> combos;  // --only: bits 35..38 and 48..57 together (what the modifiers of the form are)
     };
     std::map<std::string, Use> uses;
+    // --only "A,B@53-56,50-52": the forms whose name contains A or B; after the '@', bit ranges (low-high) whose values are counted per form
+    std::string name_filter = options.only;
+    std::vector<std::pair<unsigned, unsigned>> ranges;
+    if (const size_t at = options.only.find('@'); at != std::string::npos) {
+        name_filter = options.only.substr(0, at);
+        for (size_t from = at + 1; from < options.only.size();) {
+            const size_t comma = std::min(options.only.find(',', from), options.only.size());
+            const std::string range = options.only.substr(from, comma - from);
+            const size_t dash = range.find('-');
+            if (dash != std::string::npos) ranges.emplace_back(static_cast<unsigned>(std::stoul(range.substr(0, dash))), static_cast<unsigned>(std::stoul(range.substr(dash + 1))));
+            from = comma + 1;
+        }
+    }
+    std::map<std::string, std::vector<std::map<u64, u64>>> field_values;
+    std::map<std::string, u64> control_words;  // "slot:word index:value" -> stages (the control sections' words, to see which differ between stages)
+    auto wanted_form = [&](const std::string& name) {
+        if (name_filter.empty()) return true;
+        for (size_t from = 0; from <= name_filter.size();) {
+            const size_t comma = std::min(name_filter.find(',', from), name_filter.size());
+            if (name.find(name_filter.substr(from, comma - from)) != std::string::npos) return true;
+            from = comma + 1;
+        }
+        return false;
+    };
     shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
+        for (u32 w = 0; w < 72 && blob.control.size() >= 288; ++w)
+            ++control_words[std::format("slot {} word {:02} = 0x{:08x}", blob.slot, w, load<u32>(blob.control.data() + 4 * w))];
+        for (u32 w = 0; w < 64 && blob.record.size() >= 256; ++w) {  // the stage record's small words (sizes and counts; not the offsets, which differ everywhere)
+            const u32 value = load<u32>(blob.record.data() + 4 * w);
+            if (value < 0x10000) ++control_words[std::format("record slot {} word {:02} = 0x{:08x}", blob.slot, w, value)];
+        }
         ShaderStage stage;
         std::string problem;
         if (!shader_blob_to_stage(blob, stage, problem)) return;
+        if (blob.slot == 5 && blob.record.size() >= 256) {  // the compute stages: the record's words 48 to 50 against the thread ids the code reads (is it the workgroup size?)
+            bool uses_y = false, uses_z = false, uses_barrier = false, uses_shared = false;
+            for (const MxInst& inst : stage.code.insts) {
+                if (!inst.known()) continue;
+                if (inst.op == MxOp::S2R) {
+                    const u64 sr = mx_bits(inst.word, 20, 8);
+                    uses_y |= sr == 0x22;
+                    uses_z |= sr == 0x23;
+                }
+                uses_barrier |= inst.op == MxOp::BAR;
+                uses_shared |= inst.op == MxOp::LDS || inst.op == MxOp::STS || inst.op == MxOp::ATOMS;
+            }
+            ++control_words[std::format("compute crosstab = record words 48 to 50: {}x{}x{}; reads tid.y {}, tid.z {}; BAR {}, shared memory {}", load<u32>(blob.record.data() + 4 * 48), load<u32>(blob.record.data() + 4 * 49),
+                                        load<u32>(blob.record.data() + 4 * 50), uses_y, uses_z, uses_barrier, uses_shared)];
+        }
         for (const MxInst& inst : stage.code.insts) {
             if (!inst.known()) continue;
-            Use& u = uses[std::format("{}.{}", mx_name(inst.op), mx_form_name(inst.form))];
+            const std::string form_name = std::format("{}.{}", mx_name(inst.op), mx_form_name(inst.form));
+            if (!ranges.empty() && wanted_form(form_name)) {
+                auto& histograms = field_values[form_name];
+                histograms.resize(ranges.size());
+                for (size_t r = 0; r < ranges.size(); ++r) ++histograms[r][mx_bits(inst.word, ranges[r].first, ranges[r].second - ranges[r].first + 1)];
+            }
+            Use& u = uses[form_name];
             if (u.count++ == 0) u.example = std::format("{}@0x{:x}", blob.hash.substr(0, 12), inst.offset + stage.code_start);
             u.any |= inst.word;
             u.all &= inst.word;
@@ -46,17 +98,90 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         }
     });
     result.field("mode", "survey").field("ok", true);
+    if (name_filter == "imap") {  // --only imap: where in the pixel SPH is the generic input map? Score every start bit by how well it agrees with the IPA modes of the stage
+        std::vector<u64> agree(400), total(400);
+        std::map<std::string, u64> crosstab;
+        shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
+            ShaderStage stage;
+            std::string problem;
+            if (blob.slot != 4 || !shader_blob_to_stage(blob, stage, problem) || !stage.has_sph) return;
+            auto bits = [&](u32 at, u32 n) { u32 v = 0; for (u32 k = 0; k < n; ++k) v |= ((stage.sph.words[(at + k) / 32] >> ((at + k) % 32)) & 1u) << k; return v; };
+            std::map<u32, u32> classes_of_location;  // location -> bit mask of the imap values its used components have
+            for (const MxInst& inst : stage.code.insts) {
+                if (inst.op != MxOp::IPA || !inst.known()) continue;
+                const u32 address = static_cast<u32>(mx_bits(inst.word, 28, 10)), mode = static_cast<u32>(mx_bits(inst.word, 54, 2));
+                if (address < 0x80 || address >= 0x280) continue;
+                const u32 loc = (address - 0x80) / 16, comp = ((address - 0x80) / 4) % 4;
+                classes_of_location[loc] |= 1u << bits(192 + 8 * loc + 2 * comp, 2);
+                ++crosstab[std::format("IPA mode {} (sample {}) with imap value {}", mode, mx_bits(inst.word, 52, 2), bits(192 + 8 * loc + 2 * comp, 2))];
+                for (u32 base = 0; base + 256 <= 640 && base < 400; ++base) {
+                    const u32 v = bits(base + 8 * loc + 2 * comp, 2);
+                    const bool constant = mode == 2;
+                    ++total[base];
+                    if (constant ? v == 1 : (v == 2 || v == 3)) ++agree[base];
+                }
+            }
+            for (const auto& [loc, mask] : classes_of_location) ++crosstab[std::format("locations whose used components have imap classes mask 0x{:x}", mask)];
+        });
+        result.key("imap_base_scores").begin_array();
+        std::vector<std::pair<double, u32>> scores;
+        for (u32 b = 0; b < 400; ++b) if (total[b]) scores.emplace_back(static_cast<double>(agree[b]) / static_cast<double>(total[b]), b);
+        std::sort(scores.rbegin(), scores.rend());
+        for (size_t i = 0; i < 6 && i < scores.size(); ++i) result.value(std::format("base bit {}: {:.4f} of {} IPAs agree", scores[i].second, scores[i].first, total[scores[i].second]));
+        result.end_array();
+        result.key("ipa_mode_against_imap").begin_array();
+        for (const auto& [k, n] : crosstab) result.value(std::format("{}: {}", k, n));
+        result.end_array();
+        return 0;
+    }
+    if (name_filter == "warp") {  // --only warp: the stages with SHFL, VOTE or FSWZADD, and how many of those instructions can run with only some of a warp's lanes active
+        u64 stages_with_ops = 0, stages_with_divergent = 0, ops = 0, divergent = 0, unresolved = 0, stages_with_divergent_pixel = 0, stages_with_divergent_compute = 0, resolved_stages = 0, resolved_divergent_stages = 0;
+        std::map<std::string, u64> by_op;
+        shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
+            ShaderStage stage;
+            std::string problem;
+            if (!shader_blob_to_stage(blob, stage, problem)) return;
+            const WarpUse use = shader_warp_use(stage);
+            if (!use.ops) return;
+            ++stages_with_ops;
+            ops += use.ops;
+            divergent += use.divergent;
+            if (!use.resolved) ++unresolved;
+            else ++resolved_stages;
+            if (use.resolved && use.divergent) ++resolved_divergent_stages;
+            if (use.divergent) {
+                ++stages_with_divergent;
+                if (blob.slot == 4) ++stages_with_divergent_pixel;
+                if (blob.slot == 5) ++stages_with_divergent_compute;
+            }
+            for (const MxInst& inst : stage.code.insts)
+                if (inst.known() && (inst.op == MxOp::SHFL || inst.op == MxOp::VOTE || inst.op == MxOp::FSWZADD)) ++by_op[std::string(mx_name(inst.op)) + (inst.predicated() ? " (guarded)" : "")];
+        });
+        result.key("warp_operations").begin_object().field("stages_with_warp_operations", stages_with_ops).field("instructions", ops).field("stages_with_an_instruction_in_divergent_code", stages_with_divergent);
+        result.field("divergent_instructions", divergent).field("stages_whose_reconvergence_stack_does_not_resolve_statically", unresolved);
+        result.field("stages_with_a_statically_resolved_stack", resolved_stages).field("of_them_with_an_instruction_in_divergent_code", resolved_divergent_stages);
+        result.field("divergent_stages_pixel", stages_with_divergent_pixel).field("divergent_stages_compute", stages_with_divergent_compute).end_object();
+        result.key("by_instruction").begin_array();
+        for (const auto& [k, n] : by_op) result.value(std::format("{}: {}", k, n));
+        result.end_array();
+        return 0;
+    }
+    if (name_filter == "control") {  // --only control: which control-section words differ between the distinct code blobs, per stage slot
+        result.key("control_section_words").begin_array();
+        std::map<std::string, std::vector<std::pair<std::string, u64>>> by_word;
+        for (const auto& [key, n] : control_words) by_word[key.substr(0, key.find(" =") )].emplace_back(key.substr(key.find("= ") + 2), n);
+        for (const auto& [word, values] : by_word)
+            if (values.size() > 1) {
+                std::string text = word + ":";
+                for (const auto& [v, n] : values) text += std::format(" {}={}", v, n);
+                result.value(text);
+            }
+        result.end_array();
+        return 0;
+    }
     result.key("forms").begin_array();
     for (const auto& [name, u] : uses) {
-        if (!options.only.empty()) {  // --only a,b: the forms whose name contains any of the texts
-            bool wanted = false;
-            for (size_t from = 0; from <= options.only.size() && !wanted;) {
-                const size_t comma = std::min(options.only.find(',', from), options.only.size());
-                wanted = name.find(options.only.substr(from, comma - from)) != std::string::npos;
-                from = comma + 1;
-            }
-            if (!wanted) continue;
-        }
+        if (!wanted_form(name)) continue;
         result.begin_object().field("form", name).field("count", u.count).field("example", u.example).field("bits_ever_set", std::format("0x{:016x}", u.any)).field("bits_always_set", std::format("0x{:016x}", u.all));
         result.key("bit_counts_from_bit_0").begin_array();  // how many of the form's words have each bit set
         for (u32 b = 0; b < 64; ++b) result.value(u.bit_count[b]);
@@ -66,6 +191,17 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
             std::vector<std::pair<u64, u64>> c(u.combos.begin(), u.combos.end());
             std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
             for (size_t i = 0; i < c.size() && i < 30; ++i) result.value(std::format("{:x}:{}", c[i].first, c[i].second));
+            result.end_array();
+        }
+        if (const auto it = field_values.find(name); it != field_values.end()) {
+            result.key("fields").begin_array();
+            for (size_t r = 0; r < it->second.size(); ++r) {
+                std::vector<std::pair<u64, u64>> values(it->second[r].begin(), it->second[r].end());
+                std::sort(values.begin(), values.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                std::string text = std::format("bits {}-{}:", ranges[r].first, ranges[r].second);
+                for (size_t k = 0; k < values.size() && k < 24; ++k) text += std::format(" {:x}={}", values[k].first, values[k].second);
+                result.value(text);
+            }
             result.end_array();
         }
         result.key("bits_44_to_58").begin_array();
@@ -131,7 +267,9 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     std::map<std::string, Queue> queue;
     u64 stages = 0, translated = 0, blocked = 0, malformed = 0, invalid = 0, files_changed = 0, files_unchanged = 0, files_removed = 0;
     u64 tier_counts[3] = {}, by_kind[kShaderKindCount] = {}, translated_by_kind[kShaderKindCount] = {};
+    u64 subgroup_stages = 0, lockstep_stages = 0;  // stages with SHFL or VOTE; of them the ones whose dispatcher holds the lanes together (they need maximal reconvergence)
     std::vector<std::string> invalid_messages, malformed_messages;
+    std::map<std::string, std::pair<u64, std::string>> invalid_kinds;  // the first line of a validator message with its numbers replaced -> stages, the first one's hash
     double translate_seconds = 0, validate_seconds = 0;
     bool validator_available = true;
     std::string validator_why;
@@ -141,6 +279,53 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     std::unique_ptr<ShaderObjectCreator> creator;
     if (options.create) creator = std::make_unique<ShaderObjectCreator>();
     std::vector<std::string> create_failures;
+    u64 flush_stages = 0, flush_bytes_tracked = 0, flush_bytes_plain = 0, flush_objects_plain = 0, flush_failed_plain = 0;
+    double flush_seconds_tracked = 0, flush_seconds_plain = 0;
+
+    // The records (shader_record.h): validated modules, and created ones. A salted run is a measurement of cold work: it reads and writes no record.
+    // (`--full` with `--only` would replace the record by the few stages of the run: it neither reads nor writes one then)
+    const bool records_on = options.salt == 0 && !(options.full && !options.only.empty());
+    const bool ignore_records = options.full || !records_on;
+    ShaderRecord validated(directory / "validated.tsv", "SPIRV-Tools " + spirv_tools_version(), ignore_records);
+    ShaderRecord created(directory / "created.tsv", std::format("translator {}; {}", kShaderTranslatorVersion, creator ? vk_driver_key() : "no driver"), ignore_records || !creator);
+    RecordCounts validation, creation;
+    // The compile threads and what is waiting for them, settled in submission order.
+    std::unique_ptr<CompileQueue> compiler;
+    if (creator)
+        compiler = std::make_unique<CompileQueue>(
+            [&](ShaderKind kind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error) {
+                VkShaderEXT made = VK_NULL_HANDLE;
+                const bool ok = creator->compile(kind, spirv, made, error);
+                if (made) vkDestroyShaderEXT(vk().device, made, nullptr);
+                shader = VK_NULL_HANDLE;
+                return ok;
+            },
+            options.threads, 12);
+    struct Pending {
+        u64 ticket;
+        std::string hash, name;
+        bool plain;  // the module without the flush tracking (--flush-compare)
+    };
+    std::deque<Pending> pending;
+    auto settle_front = [&] {
+        const Pending p = pending.front();
+        pending.pop_front();
+        const CompileQueue::Result res = compiler->wait(p.ticket);
+        creator->note(res.ok, res.seconds);
+        if (p.plain) {
+            ++(res.ok ? flush_objects_plain : flush_failed_plain);
+            flush_seconds_plain += res.seconds;
+            return;
+        }
+        if (options.flush_compare) flush_seconds_tracked += res.seconds;
+        if (res.ok) {
+            created.add(p.hash);
+        } else {
+            created.remove(p.hash);
+            ++creation.failed;
+            if (create_failures.size() < 10) create_failures.push_back(p.name + ": " + res.error);
+        }
+    };
 
     shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
         if (!options.only.empty() && !blob.hash.starts_with(options.only)) return;
@@ -157,7 +342,9 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             return;
         }
         const auto t0 = Clock::now();
-        TranslateResult r = translate_shader(stage);
+        TranslateOptions topt;
+        topt.cache_salt = options.salt;
+        TranslateResult r = translate_shader(stage, topt);
         translate_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
         row.iface = r.iface;
         row.tier = r.iface.tier;
@@ -180,37 +367,88 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         }
         if (!r.iface.unsupported.empty()) ++blocked;
         if (r.ok) {
-            const auto v0 = Clock::now();
+            // The record of validated modules: a module spirv-val accepted before (same SPIRV-Tools) is not validated again, except the fixed sample of one in 32.
+            const std::string module_hash = shader_module_hash(r.spirv);
+            const bool recorded_valid = validated.has(module_hash), sampled_valid = recorded_valid && ShaderRecord::sampled(module_hash);
+            ++validation.total;
             std::string message;
-            bool available = true;
-            const bool valid = spirv_validate(r.spirv, message, available);
-            validate_seconds += std::chrono::duration<double>(Clock::now() - v0).count();
+            bool available = true, valid = true;
+            if (recorded_valid && !sampled_valid) {
+                ++validation.from_record;
+            } else {
+                (sampled_valid ? validation.sampled : validation.done) += 1;
+                const auto v0 = Clock::now();
+                valid = spirv_validate(r.spirv, message, available);
+                validate_seconds += std::chrono::duration<double>(Clock::now() - v0).count();
+                if (available) {
+                    if (valid) validated.add(module_hash);
+                    else validated.remove(module_hash);  // one the record held that fails when it is sampled again: the record no longer tells the truth
+                }
+            }
             if (!available) {
                 validator_available = false;
                 validator_why = message;
             } else if (!valid) {
                 ++invalid;
                 if (invalid_messages.size() < 10) invalid_messages.push_back(blob.hash.substr(0, 12) + ": " + message);
+                {  // the kinds of message: the first line with every number replaced, counted, with one example stage each
+                    std::string kind = message.substr(0, message.find('\n')), normalized;
+                    for (const char c : kind)
+                        if (!(c >= '0' && c <= '9') || normalized.empty() || !(normalized.back() == '#')) normalized += (c >= '0' && c <= '9') ? '#' : c;
+                    auto& entry = invalid_kinds[normalized];
+                    if (entry.first++ == 0) entry.second = blob.hash;
+                }
             } else {
                 if (creator) {
-                    std::string why;
-                    if (!creator->add(blob.hash, row.kind, r.spirv, why) && create_failures.size() < 10) create_failures.push_back(blob.hash.substr(0, 12) + ": " + why);
+                    // The record of created modules: one the driver took before (same translator, device and driver) is not sent again, except the fixed sample of one in 32. The
+                    // object is destroyed at once by the compile threads: the run only shows that the driver accepts it (10,673 of them kept would hold about 4 GB of driver memory).
+                    ++creation.total;
+                    const bool recorded = created.has(module_hash), sampled = recorded && ShaderRecord::sampled(module_hash);
+                    if (recorded && !sampled) {
+                        ++creation.from_record;
+                    } else {
+                        (sampled ? creation.sampled : creation.done) += 1;
+                        pending.push_back({compiler->submit(row.kind, r.spirv), module_hash, blob.hash.substr(0, 12), false});
+                    }
                 }
+                if (options.flush_compare) {
+                    // the same stage without the .FTZ flush tracking: every flush written out
+                    TranslateOptions plain = topt;
+                    plain.no_flush_tracking = true;
+                    TranslateResult u = translate_shader(stage, plain);
+                    if (u.ok) {
+                        ++flush_stages;
+                        flush_bytes_tracked += r.spirv.size() * 4;
+                        flush_bytes_plain += u.spirv.size() * 4;
+                        if (creator) pending.push_back({compiler->submit(row.kind, std::move(u.spirv)), module_hash, blob.hash.substr(0, 12), true});
+                    }
+                }
+                while (pending.size() > 24) settle_front();
                 row.ok = true;
                 ++translated;
                 ++translated_by_kind[blob.slot];
                 ++tier_counts[static_cast<u32>(r.iface.tier)];
+                subgroup_stages += r.iface.subgroup_ops;
+                lockstep_stages += r.iface.requires_maximal_reconvergence;
                 std::vector<u8> bytes(r.spirv.size() * 4);
                 std::memcpy(bytes.data(), r.spirv.data(), bytes.size());
                 row.spirv_bytes = bytes.size();
                 spirv_total += bytes.size();
-                const fs::path file = directory / (blob.hash + ".spv");
-                kept.insert(blob.hash + ".spv");
-                (write_if_changed(file, bytes) ? files_changed : files_unchanged) += 1;
+                if (options.salt == 0) {  // a salted run is a measurement: its modules (a different generator word) are not the files
+                    const fs::path file = directory / (blob.hash + ".spv");
+                    kept.insert(blob.hash + ".spv");
+                    (write_if_changed(file, bytes) ? files_changed : files_unchanged) += 1;
+                }
             }
         }
         rows.push_back(std::move(row));
     });
+
+    while (!pending.empty()) settle_front();
+    if (records_on) {
+        validated.save();
+        if (creator) created.save();
+    }
 
     // the index, and the files of stages that no longer translate
     std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\n";
@@ -238,7 +476,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                              r.blocks, r.instructions, r.spirv_bytes, r.iface.banks_used, r.iface.reads_c1 ? 1 : 0, r.iface.indirect_c1 ? 1 : 0, interface_text(r.iface.inputs), interface_text(r.iface.outputs),
                              r.iface.color_targets, flags.empty() ? "-" : flags, unsupported.empty() ? "-" : unsupported);
     }
-    if (options.only.empty()) {
+    if (options.only.empty() && options.salt == 0) {
         std::vector<u8> bytes(index.begin(), index.end());
         (write_if_changed(directory / "index.tsv", bytes) ? files_changed : files_unchanged) += 1;
         for (const auto& entry : fs::directory_iterator(directory, ignored)) {
@@ -253,7 +491,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     std::vector<std::pair<std::string, Queue>> ranked(queue.begin(), queue.end());
     std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second.stages != b.second.stages ? a.second.stages > b.second.stages : a.first < b.first; });
     const double total_seconds = std::chrono::duration<double>(Clock::now() - started).count();
-    const bool ok = validator_available && invalid == 0 && malformed == 0;
+    const bool ok = validator_available && invalid == 0 && malformed == 0 && blocked == 0;
     result.field("mode", "translate").field("ok", ok);
     result.key("stages").begin_object().field("distinct", stages).field("translated_and_valid", translated).field("blocked_by_unsupported_instructions", blocked).field("malformed", malformed);
     result.field("invalid_spirv", invalid).field("spirv_validator_available", validator_available);
@@ -263,12 +501,16 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     result.end_object().end_object();
     result.key("control_flow").begin_object().field("straight", tier_counts[0]).field("structured", tier_counts[1]).field("dispatcher", tier_counts[2]);
     result.field("note", "straight is a single block; structured counts straight too in the brief's sense (structured or straight vs dispatcher): see structured_or_straight").field("structured_or_straight", tier_counts[0] + tier_counts[1]).end_object();
+    result.key("subgroup_operations").begin_object().field("stages_with_shfl_or_vote", subgroup_stages).field("of_them_dispatcher_stages_that_hold_the_lanes_together_and_need_maximal_reconvergence", lockstep_stages).end_object();
     result.key("timing").begin_object().field("translate_seconds", translate_seconds).field("validate_seconds", validate_seconds).field("total_seconds", total_seconds).field("instructions_translated_or_attempted", instructions_total);
     result.field("spirv_bytes", spirv_total).end_object();
     result.key("files").begin_object().field("directory", display(directory)).field("written_changed", files_changed).field("unchanged", files_unchanged).field("removed", files_removed).end_object();
     result.key("m3b_queue").begin_array();
     for (const auto& [what, q] : ranked)
         result.begin_object().field("blocker", what).field("stages_blocked", q.stages).field("instances", q.instances).field("example_stage", q.example_hash).field("example_offset", std::format("0x{:x}", q.example_offset)).end_object();
+    result.end_array();
+    result.key("invalid_kinds").begin_array();
+    for (const auto& [kind, entry] : invalid_kinds) result.value(std::format("{} x {} (stage {})", entry.first, kind, entry.second.substr(0, 12)));
     result.end_array();
     result.key("first_invalid").begin_array();
     for (const std::string& m : invalid_messages) result.value(m);
@@ -277,15 +519,37 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     result.end_array();
     std::println(stderr, "shader translate: {} stages, {} translated and valid, {} blocked, {} invalid, {} malformed; structured/straight {} dispatcher {}; translate {:.1f} s, validate {:.1f} s", stages, translated, blocked, invalid, malformed,
                  tier_counts[0] + tier_counts[1], tier_counts[2], translate_seconds, validate_seconds);
+    if (options.flush_compare) {
+        result.key("flush_tracking_comparison").begin_object().field("stages", flush_stages);
+        result.field("spirv_bytes_with_tracking", flush_bytes_tracked).field("spirv_bytes_without_tracking", flush_bytes_plain);
+        result.field("bytes_saved_percent", flush_bytes_plain ? 100.0 * (static_cast<double>(flush_bytes_plain) - static_cast<double>(flush_bytes_tracked)) / static_cast<double>(flush_bytes_plain) : 0.0);
+        if (creator) {
+            result.field("driver_seconds_with_tracking", flush_seconds_tracked).field("driver_seconds_without_tracking", flush_seconds_plain);
+            result.field("cold", options.salt != 0).field("salt", options.salt);
+        }
+        result.end_object();
+        std::println(stderr, "flush tracking: {} stages, {} bytes with, {} without ({:.1f} % saved); driver {:.1f} s with, {:.1f} s without{}", flush_stages, flush_bytes_tracked, flush_bytes_plain,
+                     flush_bytes_plain ? 100.0 * (static_cast<double>(flush_bytes_plain) - static_cast<double>(flush_bytes_tracked)) / static_cast<double>(flush_bytes_plain) : 0.0, flush_seconds_tracked, flush_seconds_plain,
+                     options.salt ? " (salted: cold)" : "");
+    }
+    result.key("validation").begin_object().field("modules", validation.total).field("from_record", validation.from_record).field("sampled_again", validation.sampled).field("validated_now", validation.done);
+    result.field("seconds", validate_seconds).field("spirv_tools", spirv_tools_version()).field("record", records_on ? (options.full ? "ignored (--full)" : "used") : "not used (salted run, or --full with --only)").end_object();
     bool create_ok = true;
     if (creator) {
-        create_ok = creator->failed() == 0;
-        result.key("create").begin_object().field("shader_objects_created", creator->created()).field("failed", creator->failed()).field("driver_compile_seconds", creator->seconds());
+        // the modules without the flush tracking (--flush-compare) are made by the same creator: they are not counted here
+        create_ok = creation.failed == 0;
+        const u64 accepted = creation.total - creation.failed;  // recorded, sampled again and new
+        result.key("create").begin_object().field("shader_objects_created", accepted).field("failed", creation.failed).field("from_record", creation.from_record).field("sampled_again", creation.sampled);
+        result.field("compiled_now", creation.done).field("driver_compile_seconds", creator->seconds() - flush_seconds_plain).field("threads", compiler->threads()).field("salt", options.salt);
+        result.field("record", records_on ? (options.full ? "ignored (--full)" : "used") : "not used (salted run, or --full with --only)").field("driver", vk_driver_key());
         result.field("device", std::string(vk().properties.deviceName)).key("first_failures").begin_array();
         for (const std::string& m : create_failures) result.value(m);
         result.end_array().end_object();
-        std::println(stderr, "shader create: {} shader objects, {} failed, {:.1f} s in the driver", creator->created(), creator->failed(), creator->seconds());
+        std::println(stderr, "shader create: {} shader objects ({} from the record, {} sampled again, {} compiled now), {} failed, {:.1f} s in the driver ({} threads)", accepted, creation.from_record, creation.sampled, creation.done,
+                     creation.failed, creator->seconds() - flush_seconds_plain, compiler->threads());
     }
+    result.key("memory").begin_object().field("peak_private_bytes", memory_use().peak_private_bytes).field("peak_working_set_bytes", memory_use().peak_working_set).end_object();
+    std::println(stderr, "shader validation: {} modules, {} from the record, {} sampled again, {} validated now, {:.1f} s", validation.total, validation.from_record, validation.sampled, validation.done, validate_seconds);
     return ok && create_ok ? 0 : 1;
 }
 

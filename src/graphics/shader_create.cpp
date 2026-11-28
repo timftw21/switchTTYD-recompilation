@@ -2,9 +2,15 @@
 
 #include "graphics/shader_create.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <format>
+#include <map>
+#include <mutex>
+#include <thread>
 
 #include "graphics/vk_device.h"
 
@@ -12,10 +18,10 @@ namespace ttyd {
 
 struct ShaderObjectCreator::State {
     VkDescriptorSetLayout global = VK_NULL_HANDLE;        // set 0
-    VkDescriptorSetLayout empty = VK_NULL_HANDLE;         // a set a stage does not use
-    VkDescriptorSetLayout banks[kShaderKindCount] = {};   // set 1 + stage
+    VkDescriptorSetLayout banks[kShaderKindCount] = {};   // set 1 + stage: the constant banks, visible to that stage
     VkPushConstantRange push{VK_SHADER_STAGE_ALL, 0, 128};
     std::vector<VkShaderEXT> objects;
+    std::mutex lock;  // the counters and the list of kept objects: modules are compiled from several threads (CompileQueue)
 };
 
 namespace {
@@ -37,16 +43,17 @@ ShaderObjectCreator::ShaderObjectCreator() : state_(new State()) {
     NvnOptions options;
     vk_init(options);
     VkDevice device = vk().device;
-    // set 0: sampled images (1D, 2D, 2D array, 3D, cube, cube array), samplers, storage images (1D, 2D, 2D array, 3D, cube as 2D array); the last binding has a variable count
+    // set 0: sampled images (1D, 2D, 2D array, 3D, cube, cube array), samplers, storage images (1D, 2D, 2D array, 3D, cube as 2D array), and the table of view types (binding
+    // 12: one word per texture id, a storage buffer). Fixed counts (no variable count); all update-after-bind and partially bound.
     constexpr u32 kSampled = 65536, kSamplers = 4096, kStorage = 4096;
-    std::array<VkDescriptorSetLayoutBinding, 12> bindings{};
-    std::array<VkDescriptorBindingFlags, 12> flags{};
-    for (u32 b = 0; b < 12; ++b) {
+    std::array<VkDescriptorSetLayoutBinding, 13> bindings{};
+    std::array<VkDescriptorBindingFlags, 13> flags{};
+    for (u32 b = 0; b < 13; ++b) {
         bindings[b].binding = b;
-        bindings[b].descriptorType = b < 6 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : (b == 6 ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        bindings[b].descriptorCount = b < 6 ? kSampled : (b == 6 ? kSamplers : kStorage);
+        bindings[b].descriptorType = b < 6 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : (b == 6 ? VK_DESCRIPTOR_TYPE_SAMPLER : (b == 12 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE));
+        bindings[b].descriptorCount = b < 6 ? kSampled : (b == 6 ? kSamplers : (b == 12 ? 1 : kStorage));
         bindings[b].stageFlags = VK_SHADER_STAGE_ALL;
-        flags[b] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | (b == 11 ? VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT : 0);
+        flags[b] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
     }
     VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     binding_flags.bindingCount = static_cast<u32>(flags.size());
@@ -57,8 +64,6 @@ ShaderObjectCreator::ShaderObjectCreator() : state_(new State()) {
     info.bindingCount = static_cast<u32>(bindings.size());
     info.pBindings = bindings.data();
     vk_check(vkCreateDescriptorSetLayout(device, &info, nullptr, &state_->global), "vkCreateDescriptorSetLayout (global)");
-    VkDescriptorSetLayoutCreateInfo empty{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    vk_check(vkCreateDescriptorSetLayout(device, &empty, nullptr, &state_->empty), "vkCreateDescriptorSetLayout (empty)");
     // set 1 + stage: the constant banks 0 and 2 to 17 as uniform buffers (null descriptors allowed: partially bound)
     for (u32 k = 0; k < kShaderKindCount; ++k) {
         std::array<VkDescriptorSetLayoutBinding, 17> banks{};
@@ -88,19 +93,20 @@ ShaderObjectCreator::~ShaderObjectCreator() {
     VkDevice device = vk().device;
     for (VkShaderEXT s : state_->objects) vkDestroyShaderEXT(device, s, nullptr);
     for (VkDescriptorSetLayout l : state_->banks) vkDestroyDescriptorSetLayout(device, l, nullptr);
-    vkDestroyDescriptorSetLayout(device, state_->empty, nullptr);
     vkDestroyDescriptorSetLayout(device, state_->global, nullptr);
     delete state_;
 }
 
-bool ShaderObjectCreator::add(const std::string& hash, ShaderKind kind, const std::vector<u32>& spirv, std::string& error) {
-    (void)hash;
-    // the layouts a stage's pipeline layout has: set 0, empty sets up to its own, its banks
-    const u32 own = 1 + static_cast<u32>(kind);
-    std::array<VkDescriptorSetLayout, 8> layouts{};
+VkDescriptorSetLayout ShaderObjectCreator::global_layout() const { return state_->global; }
+VkDescriptorSetLayout ShaderObjectCreator::bank_layout(u32 stage_kind) const { return state_->banks[stage_kind]; }
+VkPushConstantRange ShaderObjectCreator::push_range() const { return state_->push; }
+
+bool ShaderObjectCreator::compile(ShaderKind kind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error) const {
+    // Every stage uses the same seven set layouts, in the same order, with the same push constant range, so that a vertex and a pixel stage drawn together have compatible
+    // layouts for every set (shader_translate.h: M4 binds with this one pipeline layout): set 0 the global arrays, set 1 + stage the banks of that stage.
+    std::array<VkDescriptorSetLayout, 1 + kShaderKindCount> layouts{};
     layouts[0] = state_->global;
-    for (u32 s = 1; s < own; ++s) layouts[s] = state_->empty;
-    layouts[own] = state_->banks[static_cast<u32>(kind)];
+    for (u32 k = 0; k < kShaderKindCount; ++k) layouts[1 + k] = state_->banks[k];
     VkShaderCreateInfoEXT info{VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
     info.stage = stage_bit(kind);
     info.nextStage = kind == ShaderKind::Vertex ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_FRAGMENT_BIT) : 0;
@@ -108,22 +114,134 @@ bool ShaderObjectCreator::add(const std::string& hash, ShaderKind kind, const st
     info.codeSize = spirv.size() * 4;
     info.pCode = spirv.data();
     info.pName = "main";
-    info.setLayoutCount = own + 1;
+    // A compute shader runs 32 invocations to a subgroup, as Maxwell's warp does (the shuffles, votes and lane masks of SHFL, VOTE and S2R assume it).
+    VkShaderRequiredSubgroupSizeCreateInfoEXT subgroup{VK_STRUCTURE_TYPE_SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
+    subgroup.requiredSubgroupSize = 32;
+    if (kind == ShaderKind::Compute) info.pNext = &subgroup;
+    info.setLayoutCount = static_cast<u32>(layouts.size());
     info.pSetLayouts = layouts.data();
     info.pushConstantRangeCount = 1;
     info.pPushConstantRanges = &state_->push;
-    VkShaderEXT shader = VK_NULL_HANDLE;
-    const auto started = std::chrono::steady_clock::now();
+    shader = VK_NULL_HANDLE;
     const VkResult r = vkCreateShadersEXT(vk().device, 1, &info, nullptr, &shader);
-    seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     if (r != VK_SUCCESS) {
-        ++failed_;
         error = std::format("vkCreateShadersEXT returned {}", static_cast<int>(r));
         return false;
     }
-    ++created_;
-    state_->objects.push_back(shader);
     return true;
+}
+
+void ShaderObjectCreator::note(bool ok, double seconds) {
+    std::lock_guard lock(state_->lock);
+    (ok ? created_ : failed_) += 1;
+    seconds_ += seconds;
+}
+
+bool ShaderObjectCreator::add(const std::string& hash, ShaderKind kind, const std::vector<u32>& spirv, std::string& error, bool keep) {
+    (void)hash;
+    VkShaderEXT shader = VK_NULL_HANDLE;
+    const auto started = std::chrono::steady_clock::now();
+    const bool ok = compile(kind, spirv, shader, error);
+    note(ok, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    if (!ok) return false;
+    if (keep) {
+        std::lock_guard lock(state_->lock);
+        state_->objects.push_back(shader);
+    } else {
+        vkDestroyShaderEXT(vk().device, shader, nullptr);
+    }
+    return true;
+}
+
+// ---- the compile queue ---------------------------------------------------------------------------------------------------------------------------------------
+
+struct CompileQueue::Impl {
+    Compile compile;
+    u32 threads = 1, window = 8;
+    std::mutex lock;
+    std::condition_variable work_ready, space_free, result_ready;
+    struct Job {
+        u64 ticket;
+        ShaderKind kind;
+        std::vector<u32> spirv;
+    };
+    std::deque<Job> jobs;
+    std::map<u64, Result> results;
+    u64 next_ticket = 0;
+    u32 in_flight = 0;  // queued or compiling
+    bool stop = false;
+    std::vector<std::thread> workers;
+
+    Result run(const Job& job) {
+        Result r;
+        const auto started = std::chrono::steady_clock::now();
+        r.ok = compile(job.kind, job.spirv, r.shader, r.error);
+        r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        return r;
+    }
+    void work() {
+        std::unique_lock guard(lock);
+        for (;;) {
+            work_ready.wait(guard, [&] { return stop || !jobs.empty(); });
+            if (jobs.empty()) return;  // stopped, and nothing left
+            Job job = std::move(jobs.front());
+            jobs.pop_front();
+            guard.unlock();
+            Result r = run(job);
+            guard.lock();
+            results[job.ticket] = std::move(r);
+            --in_flight;
+            result_ready.notify_all();
+            space_free.notify_all();
+        }
+    }
+};
+
+CompileQueue::CompileQueue(Compile compile, u32 threads, u32 window) : impl_(new Impl()) {
+    impl_->compile = std::move(compile);
+    impl_->threads = std::clamp<u32>(threads, 1, 3);  // the user's limit: the build's three jobs
+    impl_->window = std::max<u32>(window, impl_->threads);
+    if (impl_->threads > 1)
+        for (u32 i = 0; i < impl_->threads; ++i) impl_->workers.emplace_back([this] { impl_->work(); });
+}
+
+CompileQueue::~CompileQueue() {
+    {
+        std::lock_guard guard(impl_->lock);
+        impl_->stop = true;
+    }
+    impl_->work_ready.notify_all();
+    for (std::thread& t : impl_->workers) t.join();
+    delete impl_;
+}
+
+u32 CompileQueue::threads() const { return impl_->threads; }
+
+u64 CompileQueue::submit(ShaderKind kind, std::vector<u32> spirv) {
+    Impl::Job job{0, kind, std::move(spirv)};
+    if (impl_->threads == 1) {  // compiled right here
+        job.ticket = impl_->next_ticket++;
+        Result r = impl_->run(job);
+        std::lock_guard guard(impl_->lock);
+        impl_->results[job.ticket] = std::move(r);
+        return job.ticket;
+    }
+    std::unique_lock guard(impl_->lock);
+    impl_->space_free.wait(guard, [&] { return impl_->in_flight < impl_->window; });
+    job.ticket = impl_->next_ticket++;
+    ++impl_->in_flight;
+    impl_->jobs.push_back(std::move(job));
+    const u64 ticket = impl_->next_ticket - 1;
+    impl_->work_ready.notify_one();
+    return ticket;
+}
+
+CompileQueue::Result CompileQueue::wait(u64 ticket) {
+    std::unique_lock guard(impl_->lock);
+    impl_->result_ready.wait(guard, [&] { return impl_->results.contains(ticket); });
+    Result r = std::move(impl_->results[ticket]);
+    impl_->results.erase(ticket);
+    return r;
 }
 
 }  // namespace ttyd

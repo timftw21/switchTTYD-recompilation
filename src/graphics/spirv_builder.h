@@ -25,6 +25,8 @@ public:
     SpvModule();
 
     u32 new_id() { return next_id_++; }
+    // The generator word of the header (0: none). The check tools set it to make two otherwise identical modules differ, so that a driver's shader cache does not know the second.
+    void set_generator(u32 value) { generator_ = value; }
 
     // ---- module-level declarations ---------------------------------------------------------------------------------------------------
     void capability(spv::Capability c);
@@ -59,6 +61,8 @@ public:
     u32 constant_s32(s32 v) { return constant_u32_typed(s32_type(), static_cast<u32>(v)); }
     u32 constant_f32_bits(u32 bits);
     u32 constant_composite(u32 type, const std::vector<u32>& members);
+    u32 spec_constant_u32(u32 value, u32 spec_id);                          // OpSpecConstant (not deduplicated)
+    u32 spec_constant_composite(u32 type, const std::vector<u32>& members);  // OpSpecConstantComposite
     u32 constant_null(u32 type);
 
     u32 global_variable(u32 pointer_type, spv::StorageClass storage, u32 initializer = 0);
@@ -94,6 +98,7 @@ private:
     u32 type_key(u32 kind, std::initializer_list<u32> key);
 
     u32 next_id_ = 1;
+    u32 generator_ = 0;
     std::vector<u32> capabilities_, extensions_, imports_, memory_model_, entry_points_, execution_modes_, annotations_, globals_, functions_;
     std::map<std::string, u32> import_ids_;
     std::map<std::vector<u32>, u32> types_;       // key: kind then operands

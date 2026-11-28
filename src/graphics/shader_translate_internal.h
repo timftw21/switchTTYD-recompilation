@@ -5,6 +5,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "graphics/shader_translate.h"
@@ -45,10 +47,14 @@ struct Tx {
     void note_unsupported(const std::string& what);  // for the instruction being translated
 
     // ---- id helpers (shader_translate.cpp) --------------------------------------------------------------------------------------------
-    u32 cu(u32 v) { return m.constant_u32(v); }
+    u32 cu(u32 v) {
+        const u32 id = m.constant_u32(v);
+        const_value.emplace(id, v);
+        return id;
+    }
     u32 cf(float v);
     u32 cb(bool v) { return v ? c_true : c_false; }
-    u32 bits_to_f(u32 u) { return m.op(spv::Op::OpBitcast, t_f32, {u}); }
+    u32 bits_to_f(u32 u);  // OpBitcast; one of a constant remembers its bits (float_const) and a normal or zero one is known flushed
     u32 f_to_bits(u32 f) { return m.op(spv::Op::OpBitcast, t_u32, {f}); }
     u32 iadd(u32 a, u32 b) { return m.op(spv::Op::OpIAdd, t_u32, {a, b}); }
     u32 isub(u32 a, u32 b) { return m.op(spv::Op::OpISub, t_u32, {a, b}); }
@@ -133,6 +139,10 @@ struct Tx {
     u32 input_component(u32 byte_address);     // ALD [a]: the value of one 32-bit attribute word
     void output_component(u32 byte_address, u32 value_f_bits);
     u32 interpolated(u32 byte_address, u32 mode, u32 sample_mode, u32 rb_bits);
+    u32 imap_value(u32 location, u32 component) const;  // the pixel program header's map of generic inputs: 0 none, 1 constant, 2 perspective, 3 screen-linear
+    u32 frag_coord_component(u32 component);            // FragCoord x, y (window origin as the render parameters say), z or w (1/w)
+    u32 clip_count = 0;                                 // the clip distances a vertex stage writes: the highest index + 1 (prepare_outputs)
+    void prepare_outputs();                             // sizes and zeroes the clip distance output before the code runs
     // the I/O variables, made on first use
     struct Io {
         u32 var = 0;
@@ -172,6 +182,62 @@ struct Tx {
     // True when the bits of the instruction word outside the opcode, the guard, the register fields and `modeled` are all zero; otherwise records the instruction as
     // unsupported ("modifiers") and returns false.
     bool bits_ok(const MxInst& i, u64 modeled);
+
+    // ---- memory, textures, surfaces, warp operations, compute and video instructions (shader_translate_mem.cpp) ------------------------------------------
+    bool translate_mem(const MxInst& i);
+    bool flow_external(const MxInst& i);       // flow_test: an instruction that reads or writes anything outside the registers becomes a hash of its operands
+    void flow_block_start(u32 block);          // flow_test: the block counter and the path hash (a stage that does not end within its budget ends there, in both emitters alike)
+    void alu_test_timeout_exit();              // flow_test: the short epilogue of a stage that ran out of budget (the sink, the timeout flag and the path hash)
+    u32 t_v2s32 = 0, t_v3s32 = 0, t_v3f32 = 0;
+    u32 p_phys_u32 = 0, p_func_arr = 0;
+    u32 sampled_var[6] = {}, sampler_var = 0, storage_var[5] = {}, type_table_var = 0;
+    u32 image_type(u32 dim);                                 // the float sampled image type of descriptor array `dim`: 1D, 2D, 2D array, 3D, cube, cube array
+    u32 sampled_image_of(u32 dim, u32 handle);               // OpSampledImage from set 0: image `handle & 0xFFFFF` of array `dim`, sampler `handle >> 20`
+    u32 image_of(u32 dim, u32 handle);                       // the image alone (fetch, size queries)
+    u32 storage_image_of(u32 dim, u32 image_id);             // set 0 storage image arrays 7..11
+    u32 global_pointer(u32 address64);                       // OpConvertUToPtr to PhysicalStorageBuffer u32
+    u32 local_ptr(u32 byte_address);                         // the word of the per-invocation local memory
+    u32 shared_ptr(u32 byte_address);                        // the word of the workgroup's shared memory
+    u32 local_var = 0, local_words = 0, shared_var = 0, shared_words = 0;
+    u32 builtin_uvec3(spv::BuiltIn which, u32& cache);       // LocalInvocationId, WorkgroupId, GlobalInvocationId
+    u32 builtin_u32(spv::BuiltIn which, u32& cache);         // SubgroupLocalInvocationId
+    u32 lane_id();
+    u32 local_id_var = 0, workgroup_id_var = 0, global_id_var = 0, lane_var = 0, lt_mask_var = 0, workgroup_size_id = 0;
+    void subgroup_capabilities(bool vote, bool shuffle);
+    // flow_test state
+    u32 test_sink_var = 0, test_budget_var = 0, test_timeout_var = 0, test_path_var = 0;
+    u32 mix(u32 a, u32 b);                                   // a small integer hash of two words
+    // .FTZ tracking (shader_translate_alu.cpp): a flush is skipped where the value is known to be flushed already: the result of a flushing instruction earlier in the same
+    // block (reg_flushed, cleared at every block start and after every guarded region), and a constant (const_value, float_const: folded at translation time).
+    bool tracking() const { return !options.no_flush_tracking; }
+    bool reg_flushed[255] = {};
+    bool previous_flushed = false;                            // reg_flushed of the register the last st_reg wrote, before that write
+    std::unordered_set<u32> flushed_f;                        // float ids that cannot be denormal
+    std::unordered_map<u32, u32> const_value;                 // u32 constant id -> its value
+    std::unordered_map<u32, u32> float_const;                 // float id made from a constant -> the constant's bits
+    // The registers of the current block whose value is a known constant (a MOV of an immediate): a texture offset must be a constant in Vulkan (ConstOffset), and the game
+    // builds its offsets as immediates. Cleared with reg_flushed.
+    bool reg_known[255] = {};
+    u32 reg_known_value[255] = {};
+    void set_known(u32 r, u32 value) {
+        if (r < kMxRZ && !(inst && inst->predicated())) {
+            reg_known[r] = true;
+            reg_known_value[r] = value;
+        }
+    }
+    bool known_value(u32 r, u32& value) const {
+        if (r == kMxRZ) {
+            value = 0;
+            return true;
+        }
+        if (r < kMxRZ && reg_known[r]) value = reg_known_value[r];
+        return r < kMxRZ && reg_known[r];
+    }
+    void forget_registers() {
+        std::fill(std::begin(reg_flushed), std::end(reg_flushed), false);
+        std::fill(std::begin(reg_known), std::end(reg_known), false);
+    }
+    void set_flushed(u32 r);                                  // the register just written holds a flushed value (a guarded write: only if it did before)
 };
 
 // One instruction of a block (control flow aside): the arithmetic, then the I/O; an instruction no handler takes is recorded as unsupported.

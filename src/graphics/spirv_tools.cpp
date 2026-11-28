@@ -40,7 +40,7 @@ constexpr int kVulkan13 = 25;  // SPV_ENV_VULKAN_1_3
 
 struct Library {
     bool tried = false, ok = false;
-    std::string why;
+    std::string why, version;
     void* context = nullptr;
     void* options = nullptr;
     ValidateWithOptions validate = nullptr;
@@ -79,6 +79,8 @@ void load() {
     auto set_scalar = reinterpret_cast<OptionsSetBool>(symbol(handle, "spvValidatorOptionsSetScalarBlockLayout"));
     g_library.validate = reinterpret_cast<ValidateWithOptions>(symbol(handle, "spvValidateWithOptions"));
     g_library.diagnostic_destroy = reinterpret_cast<DiagnosticDestroy>(symbol(handle, "spvDiagnosticDestroy"));
+    if (auto version = reinterpret_cast<const char* (*)()>(symbol(handle, "spvSoftwareVersionDetailsString"))) g_library.version = version();
+    else if (auto plain = reinterpret_cast<const char* (*)()>(symbol(handle, "spvSoftwareVersionString"))) g_library.version = plain();
     if (!create || !options_create || !set_scalar || !g_library.validate || !g_library.diagnostic_destroy) {
         g_library.why = path + " does not export the validator functions";
         return;
@@ -91,6 +93,12 @@ void load() {
 }
 
 }  // namespace
+
+std::string spirv_tools_version() {
+    std::lock_guard lock(g_library.lock);
+    if (!g_library.tried) load();
+    return g_library.ok ? (g_library.version.empty() ? "unknown" : g_library.version) : "unavailable";
+}
 
 bool spirv_validate(const std::vector<u32>& words, std::string& message, bool& available) {
     std::lock_guard lock(g_library.lock);

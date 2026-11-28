@@ -217,10 +217,18 @@ which main links statically and which call NVN, so NVN stays the boundary.
     reads past the end give 0 (VK_EXT_robustness2), as on Maxwell; c1, the
     stage's own constants, is folded into the code;
   - 128 bytes of push constants for the alpha test and the window origin.
+  Every stage uses one pipeline layout, so any vertex and pixel pair binds
+  together. Global memory is reached through Vulkan buffer device addresses,
+  so NVN's GPU addresses equal them. A compute stage's group size and shared
+  memory are specialization constants, set from the BNSH when the program is
+  loaded. Warp operations need a 32-lane subgroup and maximal reconvergence.
   Control flow is structured where the graph allows it; otherwise the stage
-  becomes a dispatcher loop over its blocks. Maxwell's .FTZ is written out
-  where the device offers no flush mode. Driver binaries are built at load and
-  persisted in data/local/.
+  becomes a dispatcher loop over its blocks, which keeps a warp's lanes in
+  step. Maxwell's .FTZ is written out where the device offers no flush mode.
+  Driver binaries are built at load and persisted in data/local/. ttyd-tool
+  records which modules passed validation, the driver and the flow check,
+  keyed by content hash and the tool, validator and driver versions, so a
+  rerun redoes only what changed.
   Shaders are never compiled on the game thread. A shader missing from the
   ahead-of-time set is an error in diagnostics. During play it is translated
   on a worker thread, the affected draws are reported, and the next install
@@ -351,8 +359,11 @@ JSON results and failure exit codes:
                    the IPC frontier ranked by nn:: family
   shader           --census: decode every stage and check its structure;
                    --translate: SPIR-V for every stage, validated (--create
-                   also builds each on the driver); --check-alu: translated
-                   arithmetic on the GPU against a C++ model
+                   also builds each on the driver); --check-alu, --check-mem,
+                   --check-tex: translated arithmetic, memory, warp and
+                   texture instructions on the GPU against C++ models;
+                   --check-flow: structured against dispatcher control flow
+                   on the game's own stages
   replay           re-render captured frames or single draws offscreen
   compare          image comparison with masks and tolerances
   audio            render and analyse audio offline
@@ -491,7 +502,8 @@ Implementation order
    AudioRenderer before its first frame, so this step includes muted audio.
 4. Bring up NVN on Vulkan with ahead-of-time shaders, until the first
    reference set matches offscreen.
-5. Add input, audio, saves and settings. Play on Windows, then Linux.
+5. Add input, audio, saves and settings, and play on Windows. Linux waits
+   until the Windows build is stable.
 6. Cover the full game in scenarios. Meet visual parity and the performance
    targets, and apply PGO.
 7. Add enhancements, each with its own scenarios. Then decide on macOS.

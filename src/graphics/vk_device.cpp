@@ -153,11 +153,23 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     r.need(f.v12.scalarBlockLayout, "feature scalarBlockLayout (constant banks are 64 KiB blocks of 32-bit words)");
     // The translator's modules ask for Maxwell's signed zeros, infinities and NaNs with the SignedZeroInfNanPreserve execution mode. Denormals: Maxwell's .FTZ is written
     // out in the modules (this device offers neither the flush nor the preserve mode for 32-bit floats, and what its arithmetic does with a denormal is its own).
+    VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
     VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    p2.pNext = &p12;
+    p2.pNext = &p11;
+    p11.pNext = &p12;
+    p12.pNext = &p13;
     vkGetPhysicalDeviceProperties2(physical, &p2);
     r.need(p12.shaderSignedZeroInfNanPreserveFloat32, "shaderSignedZeroInfNanPreserveFloat32 (Maxwell's signed zeros, infinities and NaNs)");
+    // Maxwell's warp is 32 lanes and the translated shaders use the subgroup operations for SHFL, VOTE, FSWZADD and the lane masks: vote, ballot and shuffle in the compute and
+    // fragment stages, and a subgroup size of 32 (the device's own, or one a compute shader can require with subgroupSizeControl).
+    const VkSubgroupFeatureFlags needed_operations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    r.need((p11.subgroupSupportedOperations & needed_operations) == needed_operations, "subgroup operations basic, vote, arithmetic, ballot and shuffle");
+    r.need((p11.subgroupSupportedStages & (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) == (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT), "subgroup operations in the compute and fragment stages");
+    r.need(f.v13.subgroupSizeControl && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32, "subgroup size control with a subgroup size of 32");
+    r.need(c.shaderImageGatherExtended, "feature shaderImageGatherExtended");
+    r.need(c.shaderSampledImageArrayDynamicIndexing && c.shaderStorageImageArrayDynamicIndexing, "features shaderSampledImageArrayDynamicIndexing and shaderStorageImageArrayDynamicIndexing");
     g_denorm_flush_f32 = p12.shaderDenormFlushToZeroFloat32 != VK_FALSE;
     g_denorm_preserve_f32 = p12.shaderDenormPreserveFloat32 != VK_FALSE;
     return r;
@@ -178,6 +190,12 @@ std::string driver_text(const VkPhysicalDeviceProperties& p) {
 }  // namespace
 
 VkContext& vk() { return g_context; }
+std::string vk_driver_key() {
+    const VkPhysicalDeviceProperties& p = g_context.properties;
+    std::string uuid;
+    for (const u8 b : p.pipelineCacheUUID) uuid += std::format("{:02x}", b);
+    return std::format("{} (0x{:04x}:0x{:04x}), driver {}, pipeline cache {}", p.deviceName, p.vendorID, p.deviceID, driver_text(p), uuid);
+}
 bool vk_ready() { return g_ready.load(std::memory_order_acquire); }
 
 void vk_init(const NvnOptions& options) {
@@ -304,6 +322,38 @@ void vk_init(const NvnOptions& options) {
     chain->robustness2.nullDescriptor = VK_TRUE;
     chain->robustness2.robustImageAccess2 = VK_FALSE;
     chain->v13.robustImageAccess = VK_FALSE;
+    // The optional reconvergence features: asked of the device on their own (a device without the extension is still a device), enabled when it says yes.
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximal{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_flow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
+    {
+        u32 count = 0;
+        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> available(count);
+        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, available.data());
+        std::set<std::string> names;
+        for (const VkExtensionProperties& e : available) names.insert(e.extensionName);
+        VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        const bool has_maximal = names.contains(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME), has_uniform = names.contains(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
+        if (has_maximal) {
+            maximal.pNext = ask.pNext;
+            ask.pNext = &maximal;
+        }
+        if (has_uniform) {
+            uniform_flow.pNext = ask.pNext;
+            ask.pNext = &uniform_flow;
+        }
+        if (has_maximal || has_uniform) vkGetPhysicalDeviceFeatures2(chosen, &ask);
+        v.maximal_reconvergence = has_maximal && maximal.shaderMaximalReconvergence;
+        v.subgroup_uniform_control_flow = has_uniform && uniform_flow.shaderSubgroupUniformControlFlow;
+        maximal.pNext = nullptr;
+        uniform_flow.pNext = nullptr;
+        void** tail = &chain->robustness2.pNext;
+        if (v.maximal_reconvergence) {
+            *tail = &maximal;
+            tail = &maximal.pNext;
+        }
+        if (v.subgroup_uniform_control_flow) *tail = &uniform_flow;
+    }
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.pNext = &chain->core;
     device_info.queueCreateInfoCount = 1;
@@ -318,6 +368,8 @@ void vk_init(const NvnOptions& options) {
         for (const VkExtensionProperties& e : available)
             if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) memory_budget = true;
         if (memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        if (v.maximal_reconvergence) extensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+        if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount = static_cast<u32>(extensions.size());
     device_info.ppEnabledExtensionNames = extensions.data();
@@ -329,8 +381,11 @@ void vk_init(const NvnOptions& options) {
                           "descriptorBindingStorageImageUpdateAfterBind", "shaderSampledImageArrayNonUniformIndexing", "shaderStorageImageArrayNonUniformIndexing", "dynamicRendering", "synchronization2",
                           "shaderObject", "extendedDynamicState3 (11 listed)", "vertexInputDynamicState", "customBorderColors", "depthClipControl", "depthClipEnable", "provokingVertexLast", "maintenance5",
                           "textureCompressionBC", "samplerAnisotropy", "independentBlend", "depthClamp", "geometryShader", "tessellationShader", "shaderInt64", "shaderStorageImageWriteWithoutFormat",
-                          "robustBufferAccess", "robustBufferAccess2 (VK_EXT_robustness2)", "nullDescriptor (VK_EXT_robustness2)", "scalarBlockLayout", "shaderSignedZeroInfNanPreserveFloat32 (property)"})
+                          "robustBufferAccess", "robustBufferAccess2 (VK_EXT_robustness2)", "nullDescriptor (VK_EXT_robustness2)", "scalarBlockLayout", "shaderSignedZeroInfNanPreserveFloat32 (property)",
+                          "subgroup basic, vote, arithmetic, ballot, shuffle in compute and fragment (property)", "subgroupSizeControl with size 32", "shaderImageGatherExtended", "sampled and storage image array dynamic indexing"})
         v.features.emplace_back(f);
+    if (v.maximal_reconvergence) v.features.emplace_back("shaderMaximalReconvergence (optional)");
+    if (v.subgroup_uniform_control_flow) v.features.emplace_back("shaderSubgroupUniformControlFlow (optional)");
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -399,6 +454,7 @@ void vk_report(JsonWriter& json) {
     json.field("device_type", v.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "discrete" : "other").field("queue_family", v.queue_family);
     json.field("validation_layer", v.validation).field("min_imported_host_pointer_alignment", v.host_pointer_alignment);
     json.field("max_storage_buffer_range", v.properties.limits.maxStorageBufferRange).field("max_push_constants_size", v.properties.limits.maxPushConstantsSize);
+    json.key("reconvergence").begin_object().field("shader_maximal_reconvergence", v.maximal_reconvergence).field("shader_subgroup_uniform_control_flow", v.subgroup_uniform_control_flow).end_object();
     json.key("float_controls_f32").begin_object().field("denorm_flush_to_zero", g_denorm_flush_f32).field("denorm_preserve", g_denorm_preserve_f32).field("signed_zero_inf_nan_preserve", true).end_object();
     json.key("extensions").begin_array();
     for (const std::string& e : v.extensions) json.value(e);

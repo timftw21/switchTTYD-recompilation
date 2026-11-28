@@ -27,7 +27,15 @@ struct ShaderOptions {
     bool translate = false;  // shader --translate: every distinct stage to SPIR-V (shader_tool.cpp)
     bool create = false;     // shader --translate --create: also a VkShaderEXT per valid stage on the real driver
     bool check_alu = false;  // shader --check-alu: the differential ALU test on the GPU (shader_alu_check.cpp)
+    bool check_flow = false; // shader --check-flow: every translated stage with more than one block, structured against the forced dispatcher, on the GPU (shader_check_flow.cpp)
+    bool check_mem = false;  // shader --check-mem: memory, shared memory, atomics and warp operations against a C++ evaluator (shader_check_mem.cpp)
+    bool check_tex = false;  // shader --check-tex: the texture instructions on a synthetic texture (shader_check_tex.cpp)
     bool survey = false;     // shader --survey: which instruction bits the game's shaders use (a development report, local only)
+    bool every_stage = false;  // shader --check-flow --every-stage: every stage, not one per control-flow shape
+    bool full = false;         // --full: ignore the records of modules already validated, created or flow-tested (shader_record.h), and write them again
+    u32 threads = 3;           // --threads <n> (1 to 3): the threads that compile modules in --create and --check-flow (translation, validation and everything else stay on one)
+    bool flush_compare = false;  // shader --translate --flush-compare: also the modules without the .FTZ flush tracking (SPIR-V bytes, and with --create the driver's time on each)
+    u32 salt = 0;            // --salt <n>: every module of the run gets n in its header's generator word, so that the driver's shader cache misses (a cold compile time)
     std::string only;        // --only <text>: with --translate, stages whose hash starts with it; with --check-alu, opcodes whose name contains it
 };
 
@@ -40,6 +48,8 @@ struct ShaderBlob {
     std::string file;
     u64 bnsh_offset = 0;
     std::vector<u8> bytes;
+    std::vector<u8> control;  // the 288-byte control section of the stage's record (the first record that has this code)
+    std::vector<u8> record;   // the stage record itself (0x100 bytes from its start: offsets, sizes and whatever else it holds)
 };
 void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit);
 // Decodes a blob into the translator's input; false (with the problem) when the blob's structure does not check out.
@@ -49,6 +59,9 @@ bool shader_blob_to_stage(const ShaderBlob& blob, ShaderStage& out, std::string&
 int command_shader_translate(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
 int command_shader_survey(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
 int command_shader_check_alu(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
+int command_shader_check_flow(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
+int command_shader_check_mem(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
+int command_shader_check_tex(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result);
 
 // inspect --shader <hash>: one stage's SPH fields and disassembly, found by a prefix of its SHA-256 (as shader.json lists them).
 int command_inspect_shader(const InstallPaths& paths, const std::string& hash_prefix, JsonWriter& result);
