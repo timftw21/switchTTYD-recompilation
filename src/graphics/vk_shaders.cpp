@@ -128,14 +128,15 @@ fs::path binary_path(const Shaders& s, const ShaderRow& row) {
 
 // A vertex stage with integer inputs: translated again from the blob the game set (still in its GPU memory), with the options of the run's module set (the guard's budget and tag when
 // `run --shader-guard` is on). Runs on a worker thread, like the driver's compile after it.
-bool translate_variant(const ShaderRow& row, std::vector<u32>& spirv, std::string& error) {
+bool translate_variant(const ShaderRow& row, std::vector<u32>& spirv, std::string& error, bool probe = false) {
     const void* code = nvn_gpu_memory(row.code_address, row.blob_bytes);
     if (!code || row.blob_bytes == 0) {
         error = "the stage's code is no longer in the game's memory";
         return false;
     }
     ShaderBlob blob;
-    blob.hash = row.base_hash;
+    const std::string& base_hash = row.base_hash.empty() ? row.hash : row.base_hash;
+    blob.hash = base_hash;
     blob.slot = static_cast<u32>(row.kind);
     blob.bytes.assign(static_cast<const u8*>(code), static_cast<const u8*>(code) + row.blob_bytes);
     ShaderStage stage;
@@ -146,10 +147,14 @@ bool translate_variant(const ShaderRow& row, std::vector<u32>& spirv, std::strin
     }
     TranslateOptions options;
     options.hang_guard = vk_diag_guard_budget();
-    options.hang_guard_tag = static_cast<u32>(std::strtoul(row.base_hash.substr(0, 8).c_str(), nullptr, 16));
+    options.hang_guard_tag = static_cast<u32>(std::strtoul(base_hash.substr(0, 8).c_str(), nullptr, 16));
     options.unsigned_inputs = row.variant_unsigned;
     options.signed_inputs = row.variant_signed;
     options.zero_outputs = row.variant_zero_outputs;
+    if (probe) {  // run --probe: the offset is the address the disassembly prints less the code's start
+        options.probe_offset = static_cast<s32>(nvn_options().probe_address) - static_cast<s32>(stage.code_start);
+        options.probe_register = nvn_options().probe_register;
+    }
     TranslateResult result = translate_shader(stage, options);
     if (!result.ok || result.spirv.empty() || !result.iface.unsupported.empty()) {
         error = "the variant did not translate: " + (result.error.empty() ? std::string("an unsupported instruction") : result.error);
@@ -168,7 +173,8 @@ void make_object(Shaders& s, ShaderRow& row) {
     u64 binary_read = 0;
     const fs::path bin = binary_path(s, row);
     std::error_code ignored;
-    if (fs::exists(bin, ignored)) {
+    const bool probe = !nvn_options().probe_stage.empty() && row.base_hash.empty() && row.hash.starts_with(nvn_options().probe_stage);  // run --probe: never from or into the cache
+    if (!probe && fs::exists(bin, ignored)) {
         try {
             const std::vector<u8> data = read_file(bin);
             // The file is a 16-byte header and then the driver's binary: vkCreateShadersEXT wants a binary's pointer aligned to 16 bytes (VUID-VkShaderCreateInfoEXT-pCode-08492), and a
@@ -184,7 +190,9 @@ void make_object(Shaders& s, ShaderRow& row) {
     }
     if (!ok) {
         std::vector<u32> spirv;
-        if (row.variant_unsigned || row.variant_signed || row.variant_zero_outputs) {
+        if (probe) {
+            translate_variant(row, spirv, error, true);
+        } else if (row.variant_unsigned || row.variant_signed || row.variant_zero_outputs) {
             translate_variant(row, spirv, error);
         } else {
             try {
@@ -204,7 +212,7 @@ void make_object(Shaders& s, ShaderRow& row) {
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     u64 written = 0;
-    if (ok && !from_binary) {  // keep the driver's binary for the next run
+    if (ok && !from_binary && !probe) {  // keep the driver's binary for the next run
         std::vector<u8> binary;
         if (s.creator->binary_of(object, binary)) {
             try {

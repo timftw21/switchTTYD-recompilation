@@ -38,7 +38,8 @@ public:
     u32 push(const s16* frames, u32 count);
     // The consumer: fills `out` with `count` frames, silence where the ring has none; returns the frames that came from the ring. `gain` (0 to 1) scales the samples, exactly 1.0
     // copies them unchanged.
-    u32 pop(s16* out, u32 count, float gain = 1.0f);
+    // `peak_in`, when given, gets the largest absolute sample of what was taken before the gain (the play host's check that a volume does what it says).
+    u32 pop(s16* out, u32 count, float gain = 1.0f, u32* peak_in = nullptr);
 
     // The most frames that may wait; more are discarded by the next pop (0: no bound). Set before the consumer starts.
     void set_max_latency_frames(u32 frames) { max_latency_ = frames; }

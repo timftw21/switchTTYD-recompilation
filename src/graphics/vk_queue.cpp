@@ -11,6 +11,7 @@
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_draw.h"
+#include "graphics/vk_dump.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
@@ -180,6 +181,11 @@ void end_rendering(VkQueueData& q) {
     vkCmdEndRendering(q.cb);
     barrier_all(q.cb);
     r.rendering = false;
+    if (vk_dump_recording()) {  // run --dump-targets: what the scope drew
+        for (const Target& t : r.colors)
+            if (t.texture) vk_dump_image(q, *t.texture, t.view, "scope-color");
+        if (r.depth.texture) vk_dump_image(q, *r.depth.texture, r.depth.view, "scope-depth");
+    }
 }
 
 // Begins dynamic rendering into the render targets the last SetRenderTargets set (contents kept), preparing their images first.
@@ -479,6 +485,7 @@ void clear_texture(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     }
     barrier_all(cb);
     vk_count(kVcClears);
+    if (vk_dump_recording()) vk_dump_image(q, *tex, view, "clear-texture");
 }
 
 void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_texture) {
@@ -540,6 +547,7 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
         vk_count(kVcCopiesTextureBuffer);
     }
     barrier_all(cb);
+    if (to_texture && vk_dump_recording()) vk_dump_image(q, *tex, view, "copy-buffer-to-texture");
 }
 
 void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
@@ -626,6 +634,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
     }
     barrier_all(cb);
     vk_count(kVcCopiesTextureTexture);
+    if (vk_dump_recording()) vk_dump_image(q, *dst, dst_view, "copy-texture-to-texture");
 }
 
 void set_render_targets(VkQueueData& q, const u32* at, Context& c) {
@@ -1000,6 +1009,20 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         case Cmd::ReportCounter: report_later(q, false, at[1], u64_at(at + 2)); break;
         case Cmd::ResetCounter: reset_counter(q, at[1]); break;
     }
+    if (vk_dump_recording()) {
+        if (kind == Cmd::Draw && nvn_options().dump_draws) {  // run --dump-draws: the scope ends after each draw, so each draw's result is dumped, and the uniform buffers the draw had
+            end_rendering(q);
+            const DrawState& d = q.record->draw;
+            for (const u32 s : {0u, 1u})
+                for (u32 i = 0; i < 16; ++i) {
+                    const BufferRange& u = d.stage[s].uniform[i];
+                    if (!u.bound || u.size == 0) continue;
+                    const VkBufferRange range = vk_resolve(u.address, std::min<u64>(u.size, 1024), "dump of a uniform buffer");
+                    vk_dump_buffer(q, range.buffer, range.offset, std::min<u64>(u.size, 1024), std::format("after draw {}: {} uniform buffer {} (c{}), 0x{:x}, {} bytes", vk_dump_draw_ordinal(), s == 0 ? "vertex" : "pixel", i, 3 + i, u.address, u.size));
+                }
+        }
+        vk_dump_throttle(q);
+    }
 }
 
 void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value) {
@@ -1096,6 +1119,8 @@ void vk_timing_report(JsonWriter& json) {
 
 void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 frame) {
     VkQueueData& q = *nq.vk;
+    vk_dump_sampled_flush(q);     // run --dump-targets: the textures the dumped frame sampled, then the frame's work is behind us
+    vk_dump_note_present(frame);
     // The work submitted so far is what draws this frame: the texture is free again when it completes.
     window.ready_queue[index] = &q;
     window.ready_value[index] = q.submitted.load();
@@ -1172,6 +1197,7 @@ void vk_drain() {
     for (u32 i = 0; i < vk_queue_count(); ++i)
         if (VkQueueData* q = vk_queue_registry(i)) vk_queue_finish(*q, 5'000'000'000ull);
     vk_png_flush();
+    vk_dump_finish();
 }
 
 // ---- reports ------------------------------------------------------------------------------------------------------------------------------
@@ -1213,6 +1239,7 @@ void vk_queue_report(JsonWriter& json) {
     json.key("samples_passed_counter").begin_object().field("served_by", nvn_options().zero_counters ? "run --counters zero (reports say 0)" : "occlusion queries, one per rendering scope after the first reset");
     json.field("precise_queries", vk().occlusion_precise).field("ring_slots", kOcclusionSlots).end_object();
     vk_timing_report(json);
+    vk_dump_report(json);
     json.key("not_rendered").begin_object().field("draws_not_rendered", vk_counter(kVcDrawsNotRendered)).field("dispatches_not_rendered", vk_counter(kVcDispatchesNotRendered));
     json.field("note", "only a self-test's draws (no program bound) are counted and not executed; the game's draws are in `draws`").end_object();
     vk_draw_report(json);

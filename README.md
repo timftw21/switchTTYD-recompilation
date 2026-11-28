@@ -12,8 +12,9 @@ tests. The translated game starts, with or without a window.
 Step 4 (graphics) is nearly done. All of the game's 10,675 distinct shaders
 translate to Vulkan, and the game draws with them on the graphics card,
 ASTC textures included: its first 20 seconds, the logos and the title
-screen, render at the game's 30 frames per second. The pictures have not
-yet been compared with the original game, and some are visibly wrong.
+screen with its stage, curtains and "Press any button", render at the
+game's 30 frames per second and look like the original. They have not yet
+been compared with reference frames from the original game.
 
 Step 5 (play) has begun:
 - `ttyd.exe` opens a window, shows the game, and takes the keyboard:

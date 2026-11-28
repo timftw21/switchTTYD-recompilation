@@ -54,6 +54,13 @@ struct RunOptions {
     u32 shader_guard = 0;       // --shader-guard <blocks>: the stages translated with a hang guard, a diagnostic (nvn.h)
     std::vector<u32> screenshots;  // --screenshots 1,60,246: presents whose window texture is written to data/local/runs/latest/frames
     u32 screenshot_every = 0;   // --screenshot-every <k>: every k-th present too
+    bool debug_float_targets = false;  // --debug-float-targets: see NvnOptions
+    bool debug_flip_front_face = false;  // --debug-flip-front-face: see NvnOptions
+    u32 dump_pixel_x = ~0u, dump_pixel_y = 0;  // --dump-pixel x,y
+    std::string probe_stage;           // --probe <stage>:<address>:<register>: see NvnOptions
+    u32 probe_address = 0, probe_register = 0;
+    bool dump_draws = false;   // --dump-draws: with --dump-targets, a dump after every draw
+    u32 dump_targets = 0;      // --dump-targets <present>: every image a pass wrote in that present's work, to data/local/runs/latest/targets (0: off)
 };
 
 struct BootOptions {

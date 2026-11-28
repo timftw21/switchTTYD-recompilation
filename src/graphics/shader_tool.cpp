@@ -248,6 +248,50 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         result.end_array();
         return 0;
     }
+    if (name_filter == "epilogue") {
+        // --only epilogue (M4f): stages whose constant data (constant bank 1, as the translator takes it) starts with the program's epilogue group (a scheduling word, then BRA to itself and
+        // NOPs) instead of constants. The census put the constants at the first 0x100 boundary at or after the code's last group; when the last EXIT's group ends exactly there, the
+        // epilogue group lies behind the boundary, inside what was taken for the constants. `shader --translate` then gave such a stage a bank 1 shifted by that group: c1[0] was a
+        // scheduling word, not the constant the code reads.
+        struct Count {
+            u64 stages = 0, wrong = 0, wrong_reading_c1 = 0;
+        };
+        std::map<std::string, Count> by_kind;
+        std::vector<std::string> list;
+        shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
+            ShaderStage stage;
+            std::string problem;
+            if (!shader_blob_to_stage(blob, stage, problem)) return;
+            Count& c = by_kind[stage.kind == ShaderKind::Vertex ? "vertex" : stage.kind == ShaderKind::Pixel ? "pixel" : stage.kind == ShaderKind::Compute ? "compute" : "other"];
+            ++c.stages;
+            if (stage.constants.size() < 32) return;
+            const u64 sched = load<u64>(stage.constants.data());
+            bool epilogue = (sched >> 63) == 0 && sched != 0, branch_to_itself = false;
+            for (u32 k = 1; k < 4 && epilogue; ++k) {
+                const u64 word = load<u64>(stage.constants.data() + 8 * k);
+                const MxInst inst = mx_decode(word, 8 * k);
+                const bool self = inst.known() && inst.op == MxOp::BRA && mx_branch_target(inst) == static_cast<s64>(8 * k);
+                branch_to_itself |= self;
+                epilogue = word == 0 || (inst.known() && (inst.op == MxOp::NOP || self));
+            }
+            if (!epilogue || !branch_to_itself) return;
+            ++c.wrong;
+            bool reads_c1 = false;
+            for (const MxInst& inst : stage.code.insts) {
+                if (!inst.known()) continue;
+                if ((inst.form == MxForm::Cbuf || inst.form == MxForm::RegCbuf || inst.form == MxForm::CbufReg) && inst.cbuf_bank() == 1) reads_c1 = true;
+                if (inst.op == MxOp::LDC && mx_bits(inst.word, 36, 5) == 1) reads_c1 = true;
+            }
+            c.wrong_reading_c1 += reads_c1;
+            list.push_back(blob.hash.substr(0, 12) + (reads_c1 ? " reads c1" : ""));
+        });
+        result.key("constant_data_starting_with_the_epilogue").begin_object();
+        for (const auto& [kind, c] : by_kind) result.key(kind).begin_object().field("stages", c.stages).field("starting_with_the_epilogue", c.wrong).field("of_them_reading_c1", c.wrong_reading_c1).end_object();
+        result.key("stages").begin_array();  // local report only: 12-character hashes
+        for (const std::string& h : list) result.value(h);
+        result.end_array().end_object();
+        return 0;
+    }
     if (name_filter == "overlap") {
         // --only overlap (M4e): the instructions whose destination registers overlap their source registers. An instruction reads all its sources before it writes any destination;
         // a translator that writes word w before it computes word w + 1 from the same registers (LDG, LDL, LDS, LDC and ALD did) reads a loaded value as an address. "overlap" is any

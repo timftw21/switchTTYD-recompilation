@@ -218,7 +218,9 @@ bool translate_io_inner(Tx& t, const MxInst& i) {
 
 bool Tx::translate_io(const MxInst& i) { return translate_io_inner(*this, i); }
 
-void translate_instruction(Tx& tx, const MxInst& inst) {
+namespace {
+
+void translate_instruction_inner(Tx& tx, const MxInst& inst) {
     tx.inst = &inst;
     tx.guard_done = false;
     if (!inst.known()) {
@@ -230,6 +232,21 @@ void translate_instruction(Tx& tx, const MxInst& inst) {
     if (tx.translate_io(inst)) return;
     if (tx.translate_mem(inst)) return;
     tx.note_unsupported(shader_op_name(inst));
+}
+
+}  // namespace
+
+void translate_instruction(Tx& tx, const MxInst& inst) {
+    translate_instruction_inner(tx, inst);
+    // run --probe (a diagnostic): the four registers from `probe_register` as they are after this instruction are kept, and the pixel stage's colour output 0 is those values instead
+    // of the real ones (Tx::emit_pixel_epilogue), so that a value in the middle of a shader can be read.
+    if (tx.options.probe_offset >= 0 && inst.offset == static_cast<u32>(tx.options.probe_offset)) {
+        for (u32 c = 0; c < 4; ++c) {
+            if (!tx.probe_var[c]) tx.probe_var[c] = tx.m.local_variable(tx.p_func_u32, tx.c0);
+            const u32 r = tx.options.probe_register + c;
+            tx.m.op_void(spv::Op::OpStore, {tx.probe_var[c], r < 255 ? tx.ld_reg(r) : tx.c0});
+        }
+    }
 }
 
 // ---- the control-flow graph -----------------------------------------------------------------------------------------------------------------------

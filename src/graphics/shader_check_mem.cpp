@@ -30,6 +30,7 @@
 #include "graphics/shader_census.h"
 #include "graphics/shader_check_gpu.h"
 #include "graphics/shader_translate.h"
+#include "graphics/spirv_tools.h"
 
 namespace ttyd {
 
@@ -622,6 +623,11 @@ Program fswz_program(Rng& r) {
 u32 inst_offset(u32 k) { return 32 * (k / 3) + 8 * (k % 3 + 1); }
 
 // A guard on the predicate `pred` or its negation, or the always-true predicate (when the dice say so).
+// True when the module is rejected (with the message); false when valid or when the validator is not available.
+bool spirv_available_and_invalid(const std::vector<u32>& words, std::string& message, bool& available) {
+    const bool valid = spirv_validate(words, message, available);
+    return available && !valid;
+}
 u64 pick_guard(Rng& r, u32 percent, u32 pred) {
     if (!r.chance(percent)) return u64{7} << 16;
     return (u64{pred} << 16) | (r.bits(1) << 19);
@@ -779,6 +785,8 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
     struct Tally {
         u64 modules = 0, cases = 0, mismatches = 0, declined = 0, refused = 0, device_flush_only = 0;
         std::string example;
+        std::vector<std::string> more;  // the first mismatches of a divergent program, in detail
+        std::string validation;         // the SPIR-V validator's message for the first of its modules that it rejects
     };
     std::map<std::string, Tally> by_program;
     u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0, total_flush_only = 0;
@@ -827,6 +835,11 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
                 if (tally.example.empty()) tally.example = "the translator declined: " + (tr.iface.unsupported.empty() ? tr.error : tr.iface.unsupported[0].what);
                 continue;
             }
+            if (program.divergent) {  // the module as the validator sees it (a check module was not validated before M4f): the first message of each form is in the report
+                std::string message;
+                bool available = false;
+                if (spirv_available_and_invalid(tr.spirv, message, available) && tally.validation.empty()) tally.validation = message;
+            }
             if (program.divergent && !variant.dispatcher && tr.iface.tier == FlowTier::Dispatcher) {  // the structured form must be the structurizer's
                 ++tally.declined;
                 ++total_declined;
@@ -865,6 +878,8 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
             }
             vmaInvalidateAllocation(vk().vma, buffer.allocation, 0, VK_WHOLE_SIZE);
             // the evaluator (twice for the float programs: Maxwell's semantics, and the device's flush-everywhere ones), then the comparison
+            std::vector<Group> original;
+            if (program.divergent) original = groups;  // the inputs, for the detailed reports of the divergent programs
             std::vector<Group> flush_groups;
             if (program.floats) flush_groups = groups;
             auto evaluate = [&](Group& g, Global& world, bool flush) {
@@ -904,6 +919,11 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
                     }
                     ++tally.mismatches;
                     ++total_mismatches;
+                    if (program.divergent && tally.more.size() < 16) {  // more cases for the divergent programs: the lane, the inputs' predicates and every word
+                        std::string words;
+                        for (const Word& w : program.words) words += std::format(" {:016x}", w.bits);
+                        tally.more.push_back(std::format("module {} group {} lane {}: {}; input P0 {} P1 {} P2 {}; words{}", module, gi, li, why, original[gi].lane[li].p[0], original[gi].lane[li].p[1], original[gi].lane[li].p[2], words));
+                    }
                     if (tally.example.empty())
                         tally.example = std::format("{}: group {} lane {}: {}; words {:016x} {:016x}; R4 {:08x} R5 {:08x} R6 {:08x}", program.name, gi, li, why, program.words[0].bits, program.words.size() > 1 ? program.words[1].bits : 0, want.r[4], want.r[5], want.r[6]);
                 }
@@ -941,6 +961,12 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
     for (const auto& [name, t] : by_program) {
         result.begin_object().field("program", name).field("modules", t.modules).field("cases", t.cases).field("mismatches", t.mismatches).field("declined", t.declined).field("refused", t.refused).field("device_flush_only", t.device_flush_only);
         if (!t.example.empty()) result.field("first_problem", t.example);
+        if (!t.validation.empty()) result.field("spirv_validator_rejects", t.validation);
+        if (!t.more.empty()) {
+            result.key("more_problems").begin_array();
+            for (const std::string& m : t.more) result.value(m);
+            result.end_array();
+        }
         result.end_object();
     }
     result.end_array();

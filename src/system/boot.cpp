@@ -538,6 +538,16 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         std::sort(nvn.screenshots.begin(), nvn.screenshots.end());
         nvn.screenshot_every = options.screenshot_every;
         nvn.screenshot_dir = paths.local / "runs" / "latest" / "frames";
+        nvn.dump_targets = options.dump_targets;
+        nvn.dump_draws = options.dump_draws;
+        nvn.debug_float_targets = options.debug_float_targets;
+        nvn.debug_flip_front_face = options.debug_flip_front_face;
+        nvn.dump_pixel_x = options.dump_pixel_x;
+        nvn.dump_pixel_y = options.dump_pixel_y;
+        nvn.probe_stage = options.probe_stage;
+        nvn.probe_address = options.probe_address;
+        nvn.probe_register = options.probe_register;
+        nvn.dump_dir = paths.local / "runs" / "latest" / "targets";
         nvn.crash_file = paths.local / "reports" / "crash-forensics.bin";
         nvn_start(nvn);
         if (options.host) options.host->graphics_ready();

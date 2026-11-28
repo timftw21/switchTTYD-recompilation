@@ -77,7 +77,7 @@ namespace ttyd {
 
 // The translator's version, in the key of the records of work done on its modules (shader_record.h). A module's own hash already says everything about its content; this says
 // "the translator that made it still means what it meant": change it with a change of meaning that no module shows (a fix of a check, a different flow test).
-inline constexpr const char* kShaderTranslatorVersion = "m4e.1";  // m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
+inline constexpr const char* kShaderTranslatorVersion = "m4f.2";  // m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
 
 // The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
 // an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
@@ -176,6 +176,10 @@ struct TranslateOptions {
     // register). `sequential_writes` is the translation before M4e, which wrote word w before it read the sources for word w + 1: a diagnostic that `shader --check-mem
     // --legacy-writes` uses to show what the overlap cases see (wild addresses). Never on in a run.
     bool sequential_writes = false;
+    // run --probe (a diagnostic, never in an accuracy run): after the instruction at code offset `probe_offset` (-1: none) the four registers from `probe_register` are kept and a pixel
+    // stage's colour output 0 is those values, so that a value in the middle of a shader can be looked at.
+    s32 probe_offset = -1;
+    u32 probe_register = 0;
     // A vertex stage's generic inputs are vec4 float unless the draw's attribute for that location has an integer format (UINT or SINT): the hardware then delivers the raw
     // integer as the word the shader reads, and Vulkan needs the input declared uvec4 (ivec4 for SINT) to match the format. Bit n of `unsigned_inputs` / `signed_inputs` is
     // location n declared so (the runtime asks for this variant of the module per draw: vk_shaders.cpp); both zero is the plain module, byte for byte.

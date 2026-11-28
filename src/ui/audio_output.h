@@ -31,6 +31,10 @@ struct AudioOutputConfig {
     u32 target_periods = 3;    // the most periods that may wait in the ring when the device asks (more are discarded)
     u32 prebuffer_frames = 360;  // the device plays silence (not counted as an underrun) until the ring first holds this many: a period and a half, so one late quantum is not a gap
     u32 device_frames = 0;     // the device's own buffer, in frames; 0: one period
+    // The stream is always in the game's own format (16-bit, `channels` at `rate`: the six channels of a docked console's output, as the renderer mixes them), and SDL converts it to
+    // what the device takes (5.1 to stereo for a stereo device). `device_channels` (0: the device the stream opens with) makes the device a stereo or other layout of its own, which is
+    // how the self-test makes the disk driver a stereo device behind a six-channel stream.
+    u32 device_channels = 0;
     float volume = 1.0f;       // 0 to 1
     bool mute = false;
     std::string device;        // a playback device's name; empty: the default one
@@ -62,10 +66,22 @@ public:
     void close();
     bool is_open() const { return stream_ != nullptr; }
 
-    // What the sink function of bind_audio.cpp calls (the renderer thread): the ring's push, nothing else.
+    // What the sink function of bind_audio.cpp calls (the renderer thread): the ring's push, nothing else. A quantum of a format the output is not open for (it is not open yet, which
+    // is before the game's first sound) is not pushed: its format is kept for `wanted_format`, which the main thread's loop reads to open the output for the game's own format.
     static void sink(void* self, const s16* frames, u32 frame_count, u32 channels, u32 rate);
+    static constexpr u64 pack_format(u32 channels, u32 rate) { return (u64{channels} << 32) | rate; }
+    u64 wanted_format() const { return wanted_format_.load(std::memory_order_relaxed); }  // the last format the sink was handed that the output was not open for (0: none)
+    u64 open_format() const { return open_format_.load(std::memory_order_acquire); }      // the format the output is open for (0: closed)
+    u64 quanta_before_open() const { return not_pushed_.load(std::memory_order_relaxed); }
     void set_volume(float volume) { volume_.store(volume, std::memory_order_relaxed); }
     void set_mute(bool mute) { mute_.store(mute, std::memory_order_relaxed); }
+    // The largest absolute sample the callback took from the ring (before the volume) and handed to the device (after it) since the last call, and the gain it last applied: the scripted
+    // session's numbers for "volume 0.5 halves what is played" and "mute plays nothing".
+    struct Peaks {
+        u32 in = 0, out = 0;
+        float gain = 1.0f;
+    };
+    Peaks take_peaks();
     AudioOutputStats stats() const;
     u32 pending_frames() const { return ring_ ? ring_->available() : 0; }  // frames waiting in the ring (the self-test's producer follows it)
     void reset_latency_max() { pending_max_.store(0, std::memory_order_relaxed); }  // starts a new window for the largest ring occupancy seen
@@ -78,7 +94,12 @@ private:
     static void callback(void* user, SDL_AudioStream* stream, int additional_amount, int total_amount);
     AudioOutputConfig config_;
     std::unique_ptr<AudioRing> ring_;
+    std::atomic<AudioRing*> ring_ptr_{nullptr};   // `ring_` as the renderer thread sees it: set when the output is open, null while it is not
+    std::atomic<u64> open_format_{0}, wanted_format_{0}, not_pushed_{0};
+    std::atomic<u32> peak_in_{0}, peak_out_{0};
+    std::atomic<float> last_gain_{1.0f};
     SDL_AudioStream* stream_ = nullptr;
+    u32 owned_device_ = 0;                        // a device opened apart from the stream (config.device_channels): closed with it
     std::string driver_;
     std::atomic<float> volume_{1.0f};
     std::atomic<bool> mute_{false};

@@ -331,8 +331,9 @@ void evaluate(u64 w, const char* op, int form, State& s) {
     if (name == "FADD" || name == "FADD32I") {
         const bool wide = name == "FADD32I";
         const bool f = flush(fl(wide ? 55 : 44));
-        const float x = fmod(as_f(a), fl(wide ? 56 : 45), fl(wide ? 54 : 46), f);
-        const float y = fmod(as_f(operand_b_float(s, w, form)), fl(wide ? 53 : 48), fl(wide ? 57 : 49), f);
+        // A: neg 48 (wide 56), abs 46 (54); B: neg 45 (53), abs 49 (57): envytools gm107.c. The evaluator had the translator's swap of 45 and 48 until M4f.2.
+        const float x = fmod(as_f(a), fl(wide ? 56 : 48), fl(wide ? 54 : 46), f);
+        const float y = fmod(as_f(operand_b_float(s, w, form)), fl(wide ? 53 : 45), fl(wide ? 57 : 49), f);
         const u32 mode = wide ? 0 : static_cast<u32>(field(w, 39, 2));
         note_tiny(x);
         note_tiny(y);
@@ -354,7 +355,9 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         const float x = fmod(as_f(a), !wide && fl(48), false, f), y = fmod(as_f(operand_b_float(s, w, form)), false, false, f);
         const u32 mode = wide ? 0 : static_cast<u32>(field(w, 39, 2));
         const u32 scale = wide ? 0 : static_cast<u32>(field(w, 41, 3));
-        static const double factors[8] = {1.0, 2.0, 4.0, 8.0, 1.0, 0.125, 0.25, 0.5};
+        // the post factor (envytools gm107.c, nouveau's emitter agrees): 1 /2, 2 /4, 3 /8, 4 x8, 5 x4, 6 x2 (7 is not an encoding); until M4f.2 the evaluator and the translator both
+        // had the reverse reading (1 x2 ... 7 /2), so the check could not see it
+        static const double factors[8] = {1.0, 0.5, 0.25, 0.125, 8.0, 4.0, 2.0, 1.0};
         note_tiny_product(x, y);
         float r;
         if (fmz == 2 && (x == 0 || y == 0)) {
@@ -406,7 +409,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
     }
     if (name == "FMNMX") {
         const bool f = flush(fl(44));
-        const float x = fmod(as_f(a), fl(45), fl(46), f), y = fmod(as_f(operand_b_float(s, w, form)), fl(48), fl(49), f);
+        const float x = fmod(as_f(a), fl(48), fl(46), f), y = fmod(as_f(operand_b_float(s, w, form)), fl(45), fl(49), f);  // as FADD (envytools gm107.c)
         const bool p = pred(s, static_cast<u32>(field(w, 39, 3)), fl(42));
         float r = p ? (std::isnan(x) ? y : (std::isnan(y) ? x : std::min(x, y))) : (std::isnan(x) ? y : (std::isnan(y) ? x : std::max(x, y)));
         if (f) r = ftz(r);
@@ -836,14 +839,14 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         return;
     }
     if (name == "XMAD") {
-        const u32 mode = static_cast<u32>(field(w, 50, 3));
-        const bool cb = form == 4;  // the constant form: PSL, MRG and extend share bits with the bank
-        const bool psl = !cb && fl(36), mrg = !cb && fl(37), ext = !cb && fl(38);
+        const bool cb = form == 4;  // the constant form (envytools gm107.c): mode 50..51, B.H1 52, extend 54, PSL 55, MRG 56 (until M4f.2 read with the register form's layout)
+        const u32 mode = static_cast<u32>(field(w, 50, cb ? 2 : 3));
+        const bool psl = fl(cb ? 55 : 36), mrg = fl(cb ? 56 : 37), ext = fl(cb ? 54 : 38);
         const bool sa = fl(48), sb = fl(49);
         u32 b, c = reg(s, static_cast<u32>(field(w, 39, 8)));
         unsigned b_hi_bit = 35;
         if (form == 2) b = static_cast<u32>(field(w, 20, 16));
-        else if (cb) { b = s.cbuf[field(w, 20, 14) % kBankWords]; b_hi_bit = 56; }
+        else if (cb) { b = s.cbuf[field(w, 20, 14) % kBankWords]; b_hi_bit = 52; }
         else b = reg(s, static_cast<u32>(field(w, 20, 8)));
         auto half = [](u32 v, bool hi, bool sg) -> s64 { const u32 h = hi ? (v >> 16) : (v & 0xFFFF); return sg ? static_cast<s64>(static_cast<s16>(h)) : static_cast<s64>(h); };
         const s64 x = half(a, fl(53), sa);
@@ -947,7 +950,7 @@ std::vector<Spec> make_specs() {
     for (int k = 0; k < 3; ++k) {
         add("FADD", MxOp::FADD, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) { return (r.bits(2) << 39) | flag(r, 44, 50) | flag(r, 45) | flag(r, 46) | flag(r, 48) | flag(r, 49) | flag(r, 50); });
         add("FMUL", MxOp::FMUL, three[k], three_code[k], Judge::FloatExact, true, [](Rng& r) {
-            return (r.bits(2) << 39) | (u64{pick(r, {0, 0, 1, 2, 3, 5, 6, 7})} << 41) | (u64{pick(r, {0, 1, 2})} << 44) | flag(r, 48) | flag(r, 50);
+            return (r.bits(2) << 39) | (u64{pick(r, {0, 0, 1, 2, 3, 4, 5, 6})} << 41) | (u64{pick(r, {0, 1, 2})} << 44) | flag(r, 48) | flag(r, 50);
         });
         add("FMNMX", MxOp::FMNMX, three[k], three_code[k], Judge::Sat, true, [](Rng& r) { return (r.bits(3) << 39) | flag(r, 42) | flag(r, 44, 50) | flag(r, 45) | flag(r, 46) | flag(r, 48) | flag(r, 49); });
         add("FSET", MxOp::FSET, three[k], three_code[k], Judge::Exact, true, [](Rng& r) {
@@ -1017,7 +1020,8 @@ std::vector<Spec> make_specs() {
         return flag(r, 35) | flag(r, 36) | flag(r, 37) | flag(r, 38, 15) | flag(r, 47, 20) | flag(r, 48) | flag(r, 49) | (u64{pick(r, {0, 1, 2, 4})} << 50) | flag(r, 53);
     });
     add("XMAD", MxOp::XMAD, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return flag(r, 36) | flag(r, 37) | flag(r, 38, 15) | flag(r, 47, 20) | flag(r, 48) | flag(r, 49) | (u64{pick(r, {0, 1, 2, 4})} << 50) | flag(r, 53); });
-    add("XMAD", MxOp::XMAD, MxForm::CbufReg, 4, Judge::Exact, false, [](Rng& r) { return flag(r, 47, 20) | flag(r, 48) | flag(r, 49) | (u64{pick(r, {0, 1, 2, 4})} << 50) | flag(r, 53) | flag(r, 56); });
+    add("XMAD", MxOp::XMAD, MxForm::CbufReg, 4, Judge::Exact, false,
+        [](Rng& r) { return flag(r, 47, 20) | flag(r, 48) | flag(r, 49) | (u64{pick(r, {0, 1, 2})} << 50) | flag(r, 52) | flag(r, 53) | flag(r, 54, 15) | flag(r, 55) | flag(r, 56); });
     add("PSETP", MxOp::PSETP, MxForm::None, -1, Judge::Exact, false, [](Rng& r) {
         return (r.bits(3) << 0) | (r.bits(3) << 3) | (r.bits(3) << 12) | flag(r, 15) | (u64{r.below(3)} << 24) | (r.bits(3) << 29) | flag(r, 32) | (r.bits(3) << 39) | flag(r, 42) | (u64{r.below(3)} << 45);
     });

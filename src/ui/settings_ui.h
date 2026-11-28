@@ -36,6 +36,10 @@ public:
     // True while a rebinding waits for a key or pad input: the host's event loop then hands the next one to deliver_capture instead of to the game.
     bool capturing() const { return capture_active_.load(std::memory_order_relaxed); }
     void deliver_capture(const std::string& source);  // "key:W", "pad:south", "axis:leftx-"; an empty string cancels
+    // The scripted session (`ttyd --script`, a test aid): `edit` changes the working copy as a widget would and the change is taken like one; `script_capture` starts the rebinding
+    // of the keyboard binding with `target` (the first one) as the Rebind button does, so that the host's capture path and the UI's answer to it run for real. False when there is none.
+    void script_edit(const std::function<void(Settings&)>& edit);
+    bool script_capture(const std::string& target, bool gamepad);
     // The settings as they are now, and whether the player changed anything since the last call (the host applies and saves them).
     bool take_changes(Settings& out);
     Settings current() const;

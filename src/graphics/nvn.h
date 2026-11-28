@@ -42,6 +42,16 @@ struct NvnOptions {
     std::vector<u32> screenshots;    // run --screenshots 1,60,246: the presents whose window texture is written as a PNG (sorted)
     u32 screenshot_every = 0;        // run --screenshot-every K: every K-th present too
     fs::path screenshot_dir;         // data/local/runs/latest/frames
+    u32 dump_targets = 0;            // run --dump-targets <present>: every image a pass wrote in that present's work, as a PNG preview and statistics (vk_dump.h); 0: off
+    fs::path dump_dir;               // data/local/runs/latest/targets
+    // run --probe <stage>:<address>:<register>: the pixel stage whose hash starts with `probe_stage` is translated again from the game's memory with the probe of shader_translate.h
+    // after the instruction at the address the disassembly (ttyd-tool inspect --shader) prints; the stage's colour output 0 is then four registers from there. A diagnostic.
+    std::string probe_stage;
+    u32 probe_address = 0, probe_register = 0;
+    u32 dump_pixel_x = ~0u, dump_pixel_y = 0;  // run --dump-pixel x,y: with --dump-targets, every dump also lists the values of the texel (x, y) of the image's memory (row 0 is the bottom of the picture)
+    bool debug_flip_front_face = false;  // run --debug-flip-front-face: the opposite winding is the front face (a diagnostic, never in an accuracy run)
+    bool debug_float_targets = false;// run --debug-float-targets: NVN format 61 (RGB10A2) is a half-float image, to see values past 1 (a diagnostic, never in an accuracy run)
+    bool dump_draws = false;        // run --dump-draws (with --dump-targets): the rendering scope ends after every draw, so every draw's result is dumped
     fs::path crash_file;             // data/local/reports/crash-forensics.bin: the memory-mapped file that outlives a process that dies (diagnostics/crash_ring.h); empty: none
     // ttyd (play): the instance extensions the window's surface needs (SDL's list) and whether the device gets VK_KHR_swapchain and a queue of its own for the display thread. Left empty
     // and false, as in every headless run, the device is exactly the one the headless checks were made on.

@@ -3,10 +3,12 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -104,6 +106,136 @@ size_t find_marker(const std::vector<s16>& haystack, const std::vector<s16>& nee
     for (size_t f = from_frame; f + length <= frames; ++f)
         if (std::memcmp(&haystack[f * 2], needle.data(), static_cast<size_t>(length) * 4) == 0) return f;
     return std::string::npos;
+}
+
+// ---- the game's six channels (M4f) -----------------------------------------------------------------------------------------------------------------------
+//
+// The renderer mixes six channels at 48 kHz (a docked console's output, FL, FR, FC, LFE, BL, BR: SDL's order). The output opens its stream in that format and SDL converts it to the
+// device. Here the disk driver is the device, as a stereo device and as a six-channel one:
+//  - six channels to a six-channel device: SDL passes the frames through, so the file is the signal bit for bit;
+//  - six channels to a stereo device: the file is stereo, and a DC level on one channel at a time gives SDL's own 5.1 to stereo matrix, which is compared with the ITU-R BS.775
+//    downmix (L = FL + 0.7071 FC + 0.7071 BL, R = FR + 0.7071 FC + 0.7071 BR, the LFE left out), with the shape any downmix must have (FL only left, FR only right, ...).
+// SDL's headers name the channel order and not the coefficients; the matrix is SDL 3.4.14's, as measured, and the report lists it.
+
+constexpr u32 kSixChannels = 6, kLevelFrames = 4800, kGapFrames = 2400;
+constexpr s16 kLevel = 10000;
+
+// The marker (32 frames of values no level makes), then for each of the six channels a block of DC at kLevel on that channel alone and a gap of silence; whole quanta of 240 frames.
+std::vector<s16> six_channel_signal() {
+    std::vector<s16> out;
+    auto frame = [&](const std::array<s16, kSixChannels>& v) { out.insert(out.end(), v.begin(), v.end()); };
+    for (u32 f = 0; f < kMarkerFrames; ++f) frame({static_cast<s16>(0x4D54 + f * 257), static_cast<s16>(-0x2D54 - static_cast<s32>(f) * 131), static_cast<s16>(0x1111 + f * 29), static_cast<s16>(-0x2222 - static_cast<s32>(f) * 17),
+                                                   static_cast<s16>(0x3333 + f * 7), static_cast<s16>(-0x1999 - static_cast<s32>(f) * 3)});
+    while (out.size() / kSixChannels % kPeriod != 0) frame({0, 0, 0, 0, 0, 0});
+    for (u32 c = 0; c < kSixChannels; ++c) {
+        std::array<s16, kSixChannels> on{};
+        on[c] = kLevel;
+        for (u32 f = 0; f < kLevelFrames; ++f) frame(on);
+        for (u32 f = 0; f < kGapFrames; ++f) frame({0, 0, 0, 0, 0, 0});
+    }
+    return out;
+}
+
+// Runs the signal through an output with the game's six channels on a disk device of `device_channels`; returns what the file holds (device frames of 16 bits).
+bool play_six_channels(const fs::path& raw, u32 device_channels, const std::vector<s16>& signal, std::vector<s16>& written, std::string& note) {
+    std::error_code ec;
+    fs::remove(raw, ec);
+    SDL_SetHint(SDL_HINT_AUDIO_DISK_OUTPUT_FILE, display(raw).c_str());
+    AudioOutput output;
+    AudioOutputConfig config;
+    config.channels = kSixChannels;
+    config.device_channels = device_channels;
+    std::string error;
+    if (!output.open(config, error, "disk")) {
+        note = error;
+        return false;
+    }
+    const AudioOutputStats device = output.stats();
+    const u32 quanta = static_cast<u32>(signal.size() / (kPeriod * kSixChannels));
+    for (u32 q = 0; q < quanta; ++q) {
+        while (output.pending_frames() > kPeriod) std::this_thread::sleep_for(std::chrono::microseconds(500));
+        AudioOutput::sink(&output, &signal[static_cast<size_t>(q) * kPeriod * kSixChannels], kPeriod, kSixChannels, kRate);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    output.close();
+    note = std::format("device {} channels at {} Hz, {}", device.device_channels, device.device_rate, device.device_float ? "32-bit float" : "16-bit");
+    if (device.device_channels != device_channels || device.device_rate != kRate || device.device_float) return false;
+    const std::vector<u8> bytes = fs::exists(raw) ? read_file(raw) : std::vector<u8>{};
+    written.resize(bytes.size() / 2);
+    std::memcpy(written.data(), bytes.data(), written.size() * 2);
+    return !written.empty();
+}
+
+void six_channel_tests(const fs::path& reports, const std::function<void(std::string_view, bool, const std::string&)>& check, JsonWriter& result) {
+    const std::vector<s16> signal = six_channel_signal();
+    const size_t frames = signal.size() / kSixChannels;
+    // six channels to a six-channel device: bit for bit, from the marker on
+    {
+        std::vector<s16> written;
+        std::string note;
+        const bool ok = play_six_channels(reports / "audio-selftest-6to6.raw", 6, signal, written, note);
+        bool exact = false;
+        size_t start = std::string::npos;
+        if (ok)
+            for (size_t f = 0; f + frames <= written.size() / kSixChannels && start == std::string::npos; ++f)
+                if (std::memcmp(&written[f * kSixChannels], signal.data(), static_cast<size_t>(kMarkerFrames) * kSixChannels * 2) == 0) start = f;
+        if (start != std::string::npos && (start + frames) * kSixChannels <= written.size()) exact = std::memcmp(&written[start * kSixChannels], signal.data(), signal.size() * 2) == 0;
+        check("six channels to a six-channel disk device: the file is the signal bit for bit", ok && exact, ok ? (exact ? std::format("{} frames from frame {}; {}", frames, start, note) : "the file differs from the signal or has no marker; " + note) : note);
+    }
+    // six channels to a stereo device: a stereo file, and SDL's matrix
+    std::vector<s16> written;
+    std::string note;
+    const bool ok = play_six_channels(reports / "audio-selftest-6to2.raw", 2, signal, written, note);
+    check("six channels to a stereo disk device: SDL converts the stream and the file is stereo 16-bit at 48 kHz", ok && written.size() % 2 == 0, note);
+    if (!ok) return;
+    const size_t device_frames = written.size() / 2;
+    // the block of channel c: its first frame with a sample above 100 in either output, after the previous block's end
+    double matrix[kSixChannels][2] = {};
+    bool found_all = true;
+    size_t from = 0;
+    while (from < device_frames && std::abs(written[from * 2]) < 50 && std::abs(written[from * 2 + 1]) < 50) ++from;  // the marker's first frame
+    from += kPeriod;                                                                                                 // the marker fills a whole quantum: the first level follows it
+    for (u32 c = 0; c < kSixChannels; ++c) {
+        size_t start = from;
+        while (start < device_frames && std::abs(written[start * 2]) < 100 && std::abs(written[start * 2 + 1]) < 100) ++start;  // (the silences are exact zeros; the smallest level, the LFE's, is about 900)
+        if (start + kLevelFrames > device_frames) {
+            found_all = false;
+            break;
+        }
+        double sum[2] = {0, 0};
+        const u32 first = kLevelFrames / 4, last = kLevelFrames * 3 / 4;  // the middle half of the block, clear of its edges
+        for (u32 f = first; f < last; ++f)
+            for (u32 s = 0; s < 2; ++s) sum[s] += written[(start + f) * 2 + s];
+        for (u32 s = 0; s < 2; ++s) matrix[c][s] = sum[s] / (last - first) / kLevel;
+        from = start + kLevelFrames + kGapFrames / 2;
+    }
+    check("the six levels are all in the stereo file", found_all, {});
+    if (!found_all) return;
+    static const char* names[kSixChannels] = {"FL", "FR", "FC", "LFE", "BL", "BR"};
+    result.begin_object().field("name", "downmix matrix measured").field("ok", true).field("note", "rows: the channel carrying the level; left and right output per unit of input; SDL 3.4.14 disk device, 16-bit").key("rows").begin_array();
+    for (u32 c = 0; c < kSixChannels; ++c) result.begin_object().field("channel", names[c]).field("to_left", matrix[c][0]).field("to_right", matrix[c][1]).end_object();
+    result.end_array().end_object();
+    const double near_zero = 0.01;
+    check("the downmix has the shape of a downmix: FL only to the left, FR only to the right, FC and the LFE to both alike, each back channel to its own side more than to the other, left and right symmetric",
+          matrix[0][0] > 0.2 && std::abs(matrix[0][1]) < near_zero && matrix[1][1] > 0.2 && std::abs(matrix[1][0]) < near_zero && matrix[2][0] > 0.1 && std::abs(matrix[2][0] - matrix[2][1]) < near_zero &&
+              std::abs(matrix[3][0] - matrix[3][1]) < near_zero && matrix[4][0] > matrix[4][1] && matrix[4][1] > 0 && matrix[5][1] > matrix[5][0] && matrix[5][0] > 0 && std::abs(matrix[0][0] - matrix[1][1]) < near_zero &&
+              std::abs(matrix[4][0] - matrix[5][1]) < near_zero && std::abs(matrix[4][1] - matrix[5][0]) < near_zero,
+          std::format("FL {:.4f}/{:.4f}, FR {:.4f}/{:.4f}, FC {:.4f}/{:.4f}, LFE {:.4f}/{:.4f}, BL {:.4f}/{:.4f}, BR {:.4f}/{:.4f}", matrix[0][0], matrix[0][1], matrix[1][0], matrix[1][1], matrix[2][0], matrix[2][1], matrix[3][0],
+                      matrix[3][1], matrix[4][0], matrix[4][1], matrix[5][0], matrix[5][1]));
+    // SDL 3.4.14's matrix as it was measured (the headers document the channel order only): each output is FL 0.2945, FC 0.2082, LFE 0.0909, the back channel of its side 0.2518 and the other side's 0.1545.
+    // Pinned, so that a change in SDL's conversion is noticed; a full-scale 5.1 mix sums to 1.1 on one side only when every channel is at full scale at once, which SDL clips as it must.
+    static const double expected[kSixChannels][2] = {{0.2945, 0}, {0, 0.2945}, {0.2082, 0.2082}, {0.0909, 0.0909}, {0.2518, 0.1545}, {0.1545, 0.2518}};
+    bool pinned = true;
+    for (u32 c = 0; c < kSixChannels; ++c)
+        for (u32 s = 0; s < 2; ++s) pinned &= std::abs(matrix[c][s] - expected[c][s]) < 0.002;
+    check("the downmix is SDL 3.4.14's matrix (pinned: FL 0.2945, FC 0.2082, LFE 0.0909, back 0.2518 on its side and 0.1545 on the other, to 0.002)", pinned, "see downmix matrix measured");
+    // against the ITU-R BS.775 downmix (L = FL + 0.7071 FC + 0.7071 BL, R likewise, the LFE left out), up to SDL's overall scale: the centre agrees (0.7071 of FL); SDL's back channels are 0.855 of
+    // FL with a 0.525 cross-feed and its LFE 0.309: not ITU's. The report says so; it is SDL's conversion that the player hears.
+    const double fl = matrix[0][0];
+    const double ratio_fc = matrix[2][0] / fl, ratio_bl = matrix[4][0] / fl, ratio_cross = matrix[4][1] / fl, ratio_lfe = matrix[3][0] / fl;
+    result.begin_object().field("name", "downmix against ITU-R BS.775").field("ok", true).field("fl_gain", fl).field("fc_over_fl", ratio_fc).field("bl_over_fl", ratio_bl).field("bl_into_the_other_side_over_fl", ratio_cross);
+    result.field("lfe_over_fl", ratio_lfe).field("itu_fc_and_back_over_fl", 0.70710678).field("itu_cross_feed", 0.0).field("itu_lfe", 0.0).end_object();
+    check("against ITU-R BS.775: the centre sits 3 dB under the front channels (0.7071 of FL, to within 2 %), as SDL's does", std::abs(ratio_fc - 0.70710678) < 0.02, std::format("FC/FL {:.4f}", ratio_fc));
 }
 
 }  // namespace
@@ -262,6 +394,7 @@ int audio_selftest(const fs::path& reports, const fs::path& wav, JsonWriter& res
     check("every frame pushed was played, discarded or is still waiting (the counts add up)",
           closed.ring.frames_pushed == closed.ring.frames_popped + closed.ring.trimmed_frames + output.pending_frames(),
           std::format("pushed {}, played {}, discarded {}, waiting {}", closed.ring.frames_pushed, closed.ring.frames_popped, closed.ring.trimmed_frames, output.pending_frames()));
+    six_channel_tests(reports, check, result);
     result.end_array();
     result.key("output").begin_object().field("callbacks", final_stats.callbacks).field("frames_requested", final_stats.frames_requested).field("frames_pushed", final_stats.ring.frames_pushed);
     result.field("underrun_events", final_stats.ring.underrun_events).field("underrun_frames", final_stats.ring.underrun_frames).field("trimmed_frames", final_stats.ring.trimmed_frames);

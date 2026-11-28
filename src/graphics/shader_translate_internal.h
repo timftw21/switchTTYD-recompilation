@@ -31,6 +31,7 @@ struct Tx {
 
     // the register file
     u32 reg_var[255] = {};
+    u32 probe_var[4] = {};  // run --probe: the registers kept at the probed instruction (shader_translate_flow.cpp)
     u32 pred_var[7] = {};
     u32 cc_var[4] = {};  // Z, S, C, O
 

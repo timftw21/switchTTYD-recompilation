@@ -456,7 +456,10 @@ std::string mx_text(const MxInst& inst) {
     if (inst.form != MxForm::None) text += std::format(".{}", mx_form_name(inst.form));
     const auto cbuf = [&] { return std::format("c[0x{:x}][0x{:x}]", inst.cbuf_bank(), inst.cbuf_offset()); };
     switch (inst.form) {
-        case MxForm::Reg: text += std::format(" {}, {}, {}", reg_text(inst.rd()), reg_text(inst.ra()), reg_text(inst.rb())); break;
+        case MxForm::Reg:
+            text += std::format(" {}, {}, {}", reg_text(inst.rd()), reg_text(inst.ra()), reg_text(inst.rb()));
+            if (inst.op == MxOp::FFMA) text += std::format(", {}", reg_text(inst.rc()));  // the addend (bits 39 to 46)
+            break;
         case MxForm::Cbuf: text += std::format(" {}, {}, {}", reg_text(inst.rd()), reg_text(inst.ra()), cbuf()); break;
         case MxForm::Imm: text += std::format(" {}, {}, 0x{:x}", reg_text(inst.rd()), reg_text(inst.ra()), static_cast<u32>(inst.imm20())); break;
         case MxForm::Imm32: text += std::format(" {}, {}, 0x{:08x}", reg_text(inst.rd()), reg_text(inst.ra()), inst.imm32()); break;
@@ -527,8 +530,22 @@ MxExtent mx_code_extent(const MxCode& code, u32 boundary_phase) {
         if (reach <= real_end) break;
         real_end = reach;
     }
-    // The constant data starts at the first boundary at or after the end of the code's last group.
-    const u64 end_bytes = (real_end + 2) / 3 * 32;
+    // The constant data starts at the first boundary at or after the end of the code's last group. The program's epilogue (a group of BRA to itself and NOPs) is code behind the
+    // last EXIT: when the EXIT's group ends exactly at a boundary the epilogue group lies behind it, and the constants start at the boundary after the epilogue (M4f: before, such a
+    // stage's constant bank 1 began with the epilogue group, 395 of the game's stages, and a read of c[1][0] got a scheduling word).
+    size_t end_group = (real_end + 2) / 3;
+    while ((end_group + 1) * 3 <= n) {
+        bool branch_to_itself = false, all_epilogue = true;
+        for (size_t k = 0; k < 3; ++k) {
+            const MxInst& inst = code.insts[end_group * 3 + k];
+            const bool self = inst.known() && inst.op == MxOp::BRA && mx_branch_target(inst) == static_cast<s64>(inst.offset);
+            branch_to_itself |= self;
+            all_epilogue &= inst.word == 0 || (inst.known() && (inst.op == MxOp::NOP || self));
+        }
+        if (!branch_to_itself || !all_epilogue) break;
+        ++end_group;
+    }
+    const u64 end_bytes = end_group * 32;
     const u64 boundary = end_bytes <= boundary_phase ? boundary_phase : boundary_phase + (end_bytes - boundary_phase + 255) / 256 * 256;
     out.real_end = real_end;
     out.instructions = std::min<size_t>(n, boundary / 32 * 3);

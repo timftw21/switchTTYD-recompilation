@@ -3,7 +3,9 @@
 #include "graphics/shader_census.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <print>
 #include <set>
@@ -788,7 +790,14 @@ int command_inspect_shader(const InstallPaths& paths, const std::string& hash_pr
             result.key("flow").begin_object().field("instructions", code.insts.size()).field("unknown", code.unknown).field("branches", flow.branches).field("pushes", flow.pushes).field("pops", flow.pops);
             result.field("calls", flow.calls).field("returns", flow.returns).field("exits", flow.exits).field("indirect", flow.indirect).field("bad_targets", flow.bad_targets);
             result.field("exit_reachable", flow.exit_reachable).field("code_end", std::format("0x{:x}", decoded.code_end));
-            result.field("constant_data_start", std::format("0x{:x}", decoded.tail_start)).field("constant_data_bytes", decoded.tail_bytes).end_object();
+            result.field("constant_data_start", std::format("0x{:x}", decoded.tail_start)).field("constant_data_bytes", decoded.tail_bytes);
+            result.key("constant_data_words").begin_array();  // constant bank 1 as the translator reads it: each word as hex and as the float it would be (a local report)
+            for (u32 w = 0; w < std::min<u32>(decoded.tail_bytes / 4, 64); ++w) {
+                const u32 word = load<u32>(blob + decoded.tail_start + 4 * w);
+                const float f = std::bit_cast<float>(word);
+                result.value(std::isfinite(f) && std::fabs(f) > 1e-30f && std::fabs(f) < 1e30f ? std::format("c1[0x{:x}] {:08x} = {:.7g}", 4 * w, word, f) : std::format("c1[0x{:x}] {:08x}", 4 * w, word));
+            }
+            result.end_array().end_object();
             size_t at = 0;
             for (u32 g = 0; g * 32 + 32 <= decoded.code_end - layout.code_start && disassembly.size() < 60000; ++g) {
                 disassembly.push_back(std::format("{:05x}  sched {:016x}", layout.code_start + g * 32, load<u64>(blob + layout.code_start + g * 32)));

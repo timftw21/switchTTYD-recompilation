@@ -66,7 +66,7 @@ int run_audio_selftest(const fs::path& wav) {
 
 int main(int argc, char** argv) {
     bool selftest_audio = false, selftest_audio_game = false, selftest_ui = false;
-    fs::path wav, settings_path = "data/user/settings.json", game_override, keys_override;
+    fs::path wav, settings_path = "data/user/settings.json", game_override, keys_override, script_path;  // --script: a test aid, not in the usage (play_host.h)
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--selftest-audio") selftest_audio = true;
@@ -75,9 +75,10 @@ int main(int argc, char** argv) {
         else if (arg == "--help" || arg == "-h") {
             std::print("{}", kUsage);
             return 0;
-        } else if (i + 1 < argc && (arg == "--wav" || arg == "--settings" || arg == "--game" || arg == "--keys")) {
+        } else if (i + 1 < argc && (arg == "--wav" || arg == "--settings" || arg == "--game" || arg == "--keys" || arg == "--script")) {
             const fs::path value = utf8_path(argv[++i]);
             if (arg == "--wav") wav = value;
+            else if (arg == "--script") script_path = value;
             else if (arg == "--settings") settings_path = value;
             else if (arg == "--game") game_override = value;
             else keys_override = value;
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
         PlayHostImpl host(settings, settings_path, control.supported_languages, notes);
         std::string error;
         if (!host.init_window(error)) fail("the window: {}", error);
+        if (!script_path.empty() && !host.set_script(script_path, error)) fail("the script {}: {}", display(script_path), error);
         options.headless = false;
         options.host = &host;
         options.seconds = 0;  // no time limit: the player ends the run

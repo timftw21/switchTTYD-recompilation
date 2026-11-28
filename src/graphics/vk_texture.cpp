@@ -175,6 +175,8 @@ bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why) {
         }
     }
     out.format = row->vk;
+    // run --debug-float-targets (a diagnostic): the 10-bit colour target is a half-float one, so that a shader's values past 1 can be read (vk_dump.h); never in an accuracy run
+    if (nvn_options().debug_float_targets && nvn_format == 61) out.format = VK_FORMAT_R16G16B16A16_SFLOAT;
     out.srgb = (row->flags & kSrgb) != 0;
     out.depth = (row->flags & kDepth) != 0;
     out.stencil = (row->flags & kStencil) != 0;

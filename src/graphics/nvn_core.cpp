@@ -11,6 +11,7 @@
 #include "graphics/nvn_window.h"
 #include "graphics/vk_device.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_dump.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
 #include "graphics/vk_shaders.h"
@@ -85,6 +86,7 @@ void nvn_start(const NvnOptions& options) {
         fs::remove_all(options.screenshot_dir, ignored);  // the files of an earlier run would be mistaken for this one's
         vk_png_start(options.screenshot_dir);
     }
+    if (options.dump_targets) vk_dump_start(options.dump_targets, options.dump_dir);
 }
 
 

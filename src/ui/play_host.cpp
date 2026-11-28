@@ -123,20 +123,34 @@ void PlayHostImpl::graphics_ready() {
 }
 
 void PlayHostImpl::game_starting() {
+    // The output is made here and opened later, for the game's own format: the renderer mixes six channels (a docked console's output), which the first quantum says, and the stream
+    // is opened in that format so that SDL converts it to the device's layout (5.1 to stereo for a stereo device). Until then a quantum is dropped, which is before the first sound.
     audio_ = std::make_unique<AudioOutput>();
+    audio_set_output(&AudioOutput::sink, audio_.get());  // before the guest starts: the renderer's thread reads the pointer without a lock
+    last_save_ = last_diagnostics_ = std::chrono::steady_clock::now();
+}
+
+void PlayHostImpl::open_audio_for_game() {
+    if (!audio_ || audio_open_failed_) return;
+    const u64 wanted = audio_->wanted_format();
+    if (wanted == 0 || wanted == audio_->open_format()) return;
+    if (audio_->open_format() != 0) {  // already open for another format: the game changed its renderer; not followed (a close here could pull the ring from under the renderer thread)
+        audio_open_failed_ = true;
+        audio_note_ = "the game's audio format changed after the output opened: not followed";
+        return;
+    }
     AudioOutputConfig config;
+    config.channels = static_cast<u32>(wanted >> 32);
+    config.rate = static_cast<u32>(wanted & 0xFFFFFFFFu);
     config.volume = settings_.audio.volume;
     config.mute = settings_.audio.mute;
     config.device = settings_.audio.device;
     std::string error;
-    if (audio_->open(config, error)) {
-        audio_set_output(&AudioOutput::sink, audio_.get());  // before the guest starts: the renderer's thread reads the pointer without a lock
-    } else {
+    if (!audio_->open(config, error)) {
+        audio_open_failed_ = true;
         audio_note_ = error;
         std::println(stderr, "play: no sound ({})", error);
-        audio_.reset();
     }
-    last_save_ = last_diagnostics_ = std::chrono::steady_clock::now();
 }
 
 // ---- the main thread's loop ----------------------------------------------------------------------------------------------------------------------------
@@ -209,6 +223,144 @@ void PlayHostImpl::update_controller() {
     controller_sent_ = true;
 }
 
+// ---- the scripted session ----------------------------------------------------------------------------------------------------------------------------
+
+bool PlayHostImpl::set_script(const fs::path& path, std::string& error) {
+    std::vector<u8> bytes;
+    try {
+        bytes = read_file(path);
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+    const std::string text(bytes.begin(), bytes.end());
+    size_t at = 0;
+    u32 line_number = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(at, end - at);
+        at = end + 1;
+        ++line_number;
+        if (const size_t hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        const size_t first = line.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        line.erase(0, first);
+        char* rest = nullptr;
+        const double seconds = std::strtod(line.c_str(), &rest);
+        if (rest == line.c_str() || seconds < 0) {
+            error = std::format("line {}: the line starts with the time in seconds", line_number);
+            return false;
+        }
+        std::string command(rest);
+        command.erase(0, command.find_first_not_of(" \t"));
+        if (command.empty()) {
+            error = std::format("line {}: no command after the time", line_number);
+            return false;
+        }
+        script_.push_back({seconds, command});
+    }
+    std::stable_sort(script_.begin(), script_.end(), [](const ScriptStep& a, const ScriptStep& b) { return a.at < b.at; });
+    return true;
+}
+
+std::string PlayHostImpl::run_script_step(const std::string& text) {
+    std::vector<std::string> words;
+    {
+        size_t at = 0;
+        while (at < text.size()) {
+            const size_t start = text.find_first_not_of(' ', at);
+            if (start == std::string::npos) break;
+            const size_t end = text.find(' ', start);
+            words.push_back(text.substr(start, end == std::string::npos ? std::string::npos : end - start));
+            at = end == std::string::npos ? text.size() : end;
+        }
+    }
+    if (words.empty()) return "empty";
+    const std::string& verb = words[0];
+    auto flag = [&](const std::string& word, bool& out) {
+        if (word == "true" || word == "on") out = true;
+        else if (word == "false" || word == "off") out = false;
+        else return false;
+        return true;
+    };
+    if (verb == "quit") {
+        script_quit_ = true;
+        return "the session ends";
+    }
+    if (verb == "note") return text.size() > 5 ? text.substr(5) : "";
+    if (verb == "ui" && words.size() >= 2 && ui_) {
+        if (words[1] == "open" || words[1] == "close") {
+            ui_->set_open(words[1] == "open");
+            return words[1] == "open" ? "the settings window is open" : "the settings window is closed";
+        }
+        if (words[1] == "page" && words.size() >= 3) {
+            ui_->open_page(std::atoi(words[2].c_str()));
+            return "page " + words[2];
+        }
+    }
+    if (verb == "capture" && words.size() >= 3 && ui_) return ui_->script_capture(words[2], words[1] == "gamepad") ? "waiting for a key for " + words[2] : "no binding for " + words[2];
+    if (verb == "mark") {
+        std::string out = words.size() > 1 ? words[1] : "";
+        if (display_) {
+            const DisplayStats d = display_->stats();
+            out += std::format(" | window {} {}x{} {} | swapchains {} (out of date {}) presented {} dropped {}", (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) ? "fullscreen" : "windowed", d.width, d.height, d.present_mode,
+                               d.swapchains_created, d.out_of_date, d.images_presented, d.frames_dropped);
+        }
+        if (audio_ && audio_->is_open()) {
+            const AudioOutput::Peaks p = audio_->take_peaks();
+            out += std::format(" | audio gain {:.3f} peak before the volume {} after {}", p.gain, p.in, p.out);
+        } else {
+            out += " | audio not open";
+        }
+        return out;
+    }
+    if (verb == "set" && words.size() >= 3 && ui_) {
+        const std::string& field = words[1];
+        const std::string& value = words[2];
+        bool ok = true;
+        std::string problem;
+        ui_->script_edit([&](Settings& s) {
+            bool b = false;
+            if (field == "display.fullscreen" && flag(value, b)) s.display.fullscreen = b;
+            else if (field == "display.vsync" && flag(value, b)) s.display.vsync = b;
+            else if (field == "audio.mute" && flag(value, b)) s.audio.mute = b;
+            else if (field == "display.scaling" && (value == "fit" || value == "integer" || value == "stretch")) s.display.scaling = value;
+            else if (field == "display.filter" && (value == "linear" || value == "nearest")) s.display.filter = value;
+            else if (field == "audio.volume") s.audio.volume = std::clamp(static_cast<float>(std::atof(value.c_str())), 0.0f, 1.0f);
+            else if (field == "display.window") {
+                const size_t x = value.find('x');
+                if (x == std::string::npos) ok = false;
+                else {
+                    s.display.window_width = static_cast<u32>(std::atoi(value.substr(0, x).c_str()));
+                    s.display.window_height = static_cast<u32>(std::atoi(value.substr(x + 1).c_str()));
+                }
+            } else {
+                ok = false;
+            }
+        });
+        return ok ? "set " + field + " " + value : "not a setting or value: " + field + " " + value;
+    }
+    return "unknown command: " + text;
+}
+
+void PlayHostImpl::run_script() {
+    if (script_next_ >= script_.size()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!script_started_) {
+        script_started_ = true;
+        script_t0_ = now;
+    }
+    const double elapsed = std::chrono::duration<double>(now - script_t0_).count();
+    while (script_next_ < script_.size() && script_[script_next_].at <= elapsed) {
+        const ScriptStep& step = script_[script_next_++];
+        const std::string result = run_script_step(step.text);
+        script_log_.push_back(std::format("{:.1f}s {} -> {}", elapsed, step.text, result));
+        std::println(stderr, "script: {}", script_log_.back());
+    }
+}
+
 void PlayHostImpl::apply_settings(const Settings& s) {
     if (s.display.fullscreen != settings_.display.fullscreen) SDL_SetWindowFullscreen(window_, s.display.fullscreen);
     if (!s.display.fullscreen && (s.display.window_width != settings_.display.window_width || s.display.window_height != settings_.display.window_height))
@@ -230,12 +382,12 @@ void PlayHostImpl::update_diagnostics() {
     std::vector<std::string> lines;
     lines.push_back(std::format("game {:.1f} fps | display pass {:.2f} ms (max {:.2f}) | {}x{} {} | presented {}, dropped {}", d.game_fps, d.pass_ms_mean, d.pass_ms_max, d.width, d.height, d.present_mode,
                                 d.images_presented, d.frames_dropped));
-    if (audio_) {
+    if (audio_ && audio_->is_open()) {
         const AudioOutputStats a = audio_->stats();
-        lines.push_back(std::format("audio {} Hz | ring {:.2f} periods | latency {:.1f} ms | underruns {} ({} frames) | discarded {} frames", a.device_rate, a.ring_mean_frames / 240.0,
-                                    a.latency_mean_frames * 1000.0 / std::max<u32>(a.device_rate, 1), a.ring.underrun_events, a.ring.underrun_frames, a.ring.trimmed_frames));
+        lines.push_back(std::format("audio {} ch -> {} ch, {} Hz | ring {:.2f} periods | latency {:.1f} ms | underruns {} ({} frames) | discarded {} frames", audio_->open_format() >> 32, a.device_channels,
+                                    a.device_rate, a.ring_mean_frames / 240.0, a.latency_mean_frames * 1000.0 / std::max<u32>(a.device_rate, 1), a.ring.underrun_events, a.ring.underrun_frames, a.ring.trimmed_frames));
     } else {
-        lines.push_back("audio: " + (audio_note_.empty() ? std::string("off") : audio_note_));
+        lines.push_back("audio: " + (!audio_note_.empty() ? audio_note_ : audio_ ? std::string("waiting for the game's first sound") : std::string("off")));
     }
     lines.push_back(std::format("gamepads {} | controller: {}", pads_.size(), docked_ ? "docked" : "handheld"));
     ui_->set_diagnostics(std::move(lines));
@@ -247,6 +399,9 @@ bool PlayHostImpl::pump() {
     poll_events(keep_running);
     if (!keep_running) return false;
     update_controller();
+    open_audio_for_game();
+    run_script();
+    if (script_quit_) return false;
     if (ui_ && display_) display_->set_overlay_active(ui_->is_open());
     Settings changed;
     if (ui_ && ui_->take_changes(changed)) apply_settings(changed);
@@ -281,6 +436,11 @@ void PlayHostImpl::stopping(JsonWriter& report) {
     if (dirty_) saved = settings_save(settings_path_, settings_);
     report.field("settings_file", display(settings_path_)).field("settings_saved_at_stop", dirty_ ? saved : true);
     report.field("pumps", pumps_).field("window_events", events_).field("gamepads", static_cast<u64>(pads_.size()));
+    if (!script_.empty()) {
+        report.key("script").begin_array();
+        for (const std::string& line : script_log_) report.value(line);
+        report.end_array();
+    }
 }
 
 }  // namespace ttyd

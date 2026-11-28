@@ -1,6 +1,7 @@
 // Draws, dispatches and the state they are made from (vk_draw.h).
 
 #include "graphics/vk_draw.h"
+#include "graphics/vk_dump.h"
 
 #include <algorithm>
 #include <array>
@@ -523,6 +524,44 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
     }
 }
 
+// run --dump-targets: one line naming a draw or dispatch by its stages (the first 12 digits of each stage's hash) and the textures and images its stages read (id:NVN format:NVN
+// target:size:levels, and the sampler id of a texture), for the dump that follows it.
+std::string describe_work(DrawState& d, const std::vector<const StageBinding*>& stages, const std::vector<const ShaderRow*>& rows, const char* kind, u32 count) {
+    std::string text = std::format("{} {}:", kind, count);
+    {  // the state that decides what the draw does to its target: blend (target 0), depth, culling
+        auto field = [](u32 word, u32 low, u32 count) { return (word >> low) & ((1u << count) - 1); };
+        text += std::format(" blend[on={:x}", field(d.color_state, 8, 8));
+        if (d.blend_set[0])
+            text += std::format(" rgb {} {} {} a {} {} {}", field(d.blend[0][1], 0, 7), field(d.blend[0][1], 8, 7), field(d.blend[0][0], 24, 3), field(d.blend[0][1], 16, 7), field(d.blend[0][1], 24, 7), field(d.blend[0][0], 28, 3));
+        text += std::format("] depth[test={} write={} func={}] cull={} mask={:x}", field(d.depth_stencil[0], 0, 1), field(d.depth_stencil[0], 1, 1), field(d.depth_stencil[0], 4, 4), field(d.polygon, 0, 2), d.channel_mask);
+    }
+    for (const ShaderRow* row : rows) text += std::format(" {}={}", row->kind == ShaderKind::Vertex ? "vs" : row->kind == ShaderKind::Pixel ? "ps" : row->kind == ShaderKind::Compute ? "cs" : "ts", row->hash.substr(0, 12));
+    if (kind[0] == 'd' && kind[1] == 'r') {  // a draw: the vertex attributes the vertex stage reads (location=NVN format:stream:offset) and each stream's stride
+        text += " attributes[";
+        for (u32 i = 0; i < d.attrib_count && i < 32; ++i)
+            if ((rows[0]->input_locations >> i) & 1) text += std::format(" {}=f{}:s{}:o{}", i, d.attrib[i].format, d.attrib[i].stream, d.attrib[i].offset);
+        text += " ] strides[";
+        for (u32 i = 0; i < d.stream_count && i < 32; ++i) text += std::format(" {}", d.stream[i].stride);
+        text += " ]";
+    }
+    for (size_t s = 0; s < stages.size(); ++s) {
+        const StageUse use = handles_used(*stages[s], *rows[s]);
+        for (const bool image : {false, true}) {
+            const std::vector<u32>& list = image ? use.images : use.textures;
+            if (list.empty()) continue;
+            text += image ? " images[" : " textures[";
+            for (const u32 h : list) {
+                const Registered r = registered_texture(d, h & 0xFFFFF, "a handle");
+                const NvnTexture& t = *r.texture;
+                if (!image) vk_dump_note_sampled(*r.texture);
+                text += std::format(" {}:f{}:t{}:{}x{}x{}:l{}{}", t.id, r.view.format ? r.view.format : t.format, t.target, t.width, t.height, t.depth, t.levels, image ? "" : std::format(":s{}", h >> 20));
+            }
+            text += " ]";
+        }
+    }
+    return text;
+}
+
 // ---- the driver's banks, the uniform buffers and the per-stage descriptor sets ------------------------------------------------------
 
 constexpr u32 kStorageBase[kNvnStages] = {0x11, 0x51, 0x41, 0x21, 0x31, 0x31};  // c0's first storage descriptor (in 16-byte units) per NVN stage (knowledge/README.md)
@@ -703,7 +742,7 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
     vkCmdSetRasterizerDiscardEnable(cb, d.rasterizer_discard ? VK_TRUE : VK_FALSE);
     vkCmdSetCullMode(cb, cull);
     // NVN's winding is the window's: with the lower-left origin (the default) it is GL's, which is Vulkan's other sense (see the viewport below)
-    vkCmdSetFrontFace(cb, (bits(polygon, 2, 1) != 0) != vk_origin_lower_left() ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+    vkCmdSetFrontFace(cb, ((bits(polygon, 2, 1) != 0) != vk_origin_lower_left()) != nvn_options().debug_flip_front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
     vkCmdSetPrimitiveTopology(cb, topology);
     vkCmdSetPolygonModeEXT(cb, fill);
     vkCmdSetDepthClampEnableEXT(cb, d.depth_clamp ? VK_TRUE : VK_FALSE);
@@ -1308,6 +1347,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         rows.push_back(pixel);
     }
     bind_handles(c, q, d, bindings, rows);
+    if (vk_dump_recording()) vk_dump_note_draw(describe_work(d, bindings, rows, draw.indexed ? "draw-indexed" : "draw", draw.count));
     vk_begin_rendering(c, q);
     VkCommandBuffer cb = vk_queue_cb(q);
     SlotData& slot = slot_data(q);
@@ -1403,6 +1443,14 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     }
     vkCmdDispatch(cb, at[1], at[2], at[3]);
     vk_barrier_all(cb);
+    if (vk_dump_recording()) {  // the images the stage can write, after it ran
+        vk_dump_note_draw(describe_work(d, {&d.stage[5]}, {&compute}, "dispatch", at[1] * at[2] * at[3]));
+        const StageUse use = handles_used(d.stage[5], compute);
+        for (const u32 h : use.images) {
+            const Registered r = registered_texture(d, h & 0xFFFFF, "an image handle");
+            vk_dump_image(q, *r.texture, r.view, "dispatch-image");
+        }
+    }
     (void)value;
     vk_count(kVcDispatches);
 }

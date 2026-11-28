@@ -74,15 +74,38 @@ bool AudioOutput::open(const AudioOutputConfig& config, std::string& error, cons
             return false;
         }
     }
-    SDL_AudioSpec spec{};
+    SDL_AudioSpec spec{};  // the game's own format: SDL converts it to the device's
     spec.format = SDL_AUDIO_S16;
     spec.channels = static_cast<int>(config.channels);
     spec.freq = static_cast<int>(config.rate);
-    stream_ = SDL_OpenAudioDeviceStream(device, &spec, &AudioOutput::callback, this);
-    if (!stream_) {
-        error = std::format("SDL_OpenAudioDeviceStream: {}", SDL_GetError());
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
-        return false;
+    if (config.device_channels) {
+        // a device of its own layout (the self-test's disk driver as a stereo device), the stream of the game's format bound to it
+        SDL_AudioSpec device_spec{};
+        device_spec.format = SDL_AUDIO_S16;
+        device_spec.channels = static_cast<int>(config.device_channels);
+        device_spec.freq = static_cast<int>(config.rate);
+        const SDL_AudioDeviceID opened = SDL_OpenAudioDevice(device, &device_spec);
+        if (!opened) {
+            error = std::format("SDL_OpenAudioDevice: {}", SDL_GetError());
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+            return false;
+        }
+        owned_device_ = opened;
+        stream_ = SDL_CreateAudioStream(&spec, nullptr);
+        if (stream_ && SDL_SetAudioStreamGetCallback(stream_, &AudioOutput::callback, this) && SDL_BindAudioStream(opened, stream_)) {
+            // bound: the callback runs once the device does
+        } else {
+            error = std::format("the stream of the game's format on the device: {}", SDL_GetError());
+            close();
+            return false;
+        }
+    } else {
+        stream_ = SDL_OpenAudioDeviceStream(device, &spec, &AudioOutput::callback, this);
+        if (!stream_) {
+            error = std::format("SDL_OpenAudioDeviceStream: {}", SDL_GetError());
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+            return false;
+        }
     }
     SDL_AudioSpec actual{};
     int frames = 0;
@@ -92,8 +115,12 @@ bool AudioOutput::open(const AudioOutputConfig& config, std::string& error, cons
         device_channels_ = static_cast<u32>(actual.channels);
         device_float_ = actual.format == SDL_AUDIO_F32;
     }
-    if (!SDL_ResumeAudioStreamDevice(stream_)) {
-        error = std::format("SDL_ResumeAudioStreamDevice: {}", SDL_GetError());
+    // the renderer thread may push from here on (before the device runs: the ring takes it)
+    open_format_.store(pack_format(config.channels, config.rate), std::memory_order_relaxed);
+    ring_ptr_.store(ring_.get(), std::memory_order_release);
+    const bool resumed = owned_device_ ? SDL_ResumeAudioDevice(owned_device_) : SDL_ResumeAudioStreamDevice(stream_);
+    if (!resumed) {
+        error = std::format("resuming the audio device: {}", SDL_GetError());
         close();
         return false;
     }
@@ -101,17 +128,33 @@ bool AudioOutput::open(const AudioOutputConfig& config, std::string& error, cons
 }
 
 void AudioOutput::close() {
+    ring_ptr_.store(nullptr, std::memory_order_release);  // no push from here on (the producer is stopped before the output is, see PlayHostImpl::stopping)
+    open_format_.store(0, std::memory_order_relaxed);
     if (stream_) {
-        SDL_DestroyAudioStream(stream_);  // also closes the device: the callback has returned by the time this does
+        SDL_DestroyAudioStream(stream_);  // a stream from SDL_OpenAudioDeviceStream also closes the device: the callback has returned by the time this does
         stream_ = nullptr;
+        if (owned_device_) {
+            SDL_CloseAudioDevice(owned_device_);
+            owned_device_ = 0;
+        }
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    } else if (owned_device_) {
+        SDL_CloseAudioDevice(owned_device_);
+        owned_device_ = 0;
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
 }
 
 void AudioOutput::sink(void* self, const s16* frames, u32 frame_count, u32 channels, u32 rate) {
     AudioOutput& o = *static_cast<AudioOutput*>(self);
-    if (channels != o.config_.channels || rate != o.config_.rate || !o.ring_) return;  // a format the device was not opened for is not played
-    o.ring_->push(frames, frame_count);
+    const u64 format = pack_format(channels, rate);
+    if (AudioRing* ring = o.ring_ptr_.load(std::memory_order_acquire); ring && o.open_format_.load(std::memory_order_relaxed) == format) {
+        ring->push(frames, frame_count);
+        return;
+    }
+    // Not open (before the game's first sound) or open for another format: the quantum is not played; the main thread's loop opens the output for this format.
+    o.wanted_format_.store(format, std::memory_order_relaxed);
+    o.not_pushed_.fetch_add(1, std::memory_order_relaxed);
 }
 
 // The audio thread: nothing here allocates, locks, logs or touches a file.
@@ -143,12 +186,25 @@ void AudioOutput::callback(void* user, SDL_AudioStream* stream, int additional_a
         }
         o.started_ = true;
     }
+    o.last_gain_.store(gain, std::memory_order_relaxed);
     while (additional_amount >= frame_bytes) {
         const u32 frames = std::min<u32>(kChunkFrames, static_cast<u32>(additional_amount / frame_bytes));
-        o.ring_->pop(chunk, frames, gain);
+        u32 in = 0, out = 0;
+        o.ring_->pop(chunk, frames, gain, &in);
+        for (size_t i = 0; i < static_cast<size_t>(frames) * channels; ++i) out = std::max<u32>(out, static_cast<u32>(std::abs(static_cast<int>(chunk[i]))));
+        if (in > o.peak_in_.load(std::memory_order_relaxed)) o.peak_in_.store(in, std::memory_order_relaxed);
+        if (out > o.peak_out_.load(std::memory_order_relaxed)) o.peak_out_.store(out, std::memory_order_relaxed);
         if (!SDL_PutAudioStreamData(stream, chunk, static_cast<int>(frames) * frame_bytes)) return;
         additional_amount -= static_cast<int>(frames) * frame_bytes;
     }
+}
+
+AudioOutput::Peaks AudioOutput::take_peaks() {
+    Peaks p;
+    p.in = peak_in_.exchange(0, std::memory_order_relaxed);
+    p.out = peak_out_.exchange(0, std::memory_order_relaxed);
+    p.gain = last_gain_.load(std::memory_order_relaxed);
+    return p;
 }
 
 AudioOutputStats AudioOutput::stats() const {
@@ -174,6 +230,7 @@ void AudioOutput::report(JsonWriter& json) const {
     const AudioOutputStats s = stats();
     const double period = static_cast<double>(config_.period_frames);
     json.key("audio_output").begin_object();
+    json.field("game_channels", config_.channels).field("game_rate", config_.rate).field("quanta_not_pushed_before_the_output_opened", not_pushed_.load(std::memory_order_relaxed));
     json.field("driver", driver_).field("device_rate", s.device_rate).field("device_channels", s.device_channels).field("device_float", s.device_float).field("device_buffer_frames", s.device_buffer_frames);
     json.field("callbacks", s.callbacks).field("frames_requested", s.frames_requested).field("frames_pushed", s.ring.frames_pushed).field("frames_played_from_ring", s.ring.frames_popped);
     json.field("startup_silence_frames", s.startup_silence_frames);

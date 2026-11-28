@@ -218,6 +218,9 @@ Addresses are sdk offsets unless they name main.
   - Code comes in 32-byte groups: a scheduling word, then three instructions.
     It ends with `EXIT` and a branch to itself, padded to a 0x100 boundary.
   - The stage's constant bank c1 runs from that boundary to the blob's end.
+    The closing group (the branch to itself and NOPs) belongs to the code:
+    when the last EXIT's group ends exactly on a boundary, the closing group
+    lies past it and c1 starts at the next boundary (395 stages).
 - **Control section:** all 63,794 control sections are byte-identical (288
   bytes, magic 0x98761234, type 16). They carry no register count, memory
   size or binding map.
@@ -300,6 +303,21 @@ Addresses are sdk offsets unless they name main.
     1,865 PBK words.
   - TLD4 with per-texel offsets packs one signed byte per offset (x0 y0 x1
     y1, then x2 y2 x3 y3). TLD4S with bit 55 clear returns 32-bit floats.
+  - Encodings checked against envytools (gm107.c, MIT) on 2026-11-28, after
+    the translator and check-alu's evaluator turned out to share several
+    misreadings:
+    - FADD and FMNMX: A is negated by bit 48 and B by bit 45 (an `a - b`
+      sets 45); the abs bits are 46 and 49.
+    - FFMA32I: sat 55, negated product 56, negated C 57.
+    - FMUL's post factor (bits 41–43): 1, 2, 3 divide by 2, 4, 8 and 4, 5, 6
+      multiply by 8, 4, 2. About 28,000 game FMUL words carry one.
+    - XMAD with a constant-bank B: B.H1 52, mode 50–51 (no CBCC), extend
+      54, PSL 55, MRG 56. 1,024 game words set B.H1 and MRG.
+    Retranslating after the FADD fix changed 9,742 of the 10,675 modules.
+    The rest of the float and integer modifier, compare-code, MUFU-function
+    and rounding fields agree with envytools. Before trusting a field the
+    check tools exercise, compare it with an independent source: the
+    evaluator can share the translator's reading.
 - **System values:** the vertex id is attribute 0x2fc and the instance id
   0x2f8. 647 translated vertex stages read the first and 21 the second.
 - **Pixel input map:** the pixel SPH lists each generic input component's

@@ -68,6 +68,26 @@ void SettingsUi::deliver_capture(const std::string& source) {
     capture_has_result_ = true;
 }
 
+void SettingsUi::script_edit(const std::function<void(Settings&)>& edit) {
+    std::lock_guard lock(lock_);
+    edit(working_);
+    changed_ = true;
+}
+
+bool SettingsUi::script_capture(const std::string& target, bool gamepad) {
+    std::lock_guard lock(lock_);
+    const std::vector<BindingEntry>& list = gamepad ? working_.input.gamepad : working_.input.keyboard;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i].target != target) continue;
+        capture_gamepad_ = gamepad;
+        capture_row_ = static_cast<int>(i);
+        capture_has_result_ = false;
+        capture_active_ = true;
+        return true;
+    }
+    return false;
+}
+
 bool SettingsUi::take_changes(Settings& out) {
     std::lock_guard lock(lock_);
     out = working_;

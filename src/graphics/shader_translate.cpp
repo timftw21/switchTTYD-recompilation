@@ -610,7 +610,8 @@ void Tx::emit_pixel_epilogue() {
         for (u32 component = 0; component < 4; ++component) {
             if (!(mask & (1u << component))) continue;
             const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {it->second, cu(component)});
-            const u32 value = ld_reg_f(src);
+            u32 value = ld_reg_f(src);
+            if (target == 0 && probe_var[component]) value = bits_to_f(m.op(spv::Op::OpLoad, t_u32, {probe_var[component]}));  // run --probe
             m.op_void(spv::Op::OpStore, {ptr, value});
             if (target == 0 && component == 3) alpha_value = value;
             ++src;

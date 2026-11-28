@@ -35,7 +35,7 @@ u32 AudioRing::push(const s16* frames, u32 count) {
     return take;
 }
 
-u32 AudioRing::pop(s16* out, u32 count, float gain) {
+u32 AudioRing::pop(s16* out, u32 count, float gain, u32* peak_in) {
     const u64 w = write_.load(std::memory_order_acquire);
     u64 r = read_.load(std::memory_order_relaxed);
     u32 waiting = static_cast<u32>(w - r);
@@ -53,6 +53,12 @@ u32 AudioRing::pop(s16* out, u32 count, float gain) {
     const u32 first = std::min(take, capacity_ - start);
     const size_t samples_first = static_cast<size_t>(first) * channels_, samples_all = static_cast<size_t>(take) * channels_;
     const s16* source = data_.get() + static_cast<size_t>(start) * channels_;
+    if (peak_in) {
+        u32 peak = *peak_in;
+        for (size_t i = 0; i < samples_first; ++i) peak = std::max<u32>(peak, static_cast<u32>(std::abs(static_cast<int>(source[i]))));
+        for (size_t i = samples_first; i < samples_all; ++i) peak = std::max<u32>(peak, static_cast<u32>(std::abs(static_cast<int>(data_[i - samples_first]))));
+        *peak_in = peak;
+    }
     if (gain >= 1.0f) {
         std::memcpy(out, source, samples_first * sizeof(s16));
         if (take > first) std::memcpy(out + samples_first, data_.get(), (samples_all - samples_first) * sizeof(s16));

@@ -81,7 +81,7 @@
     "bnsh_files": 289,
     "stage_records": 63794,
     "distinct_stages": 10675,
-    "instructions": 5703966,
+    "instructions": 5713068,
     "unknown_instructions": 0,
     "checks_passed": true,
     "distinct_stages_by_type": {

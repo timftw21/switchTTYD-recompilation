@@ -67,6 +67,13 @@ commands:
                                 its stage, and the run stops naming it, instead of the GPU hanging
                --screenshots <list>  present numbers (1,60,246) whose window texture is written as a PNG to data/local/runs/latest/frames
                --screenshot-every <k>  also every k-th present
+               --probe <stage>:<address>:<reg>  a diagnostic: the pixel stage whose hash starts with <stage> is translated again so that its colour output 0 is
+                                the four registers from <reg> after the instruction at <address> (hex, as `inspect --shader` prints it); read them with --dump-targets
+                                and --debug-float-targets
+               --dump-pixel <x>,<y>  with --dump-targets: every dump also lists the values of that texel (memory row 0 is the bottom of the picture)
+               --dump-targets <n>  a diagnostic: every image a pass wrote in present n's work (render targets, clears, copies, the images a dispatch
+                                writes, and the textures its draws sample) as a PNG preview plus per-channel min, max and mean, in
+                                data/local/runs/latest/targets (src/graphics/vk_dump.h); --dump-draws adds a dump after every draw
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
                --language <c>   the system language code the console reports (default en-US; ja, en-GB, fr-CA, es-419, ...)
                --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)
@@ -202,6 +209,34 @@ int command_selftest(JsonWriter& result) {
 
     a64_selftest(check);
     astc_selftest(check);
+    {  // M4f: the epilogue (BRA to itself and NOPs) is code behind the last EXIT; when the EXIT's group ends at a boundary the constant data starts at the next one
+        MxCode code;
+        auto push = [&](u64 word) {
+            const size_t n = code.insts.size();
+            code.insts.push_back(mx_decode(word, static_cast<u32>(n / 3 * 32 + (n % 3 + 1) * 8)));
+        };
+        for (int i = 0; i < 11; ++i) push(0x50b0000000070f00ull);  // NOP
+        push(0xe30000000007000full);                               // EXIT: the last instruction of the fourth group, which ends at the boundary 0x80 (phase 0x80)
+        push(0xe2400fffff07000full);                               // the epilogue group: BRA to itself,
+        push(0x50b0000000070f00ull);                               // NOP,
+        push(0x50b0000000070f00ull);                               // NOP
+        for (int i = 0; i < 6; ++i) push(0);                       // zero padding
+        const MxExtent extent = mx_code_extent(code, 0x80);
+        check("maxwell: the epilogue group behind an EXIT that ends at a boundary belongs to the code", extent.real_end == 12 && extent.instructions == 21 && extent.padding_ok);  // (before: 12, the boundary right behind the EXIT's group)
+        MxCode inside;                                              // the usual layout: the epilogue inside the padding before the boundary
+        auto push_inside = [&](u64 word) {
+            const size_t n = inside.insts.size();
+            inside.insts.push_back(mx_decode(word, static_cast<u32>(n / 3 * 32 + (n % 3 + 1) * 8)));
+        };
+        for (int i = 0; i < 8; ++i) push_inside(0x50b0000000070f00ull);
+        push_inside(0xe30000000007000full);                         // EXIT in the third group
+        push_inside(0xe2400fffff07000full);                         // epilogue group
+        push_inside(0x50b0000000070f00ull);
+        push_inside(0x50b0000000070f00ull);
+        for (int i = 0; i < 3; ++i) push_inside(0);                 // a zero group up to the boundary 0x80
+        const MxExtent usual = mx_code_extent(inside, 0x80);
+        check("maxwell: the epilogue inside the padding before the boundary leaves the extent as it was", usual.real_end == 9 && usual.instructions == 12 && usual.padding_ok);
+    }
     compare_selftest(check);
     input_selftest(check);
     save_tree_selftest(check);
@@ -338,6 +373,18 @@ int main(int argc, char** argv) {
             shader_options.every_stage = true;
             continue;
         }
+        if (arg == "--debug-flip-front-face") {
+            run_options.debug_flip_front_face = true;
+            continue;
+        }
+        if (arg == "--debug-float-targets") {
+            run_options.debug_float_targets = true;
+            continue;
+        }
+        if (arg == "--dump-draws") {
+            run_options.dump_draws = true;
+            continue;
+        }
         if (arg == "--full") {
             shader_options.full = true;
             continue;
@@ -413,7 +460,27 @@ int main(int argc, char** argv) {
                 run_options.screenshots.push_back(static_cast<u32>(number));
                 at = end + 1;
             }
-        } else if (arg == "--screenshot-every") run_options.screenshot_every = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        } else if (arg == "--dump-pixel") {  // x,y
+            const std::string text = display(value);
+            const size_t comma = text.find(',');
+            if (comma == std::string::npos) {
+                std::print(stderr, "--dump-pixel takes x,y\n{}", kUsage);
+                return 2;
+            }
+            run_options.dump_pixel_x = static_cast<u32>(std::atoi(text.substr(0, comma).c_str()));
+            run_options.dump_pixel_y = static_cast<u32>(std::atoi(text.substr(comma + 1).c_str()));
+        } else if (arg == "--probe") {  // <stage hash prefix>:<address in hex>:<register>
+            const std::string text = display(value);
+            const size_t a = text.find(':'), b = a == std::string::npos ? a : text.find(':', a + 1);
+            if (b == std::string::npos) {
+                std::print(stderr, "--probe takes <stage hash prefix>:<address in hex>:<register>\n{}", kUsage);
+                return 2;
+            }
+            run_options.probe_stage = text.substr(0, a);
+            run_options.probe_address = static_cast<u32>(std::strtoul(text.substr(a + 1, b - a - 1).c_str(), nullptr, 16));
+            run_options.probe_register = static_cast<u32>(std::strtoul(text.substr(b + 1).c_str(), nullptr, 10));
+        } else if (arg == "--dump-targets") run_options.dump_targets = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        else if (arg == "--screenshot-every") run_options.screenshot_every = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
         else if (arg == "--reference") compare_command.reference = value;

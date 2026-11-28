@@ -202,8 +202,10 @@ u32 fmz_mul(Tx& t, u32 a, u32 b, u32 mode, bool fmz, u32 finite_inputs = 0) {
     return t.selb_f(either_zero, t.bits_to_f(sign), t.round_fmul(a, b, mode, finite_inputs));
 }
 
-u32 scale_factor(u32 code) {  // FMUL's post factor (bits 41..43): 0 none, 1 x2, 2 x4, 3 x8, 5 /8, 6 /4, 7 /2 (a reading of the public descriptions)
-    static const float f[8] = {1.0f, 2.0f, 4.0f, 8.0f, 1.0f, 0.125f, 0.25f, 0.5f};
+// FMUL's post factor (bits 41..43): 0 none, 1 /2, 2 /4, 3 /8, 4 x8, 5 x4, 6 x2; 7 is not an encoding (envytools gm107.c; nouveau's emitter writes 7 - n for x 2^n and n for
+// / 2^n). Until M4f.2 this was read the other way round (1 x2 ... 7 /2), in check-alu's evaluator too: about 28,000 of the game's FMUL words carry a factor.
+u32 scale_factor(u32 code) {
+    static const float f[8] = {1.0f, 0.5f, 0.25f, 0.125f, 8.0f, 4.0f, 2.0f, 1.0f};
     u32 bits;
     std::memcpy(&bits, &f[code & 7], 4);
     return bits;
@@ -211,7 +213,9 @@ u32 scale_factor(u32 code) {  // FMUL's post factor (bits 41..43): 0 none, 1 x2,
 
 void op_fadd(Tx& t, const MxInst& i) {
     const bool wide = i.op == MxOp::FADD32I;
-    unsigned neg_a = 45, abs_a = 46, neg_b = 48, abs_b = 49, sat = 50, ftz = 44, cc = 47;
+    // Operand modifiers as envytools (gm107.c, MIT) lists them: A is negated by bit 48 and B by bit 45 (an `a - b` sets 45); before M4f.2 these two were swapped here and in
+    // check-alu's evaluator alike, so every subtraction came out reversed and the check could not see it.
+    unsigned neg_a = 48, abs_a = 46, neg_b = 45, abs_b = 49, sat = 50, ftz = 44, cc = 47;
     u64 mask;
     if (wide) {
         neg_a = 56; abs_a = 54; neg_b = 53; abs_b = 57; sat = kNoBit; ftz = 55; cc = 52;
@@ -242,6 +246,10 @@ void op_fmul(Tx& t, const MxInst& i) {
     const bool ftz = fmz_mode != 0, fmz = fmz_mode == 2;
     const u32 rnd = wide ? 0 : static_cast<u32>(mx_bits(i.word, 39, 2));
     const u32 scale = wide ? 0 : static_cast<u32>(mx_bits(i.word, 41, 3));
+    if (scale == 7) {
+        t.note_unsupported("FMUL with post factor 7 (not an encoding)");
+        return;
+    }
     u32 a = fin_reg(t, i.ra(), flag(i, neg), false, ftz);
     u32 b = fin_b(t, i, false, false, ftz);
     u32 finite_inputs = 0;
@@ -251,7 +259,7 @@ void op_fmul(Tx& t, const MxInst& i) {
         finite_inputs = t.band(t.bnot(t.m.op(spv::Op::OpIsInf, t.t_bool, {a})), t.bnot(t.m.op(spv::Op::OpIsInf, t.t_bool, {b})));
         const u32 f = t.bits_to_f(t.cu(scale_factor(scale)));
         const u32 a_smaller = t.m.op(spv::Op::OpFOrdLessThanEqual, t.t_bool, {t.fabs_(a), t.fabs_(b)});
-        const bool enlarges = scale < 4;
+        const bool enlarges = scale >= 4;  // 4, 5 and 6 multiply; 1, 2 and 3 divide
         const u32 on_a = enlarges ? a_smaller : t.bnot(a_smaller);
         const u32 scaled_a = t.selb_f(on_a, t.fmul(a, f), a), scaled_b = t.selb_f(on_a, b, t.fmul(b, f));
         a = scaled_a;
@@ -264,7 +272,8 @@ void op_fmul(Tx& t, const MxInst& i) {
 void op_ffma(Tx& t, const MxInst& i) {
     const bool wide = i.op == MxOp::FFMA32I;
     unsigned cc = 47, neg_p = 48, neg_c = 49, sat = 50, rnd_lo = 51, fmz_lo = 53;
-    if (wide) { cc = 52; fmz_lo = 53; neg_p = 55; neg_c = 56; sat = 57; rnd_lo = kNoBit; }
+    // FFMA32I (envytools gm107.c): FMZ 53-54, sat 55, neg of the product 56, neg of C 57 (before M4f.2: 55, 56 and 57 were read as neg_p, neg_c and sat)
+    if (wide) { cc = 52; fmz_lo = 53; neg_p = 56; neg_c = 57; sat = 55; rnd_lo = kNoBit; }
     const u64 mask = operand_mask(i.form) | bit(cc) | bit(neg_p) | bit(neg_c) | bit(sat) | span(fmz_lo, 2) | (wide ? 0 : span(rnd_lo, 2)) | (wide ? 0 : span(39, 8));
     if (!t.bits_ok(i, mask)) return;
     const u32 fmz_mode = static_cast<u32>(mx_bits(i.word, fmz_lo, 2));
@@ -299,8 +308,9 @@ void op_ffma(Tx& t, const MxInst& i) {
 void op_fmnmx(Tx& t, const MxInst& i) {
     if (!t.bits_ok(i, operand_mask(i.form) | span(39, 4) | span(44, 7) | bit(48) | bit(49))) return;
     const bool ftz = mx_bits(i.word, 44, 1);
-    const u32 a = fin_reg(t, i.ra(), mx_bits(i.word, 45, 1), mx_bits(i.word, 46, 1), ftz);
-    const u32 b = fin_b(t, i, mx_bits(i.word, 48, 1), mx_bits(i.word, 49, 1), ftz);
+    // A: neg 48, abs 46; B: neg 45, abs 49 (envytools gm107.c, as FADD's; the negations were swapped before M4f.2)
+    const u32 a = fin_reg(t, i.ra(), mx_bits(i.word, 48, 1), mx_bits(i.word, 46, 1), ftz);
+    const u32 b = fin_b(t, i, mx_bits(i.word, 45, 1), mx_bits(i.word, 49, 1), ftz);
     const u32 p = t.ld_pred(static_cast<u32>(mx_bits(i.word, 39, 3)), mx_bits(i.word, 42, 1));
     const u32 r = t.selb_f(p, t.ext(GLSLstd450NMin, t.t_f32, {a, b}), t.ext(GLSLstd450NMax, t.t_f32, {a, b}));
     write_f(t, i, r, ftz, false, mx_bits(i.word, 47, 1));
@@ -957,18 +967,21 @@ void op_xmad(Tx& t, const MxInst& i) {
     // XMAD Rd, Ra, B, Rc: (Ra half) * (B half) + the addend. Reading of the layouts, established from the game's own 32-bit multiply sequences
     // (XMAD, XMAD.MRG with B.H1, XMAD.PSL.CBCC with A.H1 and B.H1 give a * b modulo 2^32): B.H1 at 35 (register form) or 56 (the constant form), PSL 36, MRG 37,
     // extend 38, cc 47, signed a 48, signed b 49, mode 50..52 (0 none, 1 CLO, 2 CHI, 3 CSFU, 4 CBCC), A.H1 53. The immediate form has a 16-bit immediate at 20..35.
-    u64 mask = bit(36) | bit(37) | bit(38) | bit(47) | bit(48) | bit(49) | span(50, 3) | bit(53);
+    // The constant form (B from a bank, C the register at 39) has its own layout (envytools gm107.c): B.H1 52, mode 50..51 (no CBCC), extend 54, PSL 55, MRG 56, because the bank
+    // field takes 34..38. Before M4f.2 that form was read with the register form's layout and B.H1 at 56, so its 1,024 game words (B.H1 and MRG together) ran as CBCC without the
+    // merge: exact only while the constant or the register stayed below 65,536.
+    const bool cbuf_form = i.form == MxForm::CbufReg;
+    u64 mask = bit(47) | bit(48) | bit(49) | bit(53) | (cbuf_form ? span(50, 2) | bit(52) | bit(54) | bit(55) | bit(56) : span(50, 3) | bit(36) | bit(37) | bit(38));
     unsigned b_h1_bit = 35;
     switch (i.form) {
         case MxForm::Reg: mask |= span(20, 8) | span(39, 8) | bit(35); break;
         case MxForm::Imm: mask |= span(20, 16) | span(39, 8); break;
-        case MxForm::CbufReg: mask |= span(20, 19) | span(39, 8) | bit(56); b_h1_bit = 56; break;
+        case MxForm::CbufReg: mask |= span(20, 19) | span(39, 8); b_h1_bit = 52; break;
         default: t.note_unsupported(shader_op_name(i)); return;
     }
     if (!t.bits_ok(i, mask)) return;
-    const u32 mode = static_cast<u32>(mx_bits(i.word, 50, 3));
-    // for the constant form the bank field overlaps 36..38, so PSL, MRG and extend are only read from the register and immediate forms
-    const bool psl = i.form != MxForm::CbufReg && mx_bits(i.word, 36, 1), mrg = i.form != MxForm::CbufReg && mx_bits(i.word, 37, 1), extend = i.form != MxForm::CbufReg && mx_bits(i.word, 38, 1);
+    const u32 mode = static_cast<u32>(mx_bits(i.word, 50, cbuf_form ? 2 : 3));
+    const bool psl = mx_bits(i.word, cbuf_form ? 55 : 36, 1), mrg = mx_bits(i.word, cbuf_form ? 56 : 37, 1), extend = mx_bits(i.word, cbuf_form ? 54 : 38, 1);
     if (mode == 3) {
         t.note_unsupported("XMAD.CSFU");
         return;
