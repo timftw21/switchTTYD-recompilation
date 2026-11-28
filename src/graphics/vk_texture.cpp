@@ -706,6 +706,55 @@ void vk_texture_detach(NvnTexture& texture) {
 
 VkImageRec& vk_texture_image(NvnTexture& texture) { return *ensure(texture); }
 
+bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, u32 block_bytes, u8* out, s64 row_stride, s64 image_stride, std::string& why) {
+    VkImageRec& img = *ensure(texture);
+    if (!img.initialized) {
+        why = "the image has no contents yet";
+        return false;
+    }
+    if (img.info.astc || img.info.depth || img.info.stencil || img.info.bytes != block_bytes) {
+        why = std::format("the image's texels ({} bytes, Vulkan format {}) are not the NVN format's {}-byte blocks", img.info.bytes, static_cast<int>(img.format), block_bytes);
+        return false;
+    }
+    // the region in blocks; Vulkan's copy names texels
+    const u32 bw = img.info.block_width, bh = img.info.block_height;
+    const u64 row_bytes = u64{w} * block_bytes, slice_bytes = row_bytes * h, bytes = slice_bytes * d;
+    VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
+    VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+    const bool three_d = texture.target == 2;  // NVN target 3D: the depth is a dimension, not layers
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, three_d ? 0 : z, three_d ? 1 : d};
+    copy.imageOffset = {static_cast<s32>(x * bw), static_cast<s32>(y * bh), static_cast<s32>(three_d ? z : 0)};
+    copy.imageExtent = {std::min(w * bw, img.width - x * bw), std::min(h * bh, img.height - y * bh), three_d ? d : 1};
+    VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+    info.srcImage = img.image;
+    info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    info.dstBuffer = readback.buffer;
+    info.regionCount = 1;
+    info.pRegions = &copy;
+    // after everything submitted so far (the queue's order); the CPU waits, as the game's read does
+    vk_immediate([&](VkCommandBuffer cb) {
+        barrier_all(cb);
+        vkCmdCopyImageToBuffer2(cb, &info);
+        VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &host;
+        vkCmdPipelineBarrier2(cb, &dep);
+    });
+    vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);
+    const u8* from = static_cast<const u8*>(readback.mapped);
+    for (u32 slice = 0; slice < d; ++slice)
+        for (u32 row = 0; row < h; ++row)
+            std::memcpy(out + static_cast<s64>(slice) * image_stride + static_cast<s64>(row) * row_stride, from + slice * slice_bytes + u64{row} * row_bytes, row_bytes);
+    vk_destroy_buffer(readback);
+    vk_count(kVcReadbacks);
+    return true;
+}
+
 void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use, bool overwrites_all) {
     (void)c;
     VkImageRec& img = *ensure(t);

@@ -210,6 +210,7 @@ NVN_FN(QueuePresentTexture) {
         std::lock_guard lock(g_submit_lock);
         vk_present(c, *queue, *window, index, frame);  // the texture is free again when the GPU work so far completes; a screenshot of it, when one is asked for
     }
+    nvn_pools_retire(frame);
     run_presented(frame);
     if (frame >= nvn_options().frames) run_end_frames_done(frame);
 }

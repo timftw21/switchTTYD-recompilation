@@ -39,6 +39,7 @@ struct VkDiagCommand {
 u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command);
 // The present the back end is on, for the notes (called at each present).
 void vk_diag_present(u64 present);
+u64 vk_diag_present_now();  // the present the back end is on (for notes made outside the recording path)
 // After a VK_ERROR_DEVICE_LOST: the text that names the last checkpoints the driver reached, the commands around them and the device fault report. Empty when nothing was noted.
 std::string vk_diag_device_lost_report();
 // The first thing done on a device loss, before anything else touches the device: builds that report and writes it to the crash forensics file (diagnostics/crash_ring.h) and to stderr.

@@ -319,10 +319,8 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
     }
     const NvnPool* pool = texture->pool;
     if (!pool || !pool->cpu_visible || pool->virtual_pool) nvn_unsupported(c, function, "texel access to a texture in memory the CPU cannot see");
-    // A texture the GPU has rendered or copied into lives in its image; the memory still holds what was there before. Reading it back needs a readback and a
-    // reswizzle (not built: no read of such a texture has been seen), so it stops by name instead of returning stale bytes.
-    if (!write && texture->vk && texture->vk->image && texture->vk->image->rendered)
-        nvn_unsupported(c, function, "a CPU read of texels of a texture the GPU rendered or copied into: the image would have to be read back and reswizzled");
+    // A texture the GPU has rendered or copied into lives in its image; the memory still holds what was there before. A read of it is read back from the image (below).
+    const bool from_image = !write && texture->vk && texture->vk->image && texture->vk->image->rendered;
     const FormatBlock format = format_block(texture->format);
     if (format.bytes == 0 || format.width == 0 || format.height == 0) nvn_unsupported(c, function, "texel access to a format without a texel size in the driver's table");
     const BlockLinear layout(texture->target, texture->width, texture->height, texture->depth, format);
@@ -344,6 +342,17 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
     const s64 row_bytes = static_cast<s64>(width_blocks * format.bytes);
     if (row_stride == 0) row_stride = row_bytes;
     if (image_stride == 0) image_stride = row_stride * static_cast<s64>(height_blocks);
+
+    if (from_image) {  // the texels the GPU wrote, after all the work submitted so far (the game has waited for it, as it must before reading on the console)
+        std::string why;
+        if (!vk_texture_read_region(*texture, static_cast<u32>(x0), static_cast<u32>(y0), static_cast<u32>(region->z), static_cast<u32>(width_blocks), static_cast<u32>(height_blocks),
+                                    static_cast<u32>(region->depth), format.bytes, reinterpret_cast<u8*>(data), row_stride, image_stride, why)) {
+            static thread_local std::string text;  // the stop keeps the pointer
+            text = std::format("a CPU read of texels of a texture the GPU rendered or copied into: {}", why);
+            nvn_unsupported(c, function, text.c_str());
+        }
+        return;
+    }
 
     u8* const storage = reinterpret_cast<u8*>(pool->memory + texture->offset);
     for (u64 slice = 0; slice < static_cast<u32>(region->depth); ++slice) {

@@ -443,6 +443,25 @@ void op_bar(Tx& t, const MxInst& i) {
     t.m.op_void(spv::Op::OpControlBarrier, {t.cu(2), t.cu(2), t.cu(0x108)});  // Workgroup scope, acquire and release of workgroup memory
 }
 
+}  // namespace
+
+u32 Tx::exit_barriers(u32 count_to_end) {
+    if (count_to_end == 0) return 0;
+    ++result.iface.exit_barrier_sites;
+    if (count_to_end == ~0u) {
+        ++result.iface.exit_barrier_sites_unbalanced;
+        return 0;
+    }
+    result.iface.exit_barriers_added += count_to_end;
+    return count_to_end;
+}
+
+void Tx::emit_barriers(u32 count) {
+    for (u32 k = 0; k < count; ++k) m.op_void(spv::Op::OpControlBarrier, {cu(2), cu(2), cu(0x108)});  // as op_bar
+}
+
+namespace {
+
 void op_s2r(Tx& t, const MxInst& i) {
     // S2R Rd, SR: the register number in bits 20..27 (the names are those of the public tables): 0 lane id, 0x12 the y direction, 0x21 to 0x23 thread id x, y, z, 0x25 to
     // 0x27 workgroup id x, y, z, 0x39 the mask of the lanes below this one. 0x1d (invocation info) is the tessellation evaluation stage's.

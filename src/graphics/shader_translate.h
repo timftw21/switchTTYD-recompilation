@@ -77,7 +77,7 @@ namespace ttyd {
 
 // The translator's version, in the key of the records of work done on its modules (shader_record.h). A module's own hash already says everything about its content; this says
 // "the translator that made it still means what it meant": change it with a change of meaning that no module shows (a fix of a check, a different flow test).
-inline constexpr const char* kShaderTranslatorVersion = "m4h.1";  // m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
+inline constexpr const char* kShaderTranslatorVersion = "m4i.1";  // m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
 
 // The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
 // an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
@@ -138,6 +138,7 @@ struct ShaderInterface {
     // of bank 2 (a register, a bank-2 word read with a register offset, memory) is untrusted: its index is clamped to the descriptor array's reserved null element. A local or shared
     // memory access with a register base is dynamic: an index past the array reads 0 and a store or atomic is not made. Surface (SUST) handles are always constant offsets of bank 2.
     u32 untrusted_texture_sites = 0, dynamic_local_sites = 0, dynamic_shared_sites = 0;
+    u32 exit_barrier_sites = 0, exit_barrier_sites_unbalanced = 0, exit_barriers_added = 0;  // conditional EXITs with barriers after them (Tx::exit_barriers)
     std::vector<std::string> assumptions;  // per stage, for M4 (attribute types)
     std::vector<Unsupported> unsupported;  // empty when the stage translated
 };

@@ -21,6 +21,7 @@
 
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
+#include "graphics/vk_diag.h"
 #include "graphics/vk_resources.h"
 
 namespace ttyd {
@@ -39,18 +40,67 @@ struct GpuSpace {
         u32 id;
         u64 base, size;
         u32 flags;
+        u64 memory, created_present, finalized_present;  // the pool's guest storage, and when it was made and finalized
+        u64 caller;  // the guest return address of the nvnMemoryPoolFinalize call
     };
     std::vector<Gone> finalized;  // the last pools that were finalized (for the message of a stop on an address nothing holds)
+    // Finalized pools whose GPU addresses still resolve (the deferred unmap, see kRetirePresents): by gpu_base, with the present they were finalized at.
+    std::map<u64, std::pair<NvnPool*, u64>> retiring;
+    u64 retiring_reads = 0, retiring_max_age = 0;  // lookups that found a retiring pool, and the oldest such pool (in presents) at a lookup
+    u32 retiring_max_age_pool = 0;                 // that pool's id, its size and flags, the finalize's caller, and the present of the lookup
+    u64 retiring_max_age_size = 0, retiring_max_age_caller = 0, retiring_max_age_at = 0;
+    u32 retiring_max_age_flags = 0;
 } g_space;
+
+// ASSUMPTION (M4j): the game finalizes memory pools and goes on reading them. At present 9,645 it finalizes the pool that holds the scene's per-frame uniform
+// buffer (bank c8, 0x13e0 bytes) and binds that buffer in the same present and for 352 presents after (60,860 lookups of finalized pools by present 10,460, 140 such
+// pools still read). The console does not fault there, so its driver evidently keeps a finalized pool's memory mapped for the GPU. A finalized pool's addresses therefore
+// keep resolving for this many presents (2 minutes of game time; each lookup is counted, with the oldest pool's age and its finalizer, in the run report); after that
+// its buffer goes when the GPU is done with it, and an address in it stops the run by name, so a longer use shows.
+constexpr u64 kRetirePresents = 3600;
 
 }  // namespace
 
 NvnPool* nvn_pool_at_gpu(u64 gpu_address) {
     std::lock_guard lock(g_space.lock);
     auto it = g_space.pools.upper_bound(gpu_address);
-    if (it == g_space.pools.begin()) return nullptr;
-    --it;
-    return gpu_address < it->first + it->second->size ? it->second : nullptr;
+    if (it != g_space.pools.begin() && gpu_address < std::prev(it)->first + std::prev(it)->second->size) return std::prev(it)->second;
+    auto r = g_space.retiring.upper_bound(gpu_address);
+    if (r == g_space.retiring.begin()) return nullptr;
+    --r;
+    NvnPool* pool = r->second.first;
+    if (gpu_address >= r->first + pool->size) return nullptr;
+    ++g_space.retiring_reads;
+    const u64 age = vk_diag_present_now() - r->second.second;
+    if (age >= g_space.retiring_max_age) {
+        g_space.retiring_max_age = age;
+        g_space.retiring_max_age_pool = pool->id;
+        g_space.retiring_max_age_size = pool->size;
+        g_space.retiring_max_age_flags = pool->flags;
+        g_space.retiring_max_age_caller = pool->finalized_by;
+        g_space.retiring_max_age_at = vk_diag_present_now();
+    }
+    return pool;
+}
+
+// At each present: the pools finalized more than kRetirePresents presents ago stop resolving, and their buffers go when no queue uses them any more.
+void nvn_pools_retire(u64 present) {
+    std::vector<NvnPool*> done;
+    {
+        std::lock_guard lock(g_space.lock);
+        for (auto it = g_space.retiring.begin(); it != g_space.retiring.end();) {
+            if (present > it->second.second + kRetirePresents) {
+                done.push_back(it->second.first);
+                it = g_space.retiring.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (NvnPool* pool : done) {
+        vk_pool_destroy(*pool);  // when no queue uses it any more
+        delete pool;
+    }
 }
 
 std::string nvn_describe_address(u64 gpu_address) {
@@ -63,7 +113,11 @@ std::string nvn_describe_address(u64 gpu_address) {
     }
     if (it != g_space.pools.end()) text += std::format("; the pool above: id {} at 0x{:x} size 0x{:x} flags 0x{:x}", it->second->id, it->second->gpu_base, it->second->size, it->second->flags);
     for (const auto& gone : g_space.finalized)
-        if (gpu_address >= gone.base && gpu_address < gone.base + gone.size) text += std::format("; a finalized pool held it: id {} at 0x{:x} size 0x{:x} flags 0x{:x}", gone.id, gone.base, gone.size, gone.flags);
+        if (gpu_address >= gone.base && gpu_address < gone.base + gone.size) {
+            text += std::format("; a finalized pool held it: id {} at 0x{:x} size 0x{:x} flags 0x{:x} (storage 0x{:x}, made at present {}, finalized at present {} by the call returning to 0x{:x})", gone.id, gone.base, gone.size, gone.flags, gone.memory, gone.created_present, gone.finalized_present, gone.caller);
+            for (const auto& [base, live] : g_space.pools)  // a live pool over the same guest storage (made again: its GPU address may differ)
+                if (gone.memory >= live->memory && gone.memory < live->memory + live->size) text += std::format(" [its storage is now in pool {} at GPU 0x{:x}, made at present {}]", live->id, live->gpu_base, live->created_present);
+        }
     return text;
 }
 
@@ -86,7 +140,10 @@ void nvn_address_space_report(JsonWriter& json) {
     json.key("gpu_address_space").begin_object().field("pools", g_space.pools.size());
     if (!g_space.pools.empty())
         json.field("lowest_address", std::format("0x{:x}", g_space.lowest)).field("highest_address", std::format("0x{:x}", g_space.highest)).field("smallest_alignment_of_a_pool_address", g_space.min_alignment);
-    json.field("note", "a pool's GPU address is the device address of the buffer that holds it").end_object();
+    json.field("finalized_pools_still_resolving", g_space.retiring.size()).field("lookups_of_finalized_pools", g_space.retiring_reads).field("oldest_finalized_pool_looked_up_presents", g_space.retiring_max_age);
+    json.field("oldest_lookup_pool", g_space.retiring_max_age_pool).field("oldest_lookup_pool_size", std::format("0x{:x}", g_space.retiring_max_age_size)).field("oldest_lookup_pool_flags", std::format("0x{:x}", g_space.retiring_max_age_flags));
+    json.field("oldest_lookup_finalized_by", std::format("0x{:x}", g_space.retiring_max_age_caller)).field("oldest_lookup_at_present", g_space.retiring_max_age_at);
+    json.field("note", "a pool's GPU address is the device address of the buffer that holds it; a finalized pool's addresses resolve for 3,600 more presents (the game reads finalized pools)").end_object();
 }
 
 void nvn_pools_for_each(const std::function<void(const NvnPool&)>& visit) {
@@ -119,6 +176,7 @@ NVN_FN(MemoryPoolInitialize) {
     // The Vulkan side: the guest's own memory imported as one buffer (CPU-visible), or device-local memory seeded with the guest's bytes (CPU no access). The pool's GPU
     // address is that buffer's device address (the game's addresses are the device's, so a shader that loads from an address it was given reaches the memory).
     vk_pool_create(*pool);
+    pool->created_present = vk_diag_present_now();
     {
         std::lock_guard lock(g_space.lock);
         const auto after = g_space.pools.lower_bound(pool->gpu_base);
@@ -141,13 +199,13 @@ NVN_FN(MemoryPoolFinalize) {
     {
         std::lock_guard lock(g_space.lock);
         g_space.pools.erase(pool->gpu_base);
-        g_space.finalized.push_back({pool->id, pool->gpu_base, pool->size, pool->flags});
+        g_space.finalized.push_back({pool->id, pool->gpu_base, pool->size, pool->flags, pool->memory, pool->created_present, vk_diag_present_now(), c.x[30]});
         if (g_space.finalized.size() > 4096) g_space.finalized.erase(g_space.finalized.begin(), g_space.finalized.begin() + 1024);
+        pool->finalized_by = c.x[30];
+        g_space.retiring[pool->gpu_base] = {pool, vk_diag_present_now()};  // its addresses still resolve for a while (kRetirePresents); nvn_pools_retire frees it
     }
-    vk_pool_destroy(*pool);  // when no queue uses it any more
     nvn_unregister_object(*pool);
     nvn_set_object<NvnPool>(storage, nullptr);
-    delete pool;
 }
 
 // void* nvnMemoryPoolMap(const NVNmemoryPool*): the pool's memory when the CPU may use it (sdk 0x456520), else null

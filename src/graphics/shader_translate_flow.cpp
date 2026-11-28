@@ -283,6 +283,34 @@ u32 push_kind(const MxInst& i) { return i.op == MxOp::SSY ? 0u : (i.op == MxOp::
 
 struct Cfg {
     const ShaderStage& st;
+    // The barriers (BAR) the invocations that stay execute from block `b` to the end of the code, when every block on the way ends plainly or in a conditional EXIT (so all of
+    // them take the same way); ~0 when the way branches, pops or loops (the count could differ between invocations).
+    u32 barriers_to_end(u32 b) const {
+        if (has_bar < 0) has_bar = std::any_of(st.code.insts.begin(), st.code.insts.end(), [](const MxInst& i) { return i.op == MxOp::BAR; }) ? 1 : 0;
+        if (!has_bar) return 0;
+        u32 count = 0;
+        for (u32 steps = 0; b != ~0u; ++steps) {
+            if (steps > blocks.size()) return ~0u;
+            const Block& blk = blocks[b];
+            for (u32 i = blk.first; i <= blk.last; ++i)
+                if (st.code.insts[i].op == MxOp::BAR) ++count;
+            if (blk.term == Term::None) {
+                b = blk.fall;
+                continue;
+            }
+            if (blk.term == Term::Exit) {
+                const MxInst& last = st.code.insts[blk.last];
+                if (!last.predicated() && (last.word & 0x1F) == 0xF) return count;  // the code ends here for everyone left
+                b = blk.fall;
+                continue;
+            }
+            // the way branches: only a barrier still ahead in the code makes the count uncertain (a loop back to an earlier one is not looked for)
+            for (u32 i = blk.first; i < st.code.insts.size(); ++i)
+                if (st.code.insts[i].op == MxOp::BAR) return ~0u;
+            return count;
+        }
+        return count;
+    }
     std::vector<Block> blocks;
     std::vector<u32> block_of;               // instruction -> block (~0 when unreachable)
     std::unordered_map<u32, u32> index_of;   // code offset -> instruction index
@@ -290,6 +318,7 @@ struct Cfg {
     bool has_brx = false;
     u32 pushes = 0;
     mutable u64 debug_value = 0;  // for the message of a BRX table that does not check out
+    mutable int has_bar = -1;     // the stage has a BAR (-1: not looked yet)
     explicit Cfg(const ShaderStage& s) : st(s) {}
 
     const std::vector<MxInst>& insts() const { return st.code.insts; }
@@ -583,6 +612,7 @@ bool resolve_stack(const Cfg& cfg, Resolved& out, std::string& why) {
 
 struct SNode {
     u32 block = ~0u;      // the CFG block (~0: a synthetic exit stub)
+    u32 exit_barriers = 0; // a return: the barriers the invocation executes before it returns (the ones the rest of its workgroup still has ahead: Tx::exit_barriers)
     int uncond = -1;      // unconditional successor
     int t = -1, f = -1;   // conditional: successors when the guard holds and when it does not
     bool conditional = false;
@@ -689,6 +719,7 @@ bool Structurizer::build_nodes() {
                     SNode stub;
                     stub.is_return = true;
                     stub.block = ~0u;
+                    stub.exit_barriers = tx_.exit_barriers(cfg_.barriers_to_end(blk.fall));
                     const int stub_index = static_cast<int>(nodes_.size());
                     n.conditional = true;
                     n.t = stub_index;
@@ -930,6 +961,7 @@ bool Structurizer::emit_terminator(int n) {
     const auto& in = cfg_.insts();
     if (node.block != ~0u) body_(node.block);
     if (node.is_return) {
+        t.emit_barriers(node.exit_barriers);
         t.emit_pixel_epilogue();
         t.m.ret();
         return true;
@@ -1135,6 +1167,7 @@ bool emit_dispatcher(Tx& t, const Cfg& cfg, std::string& why) {
                 t.m.selection_merge(m2);
                 t.m.branch_conditional(condition, then_label, m2);
                 t.m.label(then_label);
+                t.emit_barriers(t.exit_barriers(cfg.barriers_to_end(blk.fall)));
                 t.emit_pixel_epilogue();
                 t.m.ret();
                 t.m.label(m2);

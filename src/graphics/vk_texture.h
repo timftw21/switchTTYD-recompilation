@@ -120,6 +120,9 @@ void vk_texture_detach(NvnTexture& texture);
 enum class VkTexUse { Source, Dest, RenderTarget };
 // The texture's image, made now when it does not exist yet (stops the run for a texture it cannot represent).
 VkImageRec& vk_texture_image(NvnTexture& texture);
+// nvnTextureReadTexels of a texture the GPU rendered or copied into: copies the region (texels x, y, z, w, h, d of level 0) from the image after all work submitted so far, into
+// `out` with the given row and slice strides. False with the reason when the image's texel size is not the NVN format's (a decoded ASTC image) or the image has no contents.
+bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, u32 block_bytes, u8* out, s64 row_stride, s64 image_stride, std::string& why);
 // Records into the queue's open command buffer (rendering must not be active): the layout, the zero fill and the upload the use needs. `overwrites_all`
 // says the use replaces the whole image, so nothing needs to be uploaded first.
 void vk_texture_prepare(Context& c, VkQueueData& queue, NvnTexture& texture, VkTexUse use, bool overwrites_all);

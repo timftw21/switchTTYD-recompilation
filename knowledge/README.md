@@ -422,11 +422,29 @@ Addresses are sdk offsets unless they name main.
   change finalizes and re-creates textures by the hundred, and the heap
   gives a new structure the old one's address, so a slot whose view state
   matched kept the descriptor of an image that had been destroyed. The key
-  now uses the texture's creation id. Runs counted 8 such slots by present
-  9,700, and two plain runs then passed the transition with no driver
-  event. A driver crash is now also reported through a stall gate (no
-  timeline progress for 750 ms: recording waits), but after a hang the
-  driver never answered the checkpoint or `VK_EXT_device_fault` queries.
+  now uses the texture's creation id (runs count 8 such slots by present
+  9,700). That was not all of it: resets went on in 1 of 4 runs, and once
+  the stall gate let the checkpoints through they named two compute
+  dispatches of the scene:
+  - Image lifetime (M4j): a sampled texture's or storage image's GPU use
+    was noted only when the draw also had to prepare (upload) a texture.
+    In steady state nothing needs preparing, so an image's last noted use
+    stayed at its first upload, and a texture the game finalized at a
+    scene change lost its image while frames in flight still sampled it.
+    Every draw and dispatch now notes the use of every image it binds.
+  - Early exits before barriers (translator m4i.1): the curtain scene's
+    reduction stage `01f7b49eaaee` exits invocations conditionally
+    (`@!P1 EXIT`) and then runs more BAR.SYNCs. Maxwell counts an exited
+    invocation as arrived; a Vulkan barrier waits for every invocation, so
+    the workgroup could deadlock. A conditional EXIT now executes the
+    barriers the rest of its workgroup still has ahead (counted along the
+    straight path to the end) before it returns. Only 2 stages (4 sites,
+    12 barriers) have the shape, and none has a branch between the EXIT
+    and a later barrier.
+  After both fixes, the transition passed in every run that followed. A
+  device loss is reported through a stall gate (no timeline progress for
+  750 ms: recording waits) and the checkpoints; after a hang the driver
+  sometimes never answers the `VK_EXT_device_fault` query.
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present

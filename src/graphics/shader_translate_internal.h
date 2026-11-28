@@ -186,6 +186,11 @@ struct Tx {
 
     // the pixel epilogue at EXIT (in the check tool's test mode: the register file goes back to the test buffer instead)
     void emit_pixel_epilogue();
+    // A conditional EXIT in a stage with barriers: Maxwell counts an invocation that has exited as arrived at the barriers its workgroup executes afterwards; a Vulkan barrier
+    // waits for every invocation. The leaving invocation therefore executes the barriers the others still have ahead before it returns. exit_barriers takes the count
+    // Cfg::barriers_to_end found (~0: the way branches, nothing is added and the site is counted as unbalanced) and returns how many to emit.
+    u32 exit_barriers(u32 count_to_end);
+    void emit_barriers(u32 count);
     u32 test_buffer = 0, test_base = 0;
     u32 alu_test_prologue();   // declares the test buffer, loads the registers, predicates and flags of this invocation
     void alu_test_epilogue();  // stores them back

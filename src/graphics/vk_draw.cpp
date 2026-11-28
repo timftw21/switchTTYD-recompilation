@@ -505,6 +505,13 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
         }
         for (auto& [r, image] : textures) vk_texture_prepare(c, q, *r.texture, image ? VkTexUse::Dest : VkTexUse::Source, false);
     }
+    // Every image this command reads or writes is in use until the command has run, prepared now or not: a texture the game finalizes right after it submitted this command
+    // keeps its image until then. (Only vk_texture_prepare noted the use before, so an image whose last upload was frames ago could be destroyed under a frame that still
+    // sampled it: the GPU resets at scene changes, M4j.)
+    {
+        const u64 value = vk_queue_open_value(q);
+        for (auto& [r, image] : textures) gpu_use_note(vk_texture_image(*r.texture).use, q, value);
+    }
     for (size_t i = 0; i < textures.size(); ++i) {
         const Registered& r = textures[i].first;
         const u32 id = items[i].id;
@@ -701,6 +708,9 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
             const BufferRange& u = binding.uniform[bank - 3];
             if (u.bound && u.size && (row.banks & (1u << bank))) {  // only the banks the stage reads
                 const u64 range_size = std::min<u64>(u.size, g.max_uniform_range);
+                if (!nvn_pool_at_gpu(u.address))
+                    vk_stop("BindUniformBuffer", std::format("stage {} ({}) reads bank c{} (uniform buffer {}), bound at 0x{:x}+0x{:x} at present {}, and that address is in no memory pool ({})", row.hash.substr(0, 12),
+                                                             shader_kind_name(row.kind), bank, bank - 3, u.address, u.size, vk_diag_present_now(), nvn_describe_address(u.address)));
                 const VkBufferRange range = vk_resolve(u.address, range_size, "BindUniformBuffer");
                 if (range.offset % g.min_uniform_alignment != 0) vk_stop("draw", std::format("uniform buffer {} of stage {} is at pool offset 0x{:x}, not a multiple of the device's {}-byte uniform buffer alignment", bank - 3, nvn_stage, range.offset, g.min_uniform_alignment));
                 gpu_use_note(range.pool->use, q, value);

@@ -150,6 +150,7 @@ std::string vk_diag_note_device_lost(const char* where) {
 }
 
 void vk_diag_present(u64 present) { g_present.store(present, std::memory_order_relaxed); }
+u64 vk_diag_present_now() { return g_present.load(std::memory_order_relaxed); }
 
 std::string vk_diag_device_lost_report() {
     VkContext& v = vk();

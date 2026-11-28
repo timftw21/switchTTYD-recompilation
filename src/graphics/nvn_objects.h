@@ -46,6 +46,8 @@ struct NvnPool : NvnHeader {
     u64 size = 0;
     u32 flags = 0;    // NVNmemoryPoolFlags as the game set them in the builder
     u64 gpu_base = 0; // the GPU virtual address of byte 0 of the pool, in the address space of our own (nvn_memory.cpp)
+    u64 created_present = 0;  // the present the back end was on when the game made it (for the message of a stop on an address of a finalized pool)
+    u64 finalized_by = 0;     // the guest return address of its nvnMemoryPoolFinalize (the deferred-unmap diagnostics)
     bool cpu_visible = false;
     bool virtual_pool = false;
     u64 device = 0;   // the game's device storage
@@ -216,6 +218,7 @@ u64 nvn_gpu_time_ns();
 // nvnTextureGetTextureAddress return and what command streams carry (they differ from run to run: nothing may be kept that depends on their value, the capture writes pool
 // offsets).
 NvnPool* nvn_pool_at_gpu(u64 gpu_address);         // the pool whose range holds the address, or null
+void nvn_pools_retire(u64 present);              // at each present: finalized pools older than the deferred-unmap window stop resolving and are freed
 void nvn_address_space_report(JsonWriter& json);   // the span of the pools' addresses and the smallest alignment any has
 std::string nvn_describe_address(u64 gpu_address); // the pools around an address (for the message of a stop)
 void* nvn_gpu_to_host(u64 gpu_address, u64 size);  // the guest memory behind [address, address + size): null unless one CPU-visible pool holds all of it
