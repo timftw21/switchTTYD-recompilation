@@ -35,7 +35,7 @@ constexpr u32 kSetsPerSlot = 2048;
 struct Stats {
     std::mutex lock;
     u64 draws = 0, indexed = 0, instanced = 0, dispatches = 0, skipped_empty = 0, state_commands = 0;
-    u64 nonzero_base_vertex = 0, nonzero_base_instance = 0, texture_descriptor_writes = 0, sampler_creates = 0, set_allocations = 0, render_passes_split_for_textures = 0, descriptor_waits = 0;
+    u64 nonzero_base_vertex = 0, nonzero_base_instance = 0, texture_descriptor_writes = 0, slots_of_recreated_textures = 0, sampler_creates = 0, set_allocations = 0, render_passes_split_for_textures = 0, descriptor_waits = 0;
     std::map<std::string, std::map<u32, u64>> values;  // the values the game's state commands carry, by field
     std::map<std::string, u64> shader_binds;
 };
@@ -75,6 +75,7 @@ struct TexSlot {
     u32 cls = 0;
     u64 used_value = 0;
     u32 used_queue = 0;
+    u32 serial = 0;  // the texture's creation id (NvnHeader::id)
 };
 struct SamplerSlot {
     u64 key = 0;
@@ -276,7 +277,10 @@ Registered registered_texture(DrawState& d, u32 id, const char* what) {
     if (v.has_target) r.view.target = v.target;
     if (v.has_ds) r.view.ds_mode = v.ds_mode;
     for (u32 i = 0; i < 4; ++i) r.view.swizzle[i] = v.has_swizzle ? v.swizzle[i] : r.texture->swizzle[i];
-    r.key = hash_bytes(entry.state, 16, reinterpret_cast<u64>(r.texture));
+    // The key names the texture by its creation id, never by the address of our structure: a texture the game finalizes and initializes again (a scene change does it by the
+    // hundred) can get a structure at the same heap address, and a key made from the address then matched the old slot, which kept a descriptor of the old texture's image after
+    // that image was destroyed (the GPU then sampled freed memory: the resets after file select, M5b/M4h).
+    r.key = hash_bytes(entry.state, 16, (u64{r.texture->id} << 1) | 1);
     for (u32 i = 0; i < 4; ++i) r.key = hash_bytes(&r.texture->swizzle[i], 4, r.key);
     return r;
 }
@@ -513,8 +517,12 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
         }
         const u32 cls = vk_texture_view_class(*r.texture, r.view);
         const VkImageView view = vk_texture_view(*r.texture, r.view);
+        if (slot.view && slot.texture == r.texture && slot.serial != r.texture->id) {  // a texture made again at the address of the one this slot held (the M4h key bug)
+            std::lock_guard lock(stats().lock);
+            ++stats().slots_of_recreated_textures;
+        }
         if (slot.view) settle_entry(q, slot.used_value, slot.used_queue);  // another texture goes under an id (see settle_entry)
-        slot = {r.texture, r.key, view, cls, 0, 0};
+        slot = {r.texture, r.key, view, cls, 0, 0, r.texture->id};
         if (image) {
             if (cls >= 4) vk_stop("texture", "a cube map bound as an image is not implemented");
             write_image_descriptor(g, 7 + cls, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, view);
@@ -1515,7 +1523,7 @@ void vk_draw_report(JsonWriter& json) {
     std::lock_guard lock(s.lock);
     json.key("draws").begin_object().field("rendered", s.draws).field("indexed", s.indexed).field("instanced", s.instanced).field("empty_skipped", s.skipped_empty).field("dispatches", s.dispatches);
     json.field("state_commands_recorded", s.state_commands).field("draws_with_a_base_vertex", s.nonzero_base_vertex).field("draws_with_a_base_instance", s.nonzero_base_instance);
-    json.field("texture_descriptor_writes", s.texture_descriptor_writes).field("samplers_created", s.sampler_creates).field("bank_sets_allocated", s.set_allocations).field("render_passes_split_for_textures", s.render_passes_split_for_textures).field("descriptor_rewrites_that_waited", s.descriptor_waits);
+    json.field("texture_descriptor_writes", s.texture_descriptor_writes).field("descriptor_slots_of_textures_made_again_at_the_same_address", s.slots_of_recreated_textures).field("samplers_created", s.sampler_creates).field("bank_sets_allocated", s.set_allocations).field("render_passes_split_for_textures", s.render_passes_split_for_textures).field("descriptor_rewrites_that_waited", s.descriptor_waits);
     json.end_object();
     json.key("state_values").begin_object();
     for (const auto& [field, values] : s.values) {

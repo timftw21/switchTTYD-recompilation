@@ -19,6 +19,7 @@ StopHook g_hook = nullptr;
 SvcHandler g_svc_handler = nullptr;
 StopInfo g_info;
 std::atomic<bool> g_stopping{false};
+char g_first_text[512] = "";  // the winning stop's text, copied before its report is built (for the line a failed report leaves)
 thread_local Context* t_current_context = nullptr;
 
 std::string hex(u64 v) { return std::format("0x{:016x}", v); }
@@ -105,10 +106,25 @@ std::string stop_report_json(const Context& c, StopReason reason, u64 address, u
 }
 
 void guest_stop(Context& c, StopReason reason, u64 address, u64 arg, const char* text) {
-    // One stop wins; a second thread stopping at the same time waits for the process to end.
-    if (g_stopping.exchange(true)) {
-        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    // One stop wins; a second thread stopping at the same time waits for the process to end. A fault inside the winning stop's own report comes back here on the same thread: it
+    // must not wait for itself (M4h: a run that sat for minutes with every thread parked), so it ends the process with what it has. A waiting thread also gives up after 60 s.
+    static thread_local bool t_stopping = false;
+    if (t_stopping) {
+        std::fprintf(stderr, "{\"guest_stop_report_failed\": {\"note\": \"a fault inside the stop's own report\", \"first_reason\": \"%s\", \"first_text\": \"%s\", \"second_reason\": \"%s\"}}\n",
+                     stop_reason_name(g_info.reason), g_first_text, stop_reason_name(reason));
+        std::fflush(stderr);
+        std::_Exit(kStopExitCode);
     }
+    if (g_stopping.exchange(true)) {
+        for (int waited = 0; waited < 60; ++waited) std::this_thread::sleep_for(std::chrono::seconds(1));
+        std::fprintf(stderr, "{\"guest_stop_report_failed\": {\"note\": \"the stop's report did not finish within 60 s\", \"first_reason\": \"%s\", \"first_text\": \"%s\"}}\n", stop_reason_name(g_info.reason), g_first_text);
+        std::fflush(stderr);
+        std::_Exit(kStopExitCode);
+    }
+    t_stopping = true;
+    std::snprintf(g_first_text, sizeof g_first_text, "%s", text ? text : "");
+    for (char* p = g_first_text; *p; ++p)
+        if (*p == '"' || *p == '\\' || static_cast<unsigned char>(*p) < 0x20) *p = '\'';  // kept printable inside the JSON line above
     g_info = {reason, address, arg, text ? text : "", c.thread_id};
     const std::string report = stop_report_json(c, reason, address, arg, text);
     std::fprintf(stderr, "%s\n", report.c_str());

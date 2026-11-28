@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <format>
 #include <mutex>
@@ -77,9 +79,34 @@ std::string describe(const Note& n) {
     return text;
 }
 
+// The stall gate (vk_diag.h): set by a queue's completion thread when the GPU has work and makes no progress, cleared when it moves again.
+std::atomic<bool> g_stalled{false};
+std::mutex g_stall_lock;
+std::condition_variable g_stall_cv;
+
+void wait_while_stalled() {
+    const std::string line = std::format("the GPU has made no progress for {} ms with work pending (at command {}, present {}): recording waits, so that a reset reaches the device-lost report and not "
+                                         "a driver call\n", kVkDiagStallMs, g_seq.load(), g_present.load());
+    crash_ring_append(line.c_str(), true);
+    std::unique_lock lock(g_stall_lock);
+    if (!g_stall_cv.wait_for(lock, std::chrono::seconds(10), [] { return !g_stalled.load(); }))
+        crash_ring_append("the GPU stall lasted 10 s without a device loss being reported: recording goes on\n", true);
+    else
+        crash_ring_append("the GPU moved again: recording goes on\n", true);
+}
+
 }  // namespace
 
+void vk_diag_set_stalled(bool stalled) {
+    if (g_stalled.exchange(stalled) == stalled) return;
+    if (!stalled) {
+        std::lock_guard lock(g_stall_lock);
+        g_stall_cv.notify_all();
+    }
+}
+
 u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
+    if (g_stalled.load(std::memory_order_relaxed)) wait_while_stalled();
     const u64 seq = g_seq.fetch_add(1) + 1;
     Note& n = g_ring[seq % kRing];
     n.seq = seq;
@@ -112,6 +139,10 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
 u64 vk_diag_commands_noted() { return g_seq.load(std::memory_order_relaxed); }
 
 std::string vk_diag_note_device_lost(const char* where) {
+    // Before anything asks the driver: recording waits at its next command (the stall gate), and the file says the loss was seen, in case the report below never returns
+    // (a driver that holds its lock while it resets) or the recording thread dies in the driver first.
+    vk_diag_set_stalled(true);
+    crash_ring_append(std::format("DEVICE_LOST seen at {} (last command noted {}, present {}): asking the driver for its report\n", where, g_seq.load(), g_present.load()).c_str(), true);
     const std::string report = vk_diag_device_lost_report();
     const std::string line = std::format("DEVICE_LOST at {} (last command noted {}):{}\n", where, g_seq.load(), report);
     crash_ring_append(line.c_str(), true);

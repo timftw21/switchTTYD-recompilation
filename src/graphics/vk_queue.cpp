@@ -84,8 +84,20 @@ void wait_timeline(VkQueueData& q, u64 value, u64 timeout_ns) {
 }
 
 void completion_loop(VkQueueData* q) {
+    u64 last_completed = 0;
+    auto last_progress = std::chrono::steady_clock::now();
+    bool stalled = false;
     while (!q->stop.load()) {
         const u64 completed = timeline_value_checked(*q);
+        // the stall gate (vk_diag.h): work pending and no progress for a while
+        const auto now = std::chrono::steady_clock::now();
+        if (completed != last_completed || completed >= q->submitted.load()) {
+            last_completed = completed;
+            last_progress = now;
+            if (stalled) vk_diag_set_stalled(stalled = false);
+        } else if (!stalled && now - last_progress > std::chrono::milliseconds(kVkDiagStallMs)) {
+            vk_diag_set_stalled(stalled = true);
+        }
         std::vector<std::function<void()>> ready;
         u64 next = 0;
         {

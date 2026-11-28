@@ -412,14 +412,21 @@ Addresses are sdk offsets unless they name main.
   read as bank-2 offsets `0xC0` and `0xE0`: the stage's lighting results
   went into the textures bound at slots 20 and 24 (it samples slot 20
   itself), and the sibling stage `561e460eae83` wrote into slots 4 and 8.
-  That corrupted sampled textures, but it is not the cause, or not the
-  only one: after the SUST fix a plain run still lost the GPU at present
-  992, this time as a timeout with no SM exception. In both crashes the
-  frames up to the fault are identical in shape (925 draws, 6 dispatches,
-  no pool or texture churn), and the user-mode driver then crashed while
-  recording the same 3-vertex draw. Guarded runs (`run --shader-guard`)
-  have never crashed here. Nine pixel stages of the scene load light
-  records the same way from their storage slot 3 (`c0[0x540]`). Open.
+  That corrupted sampled textures, but it was not the cause.
+- **The GPU resets at scene changes (cause found, M4h):** a guarded run
+  reset too, at present 953, with the same ESR value. So that value is not
+  a shader's PC: it stayed the same across guarded and plain code, so it is
+  most likely a fixed driver address. The driver logs a reset (nvlddmkm 153)
+  first and the SM faults after it. The runtime's global texture
+  descriptors were keyed by the address of our texture structure. A scene
+  change finalizes and re-creates textures by the hundred, and the heap
+  gives a new structure the old one's address, so a slot whose view state
+  matched kept the descriptor of an image that had been destroyed. The key
+  now uses the texture's creation id. Runs counted 8 such slots by present
+  9,700, and two plain runs then passed the transition with no driver
+  event. A driver crash is now also reported through a stall gate (no
+  timeline progress for 750 ms: recording waits), but after a hang the
+  driver never answered the checkpoint or `VK_EXT_device_fault` queries.
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present

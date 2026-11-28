@@ -89,6 +89,8 @@ bool host_in_own_image(u64 address) {
     return address >= begin && address < end;
 }
 bool host_readable(u64 address, u64 size) {
+    if (size == 0) return true;
+    if (address + size < address) return false;  // a range that wraps past the top of the address space (a pointer of -1 read from guest data)
     MEMORY_BASIC_INFORMATION info{};
     for (u64 at = address; at < address + size;) {
         if (VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info) == 0) return false;
@@ -163,6 +165,8 @@ double host_process_cpu_seconds() {
     return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0 ? timespec_seconds(t) : 0;
 }
 bool host_readable(u64 address, u64 size) {
+    if (size == 0) return true;
+    if (address + size < address) return false;  // a range that wraps past the top of the address space
     u8 byte;
     iovec local{&byte, 1}, remote{reinterpret_cast<void*>(address), 1};
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == 1 && (size <= 1 || process_vm_readv(getpid(), &local, 1, &(remote = {reinterpret_cast<void*>(address + size - 1), 1}), 1, 0) == 1);

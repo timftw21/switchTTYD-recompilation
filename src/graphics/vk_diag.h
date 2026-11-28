@@ -47,6 +47,12 @@ std::string vk_diag_note_device_lost(const char* where);
 // The number of commands noted so far (the exception handler's "last command noted").
 u64 vk_diag_commands_noted();
 
+// The stall gate. When a queue has submitted work and its timeline has not moved for kVkDiagStallMs, its completion thread sets the gate, and the next command that is recorded
+// waits (up to 10 s) until the GPU moves again. A hung GPU is reset by the operating system after 2 s; the completion thread's next read then returns VK_ERROR_DEVICE_LOST and
+// writes the device-lost report. Without the gate the recording thread went on calling the driver during the reset, and the driver crashed there first (M5b, presents 989 and 992).
+inline constexpr u64 kVkDiagStallMs = 750;
+void vk_diag_set_stalled(bool stalled);
+
 // The run report's "diagnostics" object: what is on (checkpoints, device fault, robust images, the guard), the commands noted and the last 24 of them.
 void vk_diag_report(JsonWriter& json);
 
