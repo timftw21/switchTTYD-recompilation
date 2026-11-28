@@ -50,6 +50,7 @@
 #include "system/native.h"
 #include "system/platform_config.h"
 #include "system/platform_state.h"
+#include "system/save_tree.h"
 
 namespace ttyd {
 
@@ -458,18 +459,15 @@ bool parent_is_directory(const Path& path) {
 void fs_start(const PlatformConfig& config) {
     load_rom(config);
     Save& save = g_fs.save;
-    save.committed = config.save_dir;
-    save.work = config.save_dir.parent_path() / (display(config.save_dir.filename()) + ".work");
-    save.next = config.save_dir.parent_path() / (display(config.save_dir.filename()) + ".next");
-    save.previous = config.save_dir.parent_path() / (display(config.save_dir.filename()) + ".previous");
+    const SaveTreePaths tree = save_tree_paths(config.save_dir);
+    save.committed = tree.committed;
+    save.work = tree.work;
+    save.next = tree.next;
+    save.previous = tree.previous;
     save.size = config.control.user_save_size;
     save.journal = config.control.user_save_journal_size;
     std::error_code ec;
-    // A commit that stopped between its two renames left the old tree under its other name: put it back.
-    if (!fs::exists(save.committed, ec) && fs::exists(save.previous, ec)) fs::rename(save.previous, save.committed, ec);
-    fs::remove_all(save.next, ec);
-    fs::remove_all(save.previous, ec);
-    fs::remove_all(save.work, ec);
+    save_tree_recover(tree);  // a commit that stopped between its renames: the whole new tree takes its name, or the old one comes back (save_tree.h); the leftovers go
     if (!config.save_import.empty() && !copy_tree(config.save_import, save.committed))  // a copy: the original is never touched
         fail("cannot import the save data from {}", display(config.save_import));
     fs::create_directories(save.committed, ec);
@@ -573,16 +571,8 @@ TTYD_NATIVE(_ZN2nn2fs6CommitEPKc) {
     Save& save = g_fs.save;
     for (const auto& file : g_fs.files)
         if (file && file->mount == mount && !file->rom && (file->mode & kOpenWrite)) file->host.flush();
-    std::error_code ec;
-    if (!copy_tree(save.work, save.next)) return set_result(c, kUsableSpaceNotEnough);
-    fs::rename(save.committed, save.previous, ec);  // the swap: the old tree steps aside, the new one takes its name
-    if (ec) return set_result(c, kUsableSpaceNotEnough);
-    fs::rename(save.next, save.committed, ec);
-    if (ec) {
-        fs::rename(save.previous, save.committed, ec);
-        return set_result(c, kUsableSpaceNotEnough);
-    }
-    fs::remove_all(save.previous, ec);
+    // The working tree is copied and flushed, marked whole, and swapped in by two renames (save_tree.h): a stop at any point leaves the old save or the new one.
+    if (!save_tree_commit({save.committed, save.work, save.next, save.previous})) return set_result(c, kUsableSpaceNotEnough);
     save.dirty.clear();
     ++save.commits;
     set_result(c, 0);

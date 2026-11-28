@@ -1,0 +1,21 @@
+Dear ImGui 1.93.0 (core, the SDL3 platform backend and the Vulkan renderer backend)
+
+Provenance: copied unchanged from the local tree D:\burnout2-recompilation\build\windows\_deps\imgui-src (an earlier project's checkout of Dear ImGui; its imgui.h says
+IMGUI_VERSION "1.93.0"). Nothing was downloaded. Upstream: https://github.com/ocornut/imgui. Licence: MIT (LICENSE.txt).
+Not copied: imgui_demo.cpp, docs, examples, misc, the other backends.
+
+SHA-256
+  imgui.cpp                       9542082a1eaeffcab7b3d8069e707839ce1714d167005e9f273ac9f656b415ed
+  imgui.h                         314462301948fbd5673f5ead6f9a53acf54767cbee57e186e69f8f8b022c7094
+  imgui_draw.cpp                  fff3bb04ca11e32041144e83a37b89ec92f4d5c62d681eb7ef29ee6cd7663e84
+  imgui_internal.h                61bc50172d907cc931159cdce48fbff1db616cda33251c9c3469e316056939e6
+  imgui_tables.cpp                36635c1cf2ad1b7c88cdced456cceba3a1d02266d78a63d77e9cce92f4d48d61
+  imgui_widgets.cpp               d2d388f711688f6a5ce1ae3b30168c1bf4f954ead40235b0b2b9667452850c93
+  imconfig.h                      fa91f606da783669ffd485f3f9e0cd0d92cddeac459efce4c2b9327cce7a3233
+  backends/imgui_impl_sdl3.cpp    306060dffa276b574f0541194e8e079c1685c29c1095602a3972de0bb23171e7
+  backends/imgui_impl_sdl3.h      fa184f17d59d31e986df2e827ef964d7b3c28bcba7789643a4aaaed344cb868e
+  backends/imgui_impl_vulkan.cpp  192a1db32ad86cb5413b9d13766a381d620a7e184503fc045422ac593f9037af
+  backends/imgui_impl_vulkan.h    b6bb04b3457afaea64cc0f09b902aad32cbeada0e846bec9f05efbf66329f9f9
+
+The Vulkan backend is built with IMGUI_IMPL_VULKAN_USE_VOLK (it calls Vulkan through volk, as the rest of the renderer does).
+Used by ttyd only (the settings UI); ttyd-tool does not link it.

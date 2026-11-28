@@ -48,6 +48,18 @@ stb_image 2.34 and stb_image_write 1.19
   Licence:  MIT or public domain (notice at the end of each file), used under MIT
   Used by:  ttyd-tool, to read reference screenshots and write frame images
 
+SDL 3.4.14 (headers, import library and DLL for Windows x64)
+  Location: third_party/sdl3 (VERSION.txt: provenance, sizes, SHA-256)
+  Source:   copied from the local LunarG Vulkan SDK 1.4.357.0 install (Include\SDL3, Lib\SDL3.lib, Bin\SDL3.dll); upstream https://github.com/libsdl-org/SDL
+  Licence:  zlib (third_party/sdl3/LICENSE.txt)
+  Used by:  ttyd (window, input, audio device, settings UI); not linked by ttyd-tool
+
+Dear ImGui 1.93.0 (core, SDL3 and Vulkan backends)
+  Location: third_party/imgui (VERSION.txt: provenance, SHA-256 of each file)
+  Source:   copied from a local checkout of imgui 1.93.0 (D:\burnout2-recompilation\build\windows\_deps\imgui-src); upstream https://github.com/ocornut/imgui
+  Licence:  MIT (third_party/imgui/LICENSE.txt)
+  Used by:  ttyd (settings UI); not linked by ttyd-tool
+
 Vulkan SDK tools (not in the repository and not redistributed)
   glslc builds the runtime's own GLSL shaders to SPIR-V at build time. ttyd-tool loads SPIRV-Tools
   (SPIRV-Tools-shared.dll, Apache-2.0) from the SDK at run time to validate translated shaders.

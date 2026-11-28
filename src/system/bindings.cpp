@@ -1,4 +1,5 @@
 #include "system/bindings.h"
+#include "system/input.h"
 
 #include <algorithm>
 #include <cctype>
@@ -281,6 +282,7 @@ void platform_report(JsonWriter& json) {
     audio_report(json);
     movie_report(json);
     hid_report(json);
+    input_report(json);
     fs_report(json);
     json.end_object();
 }

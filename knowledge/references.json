@@ -1,0 +1,5 @@
+{
+  "format": 1,
+  "about": "Reference frames taken from videos of the original game; the images are local, in screenshots/. The entry format is documented in src/diagnostics/compare.h. ttyd-tool compare --catalogue compares every entry with the matching run screenshot.",
+  "references": []
+}

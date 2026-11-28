@@ -30,6 +30,7 @@ struct RunOptions {
     bool zero_counters = false; // --counters zero: a report of a counter that counts rendering (samples passed, ...) writes 0 instead of stopping the run.
                                 // A diagnostic for surveying frames before step 4 renders; the run report says it was on.
     bool vk_validation = false; // --vk-validation: the Khronos validation layer, its messages counted in the run report
+    std::string inputs;         // --inputs <file>: a scripted controller timeline (system/input.h)
     bool robust_images = true;  // --robust-images on|off
     u32 shader_guard = 0;       // --shader-guard <blocks>: the stages translated with a hang guard, a diagnostic (nvn.h)
     std::vector<u32> screenshots;  // --screenshots 1,60,246: presents whose window texture is written to data/local/runs/latest/frames

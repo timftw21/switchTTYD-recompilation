@@ -43,5 +43,9 @@ void vk_diag_guard_start(u32 budget);
 u64 vk_diag_guard_address();
 u32 vk_diag_guard_budget();
 void vk_diag_guard_check(const char* where);
+// The memory pools the global memory guard allows an access to be in (a stage built with the guard checks its LDG and STG addresses against them): added when a pool is created, removed
+// when its memory is freed (after the last command that uses it).
+void vk_diag_pool_added(u64 base, u64 size);
+void vk_diag_pool_removed(u64 base);
 
 }  // namespace ttyd

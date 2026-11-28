@@ -1,0 +1,10 @@
+SDL 3.4.14 (Simple DirectMedia Layer), the Windows x64 headers, import library and DLL
+
+Provenance: copied unchanged from the local LunarG Vulkan SDK 1.4.357.0 install (C:\VulkanSDK\1.4.357.0): Include\SDL3 (86 headers),
+Lib\SDL3.lib and Bin\SDL3.dll. Nothing was downloaded. Upstream: https://github.com/libsdl-org/SDL (version in include/SDL3/SDL_version.h: 3.4.14).
+Licence: zlib (LICENSE.txt, the notice at the top of every header).
+
+lib/SDL3.lib  283,572 bytes  SHA-256 237e514cf888a996fe088338dffaa25a9f6bdc1a0952e898fa4df00a0967d182
+bin/SDL3.dll  2,842,624 bytes  SHA-256 9fa7bcb4c3667bfe4cf5e5b740a1da708151af0d499c2d0afee50c9874ba181c
+
+Used by ttyd only (window, input, audio device, settings UI); ttyd-tool does not link it. Windows only for now: a Linux build takes SDL3 from the system.

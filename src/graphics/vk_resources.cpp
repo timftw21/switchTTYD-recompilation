@@ -2,6 +2,8 @@
 
 #include "graphics/vk_resources.h"
 
+#include "graphics/vk_diag.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -231,6 +233,7 @@ void vk_pool_create(NvnPool& pool) {
     // The game's addresses are the device's: a pool's GPU address is the device address of its buffer (so a shader's LDG and STG reach what the game gave it, and every
     // address in a uniform buffer is real).
     pool.gpu_base = pool.vk->address;
+    vk_diag_pool_added(pool.gpu_base, pool.size);  // the global memory guard's table of the memory a shader may reach
 }
 
 void vk_pool_destroy(NvnPool& pool) {
@@ -243,6 +246,7 @@ void vk_pool_destroy(NvnPool& pool) {
     if (!d) return;
     vk_defer_destroy(d->use, [d] {
         VkContext& v = vk();
+        vk_diag_pool_removed(d->address);
         if (d->allocation) vmaDestroyBuffer(v.vma, d->buffer, d->allocation);
         else {
             vkDestroyBuffer(v.device, d->buffer, nullptr);

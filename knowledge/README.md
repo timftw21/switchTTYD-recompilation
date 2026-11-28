@@ -364,3 +364,27 @@ Addresses are sdk offsets unless they name main.
   keyed by their hash, the translator, the validator and the driver, so a
   rerun takes about 20 s and builds only what changed (plus a fixed 1-in-32
   sample).
+
+## Findings from step 5 so far (2026-11-28)
+
+- **Controller:** the game asks for the styles FullKey, Handheld and JoyDual
+  on the ids No1 and Handheld (main 0x3119ec). It reads the buttons and both
+  sticks of `GetNpadState`, and its button bits are the SDK's (A bit 0
+  through Down bit 15, main 0x311b8c). It imports no touch-screen function.
+  The binary has no threshold for the virtual stick-direction buttons; the
+  input core sets them at half range, and the game does not read them.
+- **Save commits:** a commit copies the working tree, flushes every file,
+  writes a completion marker, then swaps the trees with two renames. At the
+  next start, a stop at any point leaves the old save or the whole new one.
+  Play keeps its save in data/user/save and runs keep theirs in
+  data/local/runs/save.
+- **Reference catalogue:** `knowledge/references.json` lists the reference
+  frames. It is curated by hand and never generated, and `extract` and
+  `census` leave it alone. Each entry gives the video URL and timestamp, the
+  resolution, the mode, the scene, the save and inputs that reach it, the
+  local file under screenshots/, the present or scenario it is compared
+  with, masks and tolerance overrides. The format is defined in
+  src/diagnostics/compare.h. `ttyd-tool compare` allows for video blur,
+  limited colour range and a shift or scale of a few pixels; its default
+  tolerances (mean error 6, 2 % bad pixels, PSNR 26 dB) are still to be
+  calibrated.

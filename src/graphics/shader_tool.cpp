@@ -46,7 +46,7 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
     }
     std::map<std::string, std::vector<std::map<u64, u64>>> field_values;
     std::vector<std::string> tess_dump, reflect_dump, compute_shared_lines;
-    std::map<std::string, u64> compute_sizes;
+    std::map<std::string, u64> compute_sizes, barrier_counts;
     u32 reflect_seen[2] = {};
     std::map<std::string, u64> control_words;  // "slot:word index:value" -> stages (the control sections' words, to see which differ between stages)
     auto wanted_form = [&](const std::string& name) {
@@ -130,6 +130,28 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
                     for (u32 w = 0; w < 24; ++w) line += std::format(" {:x}", load<u32>(blob.bnsh + target + 4 * w));
                     reflect_dump.push_back(line);
                 }
+            }
+        }
+        if (name_filter == "barrier" && blob.slot == 5) {  // --only barrier: do the game's own compute stages end invocations before a workgroup barrier (the case a tripped guard makes)?
+            const auto& insts = stage.code.insts;
+            size_t last_bar = insts.size();
+            for (size_t k = 0; k < insts.size(); ++k)
+                if (insts[k].known() && insts[k].op == MxOp::BAR) last_bar = k;
+            ++barrier_counts["compute stages"];
+            if (last_bar != insts.size()) {
+                ++barrier_counts["compute stages with BAR"];
+                bool conditional_exit = false, unconditional_exit = false, guarded_bar = false;
+                for (size_t k = 0; k < insts.size(); ++k) {
+                    const MxInst& inst = insts[k];
+                    if (!inst.known()) continue;
+                    if (inst.op == MxOp::BAR && inst.predicated()) guarded_bar = true;
+                    if (inst.op != MxOp::EXIT || k >= last_bar) continue;
+                    if (inst.predicated() || (inst.word & 0x1F) != 0xF) conditional_exit = true;
+                    else unconditional_exit = true;
+                }
+                if (conditional_exit) ++barrier_counts["with a conditional EXIT in the code before the last BAR (some invocations leave, the rest reach the barrier)"];
+                if (unconditional_exit) ++barrier_counts["with an unconditional EXIT in the code before the last BAR (a path that ends before it)"];
+                if (guarded_bar) ++barrier_counts["with a BAR under a predicate"];
             }
         }
         if (name_filter == "tess" && (blob.slot == 1 || blob.slot == 2)) {  // --only tess: the words of a tessellation stage that are not code (local survey; where are the domain and the spacing?)
@@ -282,6 +304,12 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
     if (name_filter == "tess") {
         result.key("tessellation_stage_words").begin_array();
         for (const std::string& line : tess_dump) result.value(line);
+        result.end_array();
+        return 0;
+    }
+    if (name_filter == "barrier") {
+        result.key("compute_stages_and_barriers").begin_array();
+        for (const auto& [k, n] : barrier_counts) result.value(std::format("{}: {}", k, n));
         result.end_array();
         return 0;
     }

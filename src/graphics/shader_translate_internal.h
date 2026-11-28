@@ -206,6 +206,10 @@ struct Tx {
     void alu_test_timeout_exit();              // flow_test: the short epilogue of a stage that ran out of budget (the sink, the timeout flag and the path hash)
     void guard_block_start(u32 block);         // options.hang_guard: spends one unit of the invocation's block budget; at zero, flags the stage in the host's buffer and returns
     u32 guard_var = 0;                         // the invocation's remaining budget (0: the guard is off)
+    u32 guard_word_pointer(u32 byte_offset_id);  // a word of the guard's host-visible buffer (its address is in the push constants)
+    // The global memory guard: a bool, true when the 64-bit address range [address, address + bytes) is in one of the stage's storage ranges or in a live pool; false after it has
+    // reported the access (kind 1 load, 2 store) in the buffer. `instruction_offset` is the instruction's offset in the blob.
+    u32 guard_global_ok(u32 address64, u32 bytes, u32 kind, u32 instruction_offset);
     u32 t_v2s32 = 0, t_v3s32 = 0, t_v3f32 = 0;
     u32 p_phys_u32 = 0, p_func_arr = 0;
     u32 sampled_var[6] = {}, sampler_var = 0, storage_var[5] = {}, type_table_var = 0;

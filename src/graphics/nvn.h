@@ -56,5 +56,7 @@ u64 nvn_vram_use_bytes();
 
 // The ways the run ends in the graphics layer, raised from a guest thread by nvn_queue.cpp (boot.cpp implements it).
 [[noreturn]] void run_end_frames_done(u64 frames);
+// A frame was presented (the number so far): the run's input script moves on to the state for the next one (boot.cpp).
+void run_presented(u64 presents);
 
 }  // namespace ttyd

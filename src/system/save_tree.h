@@ -1,0 +1,41 @@
+#pragma once
+// The save data's commit (DESIGN.txt sections 3 and 8; bind_fs.cpp is the nn::fs side). The save is a directory tree that holds the files the game wrote as they were at its last
+// Commit. While the game runs it works on a copy of that tree (`work`), and Commit makes the copy the committed tree so that a stop at any point leaves the old save or the new one,
+// never half of one:
+//
+//   1. `work` is copied to `next` file by file and every file is flushed to the disk (FlushFileBuffers / fsync);
+//   2. a marker file beside `next` (`<next>.complete`) says the copy is whole, and is flushed;
+//   3. `committed` is renamed to `previous`, then `next` to `committed` (a directory rename is atomic on the file systems the game runs on);
+//   4. `previous` and the marker are removed.
+//
+// At the next start save_tree_recover() looks at what a stop left: with `committed` there, whatever else is left over is stale and removed (the commit never reached its renames, or it
+// finished); with `committed` missing, a `next` with its marker is the new save, whole, and takes the name (the stop came between the two renames), and without a marker `previous`
+// is put back. Runs keep their tree in data/local/runs/save (the run's own copy of a console save: `run --save`), play keeps the player's in data/user/save.
+
+#include <functional>
+#include <string_view>
+
+#include "common/file.h"
+
+namespace ttyd {
+
+struct SaveTreePaths {
+    fs::path committed, work, next, previous;
+    fs::path marker() const;  // <next>.complete
+};
+// The four paths beside each other for a committed tree at `committed`: <name>, <name>.work, <name>.next, <name>.previous.
+SaveTreePaths save_tree_paths(const fs::path& committed);
+// Where the player's save lives: data/user/save under the user data folder (data/user).
+fs::path save_tree_user_dir(const fs::path& data_user);
+
+// Replaces `to` with a copy of `from`; with `flush` every copied file is flushed to the disk. Never throws (it runs on guest threads); false on any failure.
+bool save_tree_copy(const fs::path& from, const fs::path& to, bool flush);
+// The commit above. False when it could not be made, with `committed` as it was.
+bool save_tree_commit(const SaveTreePaths& paths);
+// What a start does about a stop in the middle of a commit (see above), and then removes the work tree and the leftovers. Never throws.
+void save_tree_recover(const SaveTreePaths& paths);
+
+// The self-test (ttyd-tool selftest): a save and a load, a stop at each point of a commit, a commit that fails.
+void save_tree_selftest(const std::function<void(std::string_view, bool)>& check);
+
+}  // namespace ttyd

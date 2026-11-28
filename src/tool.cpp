@@ -12,6 +12,7 @@
 #include "common/json.h"
 #include "common/sha256.h"
 #include "install/assets.h"
+#include "diagnostics/compare.h"
 #include "graphics/astc.h"
 #include "graphics/maxwell_decode.h"
 #include "graphics/shader_census.h"
@@ -24,6 +25,8 @@
 #include "cpu/cpu_command.h"
 #include "recompiler/recompile.h"
 #include "system/boot.h"
+#include "system/input.h"
+#include "system/save_tree.h"
 
 using namespace ttyd;
 
@@ -53,6 +56,7 @@ commands:
                --headless       no window, muted (required; windowed play is ttyd)
                --selftest <n>   run a check instead of the game: sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan (exit 0 when it ends as named)
                --vk-validation  load the Khronos validation layer; its messages are counted in the run report (needs the layer installed)
+               --inputs <file>  a scripted controller timeline: lines of `present <n>[ for <k>]: A+B stick_l=0,1 ...` (src/system/input.h has the format)
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
                --shader-guard <n>  a diagnostic, never in accuracy runs: the stages are the ones translated with a hang guard
                                 (shader --translate --hang-guard <n>, in data/local/shaders-guard): an invocation that has run n blocks ends and flags
@@ -72,6 +76,13 @@ commands:
                                 stopping the run, so a capture can go on past them (the default stops: nothing renders yet)
                --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
                                 ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
+  compare    image comparison with masks and tolerances (src/diagnostics/compare.h: what it allows for and the reference catalogue format)
+               --reference <png> --candidate <png>   one pair; exit 0 when it passes, 1 when it fails (data/local/reports/compare/<name>.png is the error heat map)
+               --catalogue [--runs <dir>]   every entry of knowledge/references.json against the run's screenshots (data/local/runs/latest/frames); missing ones are listed
+               --selftest       synthetic images only
+               --mask <png>     pixels with red >= 128 are ignored;  --rect x0,y0,x1,y1  an ignored rectangle, fractions of the frame (repeatable)
+               --blur <sigma> (1.0)  --downscale <k> (1)  --range auto|full|limited (auto)  --candidate-range full|limited  --max-shift <px> (2: shift and scale search)
+               --threshold <levels> (32)  --tolerance-mean <levels> (6)  --tolerance-bad <share> (0.02)  --tolerance-psnr <dB> (26)  --heatmap <png>
   boot       --plan: what the boot path reaches, which nn:: functions lead to IPC and where to bind them (static; no game run)
   shader     --census: every Maxwell stage in the game's shader files, decoded (data/local/reports/shader.json): the instructions by opcode
              and form, stage types, control flow, constant banks and handle fields, undecodable words, and the structure checks
@@ -184,6 +195,9 @@ int command_selftest(JsonWriter& result) {
 
     a64_selftest(check);
     astc_selftest(check);
+    compare_selftest(check);
+    input_selftest(check);
+    save_tree_selftest(check);
 
     // The Maxwell decoder (words built from the public ISA description, not from the game's shaders).
     const std::string mx_table = mx_table_check();
@@ -263,6 +277,7 @@ int main(int argc, char** argv) {
     RunOptions run_options;
     BootOptions boot_options;
     ShaderOptions shader_options;
+    CompareCommand compare_command;
     std::string inspect_shader;  // inspect --shader <hash>
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
@@ -321,6 +336,14 @@ int main(int argc, char** argv) {
                                      : shader_options.survey) = true;
             continue;
         }
+        if (arg == "--catalogue") {
+            compare_command.catalogue = true;
+            continue;
+        }
+        if (arg == "--selftest" && command == "compare") {
+            compare_command.selftest = true;
+            continue;
+        }
         if (arg == "--smoke" || arg == "--unicorn" || arg == "--unicorn-functions") {
             (arg == "--smoke" ? cpu_options.smoke : arg == "--unicorn" ? cpu_options.unicorn : cpu_options.unicorn_functions) = true;
             continue;
@@ -351,6 +374,7 @@ int main(int argc, char** argv) {
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full")) run_options.capture_full = display(value) == "full";
         else if (arg == "--counters" && display(value) == "zero") run_options.zero_counters = true;
+        else if (arg == "--inputs") run_options.inputs = display(value);
         else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";
         else if (arg == "--shader-guard") run_options.shader_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
         else if (arg == "--hang-guard") shader_options.hang_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
@@ -370,7 +394,38 @@ int main(int argc, char** argv) {
         } else if (arg == "--screenshot-every") run_options.screenshot_every = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
-        else {
+        else if (arg == "--reference") compare_command.reference = value;
+        else if (arg == "--candidate") compare_command.candidate = value;
+        else if (arg == "--mask") compare_command.mask_file = value;
+        else if (arg == "--heatmap") compare_command.heatmap = value;
+        else if (arg == "--runs") compare_command.runs = value;
+        else if (arg == "--blur") compare_command.options.blur = std::max(0.0, std::atof(display(value).c_str()));
+        else if (arg == "--downscale") compare_command.options.downscale = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 16));
+        else if (arg == "--range" && (display(value) == "auto" || display(value) == "full" || display(value) == "limited")) compare_command.options.range = display(value);
+        else if (arg == "--candidate-range" && (display(value) == "full" || display(value) == "limited")) compare_command.options.candidate_range = display(value);
+        else if (arg == "--max-shift") compare_command.options.max_shift = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 0, 8));
+        else if (arg == "--threshold") compare_command.options.threshold = std::atof(display(value).c_str());
+        else if (arg == "--tolerance-mean") compare_command.options.tolerance_mean = std::atof(display(value).c_str());
+        else if (arg == "--tolerance-bad") compare_command.options.tolerance_bad = std::atof(display(value).c_str());
+        else if (arg == "--tolerance-psnr") compare_command.options.tolerance_psnr = std::atof(display(value).c_str());
+        else if (arg == "--rect") {  // x0,y0,x1,y1: fractions of the frame
+            std::array<double, 4> rect{};
+            const std::string text = display(value);
+            size_t at = 0;
+            bool ok = true;
+            for (size_t k = 0; k < 4 && ok; ++k) {
+                const size_t end = text.find(',', at);
+                if ((end == std::string::npos) != (k == 3)) ok = false;
+                rect[k] = std::atof(text.substr(at, end == std::string::npos ? std::string::npos : end - at).c_str());
+                at = end == std::string::npos ? text.size() : end + 1;
+                ok = ok && rect[k] >= 0 && rect[k] <= 1;
+            }
+            if (!ok) {
+                std::print(stderr, "--rect takes x0,y0,x1,y1 as fractions from 0 to 1 (got {})\n{}", text, kUsage);
+                return 2;
+            }
+            compare_command.options.mask_rects.push_back(rect);
+        } else {
             std::print(stderr, "unknown option {}\n{}", arg, kUsage);
             return 2;
         }
@@ -383,6 +438,10 @@ int main(int argc, char** argv) {
     if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex &&
         !shader_options.survey) {
         std::print(stderr, "shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex or --survey\n{}", kUsage);
+        return 2;
+    }
+    if (command == "compare" && !compare_command.selftest && !compare_command.catalogue && (compare_command.reference.empty() || compare_command.candidate.empty())) {
+        std::print(stderr, "compare needs --reference and --candidate, --catalogue or --selftest\n{}", kUsage);
         return 2;
     }
     if (shader_options.create && !shader_options.translate) {
@@ -414,6 +473,7 @@ int main(int argc, char** argv) {
         else if (command == "boot") code = command_boot(paths, boot_options, result);
         else if (command == "inspect") code = inspect_shader_mode ? command_inspect_shader(paths, inspect_shader, result) : command_inspect(paths, positional[0], positional[1], window, result);
         else if (command == "shader") code = command_shader(paths, shader_options, result);
+        else if (command == "compare") code = command_compare(paths, compare_command, result);
         else {
             std::print(stderr, "unknown command {}\n{}", command, kUsage);
             return 2;

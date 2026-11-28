@@ -30,6 +30,10 @@ std::atomic<u64> g_seq{0}, g_present{0};
 
 VkOwnedBuffer g_guard;
 u32 g_guard_budget = 0;
+constexpr u32 kGuardTableBytes = 256, kGuardTableEntries = 1024;
+std::mutex g_pool_lock;
+std::vector<std::pair<u64, u64>> g_pool_entries;  // the guard's pool table by index; (0, 0) is free
+u64 g_pool_overflow = 0;
 
 std::string stage_name(const ShaderRow* row) {
     if (!row) return "-";
@@ -119,6 +123,17 @@ void vk_diag_report(JsonWriter& json) {
     json.key("diagnostics").begin_object();
     json.field("checkpoints", v.checkpoints).field("device_fault_report", v.device_fault).field("robust_image_access", v.robust_images).field("shader_guard_blocks", g_guard_budget);
     json.field("commands_noted", total);
+    if (g_guard.mapped) {
+        vmaInvalidateAllocation(v.vma, g_guard.allocation, 0, 64);
+        const volatile u32* words = static_cast<const volatile u32*>(g_guard.mapped);
+        json.field("guard_pools_in_table", static_cast<u64>(g_pool_entries.size())).field("guard_pool_table_overflow", g_pool_overflow);
+        if (words[8]) {  // the first access outside the stage's own storage ranges that was inside a pool
+            const u64 address = u64{words[11]} | (u64{words[12]} << 32);
+            json.key("guard_global_access_outside_stage_ranges").begin_object();
+            json.field("stage", stage_name(vk_shader_with_tag(words[9]))).field("instruction_offset", static_cast<u64>(words[10])).field("address", std::format("0x{:x}", address));
+            json.field("kind", (words[13] & 0xFF) == 1 ? "load" : "store").field("bytes", static_cast<u64>(words[13] >> 8)).field("where", nvn_describe_address(address)).end_object();
+        }
+    }
     json.key("last_commands").begin_array();
     for (u64 seq = total > 24 ? total - 23 : 1; seq <= total; ++seq) {
         const Note& n = g_ring[seq % kRing];
@@ -128,12 +143,65 @@ void vk_diag_report(JsonWriter& json) {
     json.end_object();
 }
 
+// The guard's buffer (shader_translate_mem.cpp has the shader side): byte 0 the flag (1 a hang, 2 a global access outside every pool), 4 the stage's tag and 8 the block of a hang; of a
+// global access outside every pool 12 the tag, 16 the instruction's offset in the blob, 20 and 24 the address, 28 the kind (1 load, 2 store) and the size in bytes above bit 8; of one
+// outside the stage's own ranges but in a pool (a note) 32 the flag, 36 the tag, 40 the offset, 44 and 48 the address, 52 the kind; 248 the number of table entries and from 256 the
+// pools, 16 bytes each (base, end), an entry with an end of 0 free.
+namespace {
+
+void write_entry(u32 index, u64 base, u64 end) {
+    u8* at = static_cast<u8*>(g_guard.mapped) + kGuardTableBytes + 16 * index;
+    const u64 words[2] = {base, end};
+    std::memcpy(at, words, 16);
+    vmaFlushAllocation(vk().vma, g_guard.allocation, kGuardTableBytes + 16 * index, 16);
+}
+
+void write_count() {
+    const u32 count = static_cast<u32>(g_pool_entries.size());
+    std::memcpy(static_cast<u8*>(g_guard.mapped) + 248, &count, 4);
+    vmaFlushAllocation(vk().vma, g_guard.allocation, 248, 4);
+}
+
+}  // namespace
+
 void vk_diag_guard_start(u32 budget) {
     g_guard_budget = budget;
     if (!budget) return;
-    g_guard = vk_create_buffer(64, VkBufferKind::Shared);
-    std::memset(g_guard.mapped, 0, 64);
+    const u64 size = kGuardTableBytes + 16ull * kGuardTableEntries;
+    g_guard = vk_create_buffer(size, VkBufferKind::Shared);
+    std::memset(g_guard.mapped, 0, size);
     vmaFlushAllocation(vk().vma, g_guard.allocation, 0, VK_WHOLE_SIZE);
+}
+
+// The live memory pools, for the global memory guard: a pool is in the table from its creation to the end of the last command that uses it.
+void vk_diag_pool_added(u64 base, u64 size) {
+    if (!g_guard.mapped || !size) return;
+    std::lock_guard lock(g_pool_lock);
+    u32 index = static_cast<u32>(g_pool_entries.size());
+    for (u32 i = 0; i < g_pool_entries.size(); ++i)
+        if (g_pool_entries[i].second == 0) {
+            index = i;
+            break;
+        }
+    if (index >= kGuardTableEntries) {
+        ++g_pool_overflow;
+        return;
+    }
+    if (index == g_pool_entries.size()) g_pool_entries.emplace_back();
+    g_pool_entries[index] = {base, base + size};
+    write_entry(index, base, base + size);
+    write_count();
+}
+
+void vk_diag_pool_removed(u64 base) {
+    if (!g_guard.mapped) return;
+    std::lock_guard lock(g_pool_lock);
+    for (u32 i = 0; i < g_pool_entries.size(); ++i)
+        if (g_pool_entries[i].first == base && g_pool_entries[i].second != 0) {
+            g_pool_entries[i] = {0, 0};
+            write_entry(i, 0, 0);
+            return;
+        }
 }
 
 u64 vk_diag_guard_address() { return g_guard.address; }
@@ -141,9 +209,17 @@ u32 vk_diag_guard_budget() { return g_guard_budget; }
 
 void vk_diag_guard_check(const char* where) {
     if (!g_guard.mapped) return;
-    vmaInvalidateAllocation(vk().vma, g_guard.allocation, 0, VK_WHOLE_SIZE);
+    vmaInvalidateAllocation(vk().vma, g_guard.allocation, 0, 64);
     const volatile u32* words = static_cast<const volatile u32*>(g_guard.mapped);
-    if (words[0] == 0) return;
+    const u32 flag = words[0];
+    if (flag == 0) return;
+    if (flag == 2) {
+        const u32 tag = words[3], offset = words[4], kind = words[7];
+        const u64 address = u64{words[5]} | (u64{words[6]} << 32);
+        const ShaderRow* row = vk_shader_with_tag(tag);
+        vk_stop("shader guard", std::format("stage {} (tag {:08x}), instruction at blob offset 0x{:x}: a global {} of {} bytes at address 0x{:x}, which is in no memory pool (the GPU would have faulted: the access was skipped); {}; found {}; the commands before: {}",
+                                            stage_name(row), tag, offset, (kind & 0xFF) == 1 ? "load" : "store", kind >> 8, address, nvn_describe_address(address), where, vk_diag_device_lost_report()));
+    }
     const u32 tag = words[1], block = words[2];
     const ShaderRow* row = vk_shader_with_tag(tag);
     vk_stop("shader guard", std::format("an invocation of stage {} (tag {:08x}) ran {} blocks without ending and the guard ended it, at block {} (found {}): a loop that does not end; the commands before: {}",

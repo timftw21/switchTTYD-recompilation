@@ -33,6 +33,7 @@
 #include "cpu/stop.h"
 #include "graphics/nvn.h"
 #include "system/bindings.h"
+#include "system/input.h"
 #include "system/kernel.h"
 #include "system/log.h"
 #include "system/selftest.h"
@@ -50,6 +51,7 @@ int command_run(const InstallPaths&, const RunOptions&, JsonWriter& result) {
 }
 
 [[noreturn]] void run_end_frames_done(u64) { std::_Exit(1); }  // nothing runs without the generated code
+void run_presented(u64) {}
 
 #else
 
@@ -384,6 +386,9 @@ struct Ending {
 
 }  // namespace
 
+// The graphics layer presented a frame: the controller takes the state the input script has for the next one.
+void run_presented(u64 presents) { input_script_after_present(presents); }
+
 // The graphics layer counted the presents the run asked for (--frames): the run ends here, with the report.
 [[noreturn]] void run_end_frames_done(u64 frames) {
     Ending end;
@@ -450,6 +455,13 @@ void configure_platform(const InstallPaths& paths, const RunOptions& options) {
     config.control = read_application_control(config.control_nacp);
     fs_start(config);
     time_start();
+    if (!options.inputs.empty()) {  // run --inputs <file>: the scripted timeline of the controller (system/input.h)
+        const std::vector<u8> bytes = read_file(utf8_path(options.inputs));
+        InputScript script;
+        std::string error;
+        if (!input_script_parse(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), script, error)) fail("--inputs {}: {}", options.inputs, error);
+        input_script_start(std::move(script));
+    }
 }
 
 void on_stop(const std::string&) {

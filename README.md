@@ -15,8 +15,10 @@ can be saved as images, but only their clears and copies run so far, so the
 images are black. All of the game's 10,675 distinct shaders translate to
 Vulkan shaders. The code that draws with them, and that decodes the game's
 ASTC textures on the graphics card, is written, but it has not run
-correctly yet: its first run crashed the graphics driver. Nothing is
-playable yet.
+correctly yet: its first run crashed the graphics driver. Step 5 has begun:
+the controller mapping and scripted input for test runs are in, and saves
+are now written so that an interruption never leaves a half-written one.
+Nothing is playable yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 
 ## What you need

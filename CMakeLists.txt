@@ -71,6 +71,8 @@ add_library(ttyd_core STATIC
     src/common/cpu.cpp
     src/common/file.cpp
     src/common/json.cpp
+    src/common/json_read.cpp
+    src/diagnostics/compare.cpp
     src/common/memory.cpp
     src/common/sha256.cpp
     src/cpu/arena.cpp
@@ -175,10 +177,12 @@ add_library(ttyd_core STATIC
     src/system/bind_vi.cpp
     src/system/boot_plan.cpp
     src/system/host.cpp
+    src/system/input.cpp
     src/system/kernel.cpp
     src/system/log.cpp
     src/system/memory.cpp
     src/system/platform_config.cpp
+    src/system/save_tree.cpp
     src/system/selftest.cpp
     src/system/sync.cpp
     src/system/threads.cpp
@@ -210,6 +214,27 @@ if(WIN32)
     # The guest arena sits at a fixed address (src/cpu/layout.h). High-entropy ASLR scatters stacks and heaps
     # across the first terabyte and collides with it in about one launch in three; without it they stay low.
     target_link_options(ttyd-tool PRIVATE /HIGHENTROPYVA:NO)
+endif()
+
+# ttyd: the game with its settings (DESIGN.txt sections 8 and 9). SDL3 (third_party/sdl3: headers, import library, DLL) and Dear ImGui (third_party/imgui: core, SDL3 and Vulkan backends,
+# the Vulkan one through volk) are linked here and nowhere else, so that ttyd-tool stays headless and free of SDL. Windows only for now: Linux takes SDL3 from the system later.
+if(WIN32)
+    add_library(imgui STATIC
+        third_party/imgui/imgui.cpp
+        third_party/imgui/imgui_draw.cpp
+        third_party/imgui/imgui_tables.cpp
+        third_party/imgui/imgui_widgets.cpp
+        third_party/imgui/backends/imgui_impl_sdl3.cpp
+        third_party/imgui/backends/imgui_impl_vulkan.cpp)
+    target_include_directories(imgui SYSTEM PUBLIC third_party/imgui third_party/imgui/backends third_party/sdl3/include)
+    target_link_libraries(imgui PUBLIC volk)
+    target_compile_definitions(imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
+    target_compile_options(imgui PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
+    add_executable(ttyd src/play.cpp)
+    target_link_libraries(ttyd PRIVATE ttyd_core imgui "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib")
+    target_compile_options(ttyd PRIVATE ${TTYD_WARNINGS})
+    target_link_options(ttyd PRIVATE /HIGHENTROPYVA:NO)
+    add_custom_command(TARGET ttyd POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/bin/SDL3.dll" "$<TARGET_FILE_DIR:ttyd>")
 endif()
 
 # The generated guest code (DESIGN.txt section 2): ttyd-tool recompile --stage generate writes the shards, the

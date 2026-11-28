@@ -251,6 +251,23 @@ void op_ldg(Tx& t, const MxInst& i) {
     if (!t.bits_ok(i, span(20, 24) | span(45, 6))) return;
     const u32 words = size_words(t, i);
     if (!words) return;
+    if (t.options.hang_guard) {  // the global memory guard (Tx::guard_global_ok): the check and the loads in one region, for the invocations whose guard holds
+        u32 vars[4];
+        for (u32 w = 0; w < words; ++w) vars[w] = t.m.local_variable(t.p_func_u32, t.c0);
+        t.begin_guarded();
+        const u32 ok = t.guard_global_ok(global_address(t, i, 0), 4 * words, 1, static_cast<u32>(i.offset) + t.stage.code_start);
+        const u32 load_label = t.m.new_id(), merge = t.m.new_id();
+        t.m.selection_merge(merge);
+        t.m.branch_conditional(ok, load_label, merge);
+        t.m.label(load_label);
+        for (u32 w = 0; w < words; ++w)
+            t.m.op_void(spv::Op::OpStore, {vars[w], t.m.op(spv::Op::OpLoad, t.t_u32, {t.global_pointer(global_address(t, i, 4 * w)), static_cast<u32>(spv::MemoryAccessMask::Aligned), 4})});
+        t.m.branch(merge);
+        t.m.label(merge);
+        t.end_guarded();
+        for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, t.m.op(spv::Op::OpLoad, t.t_u32, {vars[w]}));
+        return;
+    }
     for (u32 w = 0; w < words; ++w) {
         const u32 value = guarded_value(t, [&] {
             const u32 pointer = t.global_pointer(global_address(t, i, 4 * w));
@@ -266,6 +283,19 @@ void op_stg(Tx& t, const MxInst& i) {
     const u32 words = size_words(t, i);
     if (!words) return;
     t.begin_guarded();
+    if (t.options.hang_guard) {  // the global memory guard: a store whose address is in no pool is not made
+        const u32 ok = t.guard_global_ok(global_address(t, i, 0), 4 * words, 2, static_cast<u32>(i.offset) + t.stage.code_start);
+        const u32 store_label = t.m.new_id(), merge = t.m.new_id();
+        t.m.selection_merge(merge);
+        t.m.branch_conditional(ok, store_label, merge);
+        t.m.label(store_label);
+        for (u32 w = 0; w < words; ++w)
+            t.m.op_void(spv::Op::OpStore, {t.global_pointer(global_address(t, i, 4 * w)), t.ld_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w), static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
+        t.m.branch(merge);
+        t.m.label(merge);
+        t.end_guarded();
+        return;
+    }
     for (u32 w = 0; w < words; ++w) {
         const u32 pointer = t.global_pointer(global_address(t, i, 4 * w));
         t.m.op_void(spv::Op::OpStore, {pointer, t.ld_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w), static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
@@ -723,6 +753,93 @@ void Tx::guard_block_start(u32 block) {
     m.ret();
     m.label(merge);
     m.op_void(spv::Op::OpStore, {guard_var, isub(left, c1)});
+}
+
+// ---- the global memory guard (options.hang_guard) --------------------------------------------------------------------------------------------------------------
+//
+// No robustness feature covers LDG and STG: they go through a buffer device address, and an address outside every allocation is a page fault and a lost device. A stage built with
+// the guard checks each global access first. Its address range [a, a + bytes) is looked for among the storage ranges the stage has in the driver's bank c0 (the {address, size}
+// descriptors at (base + i) * 16 for its 16 slots, read without being counted as c0 reads); failing that, among the live memory pools, a table the host keeps in the guard's buffer
+// (words 62 and from byte 256: a count, then a base and an end per pool; vk_diag.cpp). Not in a pool: the access is skipped (a load reads 0) and the buffer's word 0 becomes 2, with the
+// stage's tag, the instruction's offset in the blob, the address and the kind of access, which the host names at its next submit. In a pool but not in the stage's own ranges: the
+// access goes ahead and the first such one is noted in words 8 to 13 (an overrun of a buffer into the memory beside it does not fault, so it is a note and not a stop).
+// The game has no global atomics (ATOM and RED are not in any of its 10,675 stages: LDG and STG are the whole of it).
+u32 Tx::guard_word_pointer(u32 byte_offset_id) {
+    const u32 base = m.op(spv::Op::OpBitwiseOr, t_u64, {as64(*this, render_param(8)), m.op(spv::Op::OpShiftLeftLogical, t_u64, {as64(*this, render_param(9)), cu(32)})});
+    return global_pointer(m.op(spv::Op::OpIAdd, t_u64, {base, as64(*this, byte_offset_id)}));
+}
+
+u32 Tx::guard_global_ok(u32 address, u32 bytes, u32 kind, u32 instruction_offset) {
+    constexpr u32 storage_base[6] = {0x11, 0x21, 0x31, 0x41, 0x51, 0x31};  // c0's first storage descriptor (16-byte units) by ShaderKind: vertex, control, evaluation, geometry, pixel, compute
+    auto u64_of = [&](u32 lo, u32 hi) { return m.op(spv::Op::OpBitwiseOr, t_u64, {as64(*this, lo), m.op(spv::Op::OpShiftLeftLogical, t_u64, {as64(*this, hi), cu(32)})}); };
+    auto at_least = [&](u32 a, u32 b) { return m.op(spv::Op::OpUGreaterThanEqual, t_bool, {a, b}); };
+    auto at_most = [&](u32 a, u32 b) { return m.op(spv::Op::OpULessThanEqual, t_bool, {a, b}); };
+    auto store_word = [&](u32 byte_offset, u32 value) { m.op_void(spv::Op::OpStore, {guard_word_pointer(cu(byte_offset)), value, static_cast<u32>(spv::MemoryAccessMask::Aligned), 4}); };
+    auto low32 = [&](u32 v64) { return m.op(spv::Op::OpUConvert, t_u32, {v64}); };
+    const u32 end = m.op(spv::Op::OpIAdd, t_u64, {address, as64(*this, cu(bytes))});
+    // the stage's own storage ranges
+    u32 in_own = c_false;
+    const u32 first_slot = storage_base[static_cast<u32>(stage.kind)];
+    for (u32 slot = 0; slot < 16; ++slot) {
+        const u32 at = (first_slot + slot) * 16;
+        const u32 size = bank_load(0, cu(at + 8));
+        const u32 start = u64_of(bank_load(0, cu(at)), bank_load(0, cu(at + 4)));
+        const u32 limit = m.op(spv::Op::OpIAdd, t_u64, {start, as64(*this, size)});
+        in_own = bor(in_own, band(ine(size, c0), band(at_least(address, start), at_most(end, limit))));
+    }
+    const u32 ok_var = m.local_variable(p_func_bool, c_false);
+    m.op_void(spv::Op::OpStore, {ok_var, in_own});
+    const u32 outside_own = bnot(in_own), search_label = m.new_id(), done_label = m.new_id();
+    m.selection_merge(done_label);
+    m.branch_conditional(outside_own, search_label, done_label);
+    m.label(search_label);
+    // the pools
+    const u32 count = m.op(spv::Op::OpLoad, t_u32, {guard_word_pointer(cu(248)), static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
+    const u32 index_var = m.local_variable(p_func_u32, c0);
+    const u32 header = m.new_id(), check = m.new_id(), body = m.new_id(), cont = m.new_id(), loop_done = m.new_id();
+    m.branch(header);
+    m.label(header);
+    m.loop_merge(loop_done, cont);
+    m.branch(check);
+    m.label(check);
+    const u32 index = m.op(spv::Op::OpLoad, t_u32, {index_var});
+    const u32 more = ult(index, count);
+    m.branch_conditional(more, body, loop_done);
+    m.label(body);
+    const u32 entry = iadd(cu(256), shl(index, cu(4)));
+    auto entry_word = [&](u32 k) { return m.op(spv::Op::OpLoad, t_u32, {guard_word_pointer(iadd(entry, cu(4 * k))), static_cast<u32>(spv::MemoryAccessMask::Aligned), 4}); };
+    const u32 pool_start = u64_of(entry_word(0), entry_word(1)), pool_end = u64_of(entry_word(2), entry_word(3));
+    const u32 inside = band(m.op(spv::Op::OpUGreaterThan, t_bool, {pool_end, pool_start}), band(at_least(address, pool_start), at_most(end, pool_end)));
+    m.op_void(spv::Op::OpStore, {ok_var, bor(m.op(spv::Op::OpLoad, t_bool, {ok_var}), inside)});
+    m.branch(cont);
+    m.label(cont);
+    m.op_void(spv::Op::OpStore, {index_var, iadd(index, c1)});
+    m.branch(header);
+    m.label(loop_done);
+    // what the search found: in a pool (a note) or in none (the stop)
+    const u32 in_pool = m.op(spv::Op::OpLoad, t_bool, {ok_var}), fatal_label = m.new_id(), note_label = m.new_id(), report_done = m.new_id();
+    m.selection_merge(report_done);
+    m.branch_conditional(in_pool, note_label, fatal_label);
+    m.label(fatal_label);
+    store_word(12, cu(options.hang_guard_tag));
+    store_word(16, cu(instruction_offset));
+    store_word(20, low32(address));
+    store_word(24, low32(m.op(spv::Op::OpShiftRightLogical, t_u64, {address, as64(*this, cu(32))})));
+    store_word(28, cu(kind | (bytes << 8)));
+    store_word(0, cu(2));
+    m.branch(report_done);
+    m.label(note_label);
+    store_word(36, cu(options.hang_guard_tag));
+    store_word(40, cu(instruction_offset));
+    store_word(44, low32(address));
+    store_word(48, low32(m.op(spv::Op::OpShiftRightLogical, t_u64, {address, as64(*this, cu(32))})));
+    store_word(52, cu(kind | (bytes << 8)));
+    store_word(32, c1);
+    m.branch(report_done);
+    m.label(report_done);
+    m.branch(done_label);
+    m.label(done_label);
+    return m.op(spv::Op::OpLoad, t_bool, {ok_var});
 }
 
 void Tx::flow_block_start(u32 block) {
