@@ -2,6 +2,7 @@
 
 #include "graphics/vk_device.h"
 
+#include "graphics/shader_translate.h"
 #include "graphics/vk_diag.h"
 
 #include <algorithm>
@@ -187,6 +188,20 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     r.need(f.v13.subgroupSizeControl && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32, "subgroup size control with a subgroup size of 32");
     r.need(c.shaderImageGatherExtended, "feature shaderImageGatherExtended");
     r.need(c.shaderSampledImageArrayDynamicIndexing && c.shaderStorageImageArrayDynamicIndexing, "features shaderSampledImageArrayDynamicIndexing and shaderStorageImageArrayDynamicIndexing");
+    // The global descriptor set (shader_create.cpp): six arrays of sampled images and five of storage images, one sampler array, one storage buffer, all update-after-bind and visible to every
+    // stage. An image is registered in the texture pool, so an image id is a texture id and the storage arrays have the sampled arrays' size (shader_translate.h, M4g).
+    {
+        const u64 sampled = 6ull * kSampledArrayCount, storage = 5ull * kStorageArrayCount, samplers = kSamplerArrayCount;
+        const bool fits = p12.maxPerStageDescriptorUpdateAfterBindSampledImages >= sampled && p12.maxDescriptorSetUpdateAfterBindSampledImages >= sampled &&
+                          p12.maxPerStageDescriptorUpdateAfterBindStorageImages >= storage && p12.maxDescriptorSetUpdateAfterBindStorageImages >= storage &&
+                          p12.maxPerStageDescriptorUpdateAfterBindSamplers >= samplers && p12.maxDescriptorSetUpdateAfterBindSamplers >= samplers &&
+                          p12.maxPerStageUpdateAfterBindResources >= sampled + storage + samplers + 1;
+        const std::string text = std::format(
+            "descriptor limits for the global arrays with update-after-bind: {} sampled images, {} storage images, {} samplers, {} resources per stage (the device offers per stage {}, {}, {}, {} resources; per set {}, {}, {})", sampled, storage,
+            samplers, sampled + storage + samplers + 1, p12.maxPerStageDescriptorUpdateAfterBindSampledImages, p12.maxPerStageDescriptorUpdateAfterBindStorageImages, p12.maxPerStageDescriptorUpdateAfterBindSamplers,
+            p12.maxPerStageUpdateAfterBindResources, p12.maxDescriptorSetUpdateAfterBindSampledImages, p12.maxDescriptorSetUpdateAfterBindStorageImages, p12.maxDescriptorSetUpdateAfterBindSamplers);
+        r.need(fits, text.c_str());
+    }
     g_denorm_flush_f32 = p12.shaderDenormFlushToZeroFloat32 != VK_FALSE;
     g_denorm_preserve_f32 = p12.shaderDenormPreserveFloat32 != VK_FALSE;
     return r;
@@ -510,6 +525,17 @@ void vk_report(JsonWriter& json) {
     json.field("device_type", v.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "discrete" : "other").field("queue_family", v.queue_family);
     json.field("validation_layer", v.validation).field("min_imported_host_pointer_alignment", v.host_pointer_alignment);
     json.field("max_storage_buffer_range", v.properties.limits.maxStorageBufferRange).field("max_push_constants_size", v.properties.limits.maxPushConstantsSize);
+    {  // the descriptor limits the global arrays are sized against (check_device)
+        VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &p12;
+        vkGetPhysicalDeviceProperties2(v.physical, &p2);
+        json.key("global_descriptor_arrays").begin_object().field("sampled_images_per_array", kSampledArrayCount).field("storage_images_per_array", kStorageArrayCount).field("samplers", kSamplerArrayCount);
+        json.field("limit_per_stage_sampled_images", p12.maxPerStageDescriptorUpdateAfterBindSampledImages).field("limit_per_stage_storage_images", p12.maxPerStageDescriptorUpdateAfterBindStorageImages);
+        json.field("limit_per_stage_samplers", p12.maxPerStageDescriptorUpdateAfterBindSamplers).field("limit_per_stage_resources", p12.maxPerStageUpdateAfterBindResources);
+        json.field("limit_set_sampled_images", p12.maxDescriptorSetUpdateAfterBindSampledImages).field("limit_set_storage_images", p12.maxDescriptorSetUpdateAfterBindStorageImages);
+        json.field("limit_set_samplers", p12.maxDescriptorSetUpdateAfterBindSamplers).end_object();
+    }
     json.key("reconvergence").begin_object().field("shader_maximal_reconvergence", v.maximal_reconvergence).field("shader_subgroup_uniform_control_flow", v.subgroup_uniform_control_flow).end_object();
     json.key("float_controls_f32").begin_object().field("denorm_flush_to_zero", g_denorm_flush_f32).field("denorm_preserve", g_denorm_preserve_f32).field("signed_zero_inf_nan_preserve", true).end_object();
     json.key("extensions").begin_array();

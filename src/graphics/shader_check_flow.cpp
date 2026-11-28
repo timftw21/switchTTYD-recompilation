@@ -130,7 +130,7 @@ int command_shader_check_flow(const InstallPaths& paths, const ShaderOptions& op
     // the record of flow tests that passed (a salted run, which measures cold work, neither reads nor writes it; nor does `--full` with `--only`, which would replace it by a few stages)
     const bool records_on = options.salt == 0 && !(options.full && !options.only.empty());
     const fs::path directory = paths.local / "shaders";
-    ShaderRecord flow_record(directory / "flow.tsv", std::format("translator {}; {}", kShaderTranslatorVersion, vk_driver_key()), options.full || !records_on);
+    ShaderRecord flow_record(directory / "flow.tsv", std::format("translator {}; {}; {}", kShaderTranslatorVersion, kShaderSetLayoutTag, vk_driver_key()), options.full || !records_on);
     RecordCounts tests;  // the tests of the run: from the record, sampled again, done now
     CompileQueue compiler([&](ShaderKind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error) { return gpu.compile(spirv, shader, error); }, options.threads, 8);
     std::deque<Test> pending;

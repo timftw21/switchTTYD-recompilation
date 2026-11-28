@@ -290,7 +290,7 @@ bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth,
         g.height = std::max(height >> level, 1u);
         g.depth = target == 2 ? std::max(depth >> level, 1u) : 1;
         NvnBlockLinearLevel b;
-        if (!nvn_block_linear_level(target, format, g.width, g.height, g.depth, &b)) {
+        if (!nvn_block_linear_level(target, format, width, height, depth, level, &b)) {
             why = "the block-linear rule has no size for the format";
             return false;
         }

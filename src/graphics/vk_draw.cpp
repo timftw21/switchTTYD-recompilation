@@ -24,7 +24,7 @@ namespace ttyd {
 
 namespace {
 
-constexpr u32 kSampledCount = 65536, kSamplerCount = 4096, kStorageCount = 4096;  // the sizes of the global arrays (shader_translate.h)
+constexpr u32 kSampledCount = kSampledArrayCount, kSamplerCount = kSamplerArrayCount, kStorageCount = kStorageArrayCount;  // the sizes of the global arrays (shader_translate.h)
 constexpr u32 kBankBytes = 3072;      // per stage and draw in the ring: 2 KiB of c0 (the storage descriptors) and 1 KiB of c2 (the texture and image handles)
 constexpr u32 kC0Bytes = 2048, kC2Bytes = 1024;
 constexpr u64 kRingBytes = 8u << 20;  // per command buffer of the queue's ring
@@ -149,7 +149,7 @@ Globals& globals() {
             sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             VkSampler plain;
             vk_check(vkCreateSampler(v.device, &sampler_info, nullptr, &plain), "vkCreateSampler (plain)");
-            std::vector<VkDescriptorImageInfo> nulls(kSampledCount, VkDescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL});
+            std::vector<VkDescriptorImageInfo> nulls(std::max(kSampledCount, kStorageCount), VkDescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL});  // one list serves the sampled and the storage arrays
             std::vector<VkDescriptorImageInfo> plains(kSamplerCount, VkDescriptorImageInfo{plain, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
             std::vector<VkWriteDescriptorSet> writes;
             for (u32 binding = 0; binding < 12; ++binding) {
@@ -423,12 +423,13 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
     struct Item {
         u32 id;
         bool image;
+        const ShaderRow* row;  // the stage that names it (for the messages of a stop)
     };
     std::vector<Item> items;
     for (size_t s = 0; s < stages.size(); ++s) {
         const StageUse use = handles_used(*stages[s], *rows[s]);
-        for (const u32 h : use.textures) items.push_back({h & 0xFFFFF, false});
-        for (const u32 h : use.images) items.push_back({h & 0xFFFFF, true});
+        for (const u32 h : use.textures) items.push_back({h & 0xFFFFF, false, rows[s]});
+        for (const u32 h : use.images) items.push_back({h & 0xFFFFF, true, rows[s]});
     }
     // the samplers first (nothing to prepare)
     for (size_t s = 0; s < stages.size(); ++s) {
@@ -476,7 +477,9 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
     for (const Item& item : items) {
         // the last element of each array is reserved: never written, a null descriptor, where the modules send an untrusted index past the array (shader_translate.h)
         if (item.id >= (item.image ? kStorageCount : kSampledCount) - 1)
-            vk_stop("texture", std::format("the {} id {} is past the {} the global set holds (the last element is reserved as a null descriptor)", item.image ? "image" : "texture", item.id, (item.image ? kStorageCount : kSampledCount) - 1));
+            vk_stop("texture", std::format("the {} id {} is past the {} the global set holds (the last element is reserved as a null descriptor); stage {} {}, {} register-offset read of the driver's bank 2", item.image ? "image" : "texture", item.id,
+                                           (item.image ? kStorageCount : kSampledCount) - 1, item.row->kind == ShaderKind::Vertex ? "vs" : item.row->kind == ShaderKind::Pixel ? "ps" : item.row->kind == ShaderKind::Compute ? "cs" : "ts",
+                                           item.row->hash.substr(0, 12), item.row->c2_indirect ? "with a" : "without a"));
         textures.emplace_back(registered_texture(d, item.id, item.image ? "an image handle" : "a texture handle"), item.image);
     }
     // The sampled arrays are float arrays (the translator reads every texture as float): an integer-format texture sampled through them is not read right, so it stops the run by name.

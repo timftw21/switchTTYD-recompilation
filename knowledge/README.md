@@ -248,7 +248,17 @@ Addresses are sdk offsets unless they name main.
     0x310 the same way.
 - **Handles:** `DeviceGetTextureHandle` (0x44f550) returns
   `texture id | sampler id << 20`, with a driver flag at bit 32;
-  `DeviceGetImageHandle` (0x44f4d0) returns the image id.
+  `DeviceGetImageHandle` (0x44f4d0) returns the image id. Images are
+  registered in the texture pool, so an image id is a texture id (the game
+  binds image 4504 at file select). The runtime's storage-image arrays are
+  therefore as large as the sampled ones (65,536).
+- **Mip levels:** the driver chooses level 0's block height from its size.
+  Each mip level keeps that block clamped to the level: log2 GOBs tall =
+  min(level 0's, ceil log2 of the level's GOB rows), and likewise for
+  depth. A 1100×600 BC texture has blocks 16 GOBs tall at level 0, 16 at
+  level 1 and 8 at level 2. Computing each level's block from its own size
+  instead gives the same storage sizes for many shapes but a different
+  layout, and the file-select cards came out in stripes.
 - **State layouts:** the driver's own getters fix the bit layouts of the
   blend, channel-mask, colour, depth-stencil, polygon and multisample state
   objects, and of the 4-byte vertex attribute and 8-byte vertex stream states

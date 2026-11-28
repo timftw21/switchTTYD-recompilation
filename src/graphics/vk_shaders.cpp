@@ -116,7 +116,7 @@ std::string cache_key(const Shaders& s) {
     const u32 version = vk().shader_binary_version;
     sha.update({reinterpret_cast<const u8*>(&version), 4});
     feed(kShaderTranslatorVersion);
-    feed("set layouts 1");  // the layouts the objects are made with (shader_create.cpp): change it with them
+    feed(kShaderSetLayoutTag);  // the layouts the objects are made with (shader_create.cpp): shader_translate.h
     return hex(sha.finish()).substr(0, 16);
 }
 

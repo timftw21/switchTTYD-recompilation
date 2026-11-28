@@ -46,7 +46,7 @@ ShaderObjectCreator::ShaderObjectCreator() : state_(new State()) {
     VkDevice device = vk().device;
     // set 0: sampled images (1D, 2D, 2D array, 3D, cube, cube array), samplers, storage images (1D, 2D, 2D array, 3D, cube as 2D array), and the table of view types (binding
     // 12: one word per texture id, a storage buffer). Fixed counts (no variable count); all update-after-bind and partially bound.
-    constexpr u32 kSampled = 65536, kSamplers = 4096, kStorage = 4096;
+    constexpr u32 kSampled = kSampledArrayCount, kSamplers = kSamplerArrayCount, kStorage = kStorageArrayCount;  // shader_translate.h (the runtime sizes its pool and null descriptors the same way)
     std::array<VkDescriptorSetLayoutBinding, 13> bindings{};
     std::array<VkDescriptorBindingFlags, 13> flags{};
     for (u32 b = 0; b < 13; ++b) {

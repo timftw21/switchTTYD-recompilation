@@ -594,7 +594,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     const bool records_on = options.salt == 0 && !(options.full && !options.only.empty());
     const bool ignore_records = options.full || !records_on;
     ShaderRecord validated(directory / "validated.tsv", "SPIRV-Tools " + spirv_tools_version(), ignore_records);
-    ShaderRecord created(directory / "created.tsv", std::format("translator {}; {}", kShaderTranslatorVersion, creator ? vk_driver_key() : "no driver"), ignore_records || !creator);
+    ShaderRecord created(directory / "created.tsv", std::format("translator {}; {}; {}", kShaderTranslatorVersion, kShaderSetLayoutTag, creator ? vk_driver_key() : "no driver"), ignore_records || !creator);
     RecordCounts validation, creation;
     // The compile threads and what is waiting for them, settled in submission order.
     std::unique_ptr<CompileQueue> compiler;

@@ -245,6 +245,30 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             }
             check("texture: the block-linear rule texel access uses equals the driver's storage size over 2D and 3D shapes of four formats", differing == 0,
                   std::format("{} of {} differ:{}", differing, compared, differences));
+            // The same with full mip chains (before M4g only single levels were compared, and a wrong block height of the mip levels went unseen: the levels
+            // came out striped). Each level's block is level 0's clamped to the level, so the chain's size is the sum the rule gives; 2D shapes of five formats
+            // (with BC3 and BC5 at the game's 1100 x 600 card size) and 3D shapes.
+            {
+                u32 chains = 0, chains_differing = 0;
+                std::string chain_differences;
+                auto full_chain = [](u32 w, u32 h, u32 d) { return static_cast<u32>(std::bit_width(std::max({w, h, d, 1u}))); };
+                auto compare_chain = [&](u32 target, u32 format, u32 w, u32 h, u32 d) {
+                    const u32 levels = full_chain(w, h, target == 2 ? d : 1);
+                    const u64 driver = sizes(target, format, w, h, 0, levels, target == 2 ? d : 0).first;
+                    const u64 rule = nvn_block_linear_size(target, format, w, h, d, levels);
+                    ++chains;
+                    if (driver != rule && ++chains_differing <= 6)
+                        chain_differences += std::format(" target {} format {} {}x{}x{} {} levels: driver {} rule {};", target, format, w, h, d, levels, driver, rule);
+                };
+                const Shape chain_flat[] = {{1100, 600}, {1024, 1024}, {1920, 1080}, {333, 77}, {256, 130}, {640, 360}, {100, 3000}, {16, 200}, {7, 129}, {512, 40}};
+                for (const u32 format : {1u, 0x25u, 0x30u, 0x41u, 0x44u, 0x4bu})
+                    for (const Shape& s : chain_flat) compare_chain(kTarget2D, format, s.w, s.h, 1);
+                for (const u32 format : {1u, 0x25u})
+                    for (const Shape& s : slices)
+                        for (const u32 d : {5u, 16u, 33u}) compare_chain(2, format, s.w, s.h, d);
+                check("texture: the block-linear rule's full mip chains equal the driver's storage size (2D, 3D, BC3 and BC5 at the game's 1100 x 600)", chains_differing == 0,
+                      std::format("{} of {} differ:{}", chains_differing, chains, chain_differences));
+            }
             // The block shape itself (not only the sizes it makes, which agree for shapes that pad alike): the driver's own function for
             // it (sdk 0x48f9b0: out, bytes per block, 1, 1, dimension class, width, height in blocks, depth) over every height up to 600
             // and every depth up to 80. The out words are [width log2, height log2, depth log2].

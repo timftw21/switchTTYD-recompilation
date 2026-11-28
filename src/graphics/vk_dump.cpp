@@ -442,6 +442,10 @@ void vk_dump_sampled_flush(VkQueueData& q) {
         VkImageRec& img = vk_texture_image(*texture);
         const u32 layers = img.type == VK_IMAGE_TYPE_3D ? 1 : std::min(img.layers, 6u);
         for (u32 layer = 0; layer < layers; ++layer) vk_dump_image(q, *texture, VkViewInfo{}, "sampled", 0, layer);
+        // the levels in between (the first two below the base and the last): a wrong layout of the smaller levels shows only there (M4g: the file select's card shadows)
+        static const char* const kLevelNames[] = {"sampled", "sampled-level-1", "sampled-level-2"};
+        for (u32 level = 1; level < std::min(img.levels, 3u) && img.levels > 3; ++level)
+            for (u32 layer = 0; layer < layers; ++layer) vk_dump_image(q, *texture, VkViewInfo{}, kLevelNames[level], level, layer);
         if (img.levels > 1)
             for (u32 layer = 0; layer < layers; ++layer) vk_dump_image(q, *texture, VkViewInfo{}, "sampled-last-level", img.levels - 1, layer);
         vk_dump_throttle(q);

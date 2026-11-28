@@ -339,7 +339,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 for (u32 z = 0; z < g.depth && differing == 0; ++z)
                     for (u32 row = 0; row < g.height_blocks && differing == 0; ++row)
                         for (u64 x = 0; x < row_bytes; ++x) {
-                            const u64 source = g.source_offset + layer * layout.layer_stride + nvn_block_linear_offset(cs.target, cs.format, g.width, g.height, g.depth, x, row, z);
+                            const u64 source = g.source_offset + layer * layout.layer_stride + nvn_block_linear_offset(cs.target, cs.format, cs.w, cs.h, cs.d, level, x, row, z);
                             const u64 index = ((u64{layer} * g.depth + z) * g.height_blocks + row) * row_bytes + x;
                             ++compared;
                             if (texture_bytes[source] != out[index]) {
@@ -410,7 +410,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                                 const AstcBlockInfo info = synthetic.next(block);
                                 per_footprint.add(info);
                                 ++made;
-                                for (u32 k = 0; k < 16; ++k) texture_bytes[g.source_offset + nvn_block_linear_offset(1, f.id, g.width, g.height, 1, u64{bx} * 16 + k, by, 0)] = block[k];
+                                for (u32 k = 0; k < 16; ++k) texture_bytes[g.source_offset + nvn_block_linear_offset(1, f.id, width, height, 1, level, u64{bx} * 16 + k, by, 0)] = block[k];
                             }
                     }
                     const u64 uploads_before = vk_counter(kVcUploads), decoded_before = vk_counter(kVcAstcBlocks);

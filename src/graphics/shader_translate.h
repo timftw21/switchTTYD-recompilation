@@ -11,7 +11,7 @@
 //   visible to all stages. M4 binds with this one pipeline layout (a vertex and a pixel stage drawn together always have compatible layouts, set by set).
 //
 //   Set 0, shared by every stage, bound once per frame (descriptor indexing: every binding PARTIALLY_BOUND and UPDATE_AFTER_BIND; fixed counts: 65,536 per sampled image
-//   array, 4,096 samplers, 4,096 per storage image array):
+//   array, 4,096 samplers, 65,536 per storage image array: NVN registers an image in the texture pool, so an image id is a texture id, M4g):
 //       binding 0  sampled images, 1D          binding 6  samplers, indexed by the NVN sampler id
 //       binding 1  sampled images, 2D          binding 7  storage images, 1D           (indexed by the NVN image id)
 //       binding 2  sampled images, 2D array    binding 8  storage images, 2D
@@ -81,7 +81,10 @@ inline constexpr const char* kShaderTranslatorVersion = "m4f.2";  // m4f.2: FADD
 
 // The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
 // an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
-inline constexpr u32 kSampledArrayCount = 65536, kSamplerArrayCount = 4096, kStorageArrayCount = 4096;
+inline constexpr u32 kSampledArrayCount = 65536, kSamplerArrayCount = 4096, kStorageArrayCount = 65536;  // M4g: storage images 4096 -> 65536 (the game binds an image under texture-pool id 4504)
+// The layouts of the descriptor sets the shader objects are made with (shader_create.cpp), in the keys of the binary cache (vk_shaders.cpp) and of the records of creation and flow tests
+// (shader_tool.cpp, shader_check_flow.cpp): change it with any change of those layouts, so that nothing made under the old ones is taken for current.
+inline constexpr const char* kShaderSetLayoutTag = "set layouts 2";  // 2: 65,536 storage images per array (M4g)
 
 enum class ShaderKind : u8 { Vertex, TessControl, TessEval, Geometry, Pixel, Compute };
 inline constexpr u32 kShaderKindCount = 6;

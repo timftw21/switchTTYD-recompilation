@@ -13,6 +13,7 @@
 // any field this list misses.
 
 #include <algorithm>
+#include <bit>
 #include <set>
 
 #include "graphics/nvn_internal.h"
@@ -244,18 +245,31 @@ struct BlockLinear {
     u32 gobs_tall = 1, gobs_deep = 1;                  // the block's shape
     u64 blocks_down = 0;                               // blocks down one slice
 
-    BlockLinear(u32 target, u32 width, u32 height, u32 texture_depth, const FormatBlock& block) {
+    // Level 0 (the default `level` 0): the block shape is the driver's choice for the texture's size (block_log2). A mip level keeps level 0's shape
+    // clamped to the level: log2 of its GOBs tall is min(level 0's, ceil log2 of the level's GOB rows), and the same for depth (the hardware's rule:
+    // Mesa's nil_tiling_clamp, MIT, agrees). Before M4g every level took the driver's choice for its own size, which is up to half the height for
+    // levels that are not much smaller than a block (a 1100 x 600 BC texture: level 1 has 10 GOB rows, a block of 16, which the old rule made 8), and
+    // the texture's mips came out in stripes.
+    BlockLinear(u32 target, u32 width, u32 height, u32 texture_depth, const FormatBlock& block, u32 level = 0) {
         block_width = block.width;
         block_height = block.height;
         bytes = block.bytes;
-        width_blocks = (width + block_width - 1) / block_width;
-        height_blocks = (height + block_height - 1) / block_height;
-        depth = target == kTarget3D ? std::max(texture_depth, 1u) : 1;
+        const bool three_d = target == kTarget3D;
+        const u32 base_height_blocks = (height + block_height - 1) / block_height;
+        const u32 base_depth = three_d ? std::max(texture_depth, 1u) : 1;
+        u32 tall_log2 = three_d ? 0 : block_log2(base_height_blocks + base_height_blocks / 2, false);
+        u32 deep_log2 = three_d ? block_log2(base_depth + base_depth / 2, true) : 0;
+        const u32 level_width = std::max(width >> level, 1u), level_height = std::max(height >> level, 1u);
+        width_blocks = (level_width + block_width - 1) / block_width;
+        height_blocks = (level_height + block_height - 1) / block_height;
+        depth = three_d ? std::max(base_depth >> level, 1u) : 1;
         gob_columns = (u64{width_blocks} * bytes + 63) / 64;
         gob_rows = (u64{height_blocks} + 7) / 8;
-        const bool three_d = target == kTarget3D;
-        gobs_tall = three_d ? 1 : 1u << block_log2(height_blocks + height_blocks / 2, false);
-        gobs_deep = three_d ? 1u << block_log2(depth + depth / 2, true) : 1;
+        auto ceil_log2 = [](u64 n) { return n <= 1 ? 0u : static_cast<u32>(std::bit_width(n - 1)); };
+        tall_log2 = std::min(tall_log2, ceil_log2(gob_rows));
+        deep_log2 = std::min(deep_log2, ceil_log2(depth));
+        gobs_tall = 1u << tall_log2;
+        gobs_deep = 1u << deep_log2;
         blocks_down = (gob_rows + gobs_tall - 1) / gobs_tall;
     }
 
@@ -364,19 +378,21 @@ void nvn_block_shape(bool three_d, u32 n, u32* tall_log2, u32* deep_log2) {
     *tall_log2 = three_d ? 0 : log2;
     *deep_log2 = three_d ? log2 : 0;
 }
-u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 depth) {
+u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels) {
     const FormatBlock block = format_block(format);
     if (block.bytes == 0 || block.width == 0 || block.height == 0) return 0;
-    return BlockLinear(target, width, height, depth, block).storage_bytes();
+    u64 total = 0;
+    for (u32 level = 0; level < std::max(levels, 1u); ++level) total += BlockLinear(target, width, height, depth, block, level).storage_bytes();
+    return total;
 }
 const u8* nvn_format_entry(u32 format) {
     if (format >= kFormatTableEntries) return nullptr;
     return *reinterpret_cast<const u8* const*>(nvn_sdk_base() + kFormatTableGotSlot) + 48ull * format;
 }
-bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, NvnBlockLinearLevel* out) {
+bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, NvnBlockLinearLevel* out) {
     const FormatBlock block = format_block(format);
     if (block.bytes == 0 || block.width == 0 || block.height == 0) return false;
-    const BlockLinear layout(target, width, height, depth, block);
+    const BlockLinear layout(target, width, height, depth, block, level);
     out->width_blocks = layout.width_blocks;
     out->height_blocks = layout.height_blocks;
     out->depth = layout.depth;
@@ -387,9 +403,9 @@ bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 d
     out->storage_bytes = layout.storage_bytes();
     return true;
 }
-u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u64 x_bytes, u64 y, u64 z) {
+u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, u64 x_bytes, u64 y, u64 z) {
     const FormatBlock block = format_block(format);
-    return BlockLinear(target, width, height, depth, block).offset(x_bytes, y, z);
+    return BlockLinear(target, width, height, depth, block, level).offset(x_bytes, y, z);
 }
 }  // namespace ttyd
 

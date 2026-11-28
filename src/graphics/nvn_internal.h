@@ -96,8 +96,9 @@ u32 nvn_deepest_call();            // the deepest nesting of CallCommands a subm
 u64 nvn_zeroed_counter_reports();  // reports of counters that count rendering that run --counters zero answered with 0
 void nvn_zeroed_counter_report(JsonWriter& json);  // the same by counter type, as a JSON member
 void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* words, u32 count);
-// The storage one level of a texture needs by the block-linear rule (nvn_texture.cpp), for nvn_checks.cpp to compare with the driver's answer.
-u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 depth);
+// The storage the first `levels` levels of a texture need by the block-linear rule (nvn_texture.cpp), for nvn_checks.cpp to compare with the driver's answer.
+// Width, height and depth are always level 0's: a level's block shape is level 0's clamped to the level.
+u64 nvn_block_linear_size(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels = 1);
 // The geometry of one level of a block-linear texture by the rule above (the same code the CPU texel access uses), for the Vulkan upload and its checks.
 struct NvnBlockLinearLevel {
     u32 width_blocks = 0, height_blocks = 0, depth = 1;
@@ -105,9 +106,11 @@ struct NvnBlockLinearLevel {
     u32 gobs_tall = 1, gobs_deep = 1;
     u64 storage_bytes = 0;
 };
-bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, NvnBlockLinearLevel* out);  // false: the format has no size in the driver's table
-// The byte offset of byte `x_bytes` of block row `y` in slice `z` of a level (the CPU reference the GPU deswizzle is checked against).
-u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u64 x_bytes, u64 y, u64 z);
+// Level `level` of a texture whose level 0 is width x height x depth. False: the format has no size in the driver's table.
+bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, NvnBlockLinearLevel* out);
+// The byte offset of byte `x_bytes` of block row `y` in slice `z` of level `level` (from the level's start), for a texture whose level 0 is width x height x
+// depth (the CPU reference the GPU deswizzle is checked against).
+u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, u64 x_bytes, u64 y, u64 z);
 // The driver's own 48-byte entry for a format (sdk GOT 0xd18b60; byte +8 and +9 the block's size in texels, +10 to +15 the bits of R, G, B, A, depth and
 // stencil, +16 the bytes of a block, +18 set for sRGB, +19 set for normalized types), or null past the table.
 const u8* nvn_format_entry(u32 format);
