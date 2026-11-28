@@ -25,6 +25,14 @@ struct VkDiagCommand {
     const ShaderRow* stages[3] = {};          // the stages the command ran (vertex, fragment, geometry or tessellation; a dispatch's compute stage is the first)
     u32 a = 0, b = 0, c = 0, d = 0;           // the counts: vertices or indices, instances, base vertex, topology; the group counts of a dispatch (a, b, c)
     u32 queue = 0;
+    // The buffers the stage reads through the driver's banks, as the command bound them (up to four storage buffers by slot, up to three uniform buffers by bank): what a fault's
+    // address can be traced to after the process is gone (crash forensics file).
+    struct Bound {
+        u32 index = 0;
+        u64 address = 0, size = 0;
+    };
+    Bound storage[4], uniform[3];
+    u32 storage_count = 0, uniform_count = 0;
 };
 
 // Notes a command about to be recorded into `cb` and sets the checkpoint that follows it; returns its number (1 on).
@@ -33,6 +41,11 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command);
 void vk_diag_present(u64 present);
 // After a VK_ERROR_DEVICE_LOST: the text that names the last checkpoints the driver reached, the commands around them and the device fault report. Empty when nothing was noted.
 std::string vk_diag_device_lost_report();
+// The first thing done on a device loss, before anything else touches the device: builds that report and writes it to the crash forensics file (diagnostics/crash_ring.h) and to stderr.
+// Returns the report (for the stop's text). Safe to call again.
+std::string vk_diag_note_device_lost(const char* where);
+// The number of commands noted so far (the exception handler's "last command noted").
+u64 vk_diag_commands_noted();
 
 // The run report's "diagnostics" object: what is on (checkpoints, device fault, robust images, the guard), the commands noted and the last 24 of them.
 void vk_diag_report(JsonWriter& json);

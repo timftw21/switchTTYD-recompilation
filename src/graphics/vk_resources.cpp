@@ -2,6 +2,7 @@
 
 #include "graphics/vk_resources.h"
 
+#include "diagnostics/crash_ring.h"
 #include "graphics/vk_diag.h"
 
 #include <algorithm>
@@ -32,6 +33,7 @@ const char* const kCounterNames[kVcCount] = {
     "uniform_updates", "barriers", "render_passes", "draws_not_rendered", "dispatches_not_rendered", "state_commands_recorded",
     "images_created", "images_shared_by_address", "aliasing_not_served", "astc_textures", "astc_blocks_decoded", "texture_uploads", "texture_upload_bytes", "texture_uploads_skipped_clean",
     "write_watch_checks", "write_watch_dirty_pages", "screenshots", "reports_written", "fences_signalled", "gpu_waits_recorded", "draws_executed", "dispatches_executed",
+    "occlusion_scopes", "occlusion_resets", "occlusion_reports", "occlusion_reports_nonzero", "occlusion_samples_reported",
 };
 static_assert(std::size(kCounterNames) == kVcCount);
 
@@ -234,6 +236,7 @@ void vk_pool_create(NvnPool& pool) {
     // address in a uniform buffer is real).
     pool.gpu_base = pool.vk->address;
     vk_diag_pool_added(pool.gpu_base, pool.size);  // the global memory guard's table of the memory a shader may reach
+    crash_ring_pool(pool.gpu_base, pool.size, true);  // and the crash forensics file's, which a dead process leaves behind
 }
 
 void vk_pool_destroy(NvnPool& pool) {
@@ -247,6 +250,7 @@ void vk_pool_destroy(NvnPool& pool) {
     vk_defer_destroy(d->use, [d] {
         VkContext& v = vk();
         vk_diag_pool_removed(d->address);
+        crash_ring_pool(d->address, 1, false);
         if (d->allocation) vmaDestroyBuffer(v.vma, d->buffer, d->allocation);
         else {
             vkDestroyBuffer(v.device, d->buffer, nullptr);

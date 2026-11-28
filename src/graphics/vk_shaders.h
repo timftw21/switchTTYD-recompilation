@@ -43,6 +43,12 @@ struct ShaderRow {
     VkShaderEXT object = VK_NULL_HANDLE;
     std::string error;
     u64 draws = 0;  // times a draw bound it
+    // The code's address in the guest's GPU memory, as the game last set it (the blob a variant is translated from).
+    u64 code_address = 0;
+    // A variant of a vertex stage (vk_shader_vertex_variant): the stage translated again with integer vertex inputs; `hash` is then the base's with a suffix (it names the binary cache
+    // file) and `base_hash` the stage's own.
+    u32 variant_unsigned = 0, variant_signed = 0, variant_zero_outputs = 0;
+    std::string base_hash;
 };
 
 // Loads index.tsv of `directory` (once). False, with the reason, when it is missing or empty.
@@ -55,6 +61,11 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash);
 const ShaderRow* vk_shader_with_tag(u32 tag);
 // The shader object of a stage: asks for it to be made and, when `wait`, waits until it is. Null when it is not ready (and not waited for) or failed (the run stops naming it).
 VkShaderEXT vk_shader_object(const ShaderRow& row, bool wait);
+// The vertex stage `base` with the generic inputs of the locations in `unsigned_mask` declared uvec4 and those in `signed_mask` ivec4 (the draw's attributes have integer formats
+// there; shader_translate.h): translated from the blob the game set and made into a shader object like any other (a worker thread, the binary cache), kept for the run. The result
+// is a row to pass to vk_shader_object; it is `base` itself when both masks are 0. The row stands for `base` in every other way (its banks, inputs and outputs are the same).
+// `zero_outputs` are generic locations the draw's pixel stage reads that the vertex stage never writes: declared as outputs set to 0.0 (TranslateOptions::zero_outputs).
+const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_mask, u32 signed_mask, u32 zero_outputs = 0);
 // The one creator (its layouts are every draw's pipeline layout).
 ShaderObjectCreator& vk_shader_creator();
 void vk_shaders_report(JsonWriter& json);

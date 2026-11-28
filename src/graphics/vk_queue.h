@@ -40,6 +40,7 @@ void gpu_use_note(GpuUse& use, const VkQueueData& queue, u64 value);
 void vk_defer_destroy(GpuUse& use, std::function<void()> destroy);
 
 struct RecordState;  // vk_queue.cpp: the render targets, scissors and viewports the commands in a submit set
+struct VkOcclusion;  // vk_queue.cpp: the queries behind the samples-passed counter
 
 struct VkQueueData {
     u32 index = 0;
@@ -59,6 +60,7 @@ struct VkQueueData {
     std::vector<VkSemaphoreSubmitInfo> waits;  // GPU waits that the next submit carries
     u32 open_slot = 0;                         // the ring slot of the open command buffer
     RecordState* record = nullptr;
+    VkOcclusion* occlusion = nullptr;
     void* draw_data = nullptr;                 // the descriptor pools and constant-bank rings of the ring's command buffers (vk_draw.cpp)
     u32 running = 0;                           // completion actions being run (under action_lock)
     // completion
@@ -108,6 +110,8 @@ void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value);
 
 // The report section: counters of what the back end did.
 void vk_queue_report(JsonWriter& json);
+// The frame timing object (present to present, and present until the GPU work behind it completed: median, p99, mean, max in milliseconds).
+void vk_timing_report(JsonWriter& json);
 // The per-frame object of the frame summaries: what the back end executed since the last frame.
 void vk_frame_report(JsonWriter& json);
 // Ends every queue's work (waits for it) and flushes the PNG writer; called before the final report.

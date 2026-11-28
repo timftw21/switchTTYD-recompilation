@@ -77,7 +77,11 @@ namespace ttyd {
 
 // The translator's version, in the key of the records of work done on its modules (shader_record.h). A module's own hash already says everything about its content; this says
 // "the translator that made it still means what it meant": change it with a change of meaning that no module shows (a fix of a check, a different flow test).
-inline constexpr const char* kShaderTranslatorVersion = "m3b.2";
+inline constexpr const char* kShaderTranslatorVersion = "m4e.1";  // m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
+
+// The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
+// an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
+inline constexpr u32 kSampledArrayCount = 65536, kSamplerArrayCount = 4096, kStorageArrayCount = 4096;
 
 enum class ShaderKind : u8 { Vertex, TessControl, TessEval, Geometry, Pixel, Compute };
 inline constexpr u32 kShaderKindCount = 6;
@@ -127,6 +131,10 @@ struct ShaderInterface {
     FlowTier tier = FlowTier::Straight;
     std::string tier_reason; // why the structurizer did not take it (empty when it did)
     u32 blocks = 0, instructions = 0;
+    // Bounds hardening (M4d): the sites of the stage whose index the runtime does not check, and so the module clamps. A texture or sampler handle that is not a constant offset
+    // of bank 2 (a register, a bank-2 word read with a register offset, memory) is untrusted: its index is clamped to the descriptor array's reserved null element. A local or shared
+    // memory access with a register base is dynamic: an index past the array reads 0 and a store or atomic is not made. Surface (SUST) handles are always constant offsets of bank 2.
+    u32 untrusted_texture_sites = 0, dynamic_local_sites = 0, dynamic_shared_sites = 0;
     std::vector<std::string> assumptions;  // per stage, for M4 (attribute types)
     std::vector<Unsupported> unsupported;  // empty when the stage translated
 };
@@ -164,6 +172,19 @@ struct TranslateOptions {
     // a merge block in pieces (kept to show what that does: `shader --check-mem`).
     bool dispatcher_lockstep = true;
     u32 cache_salt = 0;            // the generator word of the module header: a nonzero value makes the module differ from the same module without it (a driver's shader cache misses)
+    // M4e: an instruction reads all its sources before it writes any destination (LDG, LDS, LDL, LDC and ALD with several words: the destination may be the address or vertex
+    // register). `sequential_writes` is the translation before M4e, which wrote word w before it read the sources for word w + 1: a diagnostic that `shader --check-mem
+    // --legacy-writes` uses to show what the overlap cases see (wild addresses). Never on in a run.
+    bool sequential_writes = false;
+    // A vertex stage's generic inputs are vec4 float unless the draw's attribute for that location has an integer format (UINT or SINT): the hardware then delivers the raw
+    // integer as the word the shader reads, and Vulkan needs the input declared uvec4 (ivec4 for SINT) to match the format. Bit n of `unsigned_inputs` / `signed_inputs` is
+    // location n declared so (the runtime asks for this variant of the module per draw: vk_shaders.cpp); both zero is the plain module, byte for byte.
+    u32 unsigned_inputs = 0;
+    u32 signed_inputs = 0;
+    // A vertex stage declares an output only where its code writes one. When the draw's pixel stage reads a generic location the vertex stage never writes (the game pairs such
+    // programs: the pixel stage's read of it does not matter, or the console gives it whatever the slot held), Vulkan's interface match needs the output to exist: bit n of
+    // `zero_outputs` declares location n an output and sets it to 0.0 before the code runs. Zero is the plain module, byte for byte.
+    u32 zero_outputs = 0;
 };
 
 struct TranslateResult {

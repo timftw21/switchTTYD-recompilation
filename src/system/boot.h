@@ -50,6 +50,7 @@ struct RunOptions {
     bool vk_validation = false; // --vk-validation: the Khronos validation layer, its messages counted in the run report
     std::string inputs;         // --inputs <file>: a scripted controller timeline (system/input.h)
     bool robust_images = true;  // --robust-images on|off
+    bool unpaced = false;       // --unpaced: the window does not wait for the 60 Hz virtual vblank (a benchmark: the game runs as fast as it renders; never in accuracy runs)
     u32 shader_guard = 0;       // --shader-guard <blocks>: the stages translated with a hang guard, a diagnostic (nvn.h)
     std::vector<u32> screenshots;  // --screenshots 1,60,246: presents whose window texture is written to data/local/runs/latest/frames
     u32 screenshot_every = 0;   // --screenshot-every <k>: every k-th present too

@@ -6,10 +6,12 @@
 #include <chrono>
 #include <cstring>
 #include <format>
+#include <tuple>
 #include <unordered_map>
 
 #include "common/sha256.h"
 #include "graphics/nvn_internal.h"
+#include "graphics/shader_census.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_diag.h"
 
@@ -33,6 +35,8 @@ struct Shaders {
         const ShaderRow* row;
     };
     std::unordered_map<u64, Resolved> by_address;
+    std::map<std::tuple<const ShaderRow*, u32, u32, u32>, std::unique_ptr<ShaderRow>> variants;  // vertex stages with integer inputs (under `lock`)
+    u64 variant_count = 0;
     // the workers
     std::mutex lock;
     std::condition_variable work_ready, result_ready;
@@ -122,6 +126,39 @@ fs::path binary_path(const Shaders& s, const ShaderRow& row) {
     return s.cache_directory / (name + ".bin");
 }
 
+// A vertex stage with integer inputs: translated again from the blob the game set (still in its GPU memory), with the options of the run's module set (the guard's budget and tag when
+// `run --shader-guard` is on). Runs on a worker thread, like the driver's compile after it.
+bool translate_variant(const ShaderRow& row, std::vector<u32>& spirv, std::string& error) {
+    const void* code = nvn_gpu_memory(row.code_address, row.blob_bytes);
+    if (!code || row.blob_bytes == 0) {
+        error = "the stage's code is no longer in the game's memory";
+        return false;
+    }
+    ShaderBlob blob;
+    blob.hash = row.base_hash;
+    blob.slot = static_cast<u32>(row.kind);
+    blob.bytes.assign(static_cast<const u8*>(code), static_cast<const u8*>(code) + row.blob_bytes);
+    ShaderStage stage;
+    std::string problem;
+    if (!shader_blob_to_stage(blob, stage, problem)) {
+        error = "the blob does not decode: " + problem;
+        return false;
+    }
+    TranslateOptions options;
+    options.hang_guard = vk_diag_guard_budget();
+    options.hang_guard_tag = static_cast<u32>(std::strtoul(row.base_hash.substr(0, 8).c_str(), nullptr, 16));
+    options.unsigned_inputs = row.variant_unsigned;
+    options.signed_inputs = row.variant_signed;
+    options.zero_outputs = row.variant_zero_outputs;
+    TranslateResult result = translate_shader(stage, options);
+    if (!result.ok || result.spirv.empty() || !result.iface.unsupported.empty()) {
+        error = "the variant did not translate: " + (result.error.empty() ? std::string("an unsupported instruction") : result.error);
+        return false;
+    }
+    spirv = std::move(result.spirv);
+    return true;
+}
+
 // One stage's shader object, made on a worker thread.
 void make_object(Shaders& s, ShaderRow& row) {
     const auto started = std::chrono::steady_clock::now();
@@ -134,8 +171,11 @@ void make_object(Shaders& s, ShaderRow& row) {
     if (fs::exists(bin, ignored)) {
         try {
             const std::vector<u8> data = read_file(bin);
-            if (data.size() > 8 && std::memcmp(data.data(), "TTYDSBN1", 8) == 0) {
-                ok = s.creator->compile_binary(row.kind, data.data() + 8, data.size() - 8, object, error);
+            // The file is a 16-byte header and then the driver's binary: vkCreateShadersEXT wants a binary's pointer aligned to 16 bytes (VUID-VkShaderCreateInfoEXT-pCode-08492), and a
+            // vector's storage is (the allocator gives 16), so the binary is at 16. Files of the earlier format ("TTYDSBN1", an 8-byte header) are not read: the stage is made from its
+            // SPIR-V once more and the file is written again in this one.
+            if (data.size() > 16 && std::memcmp(data.data(), "TTYDSBN2", 8) == 0 && reinterpret_cast<std::uintptr_t>(data.data()) % 16 == 0) {
+                ok = s.creator->compile_binary(row.kind, data.data() + 16, data.size() - 16, object, error);
                 from_binary = ok;
                 binary_read = data.size();
             }
@@ -144,12 +184,16 @@ void make_object(Shaders& s, ShaderRow& row) {
     }
     if (!ok) {
         std::vector<u32> spirv;
-        try {
-            const std::vector<u8> data = read_file(s.directory / (row.hash + ".spv"));
-            spirv.resize(data.size() / 4);
-            std::memcpy(spirv.data(), data.data(), spirv.size() * 4);
-        } catch (const std::exception& e) {
-            error = std::format("the SPIR-V file of the stage is missing or unreadable: {}", e.what());
+        if (row.variant_unsigned || row.variant_signed || row.variant_zero_outputs) {
+            translate_variant(row, spirv, error);
+        } else {
+            try {
+                const std::vector<u8> data = read_file(s.directory / (row.hash + ".spv"));
+                spirv.resize(data.size() / 4);
+                std::memcpy(spirv.data(), data.data(), spirv.size() * 4);
+            } catch (const std::exception& e) {
+                error = std::format("the SPIR-V file of the stage is missing or unreadable: {}", e.what());
+            }
         }
         if (!spirv.empty()) {
             ShaderSpecialization spec;
@@ -164,9 +208,9 @@ void make_object(Shaders& s, ShaderRow& row) {
         std::vector<u8> binary;
         if (s.creator->binary_of(object, binary)) {
             try {
-                std::vector<u8> file(8 + binary.size());
-                std::memcpy(file.data(), "TTYDSBN1", 8);
-                std::memcpy(file.data() + 8, binary.data(), binary.size());
+                std::vector<u8> file(16 + binary.size(), 0);
+                std::memcpy(file.data(), "TTYDSBN2", 8);
+                std::memcpy(file.data() + 16, binary.data(), binary.size());
                 const fs::path temporary = bin.string() + ".tmp";
                 write_file(temporary, file);
                 fs::rename(temporary, bin, ignored);
@@ -318,6 +362,7 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash) {
     }
     ++s.identified;
     s.by_address[code_address] = {head_hash, found};
+    const_cast<ShaderRow*>(found)->code_address = code_address;  // where a variant of the stage is translated from
     return found;
 }
 
@@ -362,6 +407,35 @@ VkShaderEXT vk_shader_object(const ShaderRow& const_row, bool wait) {
     return row.object;
 }
 
+const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_mask, u32 signed_mask, u32 zero_outputs) {
+    if (unsigned_mask == 0 && signed_mask == 0 && zero_outputs == 0) return base;
+    Shaders& s = shaders();
+    std::lock_guard guard(s.lock);
+    const auto key = std::make_tuple(&base, unsigned_mask, signed_mask, zero_outputs);
+    if (const auto it = s.variants.find(key); it != s.variants.end()) return *it->second;
+    auto row = std::make_unique<ShaderRow>();
+    row->base_hash = base.hash;
+    row->hash = std::format("{}-u{:x}s{:x}z{:x}", base.hash, unsigned_mask, signed_mask, zero_outputs);
+    row->kind = base.kind;
+    row->translated = base.translated;
+    row->blob_bytes = base.blob_bytes;
+    row->head = base.head;
+    row->banks = base.banks;
+    row->c0 = base.c0;
+    row->c2 = base.c2;
+    row->c0_indirect = base.c0_indirect;
+    row->c2_indirect = base.c2_indirect;
+    row->input_locations = base.input_locations;
+    row->output_locations = base.output_locations;
+    row->color_targets = base.color_targets;
+    row->code_address = base.code_address;
+    row->variant_unsigned = unsigned_mask;
+    row->variant_signed = signed_mask;
+    row->variant_zero_outputs = zero_outputs;
+    ++s.variant_count;
+    return *s.variants.emplace(key, std::move(row)).first->second;
+}
+
 void vk_shaders_stop() {
     Shaders& s = shaders();
     {
@@ -388,6 +462,10 @@ void vk_shaders_report(JsonWriter& json) {
     json.field("seconds_in_spirv_compiles_summed", s.spirv_seconds).field("seconds_in_binary_loads_summed", s.binary_seconds);
     json.field("binaries_written", s.binaries_written).field("binary_bytes_written", s.binary_bytes_written).field("binary_bytes_read", s.binary_bytes_read);
     json.field("render_thread_waits", s.waits).field("render_thread_wait_seconds", s.wait_seconds);
+    json.key("integer_input_variants").begin_array();
+    for (const auto& [key, row] : s.variants)
+        json.begin_object().field("stage", row->base_hash.substr(0, 12)).field("unsigned_inputs", std::format("0x{:x}", row->variant_unsigned)).field("signed_inputs", std::format("0x{:x}", row->variant_signed)).field("zero_outputs", std::format("0x{:x}", row->variant_zero_outputs)).field("state", row->state.load()).field("draws", row->draws).end_object();
+    json.end_array();
     json.field("worker_threads", s.workers.size());
     json.end_object();
 }

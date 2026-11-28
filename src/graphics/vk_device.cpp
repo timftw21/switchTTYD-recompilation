@@ -30,13 +30,18 @@ constexpr size_t kFirstErrors = 12;
 
 VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
     std::lock_guard lock(g_validation_lock);
-    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
-        ++g_validation.errors;
-        if (g_validation.first_errors.size() < kFirstErrors) g_validation.first_errors.push_back(data && data->pMessage ? data->pMessage : "(no text)");
-    } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
-        ++g_validation.warnings;
-    } else {
-        ++g_validation.infos;
+    const bool error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0, warning = !error && (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0;
+    if (error) ++g_validation.errors;
+    else if (warning) ++g_validation.warnings;
+    else ++g_validation.infos;
+    if (error || warning) {
+        // One text per distinct message id (VUID or the layer's own), with how often it came: a hundred draws that all miss the same state are one line, not twelve.
+        const std::string id = data && data->pMessageIdName ? data->pMessageIdName : "(no id)";
+        u64& count = g_validation.ids[std::string(error ? "error " : "warning ") + id];
+        if (count++ == 0) {
+            std::vector<std::string>& list = error ? g_validation.first_errors : g_validation.first_warnings;
+            if (list.size() < kFirstErrors) list.push_back(std::format("[{}] {}", id, data && data->pMessage ? data->pMessage : "(no text)"));
+        }
     }
     return VK_FALSE;
 }
@@ -339,6 +344,7 @@ void vk_init(const NvnOptions& options) {
     // robustBufferAccess). Image robustness (robustImageAccess2 and robustImageAccess: an access outside an image or through a null descriptor reads zero and writes nothing) is on
     // when the device offers it: a bad texture or image index is then a wrong picture and not a device loss. `run --robust-images off` turns it off to measure its cost.
     chain->core.features.robustBufferAccess = VK_TRUE;
+    v.occlusion_precise = chain->core.features.occlusionQueryPrecise != VK_FALSE;  // (the whole core struct is the device's answer: enabled when offered)
     chain->robustness2.robustBufferAccess2 = VK_TRUE;
     chain->robustness2.nullDescriptor = VK_TRUE;
     v.tess_domain_origin = chain->eds3.extendedDynamicState3TessellationDomainOrigin != VK_FALSE;
@@ -428,6 +434,7 @@ void vk_init(const NvnOptions& options) {
     v.features.emplace_back("shaderMaximalReconvergence (VK_KHR_shader_maximal_reconvergence)");
     if (v.subgroup_uniform_control_flow) v.features.emplace_back("shaderSubgroupUniformControlFlow (optional)");
     if (v.robust_images) v.features.emplace_back("robustImageAccess2 and robustImageAccess (optional, on by default)");
+    if (v.occlusion_precise) v.features.emplace_back("occlusionQueryPrecise (optional: the samples-passed counter)");
     if (v.checkpoints) v.features.emplace_back("VK_NV_device_diagnostic_checkpoints (optional)");
     if (v.device_fault) v.features.emplace_back("VK_EXT_device_fault (optional)");
 
@@ -452,7 +459,11 @@ VkValidationCounts vk_validation_counts() {
 
 void vk_check(VkResult result, const char* call) {
     if (result == VK_SUCCESS) return;
-    if (result == VK_ERROR_DEVICE_LOST) vk_stop(call, std::format("returned VkResult {} (VK_ERROR_DEVICE_LOST: the GPU hung or faulted); what the driver and the back end know:{}", static_cast<int>(result), vk_diag_device_lost_report()));
+    if (result == VK_ERROR_DEVICE_LOST) {
+        // first: the report goes to the crash forensics file and to stderr before the stop's own machinery touches anything
+        const std::string report = vk_diag_note_device_lost(call);
+        vk_stop(call, std::format("returned VkResult {} (VK_ERROR_DEVICE_LOST: the GPU hung or faulted); what the driver and the back end know:{}", static_cast<int>(result), report));
+    }
     vk_stop(call, std::format("returned VkResult {}", static_cast<int>(result)));
 }
 
@@ -520,7 +531,11 @@ void vk_report(JsonWriter& json) {
     json.key("validation").begin_object().field("enabled", v.validation).field("errors", counts.errors).field("warnings", counts.warnings).field("infos", counts.infos);
     json.key("first_errors").begin_array();
     for (const std::string& e : counts.first_errors) json.value(e);
-    json.end_array().end_object();
+    json.end_array().key("first_warnings").begin_array();
+    for (const std::string& e : counts.first_warnings) json.value(e);
+    json.end_array().key("by_message_id").begin_object();
+    for (const auto& [id, count] : counts.ids) json.field(id, count);
+    json.end_object().end_object();
     json.end_object();
 }
 

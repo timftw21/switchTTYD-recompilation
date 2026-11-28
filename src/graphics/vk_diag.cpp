@@ -10,6 +10,10 @@
 #include <mutex>
 #include <vector>
 
+#include <cstdio>
+#include <string_view>
+
+#include "diagnostics/crash_ring.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
 
@@ -40,6 +44,26 @@ std::string stage_name(const ShaderRow* row) {
     return row->hash.substr(0, 12);
 }
 
+// The sites of bounds hardening that flagged an index past its array (guard buffer word 0 = 3), distinct by stage, instruction and kind.
+struct BoundsFlag {
+    u32 tag = 0, offset = 0, kind = 0, value = 0, limit = 0;
+    u64 seen = 0, present = 0;
+};
+std::mutex g_bounds_lock;
+std::vector<BoundsFlag> g_bounds;
+
+const char* bounds_kind_name(u32 kind) {
+    switch (kind) {
+        case 1: return "texture index (read the reserved null descriptor)";
+        case 4: return "local load (read 0)";
+        case 5: return "local store (not made)";
+        case 6: return "shared load (read 0)";
+        case 7: return "shared store (not made)";
+        case 8: return "shared atomic (not made, old value 0)";
+        default: return "index";
+    }
+}
+
 std::string describe(const Note& n) {
     const VkDiagCommand& c = n.command;
     std::string text = std::format("#{} {} (present {}, queue {})", n.seq, c.kind, n.present, c.queue);
@@ -60,8 +84,37 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
     n.seq = seq;
     n.command = command;
     n.present = g_present.load(std::memory_order_relaxed);
+    if (crash_ring_active()) {  // the crash forensics file keeps the last 256: a snprintf into the slot and one store, no allocation
+        auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
+        char text[kCrashRingRecordBytes];
+        if (std::string_view(command.kind) == "dispatch")
+            std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=dispatch compute=%.12s groups=%ux%ux%u", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(n.present), command.queue,
+                          hash(command.stages[0]), command.a, command.b, command.c);
+        else
+            std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=%s vertex=%.12s fragment=%.12s other=%.12s count=%u instances=%u base_vertex=%d topology=%u", static_cast<unsigned long long>(seq),
+                          static_cast<unsigned long long>(n.present), command.queue, command.kind, hash(command.stages[0]), hash(command.stages[1]), hash(command.stages[2]), command.a, command.b,
+                          static_cast<s32>(command.c), command.d);
+        // the buffers the stage reads through c0 (storage, by slot) and c3 and up (uniform, by bank): "storage=3:0x<address>+0x<size> uniform=3:..."
+        size_t at = std::strlen(text);
+        for (u32 i = 0; i < command.storage_count && at + 48 < sizeof text; ++i)
+            at += static_cast<size_t>(std::snprintf(text + at, sizeof text - at, "%s%u:0x%llx+0x%llx", i == 0 ? " storage=" : ",", command.storage[i].index, static_cast<unsigned long long>(command.storage[i].address),
+                                                    static_cast<unsigned long long>(command.storage[i].size)));
+        for (u32 i = 0; i < command.uniform_count && at + 48 < sizeof text; ++i)
+            at += static_cast<size_t>(std::snprintf(text + at, sizeof text - at, "%s%u:0x%llx+0x%llx", i == 0 ? " uniform=" : ",", command.uniform[i].index, static_cast<unsigned long long>(command.uniform[i].address),
+                                                    static_cast<unsigned long long>(command.uniform[i].size)));
+        crash_ring_record(seq, text);
+    }
     if (vk().checkpoints && vkCmdSetCheckpointNV) vkCmdSetCheckpointNV(cb, reinterpret_cast<const void*>(static_cast<uintptr_t>(seq)));
     return seq;
+}
+
+u64 vk_diag_commands_noted() { return g_seq.load(std::memory_order_relaxed); }
+
+std::string vk_diag_note_device_lost(const char* where) {
+    const std::string report = vk_diag_device_lost_report();
+    const std::string line = std::format("DEVICE_LOST at {} (last command noted {}):{}\n", where, g_seq.load(), report);
+    crash_ring_append(line.c_str(), true);
+    return report;
 }
 
 void vk_diag_present(u64 present) { g_present.store(present, std::memory_order_relaxed); }
@@ -133,6 +186,15 @@ void vk_diag_report(JsonWriter& json) {
             json.field("stage", stage_name(vk_shader_with_tag(words[9]))).field("instruction_offset", static_cast<u64>(words[10])).field("address", std::format("0x{:x}", address));
             json.field("kind", (words[13] & 0xFF) == 1 ? "load" : "store").field("bytes", static_cast<u64>(words[13] >> 8)).field("where", nvn_describe_address(address)).end_object();
         }
+    }
+    {
+        std::lock_guard lock(g_bounds_lock);
+        json.key("guard_bounds_flags").begin_array();  // every index past its array that a guarded module clamped (flag 3): the finding of the bounds hardening
+        for (const BoundsFlag& b : g_bounds) {
+            json.begin_object().field("stage", stage_name(vk_shader_with_tag(b.tag))).field("instruction_offset", std::format("0x{:x}", b.offset)).field("kind", bounds_kind_name(b.kind));
+            json.field("first_value", b.value).field("limit", b.limit).field("times_seen", b.seen).field("first_present", b.present).end_object();
+        }
+        json.end_array();
     }
     json.key("last_commands").begin_array();
     for (u64 seq = total > 24 ? total - 23 : 1; seq <= total; ++seq) {
@@ -209,10 +271,32 @@ u32 vk_diag_guard_budget() { return g_guard_budget; }
 
 void vk_diag_guard_check(const char* where) {
     if (!g_guard.mapped) return;
-    vmaInvalidateAllocation(vk().vma, g_guard.allocation, 0, 64);
+    vmaInvalidateAllocation(vk().vma, g_guard.allocation, 0, 96);
     const volatile u32* words = static_cast<const volatile u32*>(g_guard.mapped);
     const u32 flag = words[0];
     if (flag == 0) return;
+    if (flag == 3) {
+        // An index past its array that the module clamped (bounds hardening): the access did what the hardware does with an invalid index, nothing faulted, and the run goes on. Every
+        // distinct site (stage, instruction, kind) is kept with the first offending value, how often it was seen and the present, for the report and the crash forensics file.
+        const u32 tag = words[16], offset = words[17], kind = words[18], value = words[19], limit = words[20];
+        {
+            std::lock_guard lock(g_bounds_lock);
+            auto it = std::find_if(g_bounds.begin(), g_bounds.end(), [&](const BoundsFlag& b) { return b.tag == tag && b.offset == offset && b.kind == kind; });
+            if (it == g_bounds.end() && g_bounds.size() < 256) {
+                g_bounds.push_back({tag, offset, kind, value, limit, 0, g_present.load()});
+                it = g_bounds.end() - 1;
+                const ShaderRow* row = vk_shader_with_tag(tag);
+                crash_ring_append(std::format("BOUNDS FLAG 3: stage {} instruction 0x{:x} {} index {} limit {} present {} (found {})\n", stage_name(row), offset, bounds_kind_name(kind), value, limit, g_present.load(), where).c_str());
+            }
+            if (it != g_bounds.end()) ++it->seen;
+        }
+        volatile u32* writable = const_cast<volatile u32*>(words);
+        if (writable[0] == 3) {  // clear it so that the next site can be seen (a trip of the hang guard or of the global guard in the same instant could be lost: they stop the run, and are not this)
+            writable[0] = 0;
+            vmaFlushAllocation(vk().vma, g_guard.allocation, 0, 4);
+        }
+        return;
+    }
     if (flag == 2) {
         const u32 tag = words[3], offset = words[4], kind = words[7];
         const u64 address = u64{words[5]} | (u64{words[6]} << 32);

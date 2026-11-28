@@ -26,7 +26,24 @@ std::mutex g_registry_lock;
 VkQueueData* g_queues[kMaxVkQueues] = {};
 u32 g_queue_count = 0;
 
+constexpr u32 kOcclusionSlots = 16384;
+
 }  // namespace
+
+// The samples-passed counter (nvnCommandBufferResetCounter and ReportCounter of counter type 1: the samples that pass the depth and stencil tests of every draw since the last
+// reset; a report writes its value). From the first reset the game makes, every rendering scope (begin_rendering to end_rendering) has an occlusion query of its own, a slot of a
+// ring. When a command buffer is handed to the GPU an action registered for its value reads the results of its scopes and adds them to a running sum, on the completion thread;
+// a reset zeroes the sum at its place in the stream; a report writes the sum behind the action of its own command buffer (the actions of one value run in the order they were
+// registered). The sum and the epoch are the completion thread's alone.
+struct VkOcclusion {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    bool on = false;              // recording side: the game has used the counter, so a scope takes a query
+    u64 begun = 0;                // recording side: the scopes that took a query
+    u64 flushed = 0;              // recording side: the scopes of the command buffers handed to the GPU so far
+    std::atomic<u64> retired{0};  // the scopes whose results are in `sum` (stored by the completion thread; a slot is reused only after its scope is retired)
+    u64 epoch_start = 0;          // completion thread: the first scope the sum counts (a reset moves it)
+    u64 sum = 0;                  // completion thread: the samples counted since the last reset
+};
 
 namespace {
 
@@ -34,7 +51,15 @@ namespace {
 
 u64 timeline_value(VkQueueData& q) {
     u64 value = 0;
-    vkGetSemaphoreCounterValue(vk().device, q.timeline, &value);
+    vkGetSemaphoreCounterValue(vk().device, q.timeline, &value);  // (also called while a stop writes its report: it must not stop again)
+    return value;
+}
+
+// The completion thread's read of the counter: it learns of a device loss here too, and a loss then stops the run with the forensics written first.
+u64 timeline_value_checked(VkQueueData& q) {
+    u64 value = 0;
+    const VkResult r = vkGetSemaphoreCounterValue(vk().device, q.timeline, &value);
+    if (r == VK_ERROR_DEVICE_LOST) vk_check(r, "vkGetSemaphoreCounterValue");
     return value;
 }
 
@@ -49,15 +74,17 @@ void wait_timeline(VkQueueData& q, u64 value, u64 timeout_ns) {
     wait.pValues = &value;
     const bool unbounded = timeout_ns > kWaitLimitNs;
     const VkResult r = vkWaitSemaphores(vk().device, &wait, unbounded ? kWaitLimitNs : timeout_ns);
-    if (r == VK_TIMEOUT && unbounded)
+    if (r == VK_TIMEOUT && unbounded) {
+        const std::string report = vk_diag_note_device_lost("a GPU wait that hit its limit");  // the same first step as a loss
         vk_stop("wait", std::format("queue {} did not reach timeline value {} within {} s (it had reached {}): a hang; the commands around the last one it ran:{}", q.index, value, kWaitLimitNs / 1'000'000'000ull,
-                                    timeline_value(q), vk_diag_device_lost_report()));
+                                    timeline_value(q), report));
+    }
     if (r != VK_SUCCESS && r != VK_TIMEOUT) vk_check(r, "vkWaitSemaphores");
 }
 
 void completion_loop(VkQueueData* q) {
     while (!q->stop.load()) {
-        const u64 completed = timeline_value(*q);
+        const u64 completed = timeline_value_checked(*q);
         std::vector<std::function<void()>> ready;
         u64 next = 0;
         {
@@ -90,6 +117,44 @@ void completion_loop(VkQueueData* q) {
     }
 }
 
+// ---- the samples-passed counter -----------------------------------------------------------------------------------------------------------
+
+// An action for the completion thread that is never run inline, even when the GPU has already passed `value` (the sum it touches is the completion thread's, and the actions of
+// the earlier command buffers must have run first).
+void queue_action_in_order(VkQueueData& q, u64 value, std::function<void()> fn) {
+    std::lock_guard lock(q.action_lock);
+    q.actions.emplace(value, std::move(fn));
+    q.action_cv.notify_one();
+}
+
+// The completion thread, once a command buffer is done: the results of its scopes (scopes[first, last)) join the sum, unless they came before the last reset.
+void occlusion_retire(VkQueueData& q, u64 first, u64 last) {
+    VkOcclusion& oc = *q.occlusion;
+    u64 from = std::max(first, oc.epoch_start);
+    while (from < last) {
+        const u32 slot = static_cast<u32>(from % kOcclusionSlots);
+        const u32 count = static_cast<u32>(std::min<u64>({last - from, kOcclusionSlots - slot, 256}));
+        u64 results[256];
+        vk_check(vkGetQueryPoolResults(vk().device, oc.pool, slot, count, sizeof(u64) * count, results, sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults (occlusion)");
+        for (u32 i = 0; i < count; ++i) oc.sum += results[i];
+        from += count;
+    }
+    oc.retired.store(last, std::memory_order_release);
+}
+
+// Before vkCmdBeginRendering: a slot for the scope's query, reset here (a reset is not allowed inside a render pass instance). False when the counter is not in use.
+bool occlusion_slot(VkQueueData& q) {
+    VkOcclusion& oc = *q.occlusion;
+    if (!oc.on) return false;
+    if (oc.begun - oc.retired.load(std::memory_order_acquire) + 16 >= kOcclusionSlots)
+        vk_stop("occlusion", std::format("{} rendering scopes whose samples-passed results have not been read yet (the ring has {} slots)", oc.begun - oc.retired.load(), kOcclusionSlots));
+    q.record->query_slot = static_cast<u32>(oc.begun % kOcclusionSlots);
+    ++oc.begun;
+    vkCmdResetQueryPool(q.cb, oc.pool, q.record->query_slot, 1);
+    vk_count(kVcOcclusionScopes);
+    return true;
+}
+
 // ---- recording ----------------------------------------------------------------------------------------------------------------------------
 
 void barrier_all(VkCommandBuffer cb) {
@@ -108,6 +173,10 @@ void barrier_all(VkCommandBuffer cb) {
 void end_rendering(VkQueueData& q) {
     RecordState& r = *q.record;
     if (!r.rendering) return;
+    if (r.query_open) {
+        vkCmdEndQuery(q.cb, q.occlusion->pool, r.query_slot);
+        r.query_open = false;
+    }
     vkCmdEndRendering(q.cb);
     barrier_all(q.cb);
     r.rendering = false;
@@ -167,7 +236,12 @@ void begin_rendering(Context& c, VkQueueData& q) {
     info.pColorAttachments = colors.data();
     info.pDepthAttachment = has_depth ? &depth : nullptr;
     info.pStencilAttachment = has_stencil ? &stencil : nullptr;
+    const bool query = occlusion_slot(q);
     vkCmdBeginRendering(q.cb, &info);
+    if (query) {
+        vkCmdBeginQuery(q.cb, q.occlusion->pool, r.query_slot, vk().occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        r.query_open = true;
+    }
     r.rendering = true;
     r.area = info.renderArea;
     r.layers = layers;
@@ -279,7 +353,7 @@ void note_range(VkQueueData& q, const VkBufferRange& range) { gpu_use_note(range
 // ---- the command kinds --------------------------------------------------------------------------------------------------------------------
 
 enum class Cmd : u8 { Unknown, State, Call, Barrier, ClearColor, ClearColori, ClearColorui, ClearDepthStencil, ClearTexture, ClearTexturei, ClearTextureui, ClearBuffer, CopyBB, CopyBT, CopyTB, CopyTT,
-                      Update, Draw, Dispatch, SetRenderTargets, Fence, Wait, ReportValue, ReportCounter, Discard };
+                      Update, Draw, Dispatch, SetRenderTargets, Fence, Wait, ReportValue, ReportCounter, ResetCounter, Discard };
 
 Cmd classify(std::string_view name) {
     if (name == "CallCommands") return Cmd::Call;  // the walk has replaced it by the recordings it names
@@ -302,7 +376,7 @@ Cmd classify(std::string_view name) {
     if (name == "WaitSync") return Cmd::Wait;
     if (name == "ReportValue") return Cmd::ReportValue;
     if (name == "ReportCounter") return Cmd::ReportCounter;
-    if (name == "ResetCounter") return Cmd::State;  // there is no hardware counter to reset
+    if (name == "ResetCounter") return Cmd::ResetCounter;
     if (name.starts_with("Discard")) return Cmd::Discard;
     if (name.starts_with("Draw")) return Cmd::Draw;
     if (name.starts_with("Dispatch")) return Cmd::Dispatch;
@@ -575,18 +649,47 @@ void set_render_targets(VkQueueData& q, const u32* at, Context& c) {
     if (r.depth.view.layer_count == 0) r.depth.view.layer_count = 1;
 }
 
+// nvnCommandBufferResetCounter: only the samples-passed counter (type 1) is served, by the queries of the rendering scopes (the other counters stop at their reports). `run --counters
+// zero` leaves the counter off: a report then says 0, as before the queries existed.
+void reset_counter(VkQueueData& q, u32 type) {
+    if (type != 1 || nvn_options().zero_counters) return;
+    VkOcclusion& oc = *q.occlusion;
+    end_rendering(q);  // every scope is then wholly before or wholly after the reset
+    oc.on = true;
+    const u64 at = oc.begun;
+    VkOcclusion* counter = &oc;
+    queue_action_in_order(q, vk_queue_open_value(q), [counter, at] {
+        counter->epoch_start = at;
+        counter->sum = 0;
+    });
+    vk_count(kVcOcclusionResets);
+}
+
 void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
-    if (!(first == 16 || value_form || nvn_options().zero_counters)) vk_stop("report", "a counter that counts rendering has no value here");
+    const bool samples = !value_form && first == 1 && !nvn_options().zero_counters;
+    if (!(first == 16 || value_form || samples || nvn_options().zero_counters)) vk_stop("report", "a counter that counts rendering has no value here");
     void* host = nvn_gpu_memory(address, 16);
     if (!host) vk_stop("report", "a report address that is not in any memory pool");
     end_rendering(q);
+    if (samples) q.occlusion->on = true;  // a report before any reset counts from here: the scopes before it are not known
     const u64 value = vk_queue_flush(q);
     vk_count(kVcSplits);
-    vk_queue_after(q, value, [host, value_form, first] {
+    VkOcclusion* counter = q.occlusion;
+    auto write = [host, value_form, first, samples, counter] {
         u64 report[2] = {value_form ? u64{first} : 0, nvn_gpu_time_ns()};
+        if (samples) {
+            report[0] = counter->sum;
+            vk_count(kVcOcclusionReports);
+            if (counter->sum) {
+                vk_count(kVcOcclusionReportsNonzero);
+                vk_count(kVcOcclusionSamples, counter->sum);
+            }
+        }
         std::memcpy(host, report, sizeof report);
         vk_count(kVcReports);
-    });
+    };
+    if (samples) queue_action_in_order(q, value, std::move(write));  // behind the retirement of the command buffer's scopes, on the thread that owns the sum
+    else vk_queue_after(q, value, std::move(write));
 }
 
 }  // namespace
@@ -662,6 +765,11 @@ void vk_queue_create(NvnQueue& nq) {
     vk_check(vkAllocateCommandBuffers(v.device, &allocate, cbs), "vkAllocateCommandBuffers");
     for (u32 i = 0; i < kCommandRing; ++i) q->ring[i].cb = cbs[i];
     q->record = new RecordState();
+    q->occlusion = new VkOcclusion();
+    VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    queries.queryType = VK_QUERY_TYPE_OCCLUSION;
+    queries.queryCount = kOcclusionSlots;
+    vk_check(vkCreateQueryPool(v.device, &queries, nullptr, &q->occlusion->pool), "vkCreateQueryPool (occlusion)");
     g_queues[g_queue_count++] = q;
     nq.vk = q;
     q->completion = std::thread(completion_loop, q);
@@ -683,6 +791,8 @@ void vk_queue_destroy(NvnQueue& nq) {
     vk_draw_queue_destroy(*q);
     vkDestroyCommandPool(v.device, q->pool, nullptr);
     vkDestroySemaphore(v.device, q->timeline, nullptr);
+    vkDestroyQueryPool(v.device, q->occlusion->pool, nullptr);
+    delete q->occlusion;
     delete q->record;
     delete q;
     nq.vk = nullptr;
@@ -726,6 +836,12 @@ u64 vk_queue_open_value(VkQueueData& q) {
 u64 vk_queue_flush(VkQueueData& q) {
     if (!q.cb) return q.submitted.load();
     end_rendering(q);
+    if (VkOcclusion& oc = *q.occlusion; oc.begun > oc.flushed) {  // the results of this command buffer's scopes are read when it is done
+        const u64 first = oc.flushed, last = oc.begun;
+        oc.flushed = last;
+        VkQueueData* queue = &q;
+        queue_action_in_order(q, q.open_value, [queue, first, last] { occlusion_retire(*queue, first, last); });
+    }
     vk_check(vkEndCommandBuffer(q.cb), "vkEndCommandBuffer");
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = q.timeline;
@@ -770,6 +886,7 @@ void vk_submit_begin(Context&, NvnQueue& nq) {
     r.colors.clear();
     r.depth = Target{};
     r.rendering = false;
+    r.query_open = false;
     r.scissor_set = false;
     vk_diag_guard_check("submit");
     vk_queue_cb(q);
@@ -881,6 +998,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         }
         case Cmd::ReportValue: report_later(q, true, at[1], u64_at(at + 2)); break;
         case Cmd::ReportCounter: report_later(q, false, at[1], u64_at(at + 2)); break;
+        case Cmd::ResetCounter: reset_counter(q, at[1]); break;
     }
 }
 
@@ -931,11 +1049,61 @@ void vk_window_acquire(NvnWindow& window, u32 index, NvnSync* available) {
     vk_sync_arm(*available, window.ready_queue[index], window.ready_value[index]);
 }
 
+// Frame timing (the benchmark's numbers): the time between two presents, and the time from a present until the GPU work behind it has completed (the completion thread's clock: it
+// includes the wait for the GPU's queue, so it is how far behind the CPU the GPU runs, not the GPU's busy time).
+namespace {
+std::mutex g_timing_lock;
+std::vector<double> g_present_intervals_ms, g_gpu_latency_ms;
+std::chrono::steady_clock::time_point g_last_present{};
+
+void note_present_time(const std::chrono::steady_clock::time_point now) {
+    std::lock_guard lock(g_timing_lock);
+    if (g_last_present.time_since_epoch().count() != 0 && g_present_intervals_ms.size() < 200000)
+        g_present_intervals_ms.push_back(std::chrono::duration<double, std::milli>(now - g_last_present).count());
+    g_last_present = now;
+}
+
+void note_gpu_latency(double ms) {
+    std::lock_guard lock(g_timing_lock);
+    if (g_gpu_latency_ms.size() < 200000) g_gpu_latency_ms.push_back(ms);
+}
+
+void write_distribution(JsonWriter& json, const char* name, std::vector<double> values) {
+    json.key(name).begin_object().field("count", static_cast<u64>(values.size()));
+    if (!values.empty()) {
+        std::sort(values.begin(), values.end());
+        auto at = [&](double q) { return values[std::min(values.size() - 1, static_cast<size_t>(q * static_cast<double>(values.size())))]; };
+        double sum = 0;
+        for (const double v : values) sum += v;
+        json.field("median_ms", at(0.5)).field("p99_ms", at(0.99)).field("mean_ms", sum / static_cast<double>(values.size())).field("max_ms", values.back());
+    }
+    json.end_object();
+}
+}  // namespace
+
+void vk_timing_report(JsonWriter& json) {
+    std::vector<double> intervals, latency;
+    {
+        std::lock_guard lock(g_timing_lock);
+        intervals = g_present_intervals_ms;
+        latency = g_gpu_latency_ms;
+    }
+    json.key("frame_timing").begin_object();
+    write_distribution(json, "present_to_present", std::move(intervals));
+    write_distribution(json, "present_to_gpu_complete", std::move(latency));
+    json.end_object();
+}
+
 void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 frame) {
     VkQueueData& q = *nq.vk;
     // The work submitted so far is what draws this frame: the texture is free again when it completes.
     window.ready_queue[index] = &q;
     window.ready_value[index] = q.submitted.load();
+    {
+        const auto now = std::chrono::steady_clock::now();
+        note_present_time(now);
+        if (window.ready_value[index]) vk_queue_after(q, window.ready_value[index], [now] { note_gpu_latency(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count()); });
+    }
     const NvnOptions& options = nvn_options();
     const bool wanted = std::binary_search(options.screenshots.begin(), options.screenshots.end(), static_cast<u32>(frame)) || (options.screenshot_every && frame % options.screenshot_every == 0);
     if (frame % 60 == 0) vk_vram_sample();
@@ -1042,6 +1210,9 @@ void vk_queue_report(JsonWriter& json) {
     json.key("counters").begin_object();
     for (u32 id = 0; id < kVcCount; ++id) json.field(vk_counter_name(static_cast<VkCounterId>(id)), vk_counter(static_cast<VkCounterId>(id)));
     json.end_object();
+    json.key("samples_passed_counter").begin_object().field("served_by", nvn_options().zero_counters ? "run --counters zero (reports say 0)" : "occlusion queries, one per rendering scope after the first reset");
+    json.field("precise_queries", vk().occlusion_precise).field("ring_slots", kOcclusionSlots).end_object();
+    vk_timing_report(json);
     json.key("not_rendered").begin_object().field("draws_not_rendered", vk_counter(kVcDrawsNotRendered)).field("dispatches_not_rendered", vk_counter(kVcDispatchesNotRendered));
     json.field("note", "only a self-test's draws (no program bound) are counted and not executed; the game's draws are in `draws`").end_object();
     vk_draw_report(json);

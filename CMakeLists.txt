@@ -74,6 +74,7 @@ add_library(ttyd_core STATIC
     src/common/json_read.cpp
     src/audio/audio_ring.cpp
     src/diagnostics/compare.cpp
+    src/diagnostics/crash_ring.cpp
     src/common/memory.cpp
     src/common/sha256.cpp
     src/cpu/arena.cpp

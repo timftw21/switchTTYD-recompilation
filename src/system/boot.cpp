@@ -531,12 +531,14 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.romfs_root = paths.local / "romfs";
         nvn.vk_validation = options.vk_validation;
         nvn.robust_images = options.robust_images;
+        nvn.paced = !options.unpaced;
         nvn.shader_guard = options.shader_guard;
         nvn.shader_guard_dir = paths.local / "shaders-guard";
         nvn.screenshots = options.screenshots;
         std::sort(nvn.screenshots.begin(), nvn.screenshots.end());
         nvn.screenshot_every = options.screenshot_every;
         nvn.screenshot_dir = paths.local / "runs" / "latest" / "frames";
+        nvn.crash_file = paths.local / "reports" / "crash-forensics.bin";
         nvn_start(nvn);
         if (options.host) options.host->graphics_ready();
     }

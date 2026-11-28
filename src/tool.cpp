@@ -14,6 +14,7 @@
 #include "common/sha256.h"
 #include "install/assets.h"
 #include "diagnostics/compare.h"
+#include "diagnostics/crash_ring.h"
 #include "graphics/astc.h"
 #include "graphics/maxwell_decode.h"
 #include "graphics/shader_census.h"
@@ -59,6 +60,7 @@ commands:
                --selftest <n>   run a check instead of the game: sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan (exit 0 when it ends as named)
                --vk-validation  load the Khronos validation layer; its messages are counted in the run report (needs the layer installed)
                --inputs <file>  a scripted controller timeline: lines of `present <n>[ for <k>]: A+B stick_l=0,1 ...` (src/system/input.h has the format)
+               --unpaced        benchmark: the window does not wait for the 60 Hz virtual vblank (the report's frame_timing then shows what the renderer can do)
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
                --shader-guard <n>  a diagnostic, never in accuracy runs: the stages are the ones translated with a hang guard
                                 (shader --translate --hang-guard <n>, in data/local/shaders-guard): an invocation that has run n blocks ends and flags
@@ -74,10 +76,12 @@ commands:
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
                --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
                                 full: also each submitted command stream and the memory it references (src/graphics/capture.h)
-               --counters zero  diagnostic: reports of counters that count rendering (samples passed and so on) write 0 instead of
-                                stopping the run, so a capture can go on past them (the default stops: nothing renders yet)
+               --counters zero  diagnostic: reports of counters that count rendering write 0 (the samples-passed counter is otherwise
+                                answered by occlusion queries) and those of the other counters, which stop the run by default, too
                --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
                                 ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
+  crash-report  the crash forensics file of the last run as JSON: the last 256 commands it noted, and what the exception handlers and the device-lost report wrote (default
+               data/local/reports/crash-forensics.bin; --file <path>)
   compare    image comparison with masks and tolerances (src/diagnostics/compare.h: what it allows for and the reference catalogue format)
                --reference <png> --candidate <png>   one pair; exit 0 when it passes, 1 when it fails (data/local/reports/compare/<name>.png is the error heat map)
                --catalogue [--runs <dir>]   every entry of knowledge/references.json against the run's screenshots (data/local/runs/latest/frames); missing ones are listed
@@ -101,7 +105,8 @@ commands:
                (--only <text>: only the forms whose name contains it)
              --check-flow: one stage per distinct control-flow shape (--every-stage: every stage) with more than one block, structured against the
                forced dispatcher (same random registers, external reads replaced by hashes), compared on the GPU; --check-mem: LDS, STS, ATOMS, LDL, STL, LDG, STG, SHFL, VOTE, FSWZADD
-               and S2R against a C++ evaluator; --check-tex: TLD, TLDS, TEX, TEXS, TLD4, TXQ on a synthetic texture
+               and S2R against a C++ evaluator (--legacy-writes: the translation before M4e, which must fail the "overlap" programs: a diagnostic);
+               --check-tex: TLD, TLDS, TEX, TEXS, TLD4, TXQ on a synthetic texture
              --survey: which instruction bits the game's shaders use (development report, local only; --only a,b: the forms whose name contains a or b;
                --only "form@lo-hi,lo-hi": the values of those bit ranges of the form; --only imap: the pixel program header's input map against the IPA modes;
                --only control: the words of the control sections and stage records that differ between stages, and the compute stages' record words against their code)
@@ -201,6 +206,7 @@ int command_selftest(JsonWriter& result) {
     input_selftest(check);
     save_tree_selftest(check);
     audio_ring_selftest(check);
+    crash_ring_selftest(fs::temp_directory_path() / "ttyd-crash-selftest", check);  // starts child processes of this executable that die by a deliberate fault
     settings_selftest(check);
 
     // The Maxwell decoder (words built from the public ISA description, not from the game's shaders).
@@ -283,6 +289,8 @@ int main(int argc, char** argv) {
     ShaderOptions shader_options;
     CompareCommand compare_command;
     std::string inspect_shader;  // inspect --shader <hash>
+    fs::path crash_file;         // crash-report --file
+    std::string crash_child_mode;  // crash-test --child <own|other|lost> <file>: the deliberate fault of the crash ring's self-test (not in the usage text)
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -304,6 +312,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--random") {
             run_options.random = true;
+            continue;
+        }
+        if (arg == "--unpaced") {
+            run_options.unpaced = true;
             continue;
         }
         if (arg == "--vk-validation") {
@@ -328,6 +340,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--full") {
             shader_options.full = true;
+            continue;
+        }
+        if (arg == "--legacy-writes") {
+            shader_options.legacy_writes = true;
             continue;
         }
         if (arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--survey") {
@@ -362,6 +378,8 @@ int main(int argc, char** argv) {
         else if (arg == "--local") paths.local = value;
         else if (arg == "--knowledge") paths.knowledge = value;
         else if (arg == "--stage") stage = display(value);
+        else if (arg == "--file") crash_file = value;
+        else if (arg == "--child") crash_child_mode = display(value);
         else if (arg == "--module") only_module = display(value);
         else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
         else if (arg == "--only") cpu_options.only = shader_options.only = display(value);
@@ -435,6 +453,10 @@ int main(int argc, char** argv) {
         }
     }
     const bool inspect_shader_mode = command == "inspect" && !inspect_shader.empty();
+    if (command == "crash-test" && !crash_child_mode.empty()) {  // the child of the crash ring's self-test: it dies by design
+        if (positional.size() != 1) return 2;
+        crash_ring_child(crash_child_mode, utf8_path(positional[0]));
+    }
     if ((command == "inspect" && !inspect_shader_mode) != (positional.size() == 2) || (command != "inspect" && !positional.empty()) || (inspect_shader_mode && !positional.empty())) {
         std::print(stderr, "{}{}", command == "inspect" ? "inspect needs <module> and <offset-hex | symbol>, or --shader <hash>\n" : "unexpected argument\n", kUsage);
         return 2;
@@ -478,6 +500,10 @@ int main(int argc, char** argv) {
         else if (command == "inspect") code = inspect_shader_mode ? command_inspect_shader(paths, inspect_shader, result) : command_inspect(paths, positional[0], positional[1], window, result);
         else if (command == "shader") code = command_shader(paths, shader_options, result);
         else if (command == "compare") code = command_compare(paths, compare_command, result);
+        else if (command == "crash-report") {
+            code = crash_ring_read(crash_file.empty() ? paths.local / "reports" / "crash-forensics.bin" : crash_file, result) ? 0 : 1;
+            result.field("ok", code == 0);
+        }
         else {
             std::print(stderr, "unknown command {}\n{}", command, kUsage);
             return 2;

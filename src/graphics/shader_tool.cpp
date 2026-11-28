@@ -248,6 +248,101 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         result.end_array();
         return 0;
     }
+    if (name_filter == "overlap") {
+        // --only overlap (M4e): the instructions whose destination registers overlap their source registers. An instruction reads all its sources before it writes any destination;
+        // a translator that writes word w before it computes word w + 1 from the same registers (LDG, LDL, LDS, LDC and ALD did) reads a loaded value as an address. "overlap" is any
+        // destination register that is also a source; "hazard" is the part the sequential translation got wrong: a destination written BEFORE a later word reads the source (a
+        // destination among the first n - 1 words). The texture forms are two-phase in the translator (coordinates are read first), so their count is an upper bound for information.
+        struct Kind {
+            u64 instructions = 0, words = 0, overlapping = 0, hazard = 0, hazard_words = 0;
+            std::set<std::string> stages_overlap, stages_hazard;
+        };
+        std::map<std::string, Kind> kinds;
+        std::set<std::string> hazard_stages, all_stages;
+        std::vector<std::string> hazard_list;
+        shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
+            ShaderStage stage;
+            std::string problem;
+            if (!shader_blob_to_stage(blob, stage, problem)) return;
+            const std::string hash = blob.hash.substr(0, 12);
+            all_stages.insert(hash);
+            auto note = [&](const char* name, u32 rd, u32 words, std::initializer_list<u32> sources, bool two_phase = false) {
+                Kind& k = kinds[name];
+                ++k.instructions;
+                k.words += words;
+                bool any = false, hazard = false;
+                u32 hazard_count = 0;
+                for (u32 w = 0; w < words && rd != kMxRZ; ++w)
+                    for (const u32 s : sources)
+                        if (s != kMxRZ && rd + w == s) {
+                            any = true;
+                            if (!two_phase && w + 1 < words) {  // a later word still has to read the source
+                                hazard = true;
+                                ++hazard_count;
+                            }
+                        }
+                if (any) {
+                    ++k.overlapping;
+                    k.stages_overlap.insert(hash);
+                }
+                if (hazard) {
+                    ++k.hazard;
+                    k.hazard_words += hazard_count;
+                    k.stages_hazard.insert(hash);
+                    hazard_stages.insert(hash);
+                }
+            };
+            auto words_of = [](u32 size) { return size == 4 ? 1u : (size == 5 ? 2u : 4u); };
+            for (const MxInst& inst : stage.code.insts) {
+                if (!inst.known()) continue;
+                const u32 rd = inst.rd(), ra = inst.ra();
+                const u32 size = static_cast<u32>(mx_bits(inst.word, 48, 3));
+                switch (inst.op) {
+                    case MxOp::LDG: {
+                        if (size < 4) break;
+                        const bool extended = mx_bits(inst.word, 45, 1) != 0;
+                        note("LDG", rd, words_of(size), {ra, ra == kMxRZ || !extended ? kMxRZ : ra + 1});
+                        break;
+                    }
+                    case MxOp::LDL:
+                    case MxOp::LDS:
+                        if (size >= 4) note(inst.op == MxOp::LDL ? "LDL" : "LDS", rd, words_of(size), {ra});
+                        break;
+                    case MxOp::LDC:
+                        if (size >= 4 && ra != kMxRZ) note("LDC (register base)", rd, words_of(size), {ra});
+                        break;
+                    case MxOp::ALD:
+                        if (stage.kind == ShaderKind::TessEval) note("ALD (tessellation evaluation, vertex register)", rd, static_cast<u32>(mx_bits(inst.word, 47, 2)) + 1, {static_cast<u32>(mx_bits(inst.word, 39, 8))});
+                        break;
+                    case MxOp::TEXS:
+                    case MxOp::TLDS:
+                    case MxOp::TEX:
+                    case MxOp::TLD:
+                    case MxOp::TLD4:
+                    case MxOp::TLD4S:
+                    case MxOp::TXQ:
+                    case MxOp::TMML: {
+                        const u32 rb = inst.rb();
+                        note("texture forms (upper bound: four destination and source registers each)", rd, 4,
+                             {ra, ra == kMxRZ ? kMxRZ : ra + 1, ra == kMxRZ ? kMxRZ : ra + 2, ra == kMxRZ ? kMxRZ : ra + 3, rb, rb == kMxRZ ? kMxRZ : rb + 1, rb == kMxRZ ? kMxRZ : rb + 2, rb == kMxRZ ? kMxRZ : rb + 3}, true);
+                        break;
+                    }
+                    default: break;
+                }
+            }
+        });
+        result.key("destination_source_overlap").begin_object().field("stages", static_cast<u64>(all_stages.size())).field("stages_with_a_hazard_in_any_form", static_cast<u64>(hazard_stages.size()));
+        result.key("by_form").begin_array();
+        for (const auto& [name, k] : kinds)
+            result.begin_object().field("form", name).field("instructions", k.instructions).field("destination_words", k.words).field("instructions_with_any_overlap", k.overlapping)
+                .field("stages_with_any_overlap", static_cast<u64>(k.stages_overlap.size())).field("instructions_with_a_hazard", k.hazard).field("hazard_words", k.hazard_words)
+                .field("stages_with_a_hazard", static_cast<u64>(k.stages_hazard.size())).end_object();
+        result.end_array();
+        result.key("stages_with_a_hazard").begin_array();  // local report only: the 12-character hashes
+        for (const std::string& h : hazard_stages) result.value(h);
+        result.end_array().end_object();
+        return 0;
+    }
     if (name_filter == "warp") {  // --only warp: the stages with SHFL, VOTE or FSWZADD, and how many of those instructions can run with only some of a warp's lanes active
         u64 stages_with_ops = 0, stages_with_divergent = 0, ops = 0, divergent = 0, unresolved = 0, stages_with_divergent_pixel = 0, stages_with_divergent_compute = 0, resolved_stages = 0, resolved_divergent_stages = 0;
         std::map<std::string, u64> by_op;
@@ -434,6 +529,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     u64 stages = 0, translated = 0, blocked = 0, malformed = 0, invalid = 0, files_changed = 0, files_unchanged = 0, files_removed = 0;
     u64 tier_counts[3] = {}, by_kind[kShaderKindCount] = {}, translated_by_kind[kShaderKindCount] = {};
     u64 subgroup_stages = 0, lockstep_stages = 0;  // stages with SHFL or VOTE; of them the ones whose dispatcher holds the lanes together (they need maximal reconvergence)
+    // bounds hardening (M4d): the sites the modules clamp, by kind, and the stages that have any (their modules differ from the unhardened ones)
+    u64 sites_texture = 0, sites_local = 0, sites_shared = 0, stages_texture = 0, stages_local = 0, stages_shared = 0, stages_hardened = 0;
     std::vector<std::string> invalid_messages, malformed_messages;
     std::map<std::string, std::pair<u64, std::string>> invalid_kinds;  // the first line of a validator message with its numbers replaced -> stages, the first one's hash
     double translate_seconds = 0, validate_seconds = 0;
@@ -609,6 +706,13 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                 ++tier_counts[static_cast<u32>(r.iface.tier)];
                 subgroup_stages += r.iface.subgroup_ops;
                 lockstep_stages += r.iface.requires_maximal_reconvergence;
+                sites_texture += r.iface.untrusted_texture_sites;
+                sites_local += r.iface.dynamic_local_sites;
+                sites_shared += r.iface.dynamic_shared_sites;
+                stages_texture += r.iface.untrusted_texture_sites != 0;
+                stages_local += r.iface.dynamic_local_sites != 0;
+                stages_shared += r.iface.dynamic_shared_sites != 0;
+                stages_hardened += (r.iface.untrusted_texture_sites | r.iface.dynamic_local_sites | r.iface.dynamic_shared_sites) != 0;
                 std::vector<u8> bytes(r.spirv.size() * 4);
                 std::memcpy(bytes.data(), r.spirv.data(), bytes.size());
                 row.spirv_bytes = bytes.size();
@@ -689,6 +793,12 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     result.end_object().end_object();
     result.key("control_flow").begin_object().field("straight", tier_counts[0]).field("structured", tier_counts[1]).field("dispatcher", tier_counts[2]);
     result.field("note", "straight is a single block; structured counts straight too in the brief's sense (structured or straight vs dispatcher): see structured_or_straight").field("structured_or_straight", tier_counts[0] + tier_counts[1]).end_object();
+    result.key("bounds_hardening").begin_object().field("translator_version", kShaderTranslatorVersion).field("stages_with_any_site", stages_hardened);
+    result.key("texture_index_sites_clamped").begin_object().field("sites", sites_texture).field("stages", stages_texture).end_object();
+    result.key("dynamic_local_memory_sites").begin_object().field("sites", sites_local).field("stages", stages_local).end_object();
+    result.key("dynamic_shared_memory_sites").begin_object().field("sites", sites_shared).field("stages", stages_shared).end_object();
+    result.field("sampler_index_sites", 0).field("sampler_note", "a sampler index is the handle's top 12 bits: never past the 4,096 samplers");
+    result.field("storage_image_index_sites", 0).field("image_note", "SUST names its image by a constant offset of bank 2, which the runtime checks").end_object();
     result.key("subgroup_operations").begin_object().field("stages_with_shfl_or_vote", subgroup_stages).field("of_them_dispatcher_stages_that_hold_the_lanes_together_and_need_maximal_reconvergence", lockstep_stages).end_object();
     result.key("timing").begin_object().field("translate_seconds", translate_seconds).field("validate_seconds", validate_seconds).field("total_seconds", total_seconds).field("instructions_translated_or_attempted", instructions_total);
     result.field("spirv_bytes", spirv_total).end_object();

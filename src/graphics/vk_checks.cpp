@@ -107,15 +107,21 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         for (const auto& [id, why] : problems) text += std::format(" format {}: {};", id, why);
         check("every row of the NVN format table agrees with the driver's own table (bytes, bits, sRGB, normalized)", problems.empty(), text);
         u32 astc_found = 0, astc_ok = 0;
+        std::string not_astc, other_blocks;
         for (u32 id = 81; id < 160; ++id) {
             const u8* entry = nvn_format_entry(id);
             if (!entry || entry[16] == 0 || (entry[8] <= 1 && entry[9] <= 1)) continue;
+            if (entry[16] != 16) {  // an ASTC block is 16 bytes; the 8-byte 4x4 entries past ASTC (ids 157 and 159, EAC-sized) are not ASTC and the game's textures are not asked to use them
+                other_blocks += std::format(" {}", id);
+                continue;
+            }
             ++astc_found;
             VkFormatInfo info;
             std::string why;
             if (vk_format_info(id, info, why) && info.astc) ++astc_ok;
+            else not_astc += std::format(" {}({}x{}, {} bytes: {})", id, entry[8], entry[9], entry[16], why);
         }
-        check("ASTC formats are recognized and map to the RGBA8 image the decode fills", astc_found == astc_ok, std::format("{} of {} block formats past BC", astc_ok, astc_found));
+        check("ASTC formats are recognized and map to the RGBA8 image the decode fills", astc_found == astc_ok, std::format("{} of {} 16-byte block formats past BC;{} (8-byte 4x4 entries, not ASTC:{})", astc_ok, astc_found, not_astc, other_blocks));
     }
 
     // ---- the device, queues and pools through the entries ---------------------------------------------------------------------------------

@@ -7,21 +7,23 @@ does not run in an emulator.
 **Status:** steps 1 to 3 of 7 are done. The tools check your game files and
 keys, unpack the game and record what is inside. All of the game's code
 translates to C++, compiles and matches a reference CPU in over a million
-tests. The translated game now starts without a window, sets up its files,
-controller, graphics and (muted) audio, and submits its first frames. Nothing
-is drawn on screen yet: that is step 4, which has begun. The game's first 8
-seconds of frames, about 250, now go through Vulkan on the graphics card, and
-can be saved as images, but only their clears and copies run so far, so the
-images are black. All of the game's 10,675 distinct shaders translate to
-Vulkan shaders. The code that draws with them, and that decodes the game's
-ASTC textures on the graphics card, is written, but it has not run
-correctly yet: its first run crashed the graphics driver. Step 5 has begun:
-the controller mapping and scripted input for test runs are in, saves are
-written so that an interruption never leaves a half-written one, the game's
-sound reaches an audio stream unchanged, and settings are stored in
-`data\user\settings.json`. The window, its settings screen and the
-connection to a real sound device are written but have not run yet.
-Nothing is playable yet.
+tests. The translated game starts, with or without a window.
+
+Step 4 (graphics) is nearly done. All of the game's 10,675 distinct shaders
+translate to Vulkan, and the game draws with them on the graphics card,
+ASTC textures included: its first 20 seconds, the logos and the title
+screen, render at the game's 30 frames per second. The pictures have not
+yet been compared with the original game, and some are visibly wrong.
+
+Step 5 (play) has begun:
+- `ttyd.exe` opens a window, shows the game, and takes the keyboard:
+  Return gets past the title screen to file select, and F1 opens the
+  settings.
+- Settings are kept in `data\user\settings.json`, and saves are written so
+  that an interruption never leaves a half-written one.
+- Sound is not played yet.
+
+Nothing is playable from start to end yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 
 ## What you need

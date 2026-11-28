@@ -42,6 +42,8 @@ constexpr u32 kLanes = 32;
 constexpr u32 kSharedWords = 1024;  // the test mode's fixed workgroup memory (shader_translate_mem.cpp)
 constexpr u32 kLocalWords = 16;     // 64 bytes: the translator sizes local memory from the highest static offset, at least 64 bytes
 constexpr u32 kModules = 24;        // modules per template
+constexpr u32 kLdcBank = 3;         // the constant bank LDC reads here (the ALU check's bank too)
+constexpr u32 kLdcBankWords = 64;   // the words of it the programs fill and read
 
 struct Lane {
     u32 r[kRegs] = {};
@@ -59,9 +61,10 @@ struct Group {
 struct Global {
     std::vector<u32> words;  // the whole test buffer
     u64 base = 0;            // its device address
+    u32 bank[kLdcBankWords] = {};  // the first words of constant bank kLdcBank
 };
 
-enum class K : u8 { Sts, Lds, Stl, Ldl, Stg, Ldg, Atoms, Shfl, Vote, Fswz, S2r, Bar, Bra, Exit };
+enum class K : u8 { Sts, Lds, Stl, Ldl, Stg, Ldg, Ldc, Atoms, Shfl, Vote, Fswz, S2r, Bar, Bra, Exit };
 struct Word {
     K kind;
     u64 bits;
@@ -120,14 +123,14 @@ void exec(const Word& word, Group& g, Global& global, bool flush = false) {
                 const u32 address = reg(l, ra) + static_cast<u32>(sx(w, 20, 24));
                 for (u32 k = 0; k < n; ++k) {
                     const u32 index = address / 4 + k;
-                    u32* cell;
-                    if (shared) {
-                        if (index >= kSharedWords) bad_program("shared");
-                        cell = &g.shared[index];
-                    } else {
-                        if (index >= kLocalWords) bad_program("local");
-                        cell = &l.local[index];
+                    const bool past = index >= (shared ? kSharedWords : kLocalWords);
+                    if (past) {
+                        // M4d: an access with a register base past the array reads 0 and a store is not made (the constant offset of an RZ-based access stays inside by construction)
+                        if (ra == 255) bad_program(shared ? "shared" : "local");
+                        if (load) set_reg(l, rd + k, 0);
+                        continue;
                     }
+                    u32* cell = shared ? &g.shared[index] : &l.local[index];
                     if (load) set_reg(l, rd + k, *cell);
                     else *cell = reg(l, rd + k);
                 }
@@ -150,12 +153,31 @@ void exec(const Word& word, Group& g, Global& global, bool flush = false) {
             }
             return;
         }
+        case K::Ldc: {
+            // LDC.<size> Rd, c[bank][Ra + imm]: the byte address is read once, then every word (the programs keep it inside the first words of the bank)
+            const u32 n = words_of(fld(w, 48, 3));
+            for (Lane& l : g.lane) {
+                if (!guard_holds(l, w)) continue;
+                const u32 address = reg(l, ra) + static_cast<u32>(sx(w, 20, 16));
+                u32 values[4];
+                for (u32 k = 0; k < n; ++k) {
+                    if (address / 4 + k >= kLdcBankWords) bad_program("ldc");
+                    values[k] = global.bank[address / 4 + k];
+                }
+                for (u32 k = 0; k < n; ++k) set_reg(l, rd + k, values[k]);
+            }
+            return;
+        }
         case K::Atoms: {
             const u32 rb = static_cast<u32>(fld(w, 20, 8)), size = static_cast<u32>(fld(w, 28, 2)), op = static_cast<u32>(fld(w, 52, 4));
             for (Lane& l : g.lane) {
                 if (!guard_holds(l, w)) continue;
                 const u32 index = (reg(l, ra) + static_cast<u32>(sx(w, 30, 22) * 4)) / 4;
-                if (index >= kSharedWords) bad_program("atoms");
+                if (index >= kSharedWords) {  // M4d: past the shared array (a register base): no atomic, the old value is 0
+                    if (ra == 255) bad_program("atoms");
+                    set_reg(l, rd, 0);
+                    continue;
+                }
                 const u32 old = g.shared[index], v = reg(l, rb);
                 const bool sg = size == 1;
                 u32 now;
@@ -285,6 +307,10 @@ u64 guard_bits(Rng& r, u32 percent) {
 Word ldst(K kind, MxOp op, u32 size, u32 rd, u32 ra, s32 imm, bool extended, u64 guard) {
     return {kind, enc(op) | (u64{size} << 48) | rd | (u64{ra} << 8) | (u64{static_cast<u32>(imm) & 0xFFFFFF} << 20) | (extended ? u64{1} << 45 : 0) | guard};
 }
+// LDC.<size> Rd, c[kLdcBank][Ra + imm16]: imm at 20, bank at 36, mode (0) at 44, size at 48
+Word ldc(u32 size, u32 rd, u32 ra, s32 imm, u64 guard) {
+    return {K::Ldc, enc(MxOp::LDC) | (u64{size} << 48) | rd | (u64{ra} << 8) | (u64{static_cast<u32>(imm) & 0xFFFF} << 20) | (u64{kLdcBank} << 36) | guard};
+}
 Word barrier() { return {K::Bar, enc(MxOp::BAR) | (u64{7} << 39) | (u64{3} << 43) | (u64{7} << 16)}; }
 
 struct Program {
@@ -295,6 +321,7 @@ struct Program {
     bool floats = false;      // the inputs are floats, and a result may match the device's flush-everywhere behaviour instead
     u32 float_mask = 0;       // the registers compared as floats (a zero of either sign, any NaN, a denormal or zero pair)
     bool compare_global = false;
+    std::function<void(Rng&, Global&)> prepare;  // sets words of the test buffer after its random fill (before the registers, so that init can point at them)
     bool divergent = false;   // warp operations under guards or branches: run as structured and as dispatcher, with and without maximal reconvergence
     std::function<void(Group&, Global&, bool flush)> model;  // the model of the whole program where the words alone do not say it (branches move the active lanes)
 };
@@ -340,14 +367,19 @@ Program shared_roundtrip(Rng& r) {
     p.name = "STS/LDS";
     const u32 store_size = pick_size(r), load_size = pick_size(r);
     const u32 shift = 1 + r.below(31), region = r.below(4);
+    const bool oob = r.chance(30);  // M4d: some lanes' bases are past the shared array: their stores are not made and their loads read 0
     p.words.push_back(ldst(K::Sts, MxOp::STS, 6, 4, 1, 0, false, u64{7} << 16));  // every slot gets four defined words first
     p.words.push_back(barrier());
-    p.words.push_back(ldst(K::Sts, MxOp::STS, store_size, pick_data(r, store_size, 4, 7), 1, pick_offset(r, store_size), false, guard_bits(r, 30)));
+    p.words.push_back(ldst(K::Sts, MxOp::STS, store_size, pick_data(r, store_size, 4, 7), 3, pick_offset(r, store_size), false, guard_bits(r, 30)));  // base R3: R1 (the first store's) stays in range, so every slot is defined
     p.words.push_back(barrier());
     p.words.push_back(ldst(K::Lds, MxOp::LDS, load_size, pick_data(r, load_size, 12, 15), 8, pick_offset(r, load_size), false, guard_bits(r, 30)));
     p.init = [=](Rng&, u32, u32 lane, Lane& l, const Global&) {
         l.r[1] = lane * 16 + 512 * region;
+        l.r[3] = l.r[1];
         l.r[8] = ((lane + shift) % 32) * 16 + 512 * region;
+        if (oob && lane % 5 == 1) l.r[3] = 4096 + lane * 16;           // the store's base: 1024 words is 4096 bytes
+        if (oob && lane % 4 == 2) l.r[8] = 0xFFFFFFF0u - lane * 4;     // the load's base: far past it (a negative offset is the same thing)
+        if (oob && lane % 7 == 3) l.r[8] = 4096 - 4 + (lane % 3) * 4;  // a wide load that starts inside and runs off the end
     };
     return p;
 }
@@ -359,9 +391,13 @@ Program local_roundtrip(Rng& r) {
     const u32 store_size = pick_size(r), load_size = pick_size(r);
     p.words.push_back(ldst(K::Stl, MxOp::STL, store_size, pick_data(r, store_size, 4, 7), 9, pick_offset(r, store_size), false, guard_bits(r, 30)));
     p.words.push_back(ldst(K::Ldl, MxOp::LDL, load_size, pick_data(r, load_size, 12, 15), 10, pick_offset(r, load_size), false, guard_bits(r, 30)));
-    p.init = [](Rng& rr, u32, u32, Lane& l, const Global&) {
+    const bool oob = r.chance(30);  // M4d: some lanes' bases are past the 16 words of local memory
+    p.init = [=](Rng& rr, u32, u32 lane, Lane& l, const Global&) {
         l.r[9] = 16 * rr.below(3);
         l.r[10] = 16 * rr.below(3);
+        if (oob && lane % 5 == 0) l.r[9] = 64 + 16 * (lane % 3);
+        if (oob && lane % 4 == 1) l.r[10] = 0xFFFFFFC0u + 16 * (lane % 2);
+        if (oob && lane % 7 == 2) l.r[10] = 56 + 4 * (lane % 3);  // a wide load that starts inside and runs off the end
     };
     return p;
 }
@@ -387,6 +423,103 @@ Program global_roundtrip(Rng& r) {
     return p;
 }
 
+// ---- M4e: the destination of a load is, or holds, its address --------------------------------------------------------------------------------------------------
+//
+// Maxwell reads every source of an instruction before it writes any destination. A load of several words (LDG, LDS, LDL with .64 or .128) may name a destination range that
+// contains its own address register(s); the words are then read through the address as it was when the instruction began. The translation before M4e wrote word w's register
+// before it formed the address of word w + 1, so the later words were read through an address made of loaded data (`shader --check-mem --legacy-writes` shows that translation).
+// Each module is five such loads in registers of their own, over every width and (LDS, LDL) every position of the base among the destination words.
+
+// Where a lane's block of 16 words lies in the test buffer (the 64-byte blocks start at 4096, as the roundtrip program's slots do).
+u64 block_address(const Global& g, u32 index) { return g.base + 4096 + u64{index} * 64; }
+
+struct OverlapForm {
+    u32 size, rd, ra;
+};
+
+Program global_overlap(Rng& r) {
+    Program p;
+    p.name = "LDG overlap (the destination holds the address)";
+    // four areas of four registers in a random order, one form each (a low-address overlap in area 0 beside a high-address one):
+    //   .32  rd = ra        .32  rd = ra + 1 (the high word)        .64  rd = ra (word 1 is read through the new low word)
+    //   .128 rd = ra (words 1 to 3 through the new low and high words)        .128 rd = ra - 2 (word 3 through the new low word)
+    u32 area[4] = {0, 4, 8, 12};
+    for (u32 i = 3; i > 0; --i) std::swap(area[i], area[r.below(i + 1)]);
+    const u32 half = 2 * r.below(2);
+    const OverlapForm forms[] = {{4, area[0], area[0]}, {4, area[0] + 3, area[0] + 2}, {5, area[1] + half, area[1] + half}, {6, area[2], area[2]}, {6, area[3], area[3] + 2}};
+    for (const OverlapForm& f : forms) p.words.push_back(ldst(K::Ldg, MxOp::LDG, f.size, f.rd, f.ra, 0, true, guard_bits(r, 30)));
+    // The block of a lane is eight pointers into itself (a low and a high word each, to an even word of its first 13 words); a lane's registers point at four-word slots of it.
+    // Whatever the loads put into the address registers is then a pointer into the block too, so a load through a wrongly formed address (the old translation) stays inside the
+    // buffer and the check reads wrong values instead of faulting.
+    p.prepare = [](Rng& rr, Global& g) {
+        for (u32 index = 0; index < kGroups * kLanes; ++index) {
+            const u64 block = block_address(g, index);
+            const u64 first = (block - g.base) / 4;
+            for (u32 pair = 0; pair < 8; ++pair) {
+                const u64 target = block + 4 * 2 * rr.below(7);
+                g.words[first + 2 * pair] = static_cast<u32>(target);
+                g.words[first + 2 * pair + 1] = static_cast<u32>(target >> 32);
+            }
+        }
+    };
+    p.init = [=](Rng& rr, u32 group, u32 lane, Lane& l, const Global& g) {
+        const u64 block = block_address(g, group * kLanes + lane);
+        for (const OverlapForm& f : forms) {
+            const u64 at = block + 16 * rr.below(4);
+            l.r[f.ra] = static_cast<u32>(at);
+            l.r[f.ra + 1] = static_cast<u32>(at >> 32);
+        }
+    };
+    return p;
+}
+
+// LDC with a register base: the same forms as LDS (every width, the base at every position of the destination words). The bank's words are byte offsets inside the bank's first words
+// (multiples of 4 below 240), so that what the old translation took for an address stays inside the bank too.
+Program constant_overlap(Rng& r) {
+    Program p;
+    p.name = "LDC overlap (the destination holds the base)";
+    const u32 a = r.below(4), b = r.below(4), c = r.below(2), d = r.below(2);
+    const OverlapForm forms[] = {{6, 4, 4 + a}, {6, 8, 8 + b}, {5, 12, 12 + c}, {5, 14, 14 + d}, {4, 2, 2}};
+    for (const OverlapForm& f : forms) p.words.push_back(ldc(f.size, f.rd, f.ra, 0, guard_bits(r, 30)));
+    p.prepare = [](Rng& rr, Global& g) {
+        for (u32& word : g.bank) word = 4 * static_cast<u32>(rr.below(60));
+    };
+    p.init = [=](Rng& rr, u32, u32, Lane& l, const Global&) {
+        for (const OverlapForm& f : forms) {
+            const u32 within = f.size == 6 ? 0 : (f.size == 5 ? 8 * rr.below(2) : 4 * rr.below(4));
+            l.r[f.ra] = 16 * rr.below(4) + within;  // the words from here on are inside the 64 filled ones
+        }
+    };
+    return p;
+}
+
+Program shared_or_local_overlap(Rng& r, bool shared) {
+    Program p;
+    p.name = shared ? "LDS overlap (the destination holds the base)" : "LDL overlap (the destination holds the base)";
+    // every width, the base register at every position of the destination words: .128 at R4 and R8, .64 at R12 and R14, .32 at R2
+    const u32 a = r.below(4), b = r.below(4), c = r.below(2), d = r.below(2);
+    const OverlapForm forms[] = {{6, 4, 4 + a}, {6, 8, 8 + b}, {5, 12, 12 + c}, {5, 14, 14 + d}, {4, 2, 2}};
+    const u32 shift = 1 + r.below(31), region = r.below(4);
+    if (shared) {
+        p.words.push_back(ldst(K::Sts, MxOp::STS, 6, 4, 1, 0, false, u64{7} << 16));  // every slot of the region gets four defined words first
+        p.words.push_back(barrier());
+    } else {
+        for (u32 chunk = 0; chunk < 4; ++chunk) p.words.push_back(ldst(K::Stl, MxOp::STL, 6, 4, 255, static_cast<s32>(chunk * 16), false, u64{7} << 16));
+    }
+    for (const OverlapForm& f : forms) p.words.push_back(ldst(shared ? K::Lds : K::Ldl, shared ? MxOp::LDS : MxOp::LDL, f.size, f.rd, f.ra, 0, false, guard_bits(r, 30)));
+    p.init = [=](Rng& rr, u32, u32 lane, Lane& l, const Global&) {
+        l.r[1] = lane * 16 + 512 * region;
+        for (const OverlapForm& f : forms) {
+            // inside a slot whose four words are defined, at the transfer's alignment
+            const u32 within = f.size == 6 ? 0 : (f.size == 5 ? 8 * rr.below(2) : 4 * rr.below(4));
+            l.r[f.ra] = shared ? ((lane + shift + rr.below(32)) % 32) * 16 + 512 * region + within : 16 * rr.below(4) + within;
+        }
+    };
+    return p;
+}
+Program shared_overlap(Rng& r) { return shared_or_local_overlap(r, true); }
+Program local_overlap(Rng& r) { return shared_or_local_overlap(r, false); }
+
 Program atoms_distinct(Rng& r) {
     Program p;
     p.name = "ATOMS (own word)";
@@ -398,7 +531,12 @@ Program atoms_distinct(Rng& r) {
     p.words.push_back({K::Atoms, enc(MxOp::ATOMS) | 12 | (u64{1} << 8) | (u64{5} << 20) | (u64{size} << 28) | (u64{word} << 30) | (u64{op} << 52) | guard_bits(r, 25)});
     p.words.push_back(barrier());
     p.words.push_back(ldst(K::Lds, MxOp::LDS, 4, 13, 1, static_cast<s32>(4 * word), false, u64{7} << 16));
-    p.init = [=](Rng&, u32, u32 lane, Lane& l, const Global&) { l.r[1] = lane * 16 + 512 * region; };
+    const bool oob = r.chance(30);  // M4d: some lanes' bases are past the shared array: no atomic for them, the old value is 0
+    p.init = [=](Rng&, u32, u32 lane, Lane& l, const Global&) {
+        l.r[1] = lane * 16 + 512 * region;
+        if (oob && lane % 5 == 2) l.r[1] = 4096 + lane * 16;
+        if (oob && lane % 7 == 4) l.r[1] = 0xFFFFFF00u + lane * 4;
+    };
     return p;
 }
 
@@ -644,8 +782,9 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
     };
     std::map<std::string, Tally> by_program;
     u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0, total_flush_only = 0;
+    // (The overlap programs come last: the programs before them draw the same random cases as before M4e, whatever is added; see the note in the M4e report on the divergent programs.)
     const std::function<Program(Rng&)> makers[] = {shared_roundtrip, local_roundtrip, global_roundtrip, atoms_distinct, atoms_shared, s2r_program, shfl_program, vote_program, fswz_program,
-                                                       divergent_guarded, divergent_if, divergent_if_else, divergent_exit, divergent_nested};
+                                                       divergent_guarded, divergent_if, divergent_if_else, divergent_exit, divergent_nested, global_overlap, shared_overlap, local_overlap, constant_overlap};
     for (const auto& make : makers) {
         for (u32 module = 0; module < kModules; ++module) {
             Program program = make(rng);
@@ -680,6 +819,7 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
             topt.force_dispatcher = variant.dispatcher;
             topt.maximal_reconvergence = variant.reconverge;
             topt.dispatcher_lockstep = variant.lockstep;
+            topt.sequential_writes = options.legacy_writes;  // the translation before M4e: the overlap programs fail (they stay inside the test buffer, so they cannot fault)
             const TranslateResult tr = translate_shader(stage, topt);
             if (!tr.ok) {
                 ++tally.declined;
@@ -698,7 +838,9 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
             global.base = buffer.address;
             global.words.resize(buffer.size / 4);
             for (u32& v : global.words) v = static_cast<u32>(wr.next());
+            if (program.prepare) program.prepare(wr, global);
             std::memcpy(buffer.mapped, global.words.data(), buffer.size);
+            std::memcpy(gpu.bank_words(kLdcBank), global.bank, sizeof global.bank);
             vmaFlushAllocation(vk().vma, buffer.allocation, 0, VK_WHOLE_SIZE);
             std::vector<Group> groups(kGroups);
             u32* mapped = gpu.test_words();

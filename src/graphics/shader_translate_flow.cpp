@@ -116,8 +116,15 @@ bool translate_io_inner(Tx& t, const MxInst& i) {
             const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1;
             const u32 address = static_cast<u32>(mx_bits(i.word, 20, 10));
             const bool patch = mx_bits(i.word, 31, 1) != 0, output = mx_bits(i.word, 32, 1) != 0;
-            for (u32 w = 0; w < words; ++w)
-                t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, tess ? t.tess_input_component(address + 4 * w, vertex, patch, output) : t.input_component(address + 4 * w));
+            // every word is read before any destination register is written: the vertex register of a tessellation evaluation stage is read again for each word, and the destination
+            // may be that register
+            u32 values[4];
+            for (u32 w = 0; w < words; ++w) {
+                values[w] = tess ? t.tess_input_component(address + 4 * w, vertex, patch, output) : t.input_component(address + 4 * w);
+                if (t.options.sequential_writes) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, values[w]);  // the translation before M4e (a diagnostic)
+            }
+            if (!t.options.sequential_writes)
+                for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, values[w]);
             return true;
         }
         case MxOp::AST: {
@@ -164,7 +171,13 @@ bool translate_io_inner(Tx& t, const MxInst& i) {
             };
             if (size >= 4) {
                 const u32 words = size == 4 ? 1 : (size == 5 ? 2 : 4);
-                for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, word_at(4 * w));
+                u32 values[4];  // every word is read before any destination register is written (the base register Ra may be a destination)
+                for (u32 w = 0; w < words; ++w) {
+                    values[w] = word_at(4 * w);
+                    if (t.options.sequential_writes) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, values[w]);  // the translation before M4e (a diagnostic)
+                }
+                if (!t.options.sequential_writes)
+                    for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, values[w]);
             } else {
                 // 8 and 16 bit loads: the word holding the byte or half, shifted down and (for S8, S16) sign-extended
                 const u32 byte_address = direct ? t.cu(static_cast<u32>(imm)) : t.iadd(t.ld_reg(i.ra()), t.cu(static_cast<u32>(imm)));

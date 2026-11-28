@@ -36,7 +36,8 @@ struct ShaderOptions {
     u32 threads = 3;           // --threads <n> (1 to 3): the threads that compile modules in --create and --check-flow (translation, validation and everything else stay on one)
     bool flush_compare = false;  // shader --translate --flush-compare: also the modules without the .FTZ flush tracking (SPIR-V bytes, and with --create the driver's time on each)
     u32 salt = 0;            // --salt <n>: every module of the run gets n in its header's generator word, so that the driver's shader cache misses (a cold compile time)
-    u32 hang_guard = 0;      // shader --translate --hang-guard <n>: the modules of `run --shader-guard`, written to data/local/shaders-guard with a budget of n blocks per invocation (shader_translate.h)
+    bool legacy_writes = false;  // shader --check-mem --legacy-writes: the translation before M4e (a load writes word w before it reads its address for word w + 1): a diagnostic, expected to fail
+    u32 hang_guard = 0;     // shader --translate --hang-guard <n>: the modules of `run --shader-guard`, written to data/local/shaders-guard with a budget of n blocks per invocation (shader_translate.h)
     std::string only;        // --only <text>: with --translate, stages whose hash starts with it; with --check-alu, opcodes whose name contains it
 };
 

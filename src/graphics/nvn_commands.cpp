@@ -488,11 +488,12 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
         // for ReportCounter, written by the Vulkan back end's completion thread once the GPU has passed the command (vk_queue.cpp), with the virtual
         // GPU clock (nanoseconds) as the timestamp. The driver gives the timestamp counter a command of its own (type 16 is a plain semaphore
         // release, sdk 0x47ba74); every other type selects a hardware counter (samples passed and so on), which counts what rendering did, so it
-        // stops the run until draws render (step 4 M4 answers it with Vulkan occlusion queries).
+        // stops the run, except the samples-passed counter (type 1), which the Vulkan back end answers with occlusion queries (step 4 M4e).
         const bool value_form = name == "ReportValue";
         const u32 first = at[1];
         const u64 address = u64_at(2);
-        const bool counts_rendering = !value_form && first != 16;
+        // The samples-passed counter (type 1) is answered by occlusion queries (vk_queue.cpp) unless `run --counters zero` asks for the zero.
+        const bool counts_rendering = !value_form && first != 16 && !(first == 1 && !nvn_options().zero_counters);
         if (counts_rendering) {
             // run --counters zero (a diagnostic, off by default): the report says 0, the answer of a GPU that drew nothing, and is counted
             if (!nvn_options().zero_counters) {

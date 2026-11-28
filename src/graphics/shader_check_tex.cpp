@@ -208,6 +208,27 @@ void pick_channels(Rng& r, u32& select, u32& rd2) {
     }
 }
 
+// M4e: an instruction reads all its sources (the coordinate and operand registers, R4, R5, R8, R9 here) before it writes any destination, so the destination registers may be
+// those sources. Most modules keep the destination apart (R12 on, as before); the rest put it over or beside the sources. Returns true when the destination was moved (the family's
+// name then says so, and `--only moved` runs just those).
+constexpr const char* kMoved = " (moved destination)";
+bool pick_compact_destination(Rng& r, u32& rd, u32& rd2) {  // two register pairs: (rd, rd + 1) and, unless rd2 is RZ, (rd2, rd2 + 1)
+    if (r.chance(40)) return false;
+    static const u32 first[] = {4, 5, 8, 9, 12};
+    static const u32 second[] = {4, 6, 8, 10, 12, 14};
+    rd = first[r.below(5)];
+    if (rd2 != 255)
+        do rd2 = second[r.below(6)];
+        while (rd2 <= rd + 1 && rd <= rd2 + 1);  // never the same registers as the first pair
+    return true;
+}
+bool pick_run_destination(Rng& r, u32& rd) {  // a run of up to four registers from rd on
+    if (r.chance(40)) return false;
+    static const u32 first[] = {4, 5, 6, 8, 10};
+    rd = first[r.below(5)];
+    return true;
+}
+
 // A texture, a level and a coordinate for one invocation, in range with room for an offset of one texel either way.
 struct Pick {
     u32 x, y, z, layer, level;
@@ -236,14 +257,14 @@ Program make_tlds(Rng& r) {
     const bool offsets = mode == 4 || mode == 12;
     const s32 ox = offsets ? static_cast<s32>(r.below(3)) - 1 : 0, oy = offsets ? static_cast<s32>(r.below(3)) - 1 : 0;
     const u32 packed = static_cast<u32>(ox & 15) | (static_cast<u32>(oy & 15) << 4);
-    u32 select, rd2;
+    u32 select, rd2, rd = 12;
     pick_channels(r, select, rd2);
-    p.family = "TLDS";
+    p.family = std::string("TLDS") + (pick_compact_destination(r, rd, rd2) ? kMoved : "");
     if (offsets) {
         p.words.push_back(mov32i(mode == 4 ? 8 : 9, packed));
         p.sets.push_back({mode == 4 ? 8 : 9, packed});
     }
-    p.words.push_back(enc(MxOp::TLDS) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_index(slot, 0)} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) | (u64{7} << 16));
+    p.words.push_back(enc(MxOp::TLDS) | rd | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_index(slot, 0)} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) | (u64{7} << 16));
     p.init = [=](Rng& rr, u32, Lane& l) {
         const Pick k = pick_texel(rr, t, offsets, offsets ? 3 : 4);
         switch (mode) {
@@ -271,7 +292,7 @@ Program make_tlds(Rng& r) {
         }
         x = static_cast<u32>(static_cast<s32>(x) + ox);
         y = static_cast<u32>(static_cast<s32>(y) + oy);
-        for (const auto& [reg, channel] : compact_results(select, 12, rd2)) out.r[reg] = bits(texel(x, y, z, layer, level, channel));
+        for (const auto& [reg, channel] : compact_results(select, rd, rd2)) out.r[reg] = bits(texel(x, y, z, layer, level, channel));
     };
     return p;
 }
@@ -284,10 +305,10 @@ Program make_texs(Rng& r) {
     const u32 slot = mode == 0 ? 0 : (mode >= 10 ? 3 : (mode >= 7 ? 2 : 1));
     const Tex t = kTex[slot];
     const u32 sampler = r.below(2);
-    u32 select, rd2;
+    u32 select, rd2, rd = 12;
     pick_channels(r, select, rd2);
-    p.family = "TEXS";
-    p.words.push_back(enc(MxOp::TEXS) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_index(slot, sampler)} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) |
+    p.family = std::string("TEXS") + (pick_compact_destination(r, rd, rd2) ? kMoved : "");
+    p.words.push_back(enc(MxOp::TEXS) | rd | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_index(slot, sampler)} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) |
                       (u64{7} << 16));
     // the explicit level of mode 3; the other modes sample level 0 here (lz, or implicit in a compute stage)
     p.init = [=](Rng& rr, u32, Lane& l) {
@@ -315,7 +336,7 @@ Program make_texs(Rng& r) {
             case 8: layer = in.r[4]; x = index(5, t.w); y = index(8, t.h); break;
             default: x = index(4, t.w); y = index(5, t.h); z = index(8, t.d); break;
         }
-        for (const auto& [reg, channel] : compact_results(select, 12, rd2)) out.r[reg] = bits(texel(x, y, z, layer, level, channel));
+        for (const auto& [reg, channel] : compact_results(select, rd, rd2)) out.r[reg] = bits(texel(x, y, z, layer, level, channel));
     };
     return p;
 }
@@ -333,7 +354,8 @@ Program make_tex_full(Rng& r, bool fetch) {
     const bool offsets = t.dim == T2D && r.chance(40);
     const s32 ox = offsets ? static_cast<s32>(r.below(3)) - 1 : 0, oy = offsets ? static_cast<s32>(r.below(3)) - 1 : 0;
     const u32 packed = static_cast<u32>(ox & 15) | (static_cast<u32>(oy & 15) << 4);
-    p.family = std::string(fetch ? "TLD" : "TEX") + (bindless ? "B" : "");
+    u32 rd = 12;
+    p.family = std::string(fetch ? "TLD" : "TEX") + (bindless ? "B" : "") + (pick_run_destination(r, rd) ? kMoved : "");
     // Rb: [handle (bindless)], [level], [offsets]
     u32 rb_next = 8;
     const u32 handle_reg = bindless ? rb_next++ : 0;
@@ -344,7 +366,7 @@ Program make_tex_full(Rng& r, bool fetch) {
         p.sets.push_back({offset_reg, packed});
     }
     const u32 dim_code = t.dim == T1D ? 0 : (t.dim == T2D ? 2 : (t.dim == T2A ? 3 : 4));
-    u64 w = enc(fetch ? MxOp::TLD : MxOp::TEX, bindless ? MxForm::Bindless : MxForm::None) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{dim_code} << 28) | (u64{mask} << 31) | (u64{7} << 51) | (u64{7} << 16);
+    u64 w = enc(fetch ? MxOp::TLD : MxOp::TEX, bindless ? MxForm::Bindless : MxForm::None) | rd | (u64{4} << 8) | (u64{8} << 20) | (u64{dim_code} << 28) | (u64{mask} << 31) | (u64{7} << 51) | (u64{7} << 16);
     if (fetch) {
         if (offsets) w |= u64{1} << 35;
         if (has_lod) w |= u64{1} << 55;
@@ -382,9 +404,9 @@ Program make_tex_full(Rng& r, bool fetch) {
         for (u32 c = 0; c < count; ++c) c3[c] = fetch ? in.r[a++] : static_cast<u32>(as_f(in.r[a++]) * static_cast<float>(sizes[c]));
         c3[0] = static_cast<u32>(static_cast<s32>(c3[0]) + ox);
         c3[1] = static_cast<u32>(static_cast<s32>(c3[1]) + oy);
-        u32 rd = 12;
+        u32 at = rd;
         for (u32 ch = 0; ch < 4; ++ch)
-            if (mask & (1u << ch)) out.r[rd++] = bits(texel(c3[0], c3[1], c3[2], layer, level, ch));
+            if (mask & (1u << ch)) out.r[at++] = bits(texel(c3[0], c3[1], c3[2], layer, level, ch));
     };
     return p;
 }
@@ -396,8 +418,9 @@ Program make_txq(Rng& r) {
     const u32 slot = r.below(4);
     const Tex t = kTex[slot];
     const u32 mask = 1 + r.below(15);
-    p.family = bindless ? "TXQB" : "TXQ";
-    u64 w = enc(MxOp::TXQ, bindless ? MxForm::Bindless : MxForm::None) | 12 | (u64{4} << 8) | (u64{1} << 22) | (u64{mask} << 31) | (u64{7} << 16);
+    u32 rd = 12;
+    p.family = std::string(bindless ? "TXQB" : "TXQ") + (pick_run_destination(r, rd) ? kMoved : "");
+    u64 w = enc(MxOp::TXQ, bindless ? MxForm::Bindless : MxForm::None) | rd | (u64{4} << 8) | (u64{1} << 22) | (u64{mask} << 31) | (u64{7} << 16);
     if (!bindless) w |= u64{handle_index(slot, 0)} << 36;
     p.words.push_back(w);
     const u32 handle = handle_value(slot, 0);
@@ -414,9 +437,9 @@ Program make_txq(Rng& r) {
         const u32 level = in.r[bindless ? 5 : 4];
         // x the width, y the height, z the depth or the layers (1 for a 2D image), w the number of levels; a 1D image has no height or depth
         u32 values[4] = {level_size(t.w, level), t.dim == T1D ? 0 : level_size(t.h, level), t.dim == T1D ? 0 : (t.dim == T2A ? t.layers : (t.dim == T3D ? level_size(t.d, level) : 1)), t.levels};
-        u32 rd = 12;
+        u32 at = rd;
         for (u32 k = 0; k < 4; ++k)
-            if (mask & (1u << k)) out.r[rd++] = values[k];
+            if (mask & (1u << k)) out.r[at++] = values[k];
     };
     return p;
 }
@@ -425,9 +448,9 @@ Program make_txq(Rng& r) {
 Program make_tld4s(Rng& r) {
     Program p;
     const u32 component = r.below(4), sampler = r.below(2);
-    const u32 rd2 = r.chance(70) ? 14 : 255;
-    p.family = "TLD4S";
-    p.words.push_back(enc(MxOp::TLD4S) | 12 | (u64{4} << 8) | (u64{5} << 20) | (u64{rd2} << 28) | (u64{handle_index(1, sampler)} << 36) | (u64{component} << 52) | (u64{7} << 16));  // bit 55 clear: f32
+    u32 rd2 = r.chance(70) ? 14 : 255, rd = 12;
+    p.family = std::string("TLD4S") + (pick_compact_destination(r, rd, rd2) ? kMoved : "");
+    p.words.push_back(enc(MxOp::TLD4S) | rd | (u64{4} << 8) | (u64{5} << 20) | (u64{rd2} << 28) | (u64{handle_index(1, sampler)} << 36) | (u64{component} << 52) | (u64{7} << 16));  // bit 55 clear: f32
     p.init = [](Rng& rr, u32, Lane& l) {
         const u32 i = rr.below(15), j = rr.below(15);  // the footprint covers texels i, i + 1 and j, j + 1: the coordinate is the corner between them
         l.r[4] = bits(static_cast<float>(i + 1) / 16.0f);
@@ -437,11 +460,11 @@ Program make_tld4s(Rng& r) {
         const u32 i = static_cast<u32>(as_f(in.r[4]) * 16.0f) - 1, j = static_cast<u32>(as_f(in.r[5]) * 16.0f) - 1;
         // the gather order of the API: (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j)
         const float v[4] = {texel(i, j + 1, 0, 0, 0, component), texel(i + 1, j + 1, 0, 0, 0, component), texel(i + 1, j, 0, 0, 0, component), texel(i, j, 0, 0, 0, component)};
-        out.r[12] = bits(v[0]);
-        out.r[13] = bits(v[1]);
+        out.r[rd] = bits(v[0]);
+        out.r[rd + 1] = bits(v[1]);
         if (rd2 != 255) {
-            out.r[14] = bits(v[2]);
-            out.r[15] = bits(v[3]);
+            out.r[rd2] = bits(v[2]);
+            out.r[rd2 + 1] = bits(v[3]);
         }
     };
     return p;
@@ -460,7 +483,8 @@ Program make_tld4(Rng& r) {
             oy[j] = static_cast<s32>(r.below(9)) - 4;
             packed[j >> 1] |= (static_cast<u32>(ox[j]) & 0xFF) << ((j & 1) * 16) | (static_cast<u32>(oy[j]) & 0xFF) << ((j & 1) * 16 + 8);
         }
-    p.family = ptp ? "TLD4.PTP" : "TLD4";
+    u32 rd = 12;
+    p.family = std::string(ptp ? "TLD4.PTP" : "TLD4") + (pick_run_destination(r, rd) ? kMoved : "");
     if (ptp) {
         p.words.push_back(mov32i(8, packed[0]));
         p.words.push_back(mov32i(9, packed[1]));
@@ -469,7 +493,7 @@ Program make_tld4(Rng& r) {
     }
     // TLD4 Rd, Ra, Rb: Ra the coordinates, Rb the offsets; dim 2D at 28, the channels at 31, the handle at 36, nodep 49, the always-true predicate result at 51, the offset mode
     // (0 none, 2 PTP) at 54 and the component at 56
-    p.words.push_back(enc(MxOp::TLD4) | 12 | (u64{4} << 8) | (u64{8} << 20) | (u64{2} << 28) | (u64{mask} << 31) | (u64{handle_index(1, sampler)} << 36) | (u64{1} << 49) | (u64{7} << 51) |
+    p.words.push_back(enc(MxOp::TLD4) | rd | (u64{4} << 8) | (u64{8} << 20) | (u64{2} << 28) | (u64{mask} << 31) | (u64{handle_index(1, sampler)} << 36) | (u64{1} << 49) | (u64{7} << 51) |
                       (u64{ptp ? 2u : 0u} << 54) | (u64{component} << 56) | (u64{7} << 16));
     p.init = [](Rng& rr, u32, Lane& l) {
         const u32 i = rr.below(15), j = rr.below(15);
@@ -485,9 +509,9 @@ Program make_tld4(Rng& r) {
             const s32 x = std::min(std::max(fx[k] + ox[k], 0), 15), y = std::min(std::max(fy[k] + oy[k], 0), 15);
             v[k] = texel(static_cast<u32>(x), static_cast<u32>(y), 0, 0, 0, component);
         }
-        u32 rd = 12;
+        u32 at = rd;
         for (u32 ch = 0; ch < 4; ++ch)
-            if (mask & (1u << ch)) out.r[rd++] = bits(v[ch]);
+            if (mask & (1u << ch)) out.r[at++] = bits(v[ch]);
     };
     return p;
 }
@@ -590,9 +614,11 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
                 continue;
             }
             for (u32 index = 0; index < lanes.size(); ++index) {
-                Lane want = lanes[index];
-                program.expect(lanes[index], want);
-                for (const auto& [reg, value] : program.sets) want.r[reg] = value;
+                // the registers the instruction sees: the lane's, then the constants the program's own MOV32I words leave (a destination may be one of those registers)
+                Lane seen = lanes[index];
+                for (const auto& [reg, value] : program.sets) seen.r[reg] = value;
+                Lane want = seen;
+                program.expect(seen, want);
                 const u32* at = mapped + u64{index} * kStride;
                 ++tally.cases;
                 ++total_cases;

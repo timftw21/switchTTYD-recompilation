@@ -30,6 +30,7 @@ enum VkCounterId : u32 {
     kVcUniformUpdates, kVcBarriers, kVcRenderPasses, kVcDrawsNotRendered, kVcDispatchesNotRendered, kVcStateCommands,
     kVcImagesCreated, kVcImagesShared, kVcAliasUnserved, kVcAstcImages, kVcAstcBlocks, kVcUploads, kVcUploadBytes, kVcUploadsSkippedClean,
     kVcWriteWatchChecks, kVcWriteWatchDirtyPages, kVcScreenshots, kVcReports, kVcFences, kVcGpuWaits, kVcDraws, kVcDispatches,
+    kVcOcclusionScopes, kVcOcclusionResets, kVcOcclusionReports, kVcOcclusionReportsNonzero, kVcOcclusionSamples,
     kVcCount
 };
 void vk_count(VkCounterId id, u64 n = 1);

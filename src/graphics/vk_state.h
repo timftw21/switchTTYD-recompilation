@@ -97,6 +97,8 @@ struct RecordState {
     std::vector<Target> colors;
     Target depth;
     bool rendering = false;
+    bool query_open = false;  // an occlusion query is active in the rendering scope (the samples-passed counter, vk_queue.cpp)
+    u32 query_slot = 0;
     VkRect2D area{};
     u32 layers = 1;
     s32 scissor[4] = {0, 0, 0, 0};  // the first scissor, for the clears

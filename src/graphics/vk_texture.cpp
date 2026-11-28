@@ -381,7 +381,10 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     VkImageUsageFlags usage = usage_for(img->format, info, &storage);
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) texture_stop(t, std::format("the Vulkan format {} cannot be a transfer destination", static_cast<int>(img->format)));
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (img->cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0);
+    // A square 2D array of six layers or more can be looked at as a cube (the game's texture descriptors choose the view's target, not the texture: a view of type cube over an image
+    // that was not made cube-compatible is VUID-VkImageViewCreateInfo-image-01003), so every such image is made cube-compatible.
+    const bool could_be_cube = img->type == VK_IMAGE_TYPE_2D && img->layers >= 6 && img->width == img->height && img->samples == VK_SAMPLE_COUNT_1_BIT;
+    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (img->cube || could_be_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0);
     ci.imageType = img->type;
     ci.format = img->format;
     ci.extent = {img->width, img->height, img->depth};

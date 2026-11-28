@@ -198,8 +198,9 @@ Addresses are sdk offsets unless they name main.
 - **Counters:** present ~250 reports counter type 1 32 times in one frame.
   The driver treats type 16 as the timestamp (0x47ba6c) and 15 as ZCull
   statistics, and looks every other type up in a table (0xb39c00), so type 1
-  counts rendering. Until Vulkan queries answer it, the run stops there;
-  `run --counters zero` is an opt-in diagnostic that writes 0 and says so in
+  counts rendering: samples passed. Vulkan occlusion queries now answer it,
+  one per rendering scope after the game's first reset. `run --counters
+  zero` is still there as an opt-in diagnostic that writes 0 and says so in
   the report.
 - **Shader stages:** the 289 BNSH files hold 33,668 variations and 63,794 stage
   records, but only 10,675 distinct code blobs: 2,593 vertex, 7,219 pixel, 861
@@ -346,13 +347,29 @@ Addresses are sdk offsets unless they name main.
 - **GPU addresses:** a pool's GPU address is the Vulkan device address of the
   buffer that holds it, so addresses a shader reads from memory (LDG, STG)
   are real. They change from run to run; captures record pool offsets.
-- **Device loss at present 249:** the first run with real draws lost the GPU
-  near present 249 and left Vulkan unusable until a driver reset. The cause is
-  not yet known. The draw path had two defects that could do it, both fixed
-  before the next run: global texture descriptors were rewritten under
-  running work, and array entries nothing had written were undefined. The
-  first compute stage reads a light list through storage buffers, which no
-  robustness feature covers.
+- **The GPU fault at present 248:** a translator bug. A multi-word load
+  wrote each destination register before computing the next word's address,
+  so a load whose destination overlaps its own address registers (such as
+  `LDG.E.64 R2, [R2]`) read its later words through an address built from
+  the loaded data. 13,879 LDG words in 3,566 stages, and 57 register-based
+  LDC words, have such an overlap. The first scene change (present 247) runs
+  a compute stage with one, and the wild address faulted the GPU every time.
+  Every instruction now reads all its sources before writing any
+  destination, and check-mem has overlap cases that fail on the old order.
+  The guarded modules always loaded into temporaries first, which is why
+  they never faulted.
+- **Bounds:** texture handles the runtime didn't write at a constant c2
+  offset (6,511 sites in 2,672 stages) are clamped to a reserved null
+  descriptor. Dynamic local-memory accesses (1,036 sites in 74 stages) and
+  shared-memory accesses (17,589 sites in 821 stages) read 0 or do nothing
+  past their arrays. In 600 guarded presents, no index or offset went past
+  its array.
+- **Integer vertex attributes:** some draws feed UINT or SINT attribute
+  formats to vertex stages, which then read the raw integer. The runtime
+  makes a variant of the stage with those inputs declared as integer
+  vectors (4 variants in 600 presents). Some pixel stages read a location
+  their vertex stage never writes (102 draws in 600 presents); the vertex
+  variant then writes 0 there.
 - **Denormals on the reference GPU:** the driver (621.40) offers neither the
   flush nor the preserve mode for 32-bit floats, and in practice flushes
   everywhere. `.FTZ` is written out in each module. Skipping flushes of
@@ -389,7 +406,8 @@ Addresses are sdk offsets unless they name main.
   tolerances (mean error 6, 2 % bad pixels, PSNR 26 dB) are still to be
   calibrated.
 - **Audio output:** the renderer's first device sink gives one quantum of
-  240 frames of 16-bit stereo at 48 kHz every 5 ms. In play it goes through
+  240 frames of 16-bit audio at 48 kHz every 5 ms, in 6 channels (5.1) in
+  the game; the audio self-test's sink is stereo. In play it goes through
   a lock-free ring to an SDL3 audio stream, with about 3 quanta (15 ms) of
   latency in tests on SDL's disk driver, bit for bit. A real device has not
   been tested yet. At start the renderer delivers its first quanta faster

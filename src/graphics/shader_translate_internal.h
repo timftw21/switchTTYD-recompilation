@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -210,6 +211,15 @@ struct Tx {
     // The global memory guard: a bool, true when the 64-bit address range [address, address + bytes) is in one of the stage's storage ranges or in a live pool; false after it has
     // reported the access (kind 1 load, 2 store) in the buffer. `instruction_offset` is the instruction's offset in the blob.
     u32 guard_global_ok(u32 address64, u32 bytes, u32 kind, u32 instruction_offset);
+    // Bounds hardening (M4d). A texture handle that does not come from a constant offset of bank 2 (a register, a bank-2 word read with a register offset, memory) names an
+    // index the runtime never checked: `clamp_index` sends an index at or past `last` (the reserved element of the array, never written, a null descriptor) to `last`, which Maxwell
+    // reads as an invalid header (zeros) and Vulkan as a null descriptor, and in guard mode also flags 3 in the guard buffer. `bounds_note` is that flag alone: if `condition`, words 16
+    // to 20 of the buffer (byte 64 on) get the stage's tag, the instruction's offset in the blob, the kind, the offending value and the limit, and word 0 becomes 3.
+    // Kinds: 1 texture index, 4 local load, 5 local store, 6 shared load, 7 shared store, 8 shared atomic.
+    std::set<u32> c2_static_ids;                                // the words read from bank 2 at a constant offset: handles the runtime wrote and checked
+    u32 clamp_index(u32 index, u32 last, u32 kind);
+    void bounds_note(u32 condition, u32 kind, u32 value, u32 limit);
+    void guard_store_word(u32 byte_offset, u32 value);
     u32 t_v2s32 = 0, t_v3s32 = 0, t_v3f32 = 0;
     u32 p_phys_u32 = 0, p_func_arr = 0;
     u32 sampled_var[6] = {}, sampler_var = 0, storage_var[5] = {}, type_table_var = 0;

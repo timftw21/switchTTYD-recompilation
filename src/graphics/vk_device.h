@@ -15,6 +15,7 @@
 #include <vk_mem_alloc.h>
 
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -49,6 +50,7 @@ struct VkContext {
     // --robust-images off` is for measuring), the NVIDIA diagnostic checkpoints (the last command the GPU reached after a device loss) and VK_EXT_device_fault (the address of
     // a fault), each enabled when the device offers it.
     bool robust_images = false, checkpoints = false, device_fault = false;
+    bool occlusion_precise = false;   // occlusionQueryPrecise: the samples-passed counter's queries count samples, not "some or none"
     bool tess_domain_origin = false;  // extendedDynamicState3TessellationDomainOrigin: set per draw that has a tessellation stage (when the device lacks it, the origin is the default)
     // What a shader object's binary (vkGetShaderBinaryDataEXT) is valid for: it can be loaded again on a device with the same UUID and version.
     u8 shader_binary_uuid[VK_UUID_SIZE] = {};
@@ -70,7 +72,8 @@ void vk_report(JsonWriter& json);
 // Validation messages seen (VK_LAYER_KHRONOS_validation, with --vk-validation): by severity, and the text of the first few errors.
 struct VkValidationCounts {
     u64 errors = 0, warnings = 0, infos = 0;
-    std::vector<std::string> first_errors;
+    std::vector<std::string> first_errors, first_warnings;  // the first text of each distinct message id, up to a dozen of each
+    std::map<std::string, u64> ids;                         // "error <id>" or "warning <id>" -> how many times
 };
 VkValidationCounts vk_validation_counts();
 

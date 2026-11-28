@@ -92,7 +92,11 @@ u32 Tx::image_of(u32 dim, u32 handle) {
         if (dim == D1) m.capability(spv::Capability::Sampled1D);
         if (dim == DCA) m.capability(spv::Capability::SampledCubeArray);
     }
-    const u32 index = and_(handle, cu(0xFFFFF));
+    u32 index = and_(handle, cu(0xFFFFF));
+    if (!c2_static_ids.contains(handle)) {  // a handle from a register, from memory or from bank 2 at a register offset: the runtime never checked it
+        ++result.iface.untrusted_texture_sites;
+        index = clamp_index(index, kSampledArrayCount - 1, 1);
+    }
     m.decorate(index, spv::Decoration::NonUniform);
     const u32 image = image_type(dim);
     const u32 chain = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::UniformConstant, image), {sampled_var[dim], index});
@@ -268,13 +272,19 @@ void op_ldg(Tx& t, const MxInst& i) {
         for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, t.m.op(spv::Op::OpLoad, t.t_u32, {vars[w]}));
         return;
     }
+    // Every word is loaded before any destination register is written: the destination may be the address pair (LDG.E.64 R2, [R2]), and a word written first would be read back as the
+    // address of the next (the plain translation of M3b and M4 wrote word w before it computed word w + 1: a wild address, found by the 248 fault). The guarded path above has always
+    // loaded into temporaries first.
+    u32 values[4];
     for (u32 w = 0; w < words; ++w) {
-        const u32 value = guarded_value(t, [&] {
+        values[w] = guarded_value(t, [&] {
             const u32 pointer = t.global_pointer(global_address(t, i, 4 * w));
             return t.m.op(spv::Op::OpLoad, t.t_u32, {pointer, static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
         });
-        t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, value);
+        if (t.options.sequential_writes) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, values[w]);  // the translation before M4e (a diagnostic)
     }
+    if (!t.options.sequential_writes)
+        for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, values[w]);
 }
 
 void op_stg(Tx& t, const MxInst& i) {
@@ -321,13 +331,40 @@ void op_local_or_shared(Tx& t, const MxInst& i) {
         t.note_unsupported(std::format("{} outside a compute stage", shader_op_name(i)));
         return;
     }
+    // A register base makes the access dynamic (the offset alone, from RZ, is a constant the stage's local size covers): an index past the array reads 0, and a store past it is not
+    // made. (Before M4d the index was clamped to the last word, which could not fault and could overwrite that word.)
+    const bool dynamic = i.ra() != kMxRZ;
+    if (dynamic) ++(shared ? t.result.iface.dynamic_shared_sites : t.result.iface.dynamic_local_sites);
     if (!load) t.begin_guarded();
+    u32 loaded[4] = {};  // a load reads every word before any destination register is written (the destination may be the address register)
     for (u32 w = 0; w < words; ++w) {
         const u32 address = byte_address_of(t, i, 4 * w);
         const u32 pointer = shared ? t.shared_ptr(address) : t.local_ptr(address);
-        if (load) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, t.m.op(spv::Op::OpLoad, t.t_u32, {pointer}));
-        else t.m.op_void(spv::Op::OpStore, {pointer, t.ld_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w)});
+        u32 ok = 0, word_index = 0, limit = 0;
+        if (dynamic) {
+            word_index = t.shr(address, t.c2);
+            limit = shared ? t.shared_words : t.cu(t.local_words);
+            ok = t.ult(word_index, limit);
+            t.bounds_note(t.band(t.bnot(ok), t.guard()), load ? (shared ? 6 : 4) : (shared ? 7 : 5), word_index, limit);
+        }
+        if (load) {
+            const u32 value = t.m.op(spv::Op::OpLoad, t.t_u32, {pointer});
+            loaded[w] = dynamic ? t.sel(ok, value, t.c0) : value;
+            if (t.options.sequential_writes) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, loaded[w]);  // the translation before M4e (a diagnostic)
+        } else if (dynamic) {
+            const u32 store_label = t.m.new_id(), merge = t.m.new_id();
+            t.m.selection_merge(merge);
+            t.m.branch_conditional(ok, store_label, merge);
+            t.m.label(store_label);
+            t.m.op_void(spv::Op::OpStore, {pointer, t.ld_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w)});
+            t.m.branch(merge);
+            t.m.label(merge);
+        } else {
+            t.m.op_void(spv::Op::OpStore, {pointer, t.ld_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w)});
+        }
     }
+    if (load && !t.options.sequential_writes)
+        for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, loaded[w]);
     if (!load) t.end_guarded();
 }
 
@@ -345,7 +382,8 @@ void op_atoms(Tx& t, const MxInst& i) {
         return;
     }
     const s32 offset = static_cast<s32>(mx_sbits(i.word, 30, 22)) * 4;
-    const u32 pointer = t.shared_ptr(t.iadd(t.ld_reg(i.ra()), t.cu(static_cast<u32>(offset))));
+    const u32 address = t.iadd(t.ld_reg(i.ra()), t.cu(static_cast<u32>(offset)));
+    const u32 pointer = t.shared_ptr(address);
     const u32 value = t.ld_reg(i.rb());
     const u32 scope = t.cu(2), semantics = t.c0;  // Workgroup, relaxed
     spv::Op code;
@@ -358,6 +396,24 @@ void op_atoms(Tx& t, const MxInst& i) {
         case 7: code = spv::Op::OpAtomicXor; break;
         case 8: code = spv::Op::OpAtomicExchange; break;
         default: t.note_unsupported(std::format("ATOMS operation {}", op)); return;
+    }
+    if (i.ra() != kMxRZ) {
+        // a register base: an index past the shared array makes no atomic and the old value is 0 (bounds hardening); the atomic itself runs only for the invocations whose guard holds
+        ++t.result.iface.dynamic_shared_sites;
+        const u32 word_index = t.shr(address, t.c2), ok = t.ult(word_index, t.shared_words);
+        t.bounds_note(t.band(t.bnot(ok), t.guard()), 8, word_index, t.shared_words);
+        const u32 var = t.m.local_variable(t.p_func_u32, t.c0);
+        t.begin_guarded();
+        const u32 run_label = t.m.new_id(), merge = t.m.new_id();
+        t.m.selection_merge(merge);
+        t.m.branch_conditional(ok, run_label, merge);
+        t.m.label(run_label);
+        t.m.op_void(spv::Op::OpStore, {var, t.m.op(code, t.t_u32, {pointer, scope, semantics, value})});
+        t.m.branch(merge);
+        t.m.label(merge);
+        t.end_guarded();
+        t.st_reg(i.rd(), t.m.op(spv::Op::OpLoad, t.t_u32, {var}));
+        return;
     }
     // A guarded atomic runs only for the invocations whose guard holds (the others must not touch the word); its result comes out of the guarded region through a variable.
     t.st_reg(i.rd(), guarded_value(t, [&] { return t.m.op(code, t.t_u32, {pointer, scope, semantics, value}); }));
@@ -840,6 +896,36 @@ u32 Tx::guard_global_ok(u32 address, u32 bytes, u32 kind, u32 instruction_offset
     m.branch(done_label);
     m.label(done_label);
     return m.op(spv::Op::OpLoad, t_bool, {ok_var});
+}
+
+// ---- bounds hardening (M4d) -------------------------------------------------------------------------------------------------------------------------------
+//
+// The guard buffer's words 16 to 20 (bytes 64 to 83): the tag of the stage, the instruction's offset in the blob, the kind (see shader_translate_internal.h), the offending value and
+// the limit it was held to; word 0 becomes 3, and vk_diag_guard_check names it at the next submit. Only a module built with the hang guard writes them.
+void Tx::guard_store_word(u32 byte_offset, u32 value) {
+    m.op_void(spv::Op::OpStore, {guard_word_pointer(cu(byte_offset)), value, static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
+}
+
+void Tx::bounds_note(u32 condition, u32 kind, u32 value, u32 limit) {
+    if (!options.hang_guard) return;
+    const u32 note_label = m.new_id(), merge = m.new_id();
+    m.selection_merge(merge);
+    m.branch_conditional(condition, note_label, merge);
+    m.label(note_label);
+    guard_store_word(64, cu(options.hang_guard_tag));
+    guard_store_word(68, cu(static_cast<u32>(inst->offset) + stage.code_start));
+    guard_store_word(72, cu(kind));
+    guard_store_word(76, value);
+    guard_store_word(80, limit);
+    guard_store_word(0, cu(3));
+    m.branch(merge);
+    m.label(merge);
+}
+
+u32 Tx::clamp_index(u32 index, u32 last, u32 kind) {
+    const u32 over = m.op(spv::Op::OpUGreaterThanEqual, t_bool, {index, cu(last)});  // the reserved element or beyond
+    bounds_note(band(over, guard()), kind, index, cu(last));
+    return sel(over, cu(last), index);
 }
 
 void Tx::flow_block_start(u32 block) {

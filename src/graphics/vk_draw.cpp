@@ -473,7 +473,9 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
     // the textures: prepared (the render pass ends when one has work to record), then their views written
     std::vector<std::pair<Registered, bool>> textures;
     for (const Item& item : items) {
-        if (item.id >= (item.image ? kStorageCount : kSampledCount)) vk_stop("texture", std::format("the {} id {} is past the {} the global set holds", item.image ? "image" : "texture", item.id, item.image ? kStorageCount : kSampledCount));
+        // the last element of each array is reserved: never written, a null descriptor, where the modules send an untrusted index past the array (shader_translate.h)
+        if (item.id >= (item.image ? kStorageCount : kSampledCount) - 1)
+            vk_stop("texture", std::format("the {} id {} is past the {} the global set holds (the last element is reserved as a null descriptor)", item.image ? "image" : "texture", item.id, (item.image ? kStorageCount : kSampledCount) - 1));
         textures.emplace_back(registered_texture(d, item.id, item.image ? "an image handle" : "a texture handle"), item.image);
     }
     // The sampled arrays are float arrays (the translator reads every texture as float): an integer-format texture sampled through them is not read right, so it stops the run by name.
@@ -706,6 +708,8 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
     vkCmdSetPolygonModeEXT(cb, fill);
     vkCmdSetDepthClampEnableEXT(cb, d.depth_clamp ? VK_TRUE : VK_FALSE);
     vkCmdSetDepthClipEnableEXT(cb, d.depth_clamp ? VK_FALSE : VK_TRUE);
+    vkCmdSetDepthClipNegativeOneToOneEXT(cb, VK_FALSE);  // the depth mode is NEAR_IS_ZERO (checked below): clip depth is 0 to w, Vulkan's own
+    vkCmdSetAlphaToOneEnableEXT(cb, VK_FALSE);           // NVN has no alpha-to-one
     vkCmdSetProvokingVertexModeEXT(cb, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
     {
         const u32 enables = bits(polygon, 15, 4);
@@ -825,8 +829,8 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
         bool integer = false;
         std::string why;
         if (!vk_vertex_format(a.format, format, integer, why)) vk_stop("draw", std::format("vertex attribute {}: {}", i, why));
-        if (integer) vk_stop("draw", std::format("vertex attribute {} has the integer format {}: the translator declares its inputs as floats", i, a.format));
-        note_value("vertex attribute format", a.format);
+        // an integer format: the vertex stage was made as the variant that declares this input as an integer vector (integer_inputs, vk_shader_vertex_variant)
+        note_value(integer ? "vertex attribute format (integer)" : "vertex attribute format", a.format);
         VkVertexInputAttributeDescription2EXT& out = attributes[attribute_count++];
         out = {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT};
         out.location = i;
@@ -1144,6 +1148,41 @@ void vk_draw_render_targets_set(VkQueueData& q) {
 
 namespace {
 
+bool signed_integer_format(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT: return true;
+        default: return false;
+    }
+}
+
+// The generic locations the vertex stage reads whose attribute has an integer format: bit n of `unsigned_mask` (UINT) or `signed_mask` (SINT).
+void integer_vertex_inputs(const DrawState& d, const ShaderRow& vertex, u32& unsigned_mask, u32& signed_mask) {
+    for (u32 i = 0; i < d.attrib_count && i < 32; ++i) {
+        if (!(vertex.input_locations & (1u << i)) || d.attrib[i].format == 0) continue;
+        VkFormat format;
+        bool integer = false;
+        std::string why;
+        if (!vk_vertex_format(d.attrib[i].format, format, integer, why) || !integer) continue;
+        (signed_integer_format(format) ? signed_mask : unsigned_mask) |= 1u << i;
+    }
+}
+
+// The buffers a stage reads through the driver's banks, for the command's note in the ring (and so in the crash forensics file): its storage slots (c0) and the uniform buffers of the banks it reads.
+void note_bindings(VkDiagCommand& note, const DrawState& d, u32 nvn_stage, const ShaderRow& row) {
+    const StageBinding& b = d.stage[nvn_stage];
+    for (const u32 offset : row.c0) {
+        const u32 slot = offset / 16 - kStorageBase[nvn_stage];
+        if (slot >= 16 || !b.storage[slot].bound || note.storage_count >= 4) continue;
+        bool seen = false;
+        for (u32 i = 0; i < note.storage_count; ++i) seen |= note.storage[i].index == slot;
+        if (!seen) note.storage[note.storage_count++] = {slot, b.storage[slot].address, b.storage[slot].size};
+    }
+    for (u32 bank = 3; bank < 18 && note.uniform_count < 3; ++bank)
+        if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.uniform[note.uniform_count++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size};
+}
+
 const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {
     const ShaderRow* row = d.program[stage];
     if (!row) vk_stop("draw", std::format("a draw with no {} stage bound", what));
@@ -1242,8 +1281,15 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     const ShaderRow* tess_eval = d.program[4];
     if (d.program[2] || d.program[3]) vk_stop("draw", "a draw with a geometry or a tessellation control stage bound is not built (the game's programs have none)");
     if ((draw.mode == 14) != (tess_eval != nullptr)) vk_stop("draw", std::format("a draw of the NVN primitive {} with {} tessellation evaluation stage bound (patches need one, and nothing else takes one)", draw.mode, tess_eval ? "a" : "no"));
-    // The shader objects first (the first draw of a stage waits for its compile in a headless run), then the textures: preparing them ends the render pass when it has work.
-    const VkShaderEXT vertex_object = vk_shader_object(vertex, true);
+    // The shader objects first (the first draw of a stage waits for its compile in a headless run), then the textures: preparing them ends the render pass when it has work. A vertex
+    // stage whose attributes have integer formats is the variant of it that declares those inputs as integers.
+    u32 unsigned_inputs = 0, signed_inputs = 0;
+    integer_vertex_inputs(d, vertex, unsigned_inputs, signed_inputs);
+    // A pixel stage that reads a location the vertex stage never writes: Vulkan's interface match wants the output to exist, so the vertex stage is the variant that writes 0.0 there.
+    const u32 missing_outputs = pixel && !tess_eval ? pixel->input_locations & ~vertex.output_locations : 0;
+    for (u32 location = 0; location < 32; ++location)
+        if ((missing_outputs >> location) & 1) note_value("pixel input the vertex stage does not write (location)", location);
+    const VkShaderEXT vertex_object = vk_shader_object(vk_shader_vertex_variant(vertex, unsigned_inputs, signed_inputs, missing_outputs), true);
     const VkShaderEXT pixel_object = pixel ? vk_shader_object(*pixel, true) : VK_NULL_HANDLE;
     const VkShaderEXT tess_eval_object = tess_eval ? vk_shader_object(*tess_eval, true) : VK_NULL_HANDLE;
     const VkShaderEXT tess_control_object = tess_eval ? tess_control_object_for(d.patch_size, tess_eval->input_locations) : VK_NULL_HANDLE;
@@ -1297,6 +1343,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         note.c = static_cast<u32>(draw.base_vertex);
         note.d = draw.mode;
         note.queue = q.index;
+        note_bindings(note, d, 0, vertex);
         vk_diag_mark(cb, note);
     }
     if (draw.indexed) {
@@ -1351,6 +1398,7 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
         note.b = at[2];
         note.c = at[3];
         note.queue = q.index;
+        note_bindings(note, d, 5, compute);
         vk_diag_mark(cb, note);
     }
     vkCmdDispatch(cb, at[1], at[2], at[3]);

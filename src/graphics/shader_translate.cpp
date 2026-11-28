@@ -197,7 +197,9 @@ u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
     // what the runtime has to put in the driver's own banks (c0 and c2): the offsets a stage reads, for the index and the draw (shader_translate.h)
     std::vector<u32>* seen = bank == 0 ? &result.iface.c0_offsets : (bank == 2 ? &result.iface.c2_offsets : nullptr);
     if (seen && std::find(seen->begin(), seen->end(), byte_offset) == seen->end()) seen->push_back(byte_offset);
-    return bank_load(bank, cu(byte_offset));
+    const u32 word = bank_load(bank, cu(byte_offset));
+    if (bank == 2) c2_static_ids.insert(word);  // a handle the runtime wrote at this offset and checked (the bounds hardening trusts it)
+    return word;
 }
 
 u32 Tx::cbuf_word_dynamic(u32 bank, u32 byte_offset_id) {
@@ -331,6 +333,24 @@ u32 Tx::input_component(u32 address) {
             auto it = std::find_if(iface.inputs.begin(), iface.inputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; });
             if (it == iface.inputs.end()) iface.inputs.push_back({a.location, 0, 0});
             std::find_if(iface.inputs.begin(), iface.inputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; })->component_mask |= 1u << a.component;
+            if (a.location < 32 && (((options.unsigned_inputs | options.signed_inputs) >> a.location) & 1)) {
+                // an integer attribute (TranslateOptions::unsigned_inputs / signed_inputs): the input is declared as the integer vector the format needs and the word is the integer itself
+                const bool as_signed = (options.signed_inputs >> a.location) & 1;
+                const u32 element = as_signed ? t_s32 : t_u32;
+                u32 var;
+                if (const auto found = generic_in.find(a.location); found != generic_in.end()) {
+                    var = found->second.var;
+                } else {
+                    const u32 vec = m.type_vector(element, 4);
+                    var = m.global_variable(m.type_pointer(spv::StorageClass::Input, vec), spv::StorageClass::Input);
+                    m.decorate(var, spv::Decoration::Location, {a.location});
+                    interface_ids.push_back(var);
+                    generic_in[a.location] = Io{var, vec, 4};
+                }
+                const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, element), {var, cu(a.component)});
+                const u32 value = m.op(spv::Op::OpLoad, element, {ptr});
+                return as_signed ? as_u(value) : value;
+            }
             const u32 var = io_var(generic_in, a.location, true, false, false, false);
             const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {var, cu(a.component)});
             return f_to_bits(m.op(spv::Op::OpLoad, t_f32, {ptr}));
@@ -384,6 +404,13 @@ u32 Tx::frag_coord_component(u32 component) {
 // an undefined element can clip), and every element is set to 0.0 so that one written on only some paths is defined on all.
 void Tx::prepare_outputs() {
     if (stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::TessEval) return;
+    // Outputs the draw's pixel stage reads and this stage never writes (TranslateOptions::zero_outputs): declared and set to 0.0, so that Vulkan's interface match holds and the pixel
+    // stage reads a defined value.
+    for (u32 location = 0; location < 32; ++location) {
+        if (!((options.zero_outputs >> location) & 1)) continue;
+        const u32 var = io_var(generic_out, location, false, false, false, false);
+        for (u32 k = 0; k < 4; ++k) m.op_void(spv::Op::OpStore, {m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {var, cu(k)}), f_zero});
+    }
     for (const MxInst& i : stage.code.insts) {
         if (i.op != MxOp::AST || !i.known()) continue;
         const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1, address = static_cast<u32>(mx_bits(i.word, 20, 10));

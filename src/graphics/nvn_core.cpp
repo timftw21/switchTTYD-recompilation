@@ -3,6 +3,7 @@
 #include <print>
 
 #include "cpu/dispatch.h"
+#include "diagnostics/crash_ring.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/capture.h"
 #include "graphics/nvn_objects.h"
@@ -68,6 +69,8 @@ void nvn_start(const NvnOptions& options) {
     nvn_install_entries();
     nvn_display_start(options.paced);
     capture_start(options);
+    // Crash forensics: the file that outlives a process that dies (diagnostics/crash_ring.h). Before the device exists, so that a death in the driver's own start is on record.
+    if (!options.crash_file.empty() && !crash_ring_start(options.crash_file)) std::fprintf(stderr, "run: the crash forensics file %s could not be made; going on without it\n", display(options.crash_file).c_str());
     // The one back end: Vulkan 1.3 on the discrete GPU, headless. A machine that lacks anything it needs stops here, with one message that lists it all.
     vk_init(options);
     vk_texture_init();
@@ -113,6 +116,8 @@ void nvn_report(JsonWriter& json) {
     if (vk_ready()) vk_queue_report(json);
     json.end_object();
     if (vk_ready()) vk_report(json);
+    // the report is whole: the forensics file says the run got this far (a file without this line, or with an UNHANDLED or DEVICE_LOST line, belongs to a run that died)
+    crash_ring_end(std::format("clean end: the run wrote its report after {} presents and {} commands noted\n", capture_frames(), vk_diag_commands_noted()).c_str());
 }
 
 u64 nvn_present_count() { return capture_frames(); }
