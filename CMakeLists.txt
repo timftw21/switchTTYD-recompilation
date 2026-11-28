@@ -179,6 +179,7 @@ add_library(ttyd_core STATIC
     src/system/bind_aoc.cpp
     src/system/bind_audio.cpp
     src/system/bind_csrng.cpp
+    src/system/bind_fiber.cpp
     src/system/bind_err.cpp
     src/system/bind_fs.cpp
     src/system/bind_hid.cpp

@@ -568,6 +568,10 @@ std::string describe_work(DrawState& d, const std::vector<const StageBinding*>& 
 // ---- the driver's banks, the uniform buffers and the per-stage descriptor sets ------------------------------------------------------
 
 constexpr u32 kStorageBase[kNvnStages] = {0x11, 0x51, 0x41, 0x21, 0x31, 0x31};  // c0's first storage descriptor (in 16-byte units) per NVN stage (knowledge/README.md)
+// A compute stage's uniform buffer i is also a 16-byte {address, address >> 32, size} descriptor, at c0[(0x21 + i) * 16] (sdk 0x472780 writes the driver's compute bank shadow at word
+// 0x84 + 4 i; its sibling at 0x4728a0 writes the storage descriptors at word 0xc4 + 4 i), whatever the bank c[3 + i] does: the hardware's compute launch has room for the banks c3 to c7
+// only, so the shader reads a block of a higher binding through that address (a load of the address pair, then global loads at the block's offsets).
+constexpr u32 kComputeUniformBase = 0x21;
 
 // `groups`: a dispatch's group counts (x, y, z), which a compute stage reads from c0[0x200], [0x204] and [0x208]: the grid size (the pattern in the game's code is `group y * c0[0x200] +
 // group x`, the linear index of a workgroup; it is the only meaning of the word that fits every read, and the runtime does not give any other word of c0 a value).
@@ -584,8 +588,16 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     for (const u32 offset : row.c0) {
         const u32 index = offset / 16;
         if (groups && offset >= 0x200 && offset < 0x20C && offset % 4 == 0) continue;
-        if (index < kStorageBase[nvn_stage] || index >= kStorageBase[nvn_stage] + 16 || offset % 16 >= 8)
-            vk_stop("draw", std::format("stage {} ({}) reads c0 offset 0x{:x}, which is not a storage buffer descriptor of its stage: the runtime has no meaning for it", row.hash.substr(0, 12), shader_kind_name(row.kind), offset));
+        if (groups && index >= kComputeUniformBase && index < kComputeUniformBase + 16 && offset % 16 < 8) continue;  // a uniform buffer's address (the size word is not read by any stage)
+        if (index < kStorageBase[nvn_stage] || index >= kStorageBase[nvn_stage] + 16 || offset % 16 >= 8) {
+            std::string bound;  // what the game has bound for this stage, for the evidence of what the word is
+            for (u32 i = 0; i < 16; ++i)
+                if (binding.uniform[i].bound) bound += std::format(" uniform {}: 0x{:x}+0x{:x};", i, binding.uniform[i].address, binding.uniform[i].size);
+            for (u32 i = 0; i < 16; ++i)
+                if (binding.storage[i].bound) bound += std::format(" storage {}: 0x{:x}+0x{:x};", i, binding.storage[i].address, binding.storage[i].size);
+            vk_stop("draw", std::format("stage {} ({}) reads c0 offset 0x{:x}, which is not a storage buffer descriptor of its stage: the runtime has no meaning for it. Bound for the stage:{}", row.hash.substr(0, 12),
+                                        shader_kind_name(row.kind), offset, bound));
+        }
     }
     if (row.c0_indirect) vk_stop("draw", std::format("stage {} reads c0 with a register offset", row.hash.substr(0, 12)));
     for (const u32 offset : row.c2) {  // c2 holds the texture handles at 0x20 + 8 i and the image handles at 0x120 + 8 i
@@ -605,6 +617,12 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     for (const u32 offset : row.c0) {
         const u32 index = offset / 16;
         if (groups && offset >= 0x200 && offset < 0x20C) continue;
+        if (groups && index >= kComputeUniformBase && index < kComputeUniformBase + 16) {
+            if (!binding.uniform[index - kComputeUniformBase].bound)
+                vk_stop("draw", std::format("stage {} ({}) reads uniform buffer slot {} through c0 offset 0x{:x}, which the game has not bound for this stage: its address would be 0", row.hash.substr(0, 12), shader_kind_name(row.kind),
+                                            index - kComputeUniformBase, offset));
+            continue;
+        }
         const u32 slot_index = index - kStorageBase[nvn_stage];
         if (!binding.storage[slot_index].bound)
             vk_stop("draw", std::format("stage {} ({}) reads storage buffer slot {} (c0 offset 0x{:x}), which the game has not bound for this stage: its address would be 0", row.hash.substr(0, 12), shader_kind_name(row.kind), slot_index, offset));
@@ -621,6 +639,19 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         std::memcpy(c0 + at + 8, &size32, 4);
         const VkBufferRange range = vk_resolve(s.address, std::max<u64>(s.size, 1), "BindStorageBuffer");
         gpu_use_note(range.pool->use, q, value);
+    }
+    if (groups) {  // the compute stage's uniform buffer descriptors, the same layout, the ones the stage reads
+        for (u32 i = 0; i < 16; ++i) {
+            const BufferRange& u = binding.uniform[i];
+            if (!u.bound) continue;
+            if (std::none_of(row.c0.begin(), row.c0.end(), [&](u32 offset) { return offset / 16 == kComputeUniformBase + i; })) continue;
+            const u32 at = (kComputeUniformBase + i) * 16;
+            const u32 size32 = static_cast<u32>(std::min<u64>(u.size, 0xFFFFFFFFull));
+            std::memcpy(c0 + at, &u.address, 8);
+            std::memcpy(c0 + at + 8, &size32, 4);
+            const VkBufferRange range = vk_resolve(u.address, std::max<u64>(u.size, 1), "BindUniformBuffer");
+            gpu_use_note(range.pool->use, q, value);
+        }
     }
     for (u32 i = 0; i < 64; ++i) {
         if (binding.texture_bound & (u64{1} << i)) {

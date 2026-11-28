@@ -19,8 +19,8 @@ been compared with reference frames from the original game.
 Step 5 (play) has begun:
 - `ttyd.exe` opens a window, shows the game, and takes the keyboard:
   Return gets past the title screen to file select, and F1 opens the
-  settings. A new game stops at the opening movie, which needs the movie
-  player (FFmpeg) that comes next.
+  settings. A new game plays the opening movie (decoded with FFmpeg) and
+  the first cutscene after it; Mario cannot be controlled yet.
 - Settings are kept in `data\user\settings.json`, and saves are written so
   that an interruption never leaves a half-written one.
 - Sound is not played yet.

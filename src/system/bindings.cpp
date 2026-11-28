@@ -55,7 +55,9 @@ TTYD_NATIVE_DECLARE(_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb);
 TTYD_NATIVE_DECLARE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb);
+TTYD_NATIVE_DECLARE(_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE);
 TTYD_NATIVE_DECLARE(_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb);
+TTYD_NATIVE_DECLARE(_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_);
 TTYD_NATIVE_DECLARE(_ZN2nn2vi10InitializeEv);
 TTYD_NATIVE_DECLARE(_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE);
 TTYD_NATIVE_DECLARE(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE);
@@ -118,6 +120,30 @@ TTYD_NATIVE_DECLARE(_ZN2nv18InitializeGraphicsEPvm);
 TTYD_NATIVE_DECLARE(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_);
 TTYD_NATIVE_DECLARE(_ZN5movie11SetCoreMaskEm);
 TTYD_NATIVE_DECLARE(_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_);
+TTYD_NATIVE_DECLARE(_ZN5movie17GetThreadPriorityEv);
+TTYD_NATIVE_DECLARE(_ZN5movie6Buffer12SetInt32DataEi);
+TTYD_NATIVE_DECLARE(_ZN5movie6Buffer12SetInt64DataEl);
+TTYD_NATIVE_DECLARE(_ZN5movie6Buffer13SetUint32DataEj);
+TTYD_NATIVE_DECLARE(_ZN5movie6Buffer18SetDataAndCapacityEPvm);
+TTYD_NATIVE_DECLARE(_ZN5movie6Buffer8SetRangeEii);
+TTYD_NATIVE_DECLARE(_ZN5movie6BufferC1EPvm);
+TTYD_NATIVE_DECLARE(_ZN5movie6BufferC1ERKS0_);
+TTYD_NATIVE_DECLARE(_ZN5movie6BufferC1Em);
+TTYD_NATIVE_DECLARE(_ZN5movie6BufferC1Ev);
+TTYD_NATIVE_DECLARE(_ZN5movie6BufferD1Ev);
+TTYD_NATIVE_DECLARE(_ZN5movie6BufferaSERKS0_);
+TTYD_NATIVE_DECLARE(_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi);
+TTYD_NATIVE_DECLARE(_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE);
+TTYD_NATIVE_DECLARE(_ZN5movie9MediaDataC1Ev);
+TTYD_NATIVE_DECLARE(_ZN5movie9MediaDataD1Ev);
+TTYD_NATIVE_DECLARE(_ZNK5movie6Buffer12GetInt64DataEv);
+TTYD_NATIVE_DECLARE(_ZNK5movie6Buffer13GetUint32DataEv);
+TTYD_NATIVE_DECLARE(_ZNK5movie6Buffer4BaseEv);
+TTYD_NATIVE_DECLARE(_ZNK5movie6Buffer4SizeEv);
+TTYD_NATIVE_DECLARE(_ZNK5movie6Buffer6OffsetEv);
+TTYD_NATIVE_DECLARE(_ZNK5movie6Buffer8CapacityEv);
+TTYD_NATIVE_DECLARE(_ZNK5movie9MediaData10FindStringEPKcPS2_);
+TTYD_NATIVE_DECLARE(_ZNK5movie9MediaData9FindInt32EPKcPi);
 TTYD_NATIVE_DECLARE(nvnBootstrapLoader);
 
 namespace ttyd {
@@ -177,7 +203,9 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb, Implemented),
     TTYD_ROW(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb, Implemented),
     TTYD_ROW(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb, Implemented),
+    TTYD_WRAP(_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE),
     TTYD_WRAP(_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb),
+    TTYD_ROW(_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_, Implemented),
     TTYD_ROW(_ZN2nn2vi10InitializeEv, IntentionallyEmpty),
     TTYD_ROW(_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE, Implemented),
     TTYD_ROW(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE, Implemented),
@@ -239,7 +267,31 @@ const NativeBinding kBindings[] = {
     TTYD_ROW(_ZN2nv18InitializeGraphicsEPvm, IntentionallyEmpty),
     TTYD_ROW(_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, IntentionallyEmpty),
     TTYD_ROW(_ZN5movie11SetCoreMaskEm, IntentionallyEmpty),
-    TTYD_ROW(_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, IntentionallyEmpty),
+    TTYD_ROW(_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_, Implemented),
+    TTYD_ROW(_ZN5movie17GetThreadPriorityEv, Implemented),
+    TTYD_ROW(_ZN5movie6Buffer12SetInt32DataEi, Implemented),
+    TTYD_ROW(_ZN5movie6Buffer12SetInt64DataEl, Implemented),
+    TTYD_ROW(_ZN5movie6Buffer13SetUint32DataEj, Implemented),
+    TTYD_ROW(_ZN5movie6Buffer18SetDataAndCapacityEPvm, Implemented),
+    TTYD_ROW(_ZN5movie6Buffer8SetRangeEii, Implemented),
+    TTYD_ROW(_ZN5movie6BufferC1EPvm, Implemented),
+    TTYD_ROW(_ZN5movie6BufferC1ERKS0_, Implemented),
+    TTYD_ROW(_ZN5movie6BufferC1Em, Implemented),
+    TTYD_ROW(_ZN5movie6BufferC1Ev, Implemented),
+    TTYD_ROW(_ZN5movie6BufferD1Ev, Implemented),
+    TTYD_ROW(_ZN5movie6BufferaSERKS0_, Implemented),
+    TTYD_ROW(_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi, Implemented),
+    TTYD_ROW(_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE, Implemented),
+    TTYD_ROW(_ZN5movie9MediaDataC1Ev, Implemented),
+    TTYD_ROW(_ZN5movie9MediaDataD1Ev, Implemented),
+    TTYD_ROW(_ZNK5movie6Buffer12GetInt64DataEv, Implemented),
+    TTYD_ROW(_ZNK5movie6Buffer13GetUint32DataEv, Implemented),
+    TTYD_ROW(_ZNK5movie6Buffer4BaseEv, Implemented),
+    TTYD_ROW(_ZNK5movie6Buffer4SizeEv, Implemented),
+    TTYD_ROW(_ZNK5movie6Buffer6OffsetEv, Implemented),
+    TTYD_ROW(_ZNK5movie6Buffer8CapacityEv, Implemented),
+    TTYD_ROW(_ZNK5movie9MediaData10FindStringEPKcPS2_, Implemented),
+    TTYD_ROW(_ZNK5movie9MediaData9FindInt32EPKcPi, Implemented),
     TTYD_ROW(nvnBootstrapLoader, Implemented),
     {nullptr, nullptr, BindingStatus::Implemented, nullptr, false},  // end marker
 };

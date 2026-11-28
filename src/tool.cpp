@@ -241,6 +241,7 @@ int command_selftest(JsonWriter& result) {
     compare_selftest(check);
     input_selftest(check);
     movie_selftest(check);
+    movie_bind_selftest(check);
     save_tree_selftest(check);
     audio_ring_selftest(check);
     crash_ring_selftest(fs::temp_directory_path() / "ttyd-crash-selftest", check);  // starts child processes of this executable that die by a deliberate fault

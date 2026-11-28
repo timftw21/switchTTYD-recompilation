@@ -245,7 +245,12 @@ Addresses are sdk offsets unless they name main.
     `c0[(base+i)*16]`, where base is 0x11 for vertex, 0x51 for fragment, 0x41
     for geometry, 0x21 for tessellation control and 0x31 for tessellation
     evaluation (table at 0xabc0c4). Compute reaches its descriptors from
-    0x310 the same way.
+    0x310 the same way (sdk 0x4728a0 writes them).
+  - A compute stage's uniform buffer `i` is also a 16-byte {address, size}
+    descriptor at `c0[(0x21+i)*16]` (sdk 0x472780). The compute launch has
+    hardware banks c3 to c7 only, so the compiler reads a block of a higher
+    binding through this address: 28 compute stages read bindings 6 to 8
+    this way.
 - **Handles:** `DeviceGetTextureHandle` (0x44f550) returns
   `texture id | sampler id << 20`, with a driver flag at bit 32;
   `DeviceGetImageHandle` (0x44f4d0) returns the image id. Images are
@@ -446,3 +451,44 @@ Addresses are sdk offsets unless they name main.
   lists), audio, the key and gamepad bindings, the enhancements behind the
   one Original switch, and the advanced view. Any invalid field falls back
   to its default with a note, and saves are atomic.
+- **Movies:** main imports 26 `movie::` functions from subsdk0: the start-up
+  pair `SetAllocator` and `SetCoreMask`, `GetThreadPriority`, 14 `Buffer`
+  members, the `MediaData` constructor, destructor, `FindString` and
+  `FindInt32`, and the `Extractor` and `Decoder` constructors. Everything
+  else goes through the two objects' vtables.
+  - Objects: `Buffer` is 64 bytes (offset, size, two data words, an
+    owns-memory byte, capacity, a 64-bit time in microseconds, the data
+    pointer and two GPU words); a copy is deep for an owning buffer and
+    shared otherwise. `MediaData` is one pointer to a table of named values.
+    `Extractor` and `Decoder` are 16 bytes: a vtable pointer and the
+    library's state. The game allocates them and deletes them through the
+    vtable's deleting destructor, which frees with the allocator given to
+    `SetAllocator`.
+  - Order: the game loads the whole file itself and hands the bytes to
+    `Extractor::SetDataSource(const void*, int)` (container type 3, WebM).
+    For each track it reads seven keys (`mime`, `bit-rate`, `frame-rate`,
+    `channel-count`, `sample-rate`, `width`, `height`) and creates a decoder
+    only for VP9 and H.264 video and Vorbis audio, so an Opus track is never
+    played. Then it starts one extractor thread per track, one event thread,
+    and the decoders.
+  - Decoding uses MediaCodec-style buffer indices. The library signals four
+    `nn::os` events the game registers (input free, output ready, format
+    changed, error). The end of the stream is an input buffer with flags 4,
+    answered by a last empty output buffer with flags 4.
+  - Output: video is NV12 with the pitch equal to the width (`w*h*3/2`
+    bytes), which the game copies into a luma and a chroma texture and
+    converts in its own shader. Audio is interleaved 16-bit PCM in chunks of
+    up to 32 KiB, each stamped with the time of its first sample.
+  - The native player (FFmpeg) decodes on the game's own track threads.
+    `opening.webm` plays in real time with 0 errors; the picture runs a
+    steady 200 ms behind the audio the game has taken, without drift, which
+    is the game's own pacing.
+- **Fibers:** the scene code after the opening movie uses `nn::os` fibers.
+  The SDK switches them with one assembly function
+  (`nn::os::detail::DispatchFiberContext`, sdk 0x12f614). It saves x19 to
+  x30 and q8 to q15 as a 0xF0-byte frame on the fiber's stack and swaps
+  stack pointers through `FiberType + 0x50`. Translated code keeps its frames
+  on the host stack, so the runtime runs each fiber on a host fiber of its
+  own on the same thread and writes the same frame. A fiber can only be
+  resumed on the guest thread it last ran on; switching from another thread
+  stops the run by name.

@@ -376,6 +376,361 @@ void write_stream(JsonWriter& json, const AVStream& stream, const StreamStats& s
 
 }  // namespace
 
+// ---- the player's two halves (movie.h) ----------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// A byte range of memory the caller keeps alive: the file the game loaded and handed to movie::Extractor::SetDataSource.
+class SpanSource final : public MovieSource {
+public:
+    SpanSource(const u8* data, u64 size) : data_(data), size_(size) {}
+    u64 size() const override { return size_; }
+    void read(u64 offset, std::span<u8> out) const override { std::memcpy(out.data(), data_ + offset, out.size()); }
+
+private:
+    const u8* data_;
+    u64 size_;
+};
+
+const char* mime_of(AVCodecID id) {
+    switch (id) {
+        case AV_CODEC_ID_VP9: return "video/x-vnd.on2.vp9";
+        case AV_CODEC_ID_VORBIS: return "audio/vorbis";
+        case AV_CODEC_ID_OPUS: return "audio/opus";
+        default: return "";
+    }
+}
+
+}  // namespace
+
+struct MovieExtractor::Impl {
+    std::unique_ptr<SpanSource> source;
+    IoState io;
+    AvioPtr avio;
+    FormatPtr format;
+    std::vector<MovieTrack> tracks;
+    std::vector<bool> selected;
+    PacketPtr current{av_packet_alloc()};
+    bool have_current = false, at_end = false;
+    u64 packets = 0;
+
+    // Makes `current` the next packet of a selected track, or notes the end of the data.
+    void ensure() {
+        while (!have_current && !at_end) {
+            if (av_read_frame(format.get(), current.get()) < 0) {
+                at_end = true;
+                break;
+            }
+            ++packets;
+            const size_t index = static_cast<size_t>(current->stream_index);
+            if (index < selected.size() && selected[index]) have_current = true;
+            else av_packet_unref(current.get());
+        }
+    }
+};
+
+MovieExtractor::MovieExtractor() : impl_(new Impl) {}
+MovieExtractor::~MovieExtractor() = default;
+
+bool MovieExtractor::open(const u8* data, u64 size, std::string& error) {
+    Impl& m = *impl_;
+    m.source = std::make_unique<SpanSource>(data, size);
+    m.io = {};
+    m.io.source = m.source.get();
+    const int code = open_input(m.io, m.avio, m.format);
+    if (code < 0) {
+        error = "opening the container: " + av_error_text(code);
+        return false;
+    }
+    m.tracks.clear();
+    for (unsigned i = 0; i < m.format->nb_streams; ++i) {
+        const AVStream& stream = *m.format->streams[i];
+        const AVCodecParameters& par = *stream.codecpar;
+        MovieTrack t;
+        t.video = par.codec_type == AVMEDIA_TYPE_VIDEO;
+        t.codec_id = static_cast<int>(par.codec_id);
+        t.mime = mime_of(par.codec_id);
+        t.bit_rate = static_cast<s32>(par.bit_rate);
+        if (t.video) {
+            t.width = par.width;
+            t.height = par.height;
+            const AVRational rate = av_guess_frame_rate(m.format.get(), const_cast<AVStream*>(&stream), nullptr);
+            t.frame_rate = rate.den ? static_cast<s32>(std::lround(av_q2d(rate))) : 0;
+        } else if (par.codec_type == AVMEDIA_TYPE_AUDIO) {
+            t.sample_rate = par.sample_rate;
+            t.channels = par.ch_layout.nb_channels;
+        }
+        if (par.extradata && par.extradata_size > 0) t.extradata.assign(par.extradata, par.extradata + par.extradata_size);
+        m.tracks.push_back(std::move(t));
+    }
+    m.selected.assign(m.tracks.size(), false);
+    return true;
+}
+
+int MovieExtractor::track_count() const { return static_cast<int>(impl_->tracks.size()); }
+const MovieTrack& MovieExtractor::track(int index) const { return impl_->tracks.at(static_cast<size_t>(index)); }
+
+bool MovieExtractor::select_track(int index, bool selected) {
+    if (index < 0 || static_cast<size_t>(index) >= impl_->selected.size()) return false;
+    impl_->selected[static_cast<size_t>(index)] = selected;
+    return true;
+}
+
+bool MovieExtractor::sample_track(u64& track) {
+    impl_->ensure();
+    if (!impl_->have_current) return false;
+    track = static_cast<u64>(impl_->current->stream_index);
+    return true;
+}
+
+bool MovieExtractor::sample_time_us(s64& us) {
+    impl_->ensure();
+    if (!impl_->have_current) return false;
+    const AVPacket& p = *impl_->current;
+    const s64 ts = p.pts != AV_NOPTS_VALUE ? p.pts : p.dts;
+    us = ts == AV_NOPTS_VALUE ? 0 : av_rescale_q(ts, impl_->format->streams[p.stream_index]->time_base, AVRational{1, 1000000});
+    return true;
+}
+
+bool MovieExtractor::read_sample(u8* out, u64 capacity, u64& size) {
+    impl_->ensure();
+    if (!impl_->have_current) return false;
+    size = static_cast<u64>(impl_->current->size);
+    if (size > capacity) return false;
+    std::memcpy(out, impl_->current->data, size);
+    return true;
+}
+
+void MovieExtractor::advance() {
+    if (impl_->have_current) av_packet_unref(impl_->current.get());
+    impl_->have_current = false;
+}
+
+bool MovieExtractor::seek_us(s64 us) {
+    advance();
+    impl_->at_end = false;
+    return avformat_seek_file(impl_->format.get(), -1, INT64_MIN, us, INT64_MAX, 0) >= 0;
+}
+
+u64 MovieExtractor::packets_read() const { return impl_->packets; }
+
+// ---- the decoder ----
+
+struct MovieDecoder::Impl {
+    bool video = false;
+    CodecPtr codec;
+    SwrPtr swr;
+    FramePtr frame{av_frame_alloc()};
+    PacketPtr packet{av_packet_alloc()};
+    u32 max_chunk_bytes = 0x8000;
+    double seconds = 0;
+    u64 packets = 0, frames = 0;
+    s64 last_pts_us = 0;
+    bool eos_seen = false;
+    std::vector<u8> scratch;
+
+    bool make_resampler(std::string& error) {
+        SwrContext* raw = nullptr;
+        AVChannelLayout layout = {};
+        av_channel_layout_copy(&layout, &codec->ch_layout);
+        int code = swr_alloc_set_opts2(&raw, &layout, AV_SAMPLE_FMT_S16, codec->sample_rate, &codec->ch_layout, codec->sample_fmt, codec->sample_rate, 0, nullptr);
+        av_channel_layout_uninit(&layout);
+        swr.reset(raw);
+        if (code < 0 || !raw || (code = swr_init(raw)) < 0) {
+            error = "swresample: " + av_error_text(code);
+            return false;
+        }
+        return true;
+    }
+
+    // One decoded video frame as NV12 with tightly packed rows. Only 8-bit 4:2:0 with even dimensions is built (VP9 profile 0 is what the game's movies are).
+    bool convert_video(const AVFrame& f, MovieFrame& out, std::string& error) {
+        if ((f.format != AV_PIX_FMT_YUV420P && f.format != AV_PIX_FMT_YUVJ420P) || (f.width & 1) || (f.height & 1)) {
+            error = std::format("a decoded frame of pixel format {} and size {}x{} has no NV12 conversion here", f.format, f.width, f.height);
+            return false;
+        }
+        const size_t w = static_cast<size_t>(f.width), h = static_cast<size_t>(f.height);
+        out.data.resize(w * h * 3 / 2);
+        u8* dst = out.data.data();
+        for (size_t y = 0; y < h; ++y) std::memcpy(dst + y * w, f.data[0] + y * static_cast<size_t>(f.linesize[0]), w);
+        u8* uv = dst + w * h;
+        for (size_t y = 0; y < h / 2; ++y) {
+            const u8* u = f.data[1] + y * static_cast<size_t>(f.linesize[1]);
+            const u8* v = f.data[2] + y * static_cast<size_t>(f.linesize[2]);
+            u8* row = uv + y * w;
+            for (size_t x = 0; x < w / 2; ++x) {
+                row[2 * x] = u[x];
+                row[2 * x + 1] = v[x];
+            }
+        }
+        return true;
+    }
+
+    // Decoded audio (or, with no frame, the resampler's tail) as chunks of interleaved 16-bit samples.
+    bool convert_audio(const AVFrame* f, s64 pts_us, std::vector<MovieFrame>& out, std::string& error) {
+        const int channels = codec->ch_layout.nb_channels;
+        const int rate = codec->sample_rate;
+        if (f && f->format != codec->sample_fmt) {
+            error = std::format("an audio frame of sample format {} where the decoder declared {}", f->format, static_cast<int>(codec->sample_fmt));
+            return false;
+        }
+        const int in_samples = f ? f->nb_samples : 0;
+        const int capacity = swr_get_out_samples(swr.get(), in_samples);
+        if (capacity <= 0) return true;
+        scratch.resize(static_cast<size_t>(capacity) * static_cast<size_t>(channels) * sizeof(s16));
+        uint8_t* planes[1] = {scratch.data()};
+        const int produced = swr_convert(swr.get(), planes, capacity, f ? const_cast<const uint8_t**>(f->extended_data) : nullptr, in_samples);
+        if (produced < 0) {
+            error = "swr_convert: " + av_error_text(produced);
+            return false;
+        }
+        const size_t frame_bytes = static_cast<size_t>(channels) * sizeof(s16);
+        const size_t per_chunk = std::max<size_t>(1, max_chunk_bytes / frame_bytes);
+        for (size_t at = 0; at < static_cast<size_t>(produced); at += per_chunk) {
+            const size_t n = std::min(per_chunk, static_cast<size_t>(produced) - at);
+            MovieFrame chunk;
+            chunk.pts_us = pts_us + static_cast<s64>(at) * 1000000 / rate;
+            chunk.data.assign(scratch.begin() + static_cast<std::ptrdiff_t>(at * frame_bytes), scratch.begin() + static_cast<std::ptrdiff_t>((at + n) * frame_bytes));
+            out.push_back(std::move(chunk));
+        }
+        return true;
+    }
+
+    bool receive(std::vector<MovieFrame>& out, std::string& error) {
+        for (;;) {
+            const auto t = Clock::now();
+            const int code = avcodec_receive_frame(codec.get(), frame.get());
+            seconds += seconds_since(t);
+            if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) return true;
+            if (code < 0) {
+                error = "avcodec_receive_frame: " + av_error_text(code);
+                return false;
+            }
+            const s64 pts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+            const s64 pts_us = pts == AV_NOPTS_VALUE ? last_pts_us : pts;
+            last_pts_us = pts_us;
+            ++frames;
+            bool ok = true;
+            if (video) {
+                MovieFrame f;
+                f.pts_us = pts_us;
+                ok = convert_video(*frame, f, error);
+                if (ok) out.push_back(std::move(f));
+            } else {
+                ok = convert_audio(frame.get(), pts_us, out, error);
+            }
+            av_frame_unref(frame.get());
+            if (!ok) return false;
+        }
+    }
+};
+
+MovieDecoder::MovieDecoder(bool video) : impl_(new Impl) { impl_->video = video; }
+MovieDecoder::~MovieDecoder() = default;
+
+bool MovieDecoder::open(const MovieTrack& track, u32 threads, u32 max_chunk_bytes, std::string& error) {
+    Impl& d = *impl_;
+    const AVCodec* codec = avcodec_find_decoder(static_cast<AVCodecID>(track.codec_id));
+    if (!codec) {
+        error = std::format("no decoder for codec id {}", track.codec_id);
+        return false;
+    }
+    d.codec.reset(avcodec_alloc_context3(codec));
+    if (!d.codec) {
+        error = "avcodec_alloc_context3 failed";
+        return false;
+    }
+    AVCodecContext& c = *d.codec;
+    d.max_chunk_bytes = max_chunk_bytes;
+    c.pkt_timebase = AVRational{1, 1000000};
+    c.thread_count = static_cast<int>(std::clamp<u32>(threads, 1, 3));  // never more than three threads
+    c.thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+    if (track.video) {
+        c.width = track.width;
+        c.height = track.height;
+    } else {
+        c.sample_rate = track.sample_rate;
+        av_channel_layout_default(&c.ch_layout, track.channels);
+    }
+    if (!track.extradata.empty()) {
+        c.extradata = static_cast<uint8_t*>(av_mallocz(track.extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (!c.extradata) {
+            error = "out of memory";
+            return false;
+        }
+        std::memcpy(c.extradata, track.extradata.data(), track.extradata.size());
+        c.extradata_size = static_cast<int>(track.extradata.size());
+    }
+    const int code = avcodec_open2(&c, codec, nullptr);
+    if (code < 0) {
+        error = "avcodec_open2: " + av_error_text(code);
+        return false;
+    }
+    if (!track.video && !d.make_resampler(error)) return false;
+    return true;
+}
+
+bool MovieDecoder::decode(const u8* data, u64 size, s64 pts_us, bool end_of_stream, std::vector<MovieFrame>& out, std::string& error) {
+    Impl& d = *impl_;
+    if (d.eos_seen) return true;  // nothing follows the end of the stream
+    AVPacket* packet = nullptr;
+    if (!end_of_stream) {
+        packet = d.packet.get();
+        if (av_new_packet(packet, static_cast<int>(size)) < 0) {
+            error = "out of memory";
+            return false;
+        }
+        std::memcpy(packet->data, data, size);
+        packet->pts = packet->dts = pts_us;
+        ++d.packets;
+    }
+    for (;;) {
+        const auto t = Clock::now();
+        const int code = avcodec_send_packet(d.codec.get(), packet);
+        d.seconds += seconds_since(t);
+        if (code == 0) break;
+        if (code == AVERROR(EAGAIN)) {  // the codec holds frames it will not take more input before they are received
+            if (!d.receive(out, error)) return false;
+            continue;
+        }
+        if (packet) av_packet_unref(packet);
+        error = "avcodec_send_packet: " + av_error_text(code);
+        return false;
+    }
+    if (packet) av_packet_unref(packet);
+    if (!d.receive(out, error)) return false;
+    if (end_of_stream) {
+        if (!d.video) {  // the resampler's last samples
+            if (!d.convert_audio(nullptr, d.last_pts_us, out, error)) return false;
+        }
+        MovieFrame eos;
+        eos.pts_us = d.last_pts_us;
+        eos.flags = 4;
+        out.push_back(std::move(eos));
+        d.eos_seen = true;
+    }
+    return true;
+}
+
+void MovieDecoder::flush() {
+    Impl& d = *impl_;
+    if (d.codec) avcodec_flush_buffers(d.codec.get());
+    if (!d.video && d.codec) {
+        std::string ignored;
+        d.make_resampler(ignored);
+    }
+    d.eos_seen = false;
+}
+
+s32 MovieDecoder::width() const { return impl_->codec ? impl_->codec->width : 0; }
+s32 MovieDecoder::height() const { return impl_->codec ? impl_->codec->height : 0; }
+s32 MovieDecoder::sample_rate() const { return impl_->codec ? impl_->codec->sample_rate : 0; }
+s32 MovieDecoder::channels() const { return impl_->codec ? impl_->codec->ch_layout.nb_channels : 0; }
+double MovieDecoder::decode_seconds() const { return impl_->seconds; }
+u64 MovieDecoder::packets() const { return impl_->packets; }
+u64 MovieDecoder::frames() const { return impl_->frames; }
+
+
 bool movie_probe(const fs::path& file, const MovieProbeOptions& options, JsonWriter& json) {
     const auto started = Clock::now();
     FileSource source(file);
@@ -511,6 +866,46 @@ bool movie_probe(const fs::path&, const MovieProbeOptions&, JsonWriter& json) {
 }
 
 bool movie_selftest(const std::function<void(std::string_view, bool)>&) { return false; }
+
+struct MovieExtractor::Impl {};
+MovieExtractor::MovieExtractor() : impl_(new Impl) {}
+MovieExtractor::~MovieExtractor() = default;
+bool MovieExtractor::open(const u8*, u64, std::string& error) {
+    error = "FFmpeg is not built for this platform";
+    return false;
+}
+int MovieExtractor::track_count() const { return 0; }
+const MovieTrack& MovieExtractor::track(int) const {
+    static const MovieTrack none;
+    return none;
+}
+bool MovieExtractor::select_track(int, bool) { return false; }
+bool MovieExtractor::sample_track(u64&) { return false; }
+bool MovieExtractor::sample_time_us(s64&) { return false; }
+bool MovieExtractor::read_sample(u8*, u64, u64&) { return false; }
+void MovieExtractor::advance() {}
+bool MovieExtractor::seek_us(s64) { return false; }
+u64 MovieExtractor::packets_read() const { return 0; }
+
+struct MovieDecoder::Impl {};
+MovieDecoder::MovieDecoder(bool) : impl_(new Impl) {}
+MovieDecoder::~MovieDecoder() = default;
+bool MovieDecoder::open(const MovieTrack&, u32, u32, std::string& error) {
+    error = "FFmpeg is not built for this platform";
+    return false;
+}
+bool MovieDecoder::decode(const u8*, u64, s64, bool, std::vector<MovieFrame>&, std::string& error) {
+    error = "FFmpeg is not built for this platform";
+    return false;
+}
+void MovieDecoder::flush() {}
+s32 MovieDecoder::width() const { return 0; }
+s32 MovieDecoder::height() const { return 0; }
+s32 MovieDecoder::sample_rate() const { return 0; }
+s32 MovieDecoder::channels() const { return 0; }
+double MovieDecoder::decode_seconds() const { return 0; }
+u64 MovieDecoder::packets() const { return 0; }
+u64 MovieDecoder::frames() const { return 0; }
 
 #endif
 
