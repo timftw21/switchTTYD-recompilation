@@ -12,6 +12,7 @@
 #include "common/json.h"
 #include "common/sha256.h"
 #include "install/assets.h"
+#include "graphics/astc.h"
 #include "graphics/maxwell_decode.h"
 #include "graphics/shader_census.h"
 #include "install/install.h"
@@ -52,6 +53,10 @@ commands:
                --headless       no window, muted (required; windowed play is ttyd)
                --selftest <n>   run a check instead of the game: sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan (exit 0 when it ends as named)
                --vk-validation  load the Khronos validation layer; its messages are counted in the run report (needs the layer installed)
+               --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
+               --shader-guard <n>  a diagnostic, never in accuracy runs: the stages are the ones translated with a hang guard
+                                (shader --translate --hang-guard <n>, in data/local/shaders-guard): an invocation that has run n blocks ends and flags
+                                its stage, and the run stops naming it, instead of the GPU hanging
                --screenshots <list>  present numbers (1,60,246) whose window texture is written as a PNG to data/local/runs/latest/frames
                --screenshot-every <k>  also every k-th present
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
@@ -77,7 +82,8 @@ commands:
              --full ignores the records of modules already validated, created or flow-tested (data/local/shaders/*.tsv: a run sends the driver and
              the validator only what the record lacks, plus a fixed one in 32 of the rest); --threads <1 to 3> compile threads (default 3) for
              --create and --check-flow; --flush-compare also translates every stage without the
-             .FTZ tracking and reports bytes (and with --create the driver's time) for both
+             .FTZ tracking and reports bytes (and with --create the driver's time) for both; --hang-guard <n> writes the modules of
+             `run --shader-guard` instead (data/local/shaders-guard): each invocation ends and flags its stage after n blocks
              --check-alu: the differential ALU test: generated instruction words run through the translator on the GPU against a C++ evaluator
                (--only <text>: only the forms whose name contains it)
              --check-flow: one stage per distinct control-flow shape (--every-stage: every stage) with more than one block, structured against the
@@ -177,6 +183,7 @@ int command_selftest(JsonWriter& result) {
     check("lz4 rejects bad offsets", rejected);
 
     a64_selftest(check);
+    astc_selftest(check);
 
     // The Maxwell decoder (words built from the public ISA description, not from the game's shaders).
     const std::string mx_table = mx_table_check();
@@ -344,6 +351,9 @@ int main(int argc, char** argv) {
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full")) run_options.capture_full = display(value) == "full";
         else if (arg == "--counters" && display(value) == "zero") run_options.zero_counters = true;
+        else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";
+        else if (arg == "--shader-guard") run_options.shader_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
+        else if (arg == "--hang-guard") shader_options.hang_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
         else if (arg == "--screenshots") {  // 1,60,246: a comma list of present numbers
             const std::string list = display(value);
             for (size_t at = 0; at < list.size();) {

@@ -19,6 +19,7 @@
 
 #include "cpu/dispatch.h"
 #include "cpu/service_entries.h"
+#include "graphics/astc.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_checks.h"
@@ -114,7 +115,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             std::string why;
             if (vk_format_info(id, info, why) && info.astc) ++astc_ok;
         }
-        check("ASTC formats are recognized and left astc_pending (never faked)", astc_found == astc_ok, std::format("{} of {} block formats past BC", astc_ok, astc_found));
+        check("ASTC formats are recognized and map to the RGBA8 image the decode fills", astc_found == astc_ok, std::format("{} of {} block formats past BC", astc_ok, astc_found));
     }
 
     // ---- the device, queues and pools through the entries ---------------------------------------------------------------------------------
@@ -346,6 +347,149 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         check(std::string("deswizzle, ") + cs.name + ": every texel of every level and layer equals the CPU block-linear read", differing == 0 && size_ok && vk_counter(kVcUploads) == uploads_before + 1,
               differing ? detail : std::format("{} bytes compared, one upload, the rule's size {} against the driver's {}", compared, layout.source_bytes, m.size));
         call(c, "TextureFinalize", {m.storage});
+    }
+
+    // ---- ASTC: the GPU decode against the CPU reference, byte for byte ------------------------------------------------------------------------------
+    // The textures the game uses are 6x6, 8x8 and 8x6, sRGB and UNORM. Each texture here is 128 x 128 blocks cropped by a few texels (so the last block row and
+    // column are partial), three levels, filled with synthetic blocks (astc.h: every valid block mode of the footprint, void extents, random bits) at the
+    // block-linear offsets, uploaded through the same path a draw takes and read back from the image.
+    {
+        struct AstcFormat {
+            u32 id, bw, bh;
+            bool srgb;
+        };
+        std::vector<AstcFormat> astc_formats;
+        for (u32 id = 81; id < 160; ++id) {
+            const u8* entry = nvn_format_entry(id);
+            if (!entry || entry[16] != 16) continue;
+            const u32 fw = entry[8], fh = entry[9];
+            if ((fw == 6 && fh == 6) || (fw == 8 && fh == 8) || (fw == 8 && fh == 6)) astc_formats.push_back({id, fw, fh, entry[18] != 0});
+        }
+        check("the driver's format table has ASTC 6x6, 8x8 and 8x6 in sRGB and UNORM", astc_formats.size() == 6, std::format("{} formats", astc_formats.size()));
+        VkQueueData& vq = *nvn_object_at<NvnQueue>(queue)->vk;
+        for (u32 pass = 0; pass < 2; ++pass) {  // pass 0: sRGB, pass 1: UNORM
+            u64 blocks_total = 0, mismatches = 0, uploads_ok = 0;
+            double decode_ms = 0;
+            AstcCoverage coverage;
+            std::string detail, missing;
+            for (const AstcFormat& f : astc_formats) {
+                if (f.srgb != (pass == 0)) continue;
+                AstcSynthetic synthetic(f.bw, f.bh, 7 + f.bw * 16 + f.bh);
+                AstcCoverage per_footprint;
+                const u64 want = std::max<u64>(synthetic.modes().size() * 40, 40000);
+                const u32 width = 128 * f.bw - 3, height = 128 * f.bh - 5;
+                u64 made = 0;
+                while (made < want) {
+                    Made m = make_texture(pool_texture, texture_next, 1, f.id, width, height, 1, 3, 0);
+                    if (!m.texture) {
+                        detail = std::format("the ASTC texture of format {} did not initialize", f.id);
+                        break;
+                    }
+                    VkTextureLayout layout;
+                    std::string why;
+                    if (!vk_texture_layout(1, f.id, width, height, 1, 3, layout, why)) {
+                        detail = why;
+                        break;
+                    }
+                    u8* texture_bytes = bytes_at(texture_memory + m.offset);
+                    std::memset(texture_bytes, 0, m.size);
+                    // the blocks of every level, at their block-linear places
+                    std::vector<std::vector<u8>> level_blocks(layout.levels.size());
+                    for (u32 level = 0; level < layout.levels.size(); ++level) {
+                        const VkLevelGeometry& g = layout.levels[level];
+                        level_blocks[level].resize(u64{g.width_blocks} * g.height_blocks * 16);
+                        for (u32 by = 0; by < g.height_blocks; ++by)
+                            for (u32 bx = 0; bx < g.width_blocks; ++bx) {
+                                u8* block = &level_blocks[level][(u64{by} * g.width_blocks + bx) * 16];
+                                const AstcBlockInfo info = synthetic.next(block);
+                                per_footprint.add(info);
+                                ++made;
+                                for (u32 k = 0; k < 16; ++k) texture_bytes[g.source_offset + nvn_block_linear_offset(1, f.id, g.width, g.height, 1, u64{bx} * 16 + k, by, 0)] = block[k];
+                            }
+                    }
+                    const u64 uploads_before = vk_counter(kVcUploads), decoded_before = vk_counter(kVcAstcBlocks);
+                    u64 texel_bytes = 0;
+                    std::vector<u64> texel_offsets;
+                    for (const VkLevelGeometry& g : layout.levels) {
+                        texel_offsets.push_back(texel_bytes);
+                        texel_bytes += u64{g.width} * g.height * 4;
+                    }
+                    VkOwnedBuffer readback = vk_create_buffer(texel_bytes, VkBufferKind::Readback);
+                    std::memset(readback.mapped, 0xCD, texel_bytes);
+                    const auto started = std::chrono::steady_clock::now();
+                    vk_texture_prepare(c, vq, *m.texture, VkTexUse::Source, false);
+                    const VkImageRec& image = vk_texture_image(*m.texture);
+                    VkCommandBuffer cb = vk_queue_cb(vq);
+                    for (u32 level = 0; level < layout.levels.size(); ++level) {
+                        VkBufferImageCopy2 region{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+                        region.bufferOffset = texel_offsets[level];
+                        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+                        region.imageExtent = {layout.levels[level].width, layout.levels[level].height, 1};
+                        VkCopyImageToBufferInfo2 copy{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+                        copy.srcImage = image.image;
+                        copy.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        copy.dstBuffer = readback.buffer;
+                        copy.regionCount = 1;
+                        copy.pRegions = &region;
+                        vkCmdCopyImageToBuffer2(cb, &copy);
+                    }
+                    VkMemoryBarrier2 to_host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                    to_host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                    to_host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    to_host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                    to_host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    dependency.memoryBarrierCount = 1;
+                    dependency.pMemoryBarriers = &to_host;
+                    vkCmdPipelineBarrier2(cb, &dependency);
+                    vk_queue_flush(vq);
+                    vk_queue_finish(vq);
+                    decode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                    uploads_ok += vk_counter(kVcUploads) == uploads_before + 1 && vk_counter(kVcAstcBlocks) > decoded_before ? 1 : 0;
+                    // every texel of every level against the reference
+                    const u8* gpu = static_cast<const u8*>(readback.mapped);
+                    for (u32 level = 0; level < layout.levels.size() && mismatches < 8; ++level) {
+                        const VkLevelGeometry& g = layout.levels[level];
+                        for (u32 by = 0; by < g.height_blocks && mismatches < 8; ++by)
+                            for (u32 bx = 0; bx < g.width_blocks && mismatches < 8; ++bx) {
+                                const u8* block = &level_blocks[level][(u64{by} * g.width_blocks + bx) * 16];
+                                u8 expect[12 * 12 * 4];
+                                astc_decode_block(block, f.bw, f.bh, f.srgb, expect);
+                                ++blocks_total;
+                                for (u32 t = 0; t < f.bh; ++t)
+                                    for (u32 s = 0; s < f.bw; ++s) {
+                                        const u32 x = bx * f.bw + s, y = by * f.bh + t;
+                                        if (x >= g.width || y >= g.height) continue;
+                                        const u8* got = gpu + texel_offsets[level] + (u64{y} * g.width + x) * 4;
+                                        if (std::memcmp(got, expect + (t * f.bw + s) * 4, 4) != 0) {
+                                            if (mismatches++ == 0) {
+                                                std::string hex;
+                                                for (u32 k = 0; k < 16; ++k) hex += std::format("{:02x}", block[k]);
+                                                detail = std::format("{}x{} {} level {} block ({}, {}) texel ({}, {}): GPU {:02x}{:02x}{:02x}{:02x}, reference {:02x}{:02x}{:02x}{:02x}; block {}", f.bw, f.bh, f.srgb ? "sRGB" : "UNORM", level, bx,
+                                                                     by, s, t, got[0], got[1], got[2], got[3], expect[(t * f.bw + s) * 4], expect[(t * f.bw + s) * 4 + 1], expect[(t * f.bw + s) * 4 + 2], expect[(t * f.bw + s) * 4 + 3], hex);
+                                            }
+                                        }
+                                    }
+                            }
+                    }
+                    vk_destroy_buffer(readback);
+                    call(c, "TextureFinalize", {m.storage});
+                    if (mismatches) break;
+                }
+                if (const std::string p = per_footprint.problems(synthetic.modes()); !p.empty()) missing += std::format(" [{}x{}:{}]", f.bw, f.bh, p);
+                coverage.blocks += per_footprint.blocks;
+                coverage.valid += per_footprint.valid;
+                coverage.invalid += per_footprint.invalid;
+                coverage.hdr += per_footprint.hdr;
+                coverage.void_extents += per_footprint.void_extents;
+                coverage.dual += per_footprint.dual;
+                for (u32 p = 0; p < 5; ++p) coverage.partitions[p] += per_footprint.partitions[p];
+                for (u32 m = 0; m < 16; ++m) coverage.cem[m] += per_footprint.cem[m];
+            }
+            check(std::string("ASTC ") + (pass == 0 ? "sRGB" : "UNORM") + ": the GPU decode of 6x6, 8x8 and 8x6 textures (3 levels, cropped) is the reference's, every byte, over every valid block mode",
+                  mismatches == 0 && detail.empty() && missing.empty() && uploads_ok > 0,
+                  mismatches || !detail.empty() || !missing.empty() ? detail + missing : std::format("{} blocks compared in {} uploads, {:.0f} ms of upload, decode and readback; {}", blocks_total, uploads_ok, decode_ms, coverage.summary()));
+        }
     }
 
     // ---- the write watch: upload again after a CPU write, not otherwise -------------------------------------------------------------------------

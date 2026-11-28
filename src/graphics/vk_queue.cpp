@@ -9,8 +9,12 @@
 
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
+#include "graphics/vk_diag.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_resources.h"
+#include "graphics/vk_shaders.h"
+#include "graphics/vk_state.h"
 #include "graphics/vk_texture.h"
 #include "system/kernel.h"
 
@@ -22,25 +26,7 @@ std::mutex g_registry_lock;
 VkQueueData* g_queues[kMaxVkQueues] = {};
 u32 g_queue_count = 0;
 
-// What the commands of one submit set for the ones after them (reset at the start of every submit: a command buffer starts with no state).
-struct Target {
-    NvnTexture* texture = nullptr;
-    VkViewInfo view;
-};
-
 }  // namespace
-
-struct RecordState {
-    std::vector<Target> colors;
-    Target depth;
-    bool rendering = false;
-    VkRect2D area{};
-    u32 layers = 1;
-    s32 scissor[4] = {0, 0, 0, 0};
-    bool scissor_set = false;
-    s32 viewport[4] = {0, 0, 0, 0};  // recorded for M4
-    u64 deepest_seen = 0;
-};
 
 namespace {
 
@@ -52,12 +38,20 @@ u64 timeline_value(VkQueueData& q) {
     return value;
 }
 
+// Every wait on the GPU has a limit: a wait that would be unbounded ends after this long with a stop that says so, so a hung GPU is a reported wait and not a frozen run. (The
+// operating system resets a GPU that is hung for 2 seconds, and the wait then returns VK_ERROR_DEVICE_LOST at once; this is for the driver that never answers.)
+constexpr u64 kWaitLimitNs = 30'000'000'000ull;
+
 void wait_timeline(VkQueueData& q, u64 value, u64 timeout_ns) {
     VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &q.timeline;
     wait.pValues = &value;
-    const VkResult r = vkWaitSemaphores(vk().device, &wait, timeout_ns);
+    const bool unbounded = timeout_ns > kWaitLimitNs;
+    const VkResult r = vkWaitSemaphores(vk().device, &wait, unbounded ? kWaitLimitNs : timeout_ns);
+    if (r == VK_TIMEOUT && unbounded)
+        vk_stop("wait", std::format("queue {} did not reach timeline value {} within {} s (it had reached {}): a hang; the commands around the last one it ran:{}", q.index, value, kWaitLimitNs / 1'000'000'000ull,
+                                    timeline_value(q), vk_diag_device_lost_report()));
     if (r != VK_SUCCESS && r != VK_TIMEOUT) vk_check(r, "vkWaitSemaphores");
 }
 
@@ -249,6 +243,7 @@ Sub subresource_for(const VkImageRec& img, const VkViewInfo& view, const Region&
         vk_stop("copy", std::format("a copy region {}x{}x{} at ({}, {}, {}) is outside level {} of the texture ({}x{}x{})", s.extent.width, s.extent.height, s.extent.depth, s.offset.x, s.offset.y, s.offset.z, level, lw, lh, ld));
     if (array && s.layers.baseArrayLayer + s.layers.layerCount > img.layers) vk_stop("copy", "a copy region names layers past the end of the texture");
     const u32 bw = img.info.block_width, bh = img.info.block_height;
+    if (img.info.astc) vk_stop("copy", "a copy to or from an ASTC texture (the image holds decoded texels, not the blocks the copy would move)");
     if (img.info.compressed) {
         const bool aligned = s.offset.x % bw == 0 && s.offset.y % bh == 0 && (s.extent.width % bw == 0 || static_cast<u32>(s.offset.x) + s.extent.width == lw) &&
                              (s.extent.height % bh == 0 || static_cast<u32>(s.offset.y) + s.extent.height == lh);
@@ -284,7 +279,7 @@ void note_range(VkQueueData& q, const VkBufferRange& range) { gpu_use_note(range
 // ---- the command kinds --------------------------------------------------------------------------------------------------------------------
 
 enum class Cmd : u8 { Unknown, State, Call, Barrier, ClearColor, ClearColori, ClearColorui, ClearDepthStencil, ClearTexture, ClearTexturei, ClearTextureui, ClearBuffer, CopyBB, CopyBT, CopyTB, CopyTT,
-                      Update, Draw, Dispatch, SetRenderTargets, SetScissor, SetScissors, SetViewport, Fence, Wait, ReportValue, ReportCounter, Discard };
+                      Update, Draw, Dispatch, SetRenderTargets, Fence, Wait, ReportValue, ReportCounter, Discard };
 
 Cmd classify(std::string_view name) {
     if (name == "CallCommands") return Cmd::Call;  // the walk has replaced it by the recordings it names
@@ -303,9 +298,6 @@ Cmd classify(std::string_view name) {
     if (name == "CopyTextureToTexture") return Cmd::CopyTT;
     if (name == "UpdateUniformBuffer") return Cmd::Update;
     if (name == "SetRenderTargets") return Cmd::SetRenderTargets;
-    if (name == "SetScissor") return Cmd::SetScissor;
-    if (name == "SetScissors") return Cmd::SetScissors;
-    if (name == "SetViewport") return Cmd::SetViewport;
     if (name == "FenceSync") return Cmd::Fence;
     if (name == "WaitSync") return Cmd::Wait;
     if (name == "ReportValue") return Cmd::ReportValue;
@@ -601,6 +593,10 @@ void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
 
 // ---- the queue --------------------------------------------------------------------------------------------------------------------------
 
+void vk_end_rendering(VkQueueData& q) { end_rendering(q); }
+void vk_begin_rendering(Context& c, VkQueueData& q) { begin_rendering(c, q); }
+void vk_barrier_all(VkCommandBuffer cb) { barrier_all(cb); }
+
 void gpu_use_note(GpuUse& use, const VkQueueData& queue, u64 value) {
     u64 seen = use.value[queue.index].load(std::memory_order_relaxed);
     while (value > seen && !use.value[queue.index].compare_exchange_weak(seen, value, std::memory_order_relaxed)) {}
@@ -684,6 +680,7 @@ void vk_queue_destroy(NvnQueue& nq) {
         g_queues[q->index] = nullptr;  // the index is not reused: resources still name it
     }
     VkContext& v = vk();
+    vk_draw_queue_destroy(*q);
     vkDestroyCommandPool(v.device, q->pool, nullptr);
     vkDestroySemaphore(v.device, q->timeline, nullptr);
     delete q->record;
@@ -712,6 +709,7 @@ VkCommandBuffer vk_queue_cb(VkQueueData& q) {
     q.ring_next = (q.ring_next + 1) % kCommandRing;
     if (slot.value) wait_timeline(q, slot.value, ~u64{0});
     vk_check(vkResetCommandBuffer(slot.cb, 0), "vkResetCommandBuffer");
+    vk_draw_slot_reset(q, q.open_slot);  // what the command buffer's last use held (descriptor sets, the driver banks' memory) is free
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_check(vkBeginCommandBuffer(slot.cb, &begin), "vkBeginCommandBuffer");
@@ -755,6 +753,8 @@ u64 vk_queue_flush(VkQueueData& q) {
     return value;
 }
 
+void vk_queue_wait(VkQueueData& q, u64 value) { wait_timeline(q, value, ~u64{0}); }
+
 void vk_queue_finish(VkQueueData& q, u64 timeout_ns) {
     const u64 target = q.submitted.load();
     if (target) wait_timeline(q, target, timeout_ns);
@@ -771,6 +771,7 @@ void vk_submit_begin(Context&, NvnQueue& nq) {
     r.depth = Target{};
     r.rendering = false;
     r.scissor_set = false;
+    vk_diag_guard_check("submit");
     vk_queue_cb(q);
 }
 
@@ -781,34 +782,22 @@ void vk_submit_end(Context&, NvnQueue& nq) {
 }
 
 void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, const u32* at, u32 words) {
-    (void)words;
     VkQueueData& q = *nq.vk;
-    RecordState& r = *q.record;
     const Cmd kind = kind_of(opcode, name);
     switch (kind) {
         case Cmd::Unknown: vk_stop("command", std::format("nvnCommandBuffer{} has no Vulkan translation (and is not state a draw would use)", name));
-        case Cmd::State: vk_count(kVcStateCommands); break;
+        case Cmd::State:
+            vk_count(kVcStateCommands);
+            vk_state_command(c, q, opcode, name, at, words);
+            break;
         case Cmd::Call: break;
         case Cmd::Discard: break;  // the contents are undefined after a discard: leaving them is one of the allowed results
-        case Cmd::SetScissor:
-            std::memcpy(r.scissor, at + 1, 16);
-            r.scissor_set = true;
-            vk_count(kVcStateCommands);
+        case Cmd::SetRenderTargets:
+            set_render_targets(q, at, c);
+            vk_draw_render_targets_set(q);
             break;
-        case Cmd::SetScissors:  // first, count, then count rectangles of 4 words
-            if (at[1] == 0 && at[2] >= 1) {
-                std::memcpy(r.scissor, at + 3, 16);
-                r.scissor_set = true;
-            }
-            vk_count(kVcStateCommands);
-            break;
-        case Cmd::SetViewport:
-            std::memcpy(r.viewport, at + 1, 16);
-            vk_count(kVcStateCommands);
-            break;
-        case Cmd::SetRenderTargets: set_render_targets(q, at, c); break;
-        case Cmd::Draw: vk_count(kVcDrawsNotRendered); break;
-        case Cmd::Dispatch: vk_count(kVcDispatchesNotRendered); break;
+        case Cmd::Draw: vk_draw_command(c, q, opcode, name, at, words); break;
+        case Cmd::Dispatch: vk_dispatch_command(c, q, at); break;
         case Cmd::Barrier:
             end_rendering(q);
             barrier_all(vk_queue_cb(q));
@@ -950,6 +939,8 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     const NvnOptions& options = nvn_options();
     const bool wanted = std::binary_search(options.screenshots.begin(), options.screenshots.end(), static_cast<u32>(frame)) || (options.screenshot_every && frame % options.screenshot_every == 0);
     if (frame % 60 == 0) vk_vram_sample();
+    vk_diag_present(frame);
+    vk_diag_guard_check("present");
     if (!wanted) return;
     NvnTexture* texture = window.textures[index];
     if (!texture) return;
@@ -990,15 +981,20 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     const u64 value = vk_queue_flush(q);
     vk_count(kVcSplits);
     vk_count(kVcScreenshots);
-    vk_queue_after(q, value, [readback, w, h, frame]() mutable {
+    // A window whose origin is the lower left (NVN's default) is shown flipped vertically: row 0 of its memory is the bottom of the picture (the game renders with that
+    // origin and is upright on the console; see vk_draw.cpp's viewport note), so the screenshot flips it.
+    const bool flip = vk_origin_lower_left();
+    vk_queue_after(q, value, [readback, w, h, frame, flip]() mutable {
         const u8* pixels = static_cast<const u8*>(readback.mapped);
         vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);
         std::vector<u8> rgb(static_cast<size_t>(w) * h * 3);
-        for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
-            rgb[3 * i] = pixels[4 * i];
-            rgb[3 * i + 1] = pixels[4 * i + 1];
-            rgb[3 * i + 2] = pixels[4 * i + 2];
-        }
+        for (size_t y = 0; y < h; ++y)
+            for (size_t x = 0; x < w; ++x) {
+                const size_t from = (flip ? h - 1 - y : y) * w + x, to = y * w + x;
+                rgb[3 * to] = pixels[4 * from];
+                rgb[3 * to + 1] = pixels[4 * from + 1];
+                rgb[3 * to + 2] = pixels[4 * from + 2];
+            }
         vk_destroy_buffer(readback);
         vk_png_submit(frame, w, h, std::move(rgb));
     });
@@ -1025,7 +1021,7 @@ void vk_frame_report(JsonWriter& json) {
         if (const u64 delta = now - g_last_counters[id]) {
             const VkCounterId c = static_cast<VkCounterId>(id);
             if (c == kVcPoolsImported || c == kVcPoolBytesImported || c == kVcPoolsDevice || c == kVcPoolBytesDevice || c == kVcPoolInitialBytes || c == kVcPoolsShaderCodeDeferred || c == kVcImagesCreated ||
-                c == kVcImagesShared || c == kVcAstcPending || c == kVcFences || c == kVcWriteWatchChecks || c == kVcWriteWatchDirtyPages || c == kVcReports || c == kVcUploadsSkippedClean || c == kVcAliasUnserved ||
+                c == kVcImagesShared || c == kVcAstcImages || c == kVcFences || c == kVcWriteWatchChecks || c == kVcWriteWatchDirtyPages || c == kVcReports || c == kVcUploadsSkippedClean || c == kVcAliasUnserved ||
                 c == kVcStateCommands || delta > 0)
                 json.field(vk_counter_name(c), delta);
         }
@@ -1047,7 +1043,10 @@ void vk_queue_report(JsonWriter& json) {
     for (u32 id = 0; id < kVcCount; ++id) json.field(vk_counter_name(static_cast<VkCounterId>(id)), vk_counter(static_cast<VkCounterId>(id)));
     json.end_object();
     json.key("not_rendered").begin_object().field("draws_not_rendered", vk_counter(kVcDrawsNotRendered)).field("dispatches_not_rendered", vk_counter(kVcDispatchesNotRendered));
-    json.field("note", "draws and dispatches are counted, not executed: they need translated shaders (step 4 M3, M4). This is a known gap, not a pass.").end_object();
+    json.field("note", "only a self-test's draws (no program bound) are counted and not executed; the game's draws are in `draws`").end_object();
+    vk_draw_report(json);
+    vk_shaders_report(json);
+    vk_diag_report(json);
     json.key("screenshots").begin_array();
     for (const VkShot& s : vk_png_shots())
         json.begin_object().field("frame", s.frame).field("path", s.path).field("width", s.width).field("height", s.height).field("file_bytes", s.file_bytes).field("written", s.ok).end_object();

@@ -2,6 +2,8 @@
 
 #include "graphics/vk_device.h"
 
+#include "graphics/vk_diag.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +56,7 @@ struct FeatureChain {
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceShaderObjectFeaturesEXT shader_object{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vertex_input{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceDepthClipControlFeaturesEXT clip_control{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
@@ -61,6 +64,7 @@ struct FeatureChain {
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximal{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
     FeatureChain() {
         // each struct points at the next one; the chain starts at `core`
         core.pNext = &v11;
@@ -68,22 +72,25 @@ struct FeatureChain {
         v12.pNext = &v13;
         v13.pNext = &shader_object;
         shader_object.pNext = &eds3;
-        eds3.pNext = &vertex_input;
+        eds3.pNext = &eds2;
+        eds2.pNext = &vertex_input;
         vertex_input.pNext = &border;
         border.pNext = &clip_control;
         clip_control.pNext = &clip_enable;
         clip_enable.pNext = &provoking;
         provoking.pNext = &maintenance5;
         maintenance5.pNext = &robustness2;
+        robustness2.pNext = &maximal;
     }
     FeatureChain(const FeatureChain&) = delete;
     FeatureChain& operator=(const FeatureChain&) = delete;
 };
 
 constexpr const char* kDeviceExtensions[] = {
-    VK_EXT_SHADER_OBJECT_EXTENSION_NAME,          VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
+    VK_EXT_SHADER_OBJECT_EXTENSION_NAME,          VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
+    VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
     VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,     VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,        VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,      VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
-    VK_KHR_MAINTENANCE_5_EXTENSION_NAME,      VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+    VK_KHR_MAINTENANCE_5_EXTENSION_NAME,      VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,            VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME,
 };
 
 // Checks one physical device against everything required, naming what is missing.
@@ -127,6 +134,7 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     r.need(f.v12.descriptorIndexing, "feature descriptorIndexing");
     r.need(f.v12.runtimeDescriptorArray, "feature runtimeDescriptorArray");
     r.need(f.v12.descriptorBindingPartiallyBound, "feature descriptorBindingPartiallyBound");
+    r.need(f.v12.descriptorBindingUpdateUnusedWhilePending, "feature descriptorBindingUpdateUnusedWhilePending (the global descriptor arrays are rewritten while other work runs)");
     r.need(f.v12.descriptorBindingSampledImageUpdateAfterBind, "feature descriptorBindingSampledImageUpdateAfterBind");
     r.need(f.v12.descriptorBindingStorageImageUpdateAfterBind, "feature descriptorBindingStorageImageUpdateAfterBind");
     r.need(f.v12.shaderSampledImageArrayNonUniformIndexing, "feature shaderSampledImageArrayNonUniformIndexing");
@@ -140,12 +148,16 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
                f.eds3.extendedDynamicState3RasterizationSamples && f.eds3.extendedDynamicState3SampleMask && f.eds3.extendedDynamicState3AlphaToCoverageEnable &&
                f.eds3.extendedDynamicState3LogicOpEnable && f.eds3.extendedDynamicState3DepthClampEnable,
            "features extendedDynamicState3 (polygon mode, blend, write mask, depth clip and clamp, provoking vertex, samples, sample mask, alpha to coverage, logic op)");
+    r.need(f.eds2.extendedDynamicState2LogicOp && f.eds2.extendedDynamicState2PatchControlPoints, "features extendedDynamicState2LogicOp and extendedDynamicState2PatchControlPoints");
     r.need(f.vertex_input.vertexInputDynamicState, "feature vertexInputDynamicState");
     r.need(f.border.customBorderColors && f.border.customBorderColorWithoutFormat, "features customBorderColors and customBorderColorWithoutFormat");
     r.need(f.clip_control.depthClipControl, "feature depthClipControl");
     r.need(f.clip_enable.depthClipEnable, "feature depthClipEnable");
     r.need(f.provoking.provokingVertexLast, "feature provokingVertexLast");
     r.need(f.maintenance5.maintenance5, "feature maintenance5");
+    // 816 of the game's compute stages (every one with a warp operation in divergent code) need the lanes that diverged at a branch to be one subgroup again at its merge, as
+    // Maxwell's reconvergence stack makes them (shader_translate.h, "Which lanes are active"): SPV_KHR_maximal_reconvergence, so the device must have it.
+    r.need(f.maximal.shaderMaximalReconvergence, "feature shaderMaximalReconvergence (VK_KHR_shader_maximal_reconvergence: the lanes of a warp reconverge at a merge, 816 compute stages need it)");
     // Maxwell reads 0 from a constant bank that is not bound and from an offset past a bank's end: robustBufferAccess2 and nullDescriptor give the same on a uniform buffer.
     r.need(f.robustness2.robustBufferAccess2, "feature robustBufferAccess2 (VK_EXT_robustness2)");
     r.need(f.robustness2.nullDescriptor, "feature nullDescriptor (VK_EXT_robustness2)");
@@ -289,6 +301,12 @@ void vk_init(const NvnOptions& options) {
         p2.pNext = &host;
         vkGetPhysicalDeviceProperties2(chosen, &p2);
         v.host_pointer_alignment = host.minImportedHostPointerAlignment;
+        VkPhysicalDeviceShaderObjectPropertiesEXT object{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        q2.pNext = &object;
+        vkGetPhysicalDeviceProperties2(chosen, &q2);
+        std::memcpy(v.shader_binary_uuid, object.shaderBinaryUUID, VK_UUID_SIZE);
+        v.shader_binary_version = object.shaderBinaryVersion;
     }
     g_device_name = v.properties.deviceName;
     g_driver_text = driver_text(v.properties);
@@ -316,15 +334,19 @@ void vk_init(const NvnOptions& options) {
     queue_info.pQueuePriorities = &priority;
 
     // Everything the device supports of the required structs is enabled. Buffer robustness is on for the constant banks (robustBufferAccess2 needs
-    // robustBufferAccess); image robustness stays off (it costs speed and hides bugs).
+    // robustBufferAccess). Image robustness (robustImageAccess2 and robustImageAccess: an access outside an image or through a null descriptor reads zero and writes nothing) is on
+    // when the device offers it: a bad texture or image index is then a wrong picture and not a device loss. `run --robust-images off` turns it off to measure its cost.
     chain->core.features.robustBufferAccess = VK_TRUE;
     chain->robustness2.robustBufferAccess2 = VK_TRUE;
     chain->robustness2.nullDescriptor = VK_TRUE;
-    chain->robustness2.robustImageAccess2 = VK_FALSE;
-    chain->v13.robustImageAccess = VK_FALSE;
-    // The optional reconvergence features: asked of the device on their own (a device without the extension is still a device), enabled when it says yes.
-    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximal{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
+    v.tess_domain_origin = chain->eds3.extendedDynamicState3TessellationDomainOrigin != VK_FALSE;
+    v.robust_images = options.robust_images && chain->robustness2.robustImageAccess2 != VK_FALSE;
+    chain->robustness2.robustImageAccess2 = v.robust_images ? VK_TRUE : VK_FALSE;
+    chain->v13.robustImageAccess = options.robust_images && chain->v13.robustImageAccess != VK_FALSE ? VK_TRUE : VK_FALSE;
+    // Maximal reconvergence is required (check_device); subgroup uniform control flow is optional: asked of the device on its own, enabled when it says yes.
+    v.maximal_reconvergence = chain->maximal.shaderMaximalReconvergence != VK_FALSE;
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_flow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
+    VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     {
         u32 count = 0;
         vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, nullptr);
@@ -332,27 +354,30 @@ void vk_init(const NvnOptions& options) {
         vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, available.data());
         std::set<std::string> names;
         for (const VkExtensionProperties& e : available) names.insert(e.extensionName);
-        VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        const bool has_maximal = names.contains(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME), has_uniform = names.contains(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
-        if (has_maximal) {
-            maximal.pNext = ask.pNext;
-            ask.pNext = &maximal;
-        }
+        const bool has_uniform = names.contains(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
         if (has_uniform) {
-            uniform_flow.pNext = ask.pNext;
+            VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             ask.pNext = &uniform_flow;
+            vkGetPhysicalDeviceFeatures2(chosen, &ask);
         }
-        if (has_maximal || has_uniform) vkGetPhysicalDeviceFeatures2(chosen, &ask);
-        v.maximal_reconvergence = has_maximal && maximal.shaderMaximalReconvergence;
         v.subgroup_uniform_control_flow = has_uniform && uniform_flow.shaderSubgroupUniformControlFlow;
-        maximal.pNext = nullptr;
         uniform_flow.pNext = nullptr;
-        void** tail = &chain->robustness2.pNext;
-        if (v.maximal_reconvergence) {
-            *tail = &maximal;
-            tail = &maximal.pNext;
+        // The diagnostic extensions (vk_diag.h): the checkpoints need no feature; the fault report asks for its feature on its own.
+        v.checkpoints = names.contains(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        if (names.contains(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            ask.pNext = &fault;
+            vkGetPhysicalDeviceFeatures2(chosen, &ask);
+            v.device_fault = fault.deviceFault != VK_FALSE;
+            fault.pNext = nullptr;
+            fault.deviceFaultVendorBinary = VK_FALSE;
         }
-        if (v.subgroup_uniform_control_flow) *tail = &uniform_flow;
+        void** tail = &chain->maximal.pNext;
+        if (v.subgroup_uniform_control_flow) {
+            *tail = &uniform_flow;
+            tail = &uniform_flow.pNext;
+        }
+        if (v.device_fault) *tail = &fault;
     }
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.pNext = &chain->core;
@@ -368,8 +393,9 @@ void vk_init(const NvnOptions& options) {
         for (const VkExtensionProperties& e : available)
             if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) memory_budget = true;
         if (memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-        if (v.maximal_reconvergence) extensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
         if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
+        if (v.checkpoints) extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        if (v.device_fault) extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount = static_cast<u32>(extensions.size());
     device_info.ppEnabledExtensionNames = extensions.data();
@@ -384,8 +410,11 @@ void vk_init(const NvnOptions& options) {
                           "robustBufferAccess", "robustBufferAccess2 (VK_EXT_robustness2)", "nullDescriptor (VK_EXT_robustness2)", "scalarBlockLayout", "shaderSignedZeroInfNanPreserveFloat32 (property)",
                           "subgroup basic, vote, arithmetic, ballot, shuffle in compute and fragment (property)", "subgroupSizeControl with size 32", "shaderImageGatherExtended", "sampled and storage image array dynamic indexing"})
         v.features.emplace_back(f);
-    if (v.maximal_reconvergence) v.features.emplace_back("shaderMaximalReconvergence (optional)");
+    v.features.emplace_back("shaderMaximalReconvergence (VK_KHR_shader_maximal_reconvergence)");
     if (v.subgroup_uniform_control_flow) v.features.emplace_back("shaderSubgroupUniformControlFlow (optional)");
+    if (v.robust_images) v.features.emplace_back("robustImageAccess2 and robustImageAccess (optional, on by default)");
+    if (v.checkpoints) v.features.emplace_back("VK_NV_device_diagnostic_checkpoints (optional)");
+    if (v.device_fault) v.features.emplace_back("VK_EXT_device_fault (optional)");
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -408,11 +437,12 @@ VkValidationCounts vk_validation_counts() {
 
 void vk_check(VkResult result, const char* call) {
     if (result == VK_SUCCESS) return;
+    if (result == VK_ERROR_DEVICE_LOST) vk_stop(call, std::format("returned VkResult {} (VK_ERROR_DEVICE_LOST: the GPU hung or faulted); what the driver and the back end know:{}", static_cast<int>(result), vk_diag_device_lost_report()));
     vk_stop(call, std::format("returned VkResult {}", static_cast<int>(result)));
 }
 
 void vk_stop(const char* what, const std::string& detail) {
-    static thread_local char text[320];
+    static thread_local char text[4096];  // a device loss names the commands around the last checkpoint (vk_diag.h)
     std::snprintf(text, sizeof text, "Vulkan %s: %s", what, detail.c_str());
     static Context fallback{};
     Context* c = stop_current_context();

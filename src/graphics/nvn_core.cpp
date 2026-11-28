@@ -9,8 +9,10 @@
 #include "graphics/nvn_programs.h"
 #include "graphics/nvn_window.h"
 #include "graphics/vk_device.h"
+#include "graphics/vk_diag.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
+#include "graphics/vk_shaders.h"
 #include "graphics/vk_texture.h"
 
 namespace ttyd {
@@ -69,6 +71,12 @@ void nvn_start(const NvnOptions& options) {
     // The one back end: Vulkan 1.3 on the discrete GPU, headless. A machine that lacks anything it needs stops here, with one message that lists it all.
     vk_init(options);
     vk_texture_init();
+    if (!options.selftest && !options.shader_dir.empty()) {  // the game's translated stages: what `ttyd-tool shader --translate` wrote (a self-test has no game shaders)
+        std::string why;
+        // --shader-guard: the stages translated with the hang guard (`shader --translate --hang-guard <n>`), and the flag buffer their push constants point at
+        vk_diag_guard_start(options.shader_guard);
+        if (!vk_shaders_load(options.shader_guard ? options.shader_guard_dir : options.shader_dir, why)) vk_stop("shaders", why);
+    }
     if (!options.screenshots.empty() || options.screenshot_every) {
         std::error_code ignored;
         fs::remove_all(options.screenshot_dir, ignored);  // the files of an earlier run would be mistaken for this one's
@@ -99,6 +107,7 @@ void nvn_report(JsonWriter& json) {
     nvn_table_report(json);
     nvn_device_report(json);
     nvn_objects_report(json);
+    nvn_address_space_report(json);
     capture_report(json);
     nvn_shader_matches_report(json);
     if (vk_ready()) vk_queue_report(json);

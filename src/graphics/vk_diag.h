@@ -1,0 +1,47 @@
+#pragma once
+// Diagnosis of a GPU that stops answering (DESIGN.txt section 4, step 4 M4): which command was it?
+//
+// A device loss (VK_ERROR_DEVICE_LOST) on the NVIDIA driver is a hung or faulting shader, and on Windows the driver resets itself and the process learns it from the next wait. Three
+// pieces turn it from "the device was lost at present 249" into a command and a shader:
+//
+//  - Every draw and dispatch the back end records is noted in a ring of the last 4096 (its kind, the stages' hashes, the counts and the present it belongs to) and, when the device offers
+//    VK_NV_device_diagnostic_checkpoints, followed by a checkpoint whose marker is the note's number: after a loss the driver says which marker each pipeline stage reached last.
+//  - VK_EXT_device_fault, when the device offers it, adds the fault's description and the addresses it names.
+//  - The guard of the shader (nvn.h, shader_guard): stages translated with a block budget that set a flag when an invocation spends it. The flag is a word of a host-visible buffer
+//    whose address the push constants carry (word 8 and 9); vk_diag_guard_check, called after every submit completes, stops the run naming the stage.
+//
+// All of it is for stopping the run with a name; none of it changes what the GPU computes.
+
+#include <string>
+
+#include "graphics/vk_device.h"
+
+namespace ttyd {
+
+struct ShaderRow;
+
+struct VkDiagCommand {
+    const char* kind = "";                    // a static string: "draw", "draw indexed", "dispatch", ...
+    const ShaderRow* stages[3] = {};          // the stages the command ran (vertex, fragment, geometry or tessellation; a dispatch's compute stage is the first)
+    u32 a = 0, b = 0, c = 0, d = 0;           // the counts: vertices or indices, instances, base vertex, topology; the group counts of a dispatch (a, b, c)
+    u32 queue = 0;
+};
+
+// Notes a command about to be recorded into `cb` and sets the checkpoint that follows it; returns its number (1 on).
+u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command);
+// The present the back end is on, for the notes (called at each present).
+void vk_diag_present(u64 present);
+// After a VK_ERROR_DEVICE_LOST: the text that names the last checkpoints the driver reached, the commands around them and the device fault report. Empty when nothing was noted.
+std::string vk_diag_device_lost_report();
+
+// The run report's "diagnostics" object: what is on (checkpoints, device fault, robust images, the guard), the commands noted and the last 24 of them.
+void vk_diag_report(JsonWriter& json);
+
+// The shader guard. vk_diag_guard_start allocates the host-visible flag buffer (4 words: a trip count, the tag of the last stage that tripped, its block and the lowest
+// invocation's thread); vk_diag_guard_address is what the push constants carry (0 when the guard is off); vk_diag_guard_check stops the run when a stage has tripped.
+void vk_diag_guard_start(u32 budget);
+u64 vk_diag_guard_address();
+u32 vk_diag_guard_budget();
+void vk_diag_guard_check(const char* where);
+
+}  // namespace ttyd

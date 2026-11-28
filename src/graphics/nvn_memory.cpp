@@ -33,8 +33,14 @@ constexpr u64 kPage = 0x1000;
 // GPU address -> pool. Pools come and go at load time and are looked up when a queue submits or a report is written, so one lock does.
 struct GpuSpace {
     std::mutex lock;
-    u64 next = kGpuBase;
     std::map<u64, NvnPool*> pools;  // by gpu_base
+    u64 lowest = ~u64{0}, highest = 0, min_alignment = ~u64{0};  // for the report: the span of the pools' device addresses and the smallest alignment any pool's address has
+    struct Gone {
+        u32 id;
+        u64 base, size;
+        u32 flags;
+    };
+    std::vector<Gone> finalized;  // the last pools that were finalized (for the message of a stop on an address nothing holds)
 } g_space;
 
 }  // namespace
@@ -45,6 +51,20 @@ NvnPool* nvn_pool_at_gpu(u64 gpu_address) {
     if (it == g_space.pools.begin()) return nullptr;
     --it;
     return gpu_address < it->first + it->second->size ? it->second : nullptr;
+}
+
+std::string nvn_describe_address(u64 gpu_address) {
+    std::lock_guard lock(g_space.lock);
+    auto it = g_space.pools.upper_bound(gpu_address);
+    std::string text = std::format("{} pools alive", g_space.pools.size());
+    if (it != g_space.pools.begin()) {
+        const NvnPool* below = std::prev(it)->second;
+        text += std::format("; the pool below: id {} at 0x{:x} size 0x{:x} flags 0x{:x}", below->id, below->gpu_base, below->size, below->flags);
+    }
+    if (it != g_space.pools.end()) text += std::format("; the pool above: id {} at 0x{:x} size 0x{:x} flags 0x{:x}", it->second->id, it->second->gpu_base, it->second->size, it->second->flags);
+    for (const auto& gone : g_space.finalized)
+        if (gpu_address >= gone.base && gpu_address < gone.base + gone.size) text += std::format("; a finalized pool held it: id {} at 0x{:x} size 0x{:x} flags 0x{:x}", gone.id, gone.base, gone.size, gone.flags);
+    return text;
 }
 
 void* nvn_gpu_to_host(u64 gpu_address, u64 size) {
@@ -59,6 +79,14 @@ void* nvn_gpu_memory(u64 gpu_address, u64 size) {
     if (!pool || pool->virtual_pool) return nullptr;
     const u64 offset = gpu_address - pool->gpu_base;
     return offset + size <= pool->size ? reinterpret_cast<void*>(pool->memory + offset) : nullptr;
+}
+
+void nvn_address_space_report(JsonWriter& json) {
+    std::lock_guard lock(g_space.lock);
+    json.key("gpu_address_space").begin_object().field("pools", g_space.pools.size());
+    if (!g_space.pools.empty())
+        json.field("lowest_address", std::format("0x{:x}", g_space.lowest)).field("highest_address", std::format("0x{:x}", g_space.highest)).field("smallest_alignment_of_a_pool_address", g_space.min_alignment);
+    json.field("note", "a pool's GPU address is the device address of the buffer that holds it").end_object();
 }
 
 void nvn_pools_for_each(const std::function<void(const NvnPool&)>& visit) {
@@ -87,15 +115,20 @@ NVN_FN(MemoryPoolInitialize) {
     pool->cpu_visible = (flags & kPoolCpuNoAccess) == 0;
     pool->virtual_pool = is_virtual;
     pool->device = device;
+    nvn_register_object(*pool, storage);
+    // The Vulkan side: the guest's own memory imported as one buffer (CPU-visible), or device-local memory seeded with the guest's bytes (CPU no access). The pool's GPU
+    // address is that buffer's device address (the game's addresses are the device's, so a shader that loads from an address it was given reaches the memory).
+    vk_pool_create(*pool);
     {
         std::lock_guard lock(g_space.lock);
-        pool->gpu_base = (g_space.next + kGpuPageSize - 1) & ~(kGpuPageSize - 1);
-        g_space.next = pool->gpu_base + ((size + kGpuPageSize - 1) & ~(kGpuPageSize - 1));
+        const auto after = g_space.pools.lower_bound(pool->gpu_base);
+        const bool overlaps = (after != g_space.pools.end() && after->first < pool->gpu_base + size) || (after != g_space.pools.begin() && std::prev(after)->first + std::prev(after)->second->size > pool->gpu_base);
+        if (overlaps) nvn_unsupported(c, __func__, "a memory pool whose Vulkan device address range overlaps another pool's");
         g_space.pools[pool->gpu_base] = pool;
+        g_space.lowest = std::min(g_space.lowest, pool->gpu_base);
+        g_space.highest = std::max(g_space.highest, pool->gpu_base + size);
+        g_space.min_alignment = std::min<u64>(g_space.min_alignment, pool->gpu_base & -pool->gpu_base);
     }
-    nvn_register_object(*pool, storage);
-    // The Vulkan side: the guest's own memory imported as one buffer (CPU-visible), or device-local memory seeded with the guest's bytes (CPU no access).
-    vk_pool_create(*pool);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, pool);
     set_result(c, 1);
@@ -108,6 +141,8 @@ NVN_FN(MemoryPoolFinalize) {
     {
         std::lock_guard lock(g_space.lock);
         g_space.pools.erase(pool->gpu_base);
+        g_space.finalized.push_back({pool->id, pool->gpu_base, pool->size, pool->flags});
+        if (g_space.finalized.size() > 4096) g_space.finalized.erase(g_space.finalized.begin(), g_space.finalized.begin() + 1024);
     }
     vk_pool_destroy(*pool);  // when no queue uses it any more
     nvn_unregister_object(*pool);

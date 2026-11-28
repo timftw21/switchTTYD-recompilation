@@ -19,6 +19,7 @@
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_selftest.h"
+#include "graphics/vk_resources.h"
 #include "system/bindings.h"
 #include "system/platform_state.h"
 
@@ -173,8 +174,10 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
     check("pool: a GPU-only pool has no CPU mapping", call(c, "MemoryPoolMap", {pool_none}) == 0);
     check("pool: GetFlags and GetSize return the builder's", call(c, "MemoryPoolGetFlags", {pool_a}) == 0x24 && call(c, "MemoryPoolGetSize", {pool_a}) == 0x40000);
     const u64 gpu_a = call(c, "MemoryPoolGetBufferAddress", {pool_a}), gpu_b = call(c, "MemoryPoolGetBufferAddress", {pool_b});
-    check("pool: GPU addresses are 64 KiB aligned, in our space, in creation order, without overlap",
-          gpu_a >= kGpuBase && gpu_a % kGpuPageSize == 0 && gpu_b == gpu_a + roundup(0x40000, kGpuPageSize), std::format("a=0x{:x} b=0x{:x}", gpu_a, gpu_b));
+    check("pool: GPU addresses are the pools' Vulkan device addresses, without overlap",
+          gpu_a != 0 && gpu_b != 0 && (gpu_b >= gpu_a + 0x40000 || gpu_a >= gpu_b + 0x20000) && nvn_object_at<NvnPool>(pool_a)->vk && nvn_object_at<NvnPool>(pool_a)->vk->address == gpu_a &&
+              nvn_object_at<NvnPool>(pool_b)->vk && nvn_object_at<NvnPool>(pool_b)->vk->address == gpu_b,
+          std::format("a=0x{:x} b=0x{:x}", gpu_a, gpu_b));
     const u64 buffer_builder = storage(64), buffer = storage(64), buffer_physical = storage(64), pool_physical = storage(256);
     call(c, "BufferBuilderSetDefaults", {buffer_builder});
     call(c, "BufferBuilderSetDevice", {buffer_builder, device});

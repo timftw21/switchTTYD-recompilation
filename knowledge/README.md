@@ -223,9 +223,11 @@ Addresses are sdk offsets unless they name main.
 - **Compute group size:** it is not in the blob, the control section or the
   dispatch call. Words 48–50 of the BNSH stage record (byte 0xC0) hold it for
   519 of the 861 compute stages: 16×16×1 for 506 and 32×1×1 for 13, and each
-  stage's thread-id reads agree. The other 342 records are zero there, and no
-  record word tracks the shared-memory size: both are still to be found in
-  the BNSH reflection data.
+  stage's thread-id reads agree. The other 342 records are zero there. The
+  BNSH reflection data has the size for all 861: the record's u64 at +0x68
+  points at it, and its words at +0x40 to +0x48 are x, y and z. No word of
+  the files gives the shared-memory size; the static offsets the code uses
+  stay within 4 KiB, and each stage gets 32 KiB.
 - **Stage numbers:** NVN numbers stages vertex 0, fragment 1, geometry 2,
   tessellation control 3, tessellation evaluation 4, compute 5 (0xb3896c,
   0x46a1b4).
@@ -308,8 +310,10 @@ Addresses are sdk offsets unless they name main.
   loop. That loop keeps the lanes in step, and the modules ask for
   `VK_KHR_shader_maximal_reconvergence`, which the reference GPU offers.
 - **Shader translation:**
-  - 10,673 of the 10,675 stages translate (2,593 vertex, 7,219 pixel, 861
-    compute). All pass spirv-val, and the driver accepts them.
+  - All 10,675 stages translate (2,593 vertex, 7,219 pixel, 861 compute and 2
+    tessellation evaluation), and all pass spirv-val. The driver accepted
+    the 10,673 built before the device loss; the 2 tessellation stages have
+    not been given to it yet.
   - 3,173 are one block, 4,641 are structured and 2,859 use the dispatcher
     loop: 1,447 for BRX, 1,227 for loops with two exits and 185 for
     irregular merges.
@@ -319,12 +323,36 @@ Addresses are sdk offsets unless they name main.
   - The structured and dispatcher forms agree on every one of the 4,641
     stages both can build. The 545 distinct branch shapes cover the same
     stages, so a check of one stage per shape is enough after a change.
-- **Tessellation evaluation (the 2 untranslated stages):** Mesa's NAK
-  compiler (MIT) gives the meaning. Per-vertex input `v` is read through
-  ALD with a vertex handle from ISBERD of `b0 × b2 + v`, where b0 and b2 are
+- **Tessellation evaluation:** Mesa's NAK compiler (MIT) gives the meaning,
+  and both stages now translate. Per-vertex input `v` is read through ALD
+  with a vertex handle from ISBERD of `b0 × b2 + v`, where b0 and b2 are
   bytes 0 and 2 of system register 0x1d (invocation info). ALD bit 31 marks a
   patch attribute and bit 32 an output. The tessellation coordinate is an
   output-flagged ALD of 0x2f0 indexed by the lane id.
+  - No word of the files gives the domain, spacing or winding. Both stages
+    compute `1 − x − y` from the two coordinates, so the translator takes
+    triangles. Equal spacing and counter-clockwise winding are GLSL's
+    defaults and still unconfirmed.
+  - In the first 600 presents the game never calls `SetPatchSize` or sets
+    tessellation levels, so the defaults apply (patch size 3, levels 1 are
+    assumed). The game has no control stage, so the runtime supplies a
+    pass-through one.
+- **Warp order:** the dispatcher runs the lanes at the lowest block first. In
+  all 817 warp-operation stages, no reconvergence point lies at a lower
+  address than a block that leads to it, so this matches Maxwell's
+  reconvergence stack.
+- **TMML:** the first result is the LOD as signed 8.8 fixed point, unclamped,
+  and the second the clamped one, unsigned 8.8 (nouveau's codegen agrees).
+- **GPU addresses:** a pool's GPU address is the Vulkan device address of the
+  buffer that holds it, so addresses a shader reads from memory (LDG, STG)
+  are real. They change from run to run; captures record pool offsets.
+- **Device loss at present 249:** the first run with real draws lost the GPU
+  near present 249 and left Vulkan unusable until a driver reset. The cause is
+  not yet known. The draw path had two defects that could do it, both fixed
+  before the next run: global texture descriptors were rewritten under
+  running work, and array entries nothing had written were undefined. The
+  first compute stage reads a light list through storage buffers, which no
+  robustness feature covers.
 - **Denormals on the reference GPU:** the driver (621.40) offers neither the
   flush nor the preserve mode for 32-bit floats, and in practice flushes
   everywhere. `.FTZ` is written out in each module. Skipping flushes of

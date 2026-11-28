@@ -371,7 +371,12 @@ JSON results and failure exit codes:
                    clock, input scripts, save import, frame counts (--frames),
                    frame captures (--capture), screenshot checkpoints
                    (--screenshots, PNGs of the presented window texture) and
-                   the Vulkan validation layer (--vk-validation)
+                   the Vulkan validation layer (--vk-validation). For GPU
+                   faults: --shader-guard ends any shader invocation after a
+                   budget of blocks and names its stage, instead of letting
+                   the GPU hang (diagnostic only, never in accuracy runs).
+                   Every GPU wait has a time limit, and a lost device names
+                   the last commands that ran
   bench            benchmark scenarios
   batch            run a manifest of the above in parallel
 

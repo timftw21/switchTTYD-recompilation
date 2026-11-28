@@ -36,6 +36,7 @@ struct ShaderOptions {
     u32 threads = 3;           // --threads <n> (1 to 3): the threads that compile modules in --create and --check-flow (translation, validation and everything else stay on one)
     bool flush_compare = false;  // shader --translate --flush-compare: also the modules without the .FTZ flush tracking (SPIR-V bytes, and with --create the driver's time on each)
     u32 salt = 0;            // --salt <n>: every module of the run gets n in its header's generator word, so that the driver's shader cache misses (a cold compile time)
+    u32 hang_guard = 0;      // shader --translate --hang-guard <n>: the modules of `run --shader-guard`, written to data/local/shaders-guard with a budget of n blocks per invocation (shader_translate.h)
     std::string only;        // --only <text>: with --translate, stages whose hash starts with it; with --check-alu, opcodes whose name contains it
 };
 
@@ -50,6 +51,11 @@ struct ShaderBlob {
     std::vector<u8> bytes;
     std::vector<u8> control;  // the 288-byte control section of the stage's record (the first record that has this code)
     std::vector<u8> record;   // the stage record itself (0x100 bytes from its start: offsets, sizes and whatever else it holds)
+    // The BNSH the stage was found in, valid only during the visit (for surveys that follow the record's offsets), and the record's and the program's offsets in it.
+    const u8* bnsh = nullptr;
+    u64 bnsh_size = 0;
+    u64 record_offset = 0, program_offset = 0;
+    u32 variation = 0;
 };
 void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit);
 // Decodes a blob into the translator's input; false (with the problem) when the blob's structure does not check out.

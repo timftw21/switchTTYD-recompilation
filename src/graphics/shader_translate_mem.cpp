@@ -372,6 +372,9 @@ void op_s2r(Tx& t, const MxInst& i) {
             t.interface_ids.push_back(t.lt_mask_var);
         }
         value = t.m.op(spv::Op::OpCompositeExtract, t.t_u32, {t.m.op(spv::Op::OpLoad, v4, {t.lt_mask_var}), 0});
+    } else if (sr == 0x1d && t.stage.kind == ShaderKind::TessEval) {
+        // The invocation info: byte 0 is the patch slot of the invocation in its warp (0: here one invocation is one point of one patch), byte 2 is gl_PatchVerticesIn.
+        value = t.shl(t.patch_vertices_value(), t.cu(16));
     } else if (compute && sr >= 0x21 && sr <= 0x23) {
         value = component(spv::BuiltIn::LocalInvocationId, t.local_id_var, sr - 0x21);
     } else if (compute && sr >= 0x25 && sr <= 0x27) {
@@ -633,6 +636,7 @@ bool Tx::translate_mem(const MxInst& i) {
         case MxOp::FSWZADD: op_fswzadd(*this, i); return true;
         case MxOp::SUST: op_sust(*this, i); return true;
         case MxOp::VMNMX: op_vmnmx(*this, i); return true;
+        case MxOp::ISBERD: return op_isberd(i);
         case MxOp::VMAD: op_vmad(*this, i); return true;
         case MxOp::VSETP: op_vsetp(*this, i); return true;
         default: return translate_texture(*this, i);
@@ -703,7 +707,26 @@ bool Tx::flow_external(const MxInst& i) {
 // The block counter and the path: a stage that has not ended after its budget of block executions ends at the next block start with the timeout flag set (the sink, the flag and
 // the path hash stored: alu_test_timeout_exit). The path hash folds in the number of every block as it starts, so that two emitters agree on it exactly when they execute the
 // same blocks in the same order.
+void Tx::guard_block_start(u32 block) {
+    const u32 left = m.op(spv::Op::OpLoad, t_u32, {guard_var});
+    const u32 trip_label = m.new_id(), merge = m.new_id();
+    const u32 out_of_budget = ieq(left, c0);
+    m.selection_merge(merge);
+    m.branch_conditional(out_of_budget, trip_label, merge);
+    m.label(trip_label);
+    const u32 base = m.op(spv::Op::OpBitwiseOr, t_u64, {as64(*this, render_param(8)), m.op(spv::Op::OpShiftLeftLogical, t_u64, {as64(*this, render_param(9)), cu(32)})});
+    const u32 values[3] = {c1, cu(options.hang_guard_tag), cu(block + 1)};
+    for (u32 k = 0; k < 3; ++k) {
+        const u32 address = m.op(spv::Op::OpIAdd, t_u64, {base, as64(*this, cu(4 * k))});
+        m.op_void(spv::Op::OpStore, {global_pointer(address), values[k], static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
+    }
+    m.ret();
+    m.label(merge);
+    m.op_void(spv::Op::OpStore, {guard_var, isub(left, c1)});
+}
+
 void Tx::flow_block_start(u32 block) {
+    if (guard_var) guard_block_start(block);
     if (!options.flow_test) return;
     const u32 left = m.op(spv::Op::OpLoad, t_u32, {test_budget_var});
     const u32 stop_label = m.new_id(), merge = m.new_id();

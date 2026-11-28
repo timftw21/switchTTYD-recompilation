@@ -45,6 +45,9 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         }
     }
     std::map<std::string, std::vector<std::map<u64, u64>>> field_values;
+    std::vector<std::string> tess_dump, reflect_dump, compute_shared_lines;
+    std::map<std::string, u64> compute_sizes;
+    u32 reflect_seen[2] = {};
     std::map<std::string, u64> control_words;  // "slot:word index:value" -> stages (the control sections' words, to see which differ between stages)
     auto wanted_form = [&](const std::string& name) {
         if (name_filter.empty()) return true;
@@ -65,6 +68,95 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         ShaderStage stage;
         std::string problem;
         if (!shader_blob_to_stage(blob, stage, problem)) return;
+        if (name_filter == "compute" && blob.slot == 5 && blob.bnsh && blob.record.size() >= 256) {  // --only compute: the reflection struct behind a compute record (workgroup size, shared memory)
+            const u64 p = load<u64>(blob.record.data() + 0x68);
+            if (p < 0x100 || p + 0x100 > blob.bnsh_size) {
+                ++compute_sizes["reflection pointer outside the file"];
+            } else {
+                const u32 sx = load<u32>(blob.bnsh + p + 0x40), sy = load<u32>(blob.bnsh + p + 0x44), sz = load<u32>(blob.bnsh + p + 0x48);
+                const u32 in_record = load<u32>(blob.record.data() + 4 * 48);
+                ++compute_sizes[std::format("group size {}x{}x{} (record words 48 to 50 {})", sx, sy, sz, in_record ? "agree" : "absent")];
+                bool reads_y = false, reads_z = false, dynamic = false, uses_shared = false;
+                s64 static_end = 0;
+                for (const MxInst& inst : stage.code.insts) {
+                    if (!inst.known()) continue;
+                    if (inst.op == MxOp::S2R) {
+                        reads_y |= mx_bits(inst.word, 20, 8) == 0x22;
+                        reads_z |= mx_bits(inst.word, 20, 8) == 0x23;
+                    }
+                    if (inst.op == MxOp::LDS || inst.op == MxOp::STS) {
+                        uses_shared = true;
+                        const u64 size_code = mx_bits(inst.word, 48, 3);
+                        const s64 bytes = size_code == 4 ? 4 : (size_code == 5 ? 8 : (size_code == 6 ? 16 : 4));
+                        if (inst.ra() != kMxRZ) dynamic = true;
+                        static_end = std::max<s64>(static_end, mx_sbits(inst.word, 20, 24) + bytes);
+                    } else if (inst.op == MxOp::ATOMS) {
+                        uses_shared = true;
+                        if (inst.ra() != kMxRZ) dynamic = true;
+                        static_end = std::max<s64>(static_end, mx_sbits(inst.word, 30, 22) * 4 + 4);
+                    }
+                }
+                ++compute_sizes[std::format("reads tid.y {} and the size's y is {}; reads tid.z {} and the size's z is {}", reads_y, sy > 1 ? ">1" : "1", reads_z, sz > 1 ? ">1" : "1")];
+                ++compute_sizes[std::format("shared memory {}, static end {} bytes{}; P word 19 = {}", uses_shared ? "used" : "unused", static_end, dynamic ? " and a register offset" : "", load<u32>(blob.bnsh + p + 4 * 19))];
+            }
+        }
+        if (name_filter == "reflect" && blob.slot == 5 && blob.bnsh && blob.record.size() >= 256) {  // --only reflect: the words behind a compute stage's record, two stages with the size in words 48 to 50 and two without
+            const bool with_size = load<u32>(blob.record.data() + 4 * 48) != 0;
+            u32& seen_of_kind = reflect_seen[with_size ? 1 : 0];
+            if (seen_of_kind < 2) {
+                ++seen_of_kind;
+                std::string head = std::format("{} compute, size words {}: record", blob.hash.substr(0, 12), with_size ? "present" : "absent");
+                for (u32 w = 0; w < 64; ++w)
+                    if (const u32 v = load<u32>(blob.record.data() + 4 * w)) head += std::format(" {}:{:x}", w, v);
+                reflect_dump.push_back(head);
+                {  // the program the stage belongs to (the variation's program struct) and what it points at
+                    const u64 grsc = load<u16>(blob.bnsh + 0x16), variations = load<u64>(blob.bnsh + grsc + 0x20);
+                    const u64 program = load<u64>(blob.bnsh + variations + u64{blob.variation} * 0x40 + 0x10);
+                    std::string line = std::format("  program 0x{:x}:", program);
+                    for (u32 w = 0; w < 32; ++w) line += std::format(" {:x}", load<u32>(blob.bnsh + program + 4 * w));
+                    reflect_dump.push_back(line);
+                    std::string variation_line = "  variation:";
+                    for (u32 w = 0; w < 16; ++w) variation_line += std::format(" {:x}", load<u32>(blob.bnsh + variations + u64{blob.variation} * 0x40 + 4 * w));
+                    reflect_dump.push_back(variation_line);
+                    const u64 p = load<u64>(blob.record.data() + 0x68);
+                    std::string pline = "  reflection struct words 32 to 63:";
+                    for (u32 w = 32; w < 64; ++w) pline += std::format(" {:x}", load<u32>(blob.bnsh + p + 4 * w));
+                    reflect_dump.push_back(pline);
+                }
+                for (u32 s = 0; s < 32; ++s) {
+                    const u64 target = load<u64>(blob.record.data() + 8 * s);
+                    if (target < 0x100 || target + 0x80 > blob.bnsh_size || target == blob.record_offset) continue;
+                    std::string line = std::format("  u64 slot {} (word {}) -> 0x{:x}:", s, 2 * s, target);
+                    for (u32 w = 0; w < 24; ++w) line += std::format(" {:x}", load<u32>(blob.bnsh + target + 4 * w));
+                    reflect_dump.push_back(line);
+                }
+            }
+        }
+        if (name_filter == "tess" && (blob.slot == 1 || blob.slot == 2)) {  // --only tess: the words of a tessellation stage that are not code (local survey; where are the domain and the spacing?)
+            std::string line = std::format("{} {}: sph", blob.hash.substr(0, 12), blob.slot == 1 ? "tess_control" : "tess_eval");
+            for (u32 w = 0; w < 20; ++w) line += std::format(" {:08x}", stage.sph.words[w]);
+            line += " | control (nonzero words)";
+            for (u32 w = 0; w < 72 && blob.control.size() >= 288; ++w)
+                if (const u32 v = load<u32>(blob.control.data() + 4 * w)) line += std::format(" {}:{:x}", w, v);
+            line += " | record (nonzero words)";
+            for (u32 w = 0; w < 64 && blob.record.size() >= 256; ++w)
+                if (const u32 v = load<u32>(blob.record.data() + 4 * w)) line += std::format(" {}:{:x}", w, v);
+            tess_dump.push_back(line);
+            if (blob.bnsh) {  // the program struct the variation points at and what the record's u64 slots point at (where might the domain be?)
+                const u64 grsc = load<u16>(blob.bnsh + 0x16), variations = load<u64>(blob.bnsh + grsc + 0x20);
+                const u64 program = load<u64>(blob.bnsh + variations + u64{blob.variation} * 0x40 + 0x10);
+                std::string program_line = std::format("  program 0x{:x}:", program);
+                for (u32 w = 0; w < 32; ++w) program_line += std::format(" {:x}", load<u32>(blob.bnsh + program + 4 * w));
+                tess_dump.push_back(program_line);
+                for (u32 s = 0; s < 32; ++s) {
+                    const u64 target = load<u64>(blob.record.data() + 8 * s);
+                    if (target < 0x100 || target + 0x80 > blob.bnsh_size || target == blob.record_offset) continue;
+                    std::string target_line = std::format("  u64 slot {} (word {}) -> 0x{:x}:", s, 2 * s, target);
+                    for (u32 w = 0; w < 24; ++w) target_line += std::format(" {:x}", load<u32>(blob.bnsh + target + 4 * w));
+                    tess_dump.push_back(target_line);
+                }
+            }
+        }
         if (blob.slot == 5 && blob.record.size() >= 256) {  // the compute stages: the record's words 48 to 50 against the thread ids the code reads (is it the workgroup size?)
             bool uses_y = false, uses_z = false, uses_barrier = false, uses_shared = false;
             for (const MxInst& inst : stage.code.insts) {
@@ -137,12 +229,27 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
     if (name_filter == "warp") {  // --only warp: the stages with SHFL, VOTE or FSWZADD, and how many of those instructions can run with only some of a warp's lanes active
         u64 stages_with_ops = 0, stages_with_divergent = 0, ops = 0, divergent = 0, unresolved = 0, stages_with_divergent_pixel = 0, stages_with_divergent_compute = 0, resolved_stages = 0, resolved_divergent_stages = 0;
         std::map<std::string, u64> by_op;
+        u64 order_stages = 0, order_unbounded = 0, order_below_arm_stages = 0, order_warp_after_stages = 0, order_tokens = 0, order_below_arm_tokens = 0, order_max_states = 0;
+        std::vector<std::string> order_examples;
         shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
             ShaderStage stage;
             std::string problem;
             if (!shader_blob_to_stage(blob, stage, problem)) return;
             const WarpUse use = shader_warp_use(stage);
             if (!use.ops) return;
+            {
+                const WarpOrder order = shader_warp_order(stage);
+                ++order_stages;
+                order_tokens += order.tokens;
+                order_below_arm_tokens += order.below_arm;
+                order_max_states = std::max<u64>(order_max_states, order.states);
+                if (!order.bounded) ++order_unbounded;
+                if (order.below_arm) ++order_below_arm_stages;
+                if (order.warp_after) {
+                    ++order_warp_after_stages;
+                    if (order_examples.size() < 10) order_examples.push_back(std::format("{}: {} of {} tokens", blob.hash.substr(0, 12), order.warp_after, order.tokens));
+                }
+            }
             ++stages_with_ops;
             ops += use.ops;
             divergent += use.divergent;
@@ -161,8 +268,33 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         result.field("divergent_instructions", divergent).field("stages_whose_reconvergence_stack_does_not_resolve_statically", unresolved);
         result.field("stages_with_a_statically_resolved_stack", resolved_stages).field("of_them_with_an_instruction_in_divergent_code", resolved_divergent_stages);
         result.field("divergent_stages_pixel", stages_with_divergent_pixel).field("divergent_stages_compute", stages_with_divergent_compute).end_object();
+        result.key("lockstep_order").begin_object().field("stages_walked", order_stages).field("stages_whose_walk_hit_the_state_limit", order_unbounded).field("reconvergence_tokens_seen", order_tokens);
+        result.field("tokens_carried_through_a_block_above_their_target", order_below_arm_tokens).field("stages_with_such_a_token", order_below_arm_stages);
+        result.field("of_them_with_a_warp_operation_in_an_arm_or_at_or_after_the_target", order_warp_after_stages).field("largest_walk_in_states", order_max_states);
+        result.key("examples").begin_array();
+        for (const std::string& e : order_examples) result.value(e);
+        result.end_array().end_object();
         result.key("by_instruction").begin_array();
         for (const auto& [k, n] : by_op) result.value(std::format("{}: {}", k, n));
+        result.end_array();
+        return 0;
+    }
+    if (name_filter == "tess") {
+        result.key("tessellation_stage_words").begin_array();
+        for (const std::string& line : tess_dump) result.value(line);
+        result.end_array();
+        return 0;
+    }
+    if (name_filter == "compute") {
+        result.key("compute_stage_reflection").begin_array();
+        for (const auto& [k, n] : compute_sizes) result.value(std::format("{}: {}", k, n));
+        for (const std::string& line : compute_shared_lines) result.value(line);
+        result.end_array();
+        return 0;
+    }
+    if (name_filter == "reflect") {
+        result.key("compute_record_followed").begin_array();
+        for (const std::string& line : reflect_dump) result.value(line);
         result.end_array();
         return 0;
     }
@@ -248,7 +380,7 @@ struct Queue {
 
 int command_shader_translate(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result) {
     using Clock = std::chrono::steady_clock;
-    const fs::path directory = paths.local / "shaders";
+    const fs::path directory = paths.local / (options.hang_guard ? "shaders-guard" : "shaders");
     std::error_code ignored;
     fs::create_directories(directory, ignored);
 
@@ -262,6 +394,12 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         u64 spirv_bytes;
         ShaderInterface iface;
         std::string error;
+        // What the runtime needs to find the stage in the game's memory and to make its shader object (the index's last columns): the blob's size and the FNV-1a hash of its
+        // first 128 bytes (nvn_program.cpp's identity of a stage), and for a compute stage the workgroup size from the BNSH reflection (record + 0x68 points at the stage's
+        // reflection; its words 16 to 18 are the size).
+        u64 blob_bytes = 0;
+        std::string head{};
+        std::string group = "-";
     };
     std::vector<Row> rows;
     std::map<std::string, Queue> queue;
@@ -333,6 +471,17 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         ShaderStage stage;
         std::string problem;
         Row row{blob.hash, static_cast<ShaderKind>(blob.slot), false, FlowTier::Straight, {}, 0, 0, 0, {}, {}};
+        row.blob_bytes = blob.bytes.size();
+        {
+            u64 fnv = 0xcbf29ce484222325ull;
+            for (size_t i = 0; i < 128 && i < blob.bytes.size(); ++i) fnv = (fnv ^ blob.bytes[i]) * 0x100000001b3ull;
+            row.head = std::format("{:016x}", fnv);
+            if (blob.slot == 5 && blob.bnsh && blob.record.size() >= 0x70) {
+                const u64 p = load<u64>(blob.record.data() + 0x68);
+                if (p >= 0x100 && p + 0x50 <= blob.bnsh_size)
+                    row.group = std::format("{}x{}x{}", load<u32>(blob.bnsh + p + 0x40), load<u32>(blob.bnsh + p + 0x44), load<u32>(blob.bnsh + p + 0x48));
+            }
+        }
         ++by_kind[blob.slot];
         if (!shader_blob_to_stage(blob, stage, problem)) {
             ++malformed;
@@ -344,6 +493,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         const auto t0 = Clock::now();
         TranslateOptions topt;
         topt.cache_salt = options.salt;
+        topt.hang_guard = options.hang_guard;
+        topt.hang_guard_tag = static_cast<u32>(std::strtoul(blob.hash.substr(0, 8).c_str(), nullptr, 16));
         TranslateResult r = translate_shader(stage, topt);
         translate_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
         row.iface = r.iface;
@@ -451,7 +602,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     }
 
     // the index, and the files of stages that no longer translate
-    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\n";
+    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\tblob_bytes\thead\tgroup\tc0\tc2\n";
     for (const Row& r : rows) {
         std::string flags;
         auto flag = [&](bool on, const char* name) {
@@ -472,9 +623,18 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         if (r.iface.clip_distances) flags += std::format("{}clip_distances=0x{:x}", flags.empty() ? "" : ",", r.iface.clip_distances);
         std::string unsupported;
         for (const Unsupported& u : r.iface.unsupported) unsupported += (unsupported.empty() ? "" : "; ") + u.what;
-        index += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\n", r.hash, shader_kind_name(r.kind), r.ok ? 1 : 0, flow_tier_name(r.tier), r.tier_reason.empty() ? "-" : r.tier_reason,
+        // the byte offsets the stage reads of the driver's banks c0 and c2, sorted, comma separated in hex; a trailing * says it also reads with a register offset
+        auto bank_text = [](std::vector<u32> offsets, bool indirect) {
+            std::sort(offsets.begin(), offsets.end());
+            std::string text;
+            for (const u32 o : offsets) text += std::format("{}{:x}", text.empty() ? "" : ",", o);
+            if (indirect) text += "*";
+            return text.empty() ? std::string("-") : text;
+        };
+        index += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.hash, shader_kind_name(r.kind), r.ok ? 1 : 0, flow_tier_name(r.tier), r.tier_reason.empty() ? "-" : r.tier_reason,
                              r.blocks, r.instructions, r.spirv_bytes, r.iface.banks_used, r.iface.reads_c1 ? 1 : 0, r.iface.indirect_c1 ? 1 : 0, interface_text(r.iface.inputs), interface_text(r.iface.outputs),
-                             r.iface.color_targets, flags.empty() ? "-" : flags, unsupported.empty() ? "-" : unsupported);
+                             r.iface.color_targets, flags.empty() ? "-" : flags, unsupported.empty() ? "-" : unsupported, r.blob_bytes, r.head, r.group, bank_text(r.iface.c0_offsets, r.iface.c0_indirect),
+                             bank_text(r.iface.c2_offsets, r.iface.c2_indirect));
     }
     if (options.only.empty() && options.salt == 0) {
         std::vector<u8> bytes(index.begin(), index.end());

@@ -26,6 +26,7 @@
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_programs.h"
+#include "graphics/vk_shaders.h"
 
 namespace ttyd {
 
@@ -66,6 +67,7 @@ NvnShaderStage describe_stage(Context& c, u64 code_address, u64 control) {
     stage.code_size = kIdentityBytes;
     const u8* code = static_cast<const u8*>(nvn_gpu_memory(code_address, kIdentityBytes));
     stage.code_hash = code ? fnv1a(code, kIdentityBytes) : 0;
+    if (code && vk_shaders_loaded()) stage.row = vk_shader_identify(code_address, stage.code_hash);  // the stage of the translated shader files (step 4 M4)
     if (code) {
         std::lock_guard lock(g_program_lock);
         if (g_seen_keys.insert(stage.control_hash * 0x9E3779B97F4A7C15ull ^ stage.code_hash).second) {

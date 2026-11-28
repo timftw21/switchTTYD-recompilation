@@ -122,7 +122,11 @@ u32 Tx::cc_ptr(u32 which) {
     if (!cc_var[which]) cc_var[which] = m.local_variable(p_func_bool, c_false);
     return cc_var[which];
 }
-u32 Tx::ld_reg(u32 r) { return r >= kMxRZ ? c0 : m.op(spv::Op::OpLoad, t_u32, {reg_ptr(r)}); }
+u32 Tx::ld_reg(u32 r) {
+    if (r >= kMxRZ) return c0;
+    if (handle_regs[r] && !reading_handle) note_unsupported("the result of ISBERD read other than as the vertex register of an ALD");
+    return m.op(spv::Op::OpLoad, t_u32, {reg_ptr(r)});
+}
 u32 Tx::ld_pred(u32 p, bool negated) {
     u32 v = p >= kMxPT ? c_true : m.op(spv::Op::OpLoad, t_bool, {pred_ptr(p)});
     return negated ? bnot(v) : v;
@@ -136,6 +140,9 @@ u32 Tx::guard() {
 }
 void Tx::st_reg(u32 r, u32 value) {
     if (r >= kMxRZ) return;
+    // A register holds an ISBERD handle after ISBERD and after the move of the "no such vertex" marker over a handle; any other write replaces it.
+    handle_regs[r] = next_write_is_handle || (handle_regs[r] && inst->op == MxOp::MOV32I && inst->imm32() == 0x80000000u);
+    next_write_is_handle = false;
     previous_flushed = reg_flushed[r];
     reg_flushed[r] = false;  // set_flushed says otherwise right after, for the writers that know
     reg_known[r] = false;    // and set_known
@@ -187,11 +194,20 @@ u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
         if (byte_offset + 4 <= stage.constants.size()) std::memcpy(&v, stage.constants.data() + byte_offset, 4);
         return cu(v);  // past the data: Maxwell reads 0
     }
-    return cbuf_word_dynamic(bank, cu(byte_offset));
+    // what the runtime has to put in the driver's own banks (c0 and c2): the offsets a stage reads, for the index and the draw (shader_translate.h)
+    std::vector<u32>* seen = bank == 0 ? &result.iface.c0_offsets : (bank == 2 ? &result.iface.c2_offsets : nullptr);
+    if (seen && std::find(seen->begin(), seen->end(), byte_offset) == seen->end()) seen->push_back(byte_offset);
+    return bank_load(bank, cu(byte_offset));
 }
 
 u32 Tx::cbuf_word_dynamic(u32 bank, u32 byte_offset_id) {
     if (bank == 1) return c1_word(shr(byte_offset_id, c2));
+    if (bank == 0) result.iface.c0_indirect = true;
+    if (bank == 2) result.iface.c2_indirect = true;
+    return bank_load(bank, byte_offset_id);
+}
+
+u32 Tx::bank_load(u32 bank, u32 byte_offset_id) {
     const u32 var = bank_variable(bank);
     const u32 index = shr(byte_offset_id, c2);
     const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Uniform, t_u32), {var, c0, index});
@@ -279,6 +295,9 @@ Tx::Attr Tx::classify_attribute(u32 a) {
     } else if (a == 0x2e0 || a == 0x2e4) {
         r.kind = Attr::PointCoord;
         r.component = (a - 0x2e0) / 4;
+    } else if (a == 0x2f0 || a == 0x2f4) {  // gl_TessCoord x and y (a tessellation evaluation stage reads them with the output flag of ALD set)
+        r.kind = Attr::TessCoord;
+        r.component = (a - 0x2f0) / 4;
     } else if (a == 0x2f8 || a == 0x2fc) {  // the instance id and the vertex id: the last two system values (the game reads both in its vertex stages)
         r.kind = a == 0x2fc ? Attr::VertexId : Attr::InstanceId;
     }
@@ -364,7 +383,7 @@ u32 Tx::frag_coord_component(u32 component) {
 // Before the code runs: the clip distance output is sized to the highest index any AST of the stage writes plus one (an element a Vulkan stage does not write is undefined, and
 // an undefined element can clip), and every element is set to 0.0 so that one written on only some paths is defined on all.
 void Tx::prepare_outputs() {
-    if (stage.kind != ShaderKind::Vertex) return;
+    if (stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::TessEval) return;
     for (const MxInst& i : stage.code.insts) {
         if (i.op != MxOp::AST || !i.known()) continue;
         const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1, address = static_cast<u32>(mx_bits(i.word, 20, 10));
@@ -389,7 +408,7 @@ void Tx::output_component(u32 address, u32 value_bits) {
         const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {var, cu(component)});
         m.op_void(spv::Op::OpStore, {ptr, bits_to_f(value_bits)});
     };
-    if (stage.kind != ShaderKind::Vertex) {
+    if (stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::TessEval) {  // a tessellation evaluation stage writes its outputs as a vertex stage does
         note_unsupported(std::format("AST in a {} stage", shader_kind_name(stage.kind)));
         return;
     }
@@ -528,9 +547,11 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
 // RenderParameters word `index` (0 alpha function, 1 alpha reference bits, 2 render target height bits, 3 y flip bits) as a uint.
 u32 Tx::render_param(u32 index) {
     if (!render_params) {
-        const u32 block = m.type_struct({t_u32, t_u32, t_u32, t_u32});
+        // With the hang guard the block also covers words 8 and 9, the address of the guard's buffer.
+        const u32 words = options.hang_guard ? 10 : 4;
+        const u32 block = m.type_struct(std::vector<u32>(words, t_u32));
         m.decorate(block, spv::Decoration::Block);
-        for (u32 i = 0; i < 4; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});
+        for (u32 i = 0; i < words; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});
         render_params = m.global_variable(m.type_pointer(spv::StorageClass::PushConstant, block), spv::StorageClass::PushConstant);
     }
     const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::PushConstant, t_u32), {render_params, cu(index)});

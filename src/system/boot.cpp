@@ -501,10 +501,15 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.frames = options.selftest.empty() ? options.frames : 4;  // the graphics self-test ends with its fourth present
         nvn.capture = options.capture_full ? CaptureMode::Full : CaptureMode::Summary;
         nvn.zero_counters = options.zero_counters;
+        nvn.selftest = !options.selftest.empty();
+        nvn.shader_dir = paths.local / "shaders";
         nvn.capture_dir = paths.local / "captures" / "latest";
         nvn.shader_files = paths.knowledge / "shader_files.tsv";
         nvn.romfs_root = paths.local / "romfs";
         nvn.vk_validation = options.vk_validation;
+        nvn.robust_images = options.robust_images;
+        nvn.shader_guard = options.shader_guard;
+        nvn.shader_guard_dir = paths.local / "shaders-guard";
         nvn.screenshots = options.screenshots;
         std::sort(nvn.screenshots.begin(), nvn.screenshots.end());
         nvn.screenshot_every = options.screenshot_every;

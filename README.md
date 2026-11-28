@@ -12,10 +12,11 @@ controller, graphics and (muted) audio, and submits its first frames. Nothing
 is drawn on screen yet: that is step 4, which has begun. The game's first 8
 seconds of frames, about 250, now go through Vulkan on the graphics card, and
 can be saved as images, but only their clears and copies run so far, so the
-images are black. Every instruction in the game's 10,675 distinct shaders is
-decoded, and all but two of them (two tessellation shaders) translate to
-Vulkan shaders the graphics driver accepts. The game does not draw with them
-yet. Nothing is playable yet.
+images are black. All of the game's 10,675 distinct shaders translate to
+Vulkan shaders. The code that draws with them, and that decodes the game's
+ASTC textures on the graphics card, is written, but it has not run
+correctly yet: its first run crashed the graphics driver. Nothing is
+playable yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.
 
 ## What you need

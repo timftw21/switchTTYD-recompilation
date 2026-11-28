@@ -1,0 +1,145 @@
+#pragma once
+// The values of NVN's enumerations that render state carries, and what each is in Vulkan (step 4 M4).
+//
+// How the values are known. The driver stores an enumeration's value as the game passes it (the state objects are packed words: the setters and getters at sdk 0x45c430 to
+// 0x45d5f0 are masks and shifts), so the numbers are NVN's own. Some are fixed by the driver's own defaults, which are the API's defaults: depth func LESS is 2, the alpha
+// test func ALWAYS is 8, the logic op COPY is 3, the blend factors ZERO and ONE are 1 and 2 with the equation ADD 1, the stencil op KEEP 1, front face CCW 1 and polygon mode
+// FILL 2 (sdk 0x45cf40, 0x45ccc0, 0x45d0d0, 0x45d2b0), the wrap mode REPEAT 1 and the filters LINEAR 1 (0x45c430). The others follow the order GL numbers the same values in,
+// which is how NVN lists them (the comparison functions run 1 to 8 from NEVER to ALWAYS, which the defaults agree with); the values a run uses are listed in the report
+// (`nvn.vulkan_backend.state_values`) so that one that does not mean what a table here says shows up as a picture that is wrong in a way a table row explains.
+// A value outside a table stops the run naming it.
+
+#include <volk.h>
+
+#include "common/bytes.h"
+
+namespace ttyd::nvn {
+
+// NVNcompareFunc and the alpha test's func: 1 NEVER, 2 LESS, 3 EQUAL, 4 LEQUAL, 5 GREATER, 6 NOTEQUAL, 7 GEQUAL, 8 ALWAYS
+inline bool compare_op(u32 v, VkCompareOp& out) {
+    static constexpr VkCompareOp table[] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_LESS_OR_EQUAL,
+                                            VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
+    if (v < 1 || v > 8) return false;
+    out = table[v - 1];
+    return true;
+}
+
+// NVNblendFunc: 1 ZERO, 2 ONE, 3 SRC_COLOR, 4 ONE_MINUS_SRC_COLOR, 5 SRC_ALPHA, 6 ONE_MINUS_SRC_ALPHA, 7 DST_ALPHA, 8 ONE_MINUS_DST_ALPHA, 9 DST_COLOR, 10 ONE_MINUS_DST_COLOR,
+// 11 SRC_ALPHA_SATURATE, 12 SRC1_COLOR, 13 ONE_MINUS_SRC1_COLOR, 14 SRC1_ALPHA, 15 ONE_MINUS_SRC1_ALPHA, 16 CONSTANT_COLOR, 17 ONE_MINUS_CONSTANT_COLOR, 18 CONSTANT_ALPHA,
+// 19 ONE_MINUS_CONSTANT_ALPHA
+inline bool blend_factor(u32 v, VkBlendFactor& out) {
+    static constexpr VkBlendFactor table[] = {
+        VK_BLEND_FACTOR_ZERO,          VK_BLEND_FACTOR_ONE,           VK_BLEND_FACTOR_SRC_COLOR,       VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,   VK_BLEND_FACTOR_SRC_ALPHA,
+        VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_FACTOR_DST_COLOR,        VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+        VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA,    VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
+        VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA};
+    if (v < 1 || v > 19) return false;
+    out = table[v - 1];
+    return true;
+}
+
+// NVNblendEquation: 1 ADD, 2 SUB (source minus destination), 3 REVERSE_SUB, 4 MIN, 5 MAX
+inline bool blend_op(u32 v, VkBlendOp& out) {
+    static constexpr VkBlendOp table[] = {VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX};
+    if (v < 1 || v > 5) return false;
+    out = table[v - 1];
+    return true;
+}
+
+// NVNstencilOp: 1 KEEP, 2 ZERO, 3 REPLACE, 4 INCR, 5 DECR, 6 INVERT, 7 INCR_WRAP, 8 DECR_WRAP
+inline bool stencil_op(u32 v, VkStencilOp& out) {
+    static constexpr VkStencilOp table[] = {VK_STENCIL_OP_KEEP,           VK_STENCIL_OP_ZERO,   VK_STENCIL_OP_REPLACE,        VK_STENCIL_OP_INCREMENT_AND_CLAMP,
+                                            VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INVERT, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP};
+    if (v < 1 || v > 8) return false;
+    out = table[v - 1];
+    return true;
+}
+
+// NVNlogicOp (GL's order): 0 CLEAR, 1 AND, 2 AND_REVERSE, 3 COPY, 4 AND_INVERTED, 5 NOOP, 6 XOR, 7 OR, 8 NOR, 9 EQUIV, 10 INVERT, 11 OR_REVERSE, 12 COPY_INVERTED, 13 OR_INVERTED,
+// 14 NAND, 15 SET
+inline bool logic_op(u32 v, VkLogicOp& out) {
+    static constexpr VkLogicOp table[] = {VK_LOGIC_OP_CLEAR,         VK_LOGIC_OP_AND,        VK_LOGIC_OP_AND_REVERSE, VK_LOGIC_OP_COPY,     VK_LOGIC_OP_AND_INVERTED, VK_LOGIC_OP_NO_OP,
+                                          VK_LOGIC_OP_XOR,           VK_LOGIC_OP_OR,         VK_LOGIC_OP_NOR,         VK_LOGIC_OP_EQUIVALENT, VK_LOGIC_OP_INVERT,      VK_LOGIC_OP_OR_REVERSE,
+                                          VK_LOGIC_OP_COPY_INVERTED, VK_LOGIC_OP_OR_INVERTED, VK_LOGIC_OP_NAND,       VK_LOGIC_OP_SET};
+    if (v > 15) return false;
+    out = table[v];
+    return true;
+}
+
+// NVNface (cull face and the stencil face): 0 NONE, 1 FRONT, 2 BACK, 3 FRONT_AND_BACK
+inline bool cull_mode(u32 v, VkCullModeFlags& out) {
+    static constexpr VkCullModeFlags table[] = {VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_AND_BACK};
+    if (v > 3) return false;
+    out = table[v];
+    return true;
+}
+
+// NVNpolygonMode: 0 POINT, 1 LINE, 2 FILL
+inline bool polygon_mode(u32 v, VkPolygonMode& out) {
+    static constexpr VkPolygonMode table[] = {VK_POLYGON_MODE_POINT, VK_POLYGON_MODE_LINE, VK_POLYGON_MODE_FILL};
+    if (v > 2) return false;
+    out = table[v];
+    return true;
+}
+
+// NVNdrawPrimitive: 0 POINTS, 1 LINES, 2 LINE_LOOP, 3 LINE_STRIP, 4 TRIANGLES, 5 TRIANGLE_STRIP, 6 TRIANGLE_FAN, 7 QUADS, 8 QUAD_STRIP, 9 POLYGON, 10 LINES_ADJACENCY,
+// 11 LINE_STRIP_ADJACENCY, 12 TRIANGLES_ADJACENCY, 13 TRIANGLE_STRIP_ADJACENCY, 14 PATCHES. Vulkan has no loop, quads or polygon.
+inline bool topology(u32 v, VkPrimitiveTopology& out) {
+    switch (v) {
+        case 0: out = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; return true;
+        case 1: out = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; return true;
+        case 3: out = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; return true;
+        case 4: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; return true;
+        case 5: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; return true;
+        case 6: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; return true;
+        case 10: out = VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY; return true;
+        case 11: out = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY; return true;
+        case 12: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY; return true;
+        case 13: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY; return true;
+        case 14: out = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST; return true;
+        default: return false;
+    }
+}
+
+// NVNindexType: 0 UNSIGNED_BYTE, 1 UNSIGNED_SHORT, 2 UNSIGNED_INT
+inline bool index_type(u32 v, VkIndexType& out, u32& bytes) {
+    switch (v) {
+        case 1: out = VK_INDEX_TYPE_UINT16; bytes = 2; return true;
+        case 2: out = VK_INDEX_TYPE_UINT32; bytes = 4; return true;
+        default: return false;  // bytes need VK_EXT_index_type_uint8: the game has not used them
+    }
+}
+
+// NVNsamplerWrapMode: 0 CLAMP, 1 REPEAT, 2 MIRROR_CLAMP, 3 MIRROR_CLAMP_TO_EDGE, 4 MIRROR_CLAMP_TO_BORDER, 5 CLAMP_TO_BORDER, 6 MIRRORED_REPEAT, 7 CLAMP_TO_EDGE
+// (NVN's CLAMP is GL's clamp: clamp to the edge unless the border says otherwise; Vulkan has no such mode, so it is the edge)
+inline bool wrap_mode(u32 v, VkSamplerAddressMode& out) {
+    switch (v) {
+        case 0: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; return true;
+        case 1: out = VK_SAMPLER_ADDRESS_MODE_REPEAT; return true;
+        case 2: out = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; return true;
+        case 3: out = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; return true;
+        case 5: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; return true;
+        case 6: out = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; return true;
+        case 7: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; return true;
+        default: return false;
+    }
+}
+
+// NVNminFilter: 0 NEAREST, 1 LINEAR, 2 NEAREST_MIPMAP_NEAREST, 3 LINEAR_MIPMAP_NEAREST, 4 NEAREST_MIPMAP_LINEAR, 5 LINEAR_MIPMAP_LINEAR. NVNmagFilter: 0 NEAREST, 1 LINEAR.
+inline bool min_filter(u32 v, VkFilter& filter, VkSamplerMipmapMode& mip, bool& uses_mips) {
+    if (v > 5) return false;
+    filter = (v == 1 || v == 3 || v == 5) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    mip = (v == 4 || v == 5) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    uses_mips = v >= 2;
+    return true;
+}
+
+// NVNtextureSwizzle: 0 ZERO, 1 ONE, 2 R, 3 G, 4 B, 5 A
+inline bool swizzle(u32 v, VkComponentSwizzle& out) {
+    static constexpr VkComponentSwizzle table[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    if (v > 5) return false;
+    out = table[v];
+    return true;
+}
+
+}  // namespace ttyd::nvn

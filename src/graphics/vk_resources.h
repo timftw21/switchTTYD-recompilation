@@ -28,8 +28,8 @@ enum VkCounterId : u32 {
     kVcPoolsImported, kVcPoolBytesImported, kVcPoolsDevice, kVcPoolBytesDevice, kVcPoolsShaderCodeDeferred, kVcPoolInitialBytes,
     kVcSubmits, kVcSplits, kVcClears, kVcFills, kVcCopiesBufferBuffer, kVcCopiesBufferTexture, kVcCopiesTextureBuffer, kVcCopiesTextureTexture,
     kVcUniformUpdates, kVcBarriers, kVcRenderPasses, kVcDrawsNotRendered, kVcDispatchesNotRendered, kVcStateCommands,
-    kVcImagesCreated, kVcImagesShared, kVcAliasUnserved, kVcAstcPending, kVcUploads, kVcUploadBytes, kVcUploadsSkippedClean,
-    kVcWriteWatchChecks, kVcWriteWatchDirtyPages, kVcScreenshots, kVcReports, kVcFences, kVcGpuWaits,
+    kVcImagesCreated, kVcImagesShared, kVcAliasUnserved, kVcAstcImages, kVcAstcBlocks, kVcUploads, kVcUploadBytes, kVcUploadsSkippedClean,
+    kVcWriteWatchChecks, kVcWriteWatchDirtyPages, kVcScreenshots, kVcReports, kVcFences, kVcGpuWaits, kVcDraws, kVcDispatches,
     kVcCount
 };
 void vk_count(VkCounterId id, u64 n = 1);
@@ -44,6 +44,7 @@ struct VkPoolData {
     VkDeviceAddress address = 0;
     u64 size = 0;
     bool host_visible = false;              // imported guest memory (CPU-visible pools)
+    bool contents_pending = false;          // a shader-code pool's device-local buffer that has not been given the guest's bytes (nothing has used the pool as data)
     GpuUse use;
     // Write watch (CPU-visible pools): the version of each 4 KiB page's last write the watch reported.
     std::vector<u64> page_version;
@@ -80,7 +81,12 @@ struct VkOwnedBuffer {
     void* mapped = nullptr;
     u64 size = 0;
 };
-enum class VkBufferKind { Staging /* host, mapped, written by the CPU */, Readback /* host, mapped, read by the CPU */, DeviceScratch /* device-local, storage and transfer */ };
+enum class VkBufferKind {
+    Staging /* host, mapped, written by the CPU */,
+    Readback /* host, mapped, read by the CPU */,
+    DeviceScratch /* device-local, storage and transfer */,
+    Shared /* host, mapped, and written by shaders through its device address (the shader guard's flag buffer) */
+};
 VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind);
 void vk_destroy_buffer(VkOwnedBuffer& buffer);
 

@@ -104,14 +104,20 @@ bool translate_io_inner(Tx& t, const MxInst& i) {
     switch (i.op) {
         case MxOp::ALD: {
             // ALD.<n> Rd, [imm]: address bits 20..29, size 47..48 (words minus one), the vertex index (39..46) and the indirect register (8..15) are RZ.
-            if (!t.bits_ok(i, (u64{0x3FF} << 20) | (u64{3} << 47) | (u64{0xFF} << 39))) return true;
-            if (i.ra() != kMxRZ || mx_bits(i.word, 39, 8) != kMxRZ) {
+            // A tessellation evaluation stage also has the patch flag (bit 31: a per-patch attribute) and the output flag (bit 32: the domain location, gl_TessCoord, which the
+            // stage reads with its invocation's lane as the vertex register), and names the input vertex in bits 39..46 (a handle from ISBERD).
+            const bool tess = t.stage.kind == ShaderKind::TessEval;
+            if (!t.bits_ok(i, (u64{0x3FF} << 20) | (u64{3} << 47) | (u64{0xFF} << 39) | (tess ? u64{3} << 31 : 0))) return true;
+            const u32 vertex = static_cast<u32>(mx_bits(i.word, 39, 8));
+            if (i.ra() != kMxRZ || (vertex != kMxRZ && !tess)) {
                 t.note_unsupported("ALD with an indirect address or a vertex index");
                 return true;
             }
             const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1;
             const u32 address = static_cast<u32>(mx_bits(i.word, 20, 10));
-            for (u32 w = 0; w < words; ++w) t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, t.input_component(address + 4 * w));
+            const bool patch = mx_bits(i.word, 31, 1) != 0, output = mx_bits(i.word, 32, 1) != 0;
+            for (u32 w = 0; w < words; ++w)
+                t.st_reg(i.rd() == kMxRZ ? kMxRZ : i.rd() + w, tess ? t.tess_input_component(address + 4 * w, vertex, patch, output) : t.input_component(address + 4 * w));
             return true;
         }
         case MxOp::AST: {
@@ -1199,7 +1205,16 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
 
     // test mode (the check tool): the registers come from the buffer and go back at the end
     const u32 test_state = options.alu_test ? t.alu_test_prologue() : 0;
+    if (options.hang_guard && !options.alu_test) {
+        if (!t.t_u64) t.t_u64 = m.type_int(64, false);
+        m.capability(spv::Capability::Int64);
+        t.guard_var = m.local_variable(t.p_func_u32, t.cu(options.hang_guard));
+    }
     t.prepare_outputs();
+    if (stage.kind == ShaderKind::TessEval) {
+        result.iface.tess_domain = t.infer_tess_domain();
+        if (!result.iface.tess_domain) t.note_unsupported("a tessellation evaluation stage whose domain the code does not show (no 1 - x - y of the two coordinates it reads)");
+    }
 
     if (structured) {
         Resolved resolved;
@@ -1256,6 +1271,15 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
         const u32 size = m.spec_constant_composite(m.type_vector(m.u32_type(), 3), {m.spec_constant_u32(8, 0), m.spec_constant_u32(8, 1), m.spec_constant_u32(1, 2)});
         m.decorate(size, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::WorkgroupSize)});
         m.entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
+    } else if (stage.kind == ShaderKind::TessEval) {
+        // The domain comes from the code (infer_tess_domain); the spacing and the winding of the generated primitives are GLSL's defaults (equal spacing, counter-clockwise): the
+        // files do not carry them (shader_translate_tess.cpp).
+        m.capability(spv::Capability::Tessellation);
+        m.entry_point(spv::ExecutionModel::TessellationEvaluation, main_fn, "main", iface);
+        const u32 domain = result.iface.tess_domain;
+        m.execution_mode(main_fn, domain == 2 ? spv::ExecutionMode::Quads : domain == 3 ? spv::ExecutionMode::Isolines : spv::ExecutionMode::Triangles);
+        m.execution_mode(main_fn, spv::ExecutionMode::SpacingEqual);
+        m.execution_mode(main_fn, spv::ExecutionMode::VertexOrderCcw);
     } else {
         m.entry_point(pixel ? spv::ExecutionModel::Fragment : spv::ExecutionModel::Vertex, main_fn, "main", iface);
         if (pixel) {
@@ -1386,12 +1410,100 @@ WarpUse shader_warp_use(const ShaderStage& stage) {
     return use;
 }
 
+// The lockstep order against the reconvergence stack (shader_translate.h: WarpOrder). A state is a block with the stack of pushes (instruction indices) a lane carries into it; the
+// walk follows every edge, with a BRX going to every entry of its table and a pop to the nearest token of its kind, so paths that leave different stacks are different states and
+// nothing is rejected for that.
+WarpOrder shader_warp_order(const ShaderStage& stage) {
+    WarpOrder out;
+    Cfg cfg(stage);
+    if (!cfg.build()) return out;
+    const auto& in = cfg.insts();
+    const u32 n = static_cast<u32>(cfg.blocks.size());
+    std::vector<char> warp_block(n, 0);
+    for (u32 i = 0; i < in.size(); ++i)
+        if (in[i].known() && cfg.block_of[i] != ~0u && (in[i].op == MxOp::SHFL || in[i].op == MxOp::VOTE || in[i].op == MxOp::FSWZADD)) warp_block[cfg.block_of[i]] = 1;
+    auto target_block = [&](u32 push) { return cfg.block_of[static_cast<size_t>(cfg.target_index(mx_branch_target(in[push])))]; };
+    using Stack = std::vector<u32>;
+    std::set<std::pair<u32, Stack>> seen;
+    std::vector<std::pair<u32, Stack>> work{{0, {}}};
+    std::map<u32, std::pair<bool, bool>> tokens;  // push -> (a lane carried it through a block above its target, a warp operation lies in one of its arms)
+    std::vector<std::set<u32>> edges(n);
+    constexpr u32 kStateLimit = 400000, kDepthLimit = 24;
+    while (!work.empty()) {
+        auto [b, stack] = std::move(work.back());
+        work.pop_back();
+        if (!seen.emplace(b, stack).second) continue;
+        if (seen.size() > kStateLimit) {
+            out.bounded = false;
+            break;
+        }
+        const Block& blk = cfg.blocks[b];
+        Stack after = stack;
+        for (u32 i = blk.first; i <= blk.last; ++i)
+            if (is_push(in[i]) && !(i == blk.last && blk.term != Term::None) && after.size() < kDepthLimit) after.push_back(i);
+        for (const Stack* s : {&stack, &after})
+            for (const u32 push : *s) {
+                auto& token = tokens[push];
+                if (b > target_block(push)) token.first = true;
+                if (warp_block[b]) token.second = true;
+            }
+        auto go = [&](u32 to, const Stack& with) {
+            if (to == ~0u) return;
+            edges[b].insert(to);
+            work.emplace_back(to, with);
+        };
+        const MxInst& last = in[blk.last];
+        switch (blk.term) {
+            case Term::None: go(blk.fall, after); break;
+            case Term::Bra: go(blk.taken, after); go(blk.fall, after); break;
+            case Term::Exit: go(blk.fall, after); break;
+            case Term::Brx:
+                for (const u32 t : blk.brx_targets) go(t, after);
+                go(blk.fall, after);
+                break;
+            case Term::Pop: {
+                const u32 kind = pop_kind(last);
+                Stack rest = after;
+                while (!rest.empty() && push_kind(in[rest.back()]) != kind) rest.pop_back();
+                if (!rest.empty()) {
+                    const u32 target = target_block(rest.back());
+                    rest.pop_back();
+                    go(target, rest);
+                }
+                go(blk.fall, after);
+                break;
+            }
+        }
+    }
+    out.states = static_cast<u32>(seen.size());
+    // the blocks from which a warp operation can be reached (over the edges the walk found)
+    std::vector<char> reaches_warp(warp_block);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 b = 0; b < n; ++b)
+            if (!reaches_warp[b])
+                for (const u32 s : edges[b])
+                    if (reaches_warp[s]) {
+                        reaches_warp[b] = 1;
+                        changed = true;
+                        break;
+                    }
+    }
+    out.tokens = static_cast<u32>(tokens.size());
+    for (const auto& [push, flags] : tokens) {
+        if (!flags.first) continue;
+        ++out.below_arm;
+        if (flags.second || reaches_warp[target_block(push)]) ++out.warp_after;
+    }
+    return out;
+}
+
 TranslateResult translate_shader(const ShaderStage& stage, const TranslateOptions& options) {
     TranslateResult result;
     std::string why;
-    if (!options.alu_test && stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::Pixel && stage.kind != ShaderKind::Compute) {
-        // Not a stage M3a translates (compute, tessellation, geometry): the stage itself is the first blocker, and a scan of its instructions names the M3b
-        // instructions it needs too (control flow is not followed: every instruction is looked at once).
+    if (!options.alu_test && stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::Pixel && stage.kind != ShaderKind::Compute && stage.kind != ShaderKind::TessEval) {
+        // Not a stage that is translated (tessellation control and geometry: the game has none, and the runtime makes a pass-through control stage): the stage itself is the first
+        // blocker, and a scan of its instructions names the instructions it needs too (control flow is not followed: every instruction is looked at once).
         TranslateOptions scan = options;
         scan.alu_test = false;
         Tx t(stage, scan, result);

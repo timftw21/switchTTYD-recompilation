@@ -10,6 +10,8 @@
 #include <mutex>
 #include <tuple>
 
+#include "graphics/astc.h"
+#include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
 
 namespace ttyd {
@@ -27,8 +29,21 @@ struct DeswizzlePush {
 };
 static_assert(sizeof(DeswizzlePush) == 56);
 
+// The ASTC decode compute shader (src/graphics/shaders/astc.comp; the CPU reference is astc_reference.cpp).
+const u32 kAstcSpirv[] =
+#include "astc.comp.spv.inc"
+    ;
+
+struct AstcPush {
+    u64 blocks, pixels;
+    u32 blocks_across, blocks_down, block_width, block_height, width, height, srgb, layer_blocks, layer_texels, pad;
+};
+static_assert(sizeof(AstcPush) == 56);
+
 VkPipelineLayout g_pipeline_layout = VK_NULL_HANDLE;
 VkPipeline g_pipeline = VK_NULL_HANDLE;
+VkPipelineLayout g_astc_layout = VK_NULL_HANDLE;
+VkPipeline g_astc_pipeline = VK_NULL_HANDLE;
 
 constexpr u32 kTargetBuffer = 10;
 constexpr u32 kFlagCompressible = 0x8, kFlagLinear = 0x10, kFlagLayoutBits = 0x2 | 0x10 | 0x20 | 0x40 | 0x200;
@@ -135,12 +150,19 @@ bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why) {
     const FormatRow* row = find_row(nvn_format);
     if (!row) {
         if (nvn_format > kLastBcId && (entry[8] > 1 || entry[9] > 1)) {  // ASTC: a block of 4x4 to 12x12 texels, 16 bytes
+            if (entry[16] != 16 || !astc_footprint_valid(entry[8], entry[9])) {
+                why = std::format("NVN format {} is a {}x{} block of {} bytes: not an ASTC footprint", nvn_format, entry[8], entry[9], entry[16]);
+                return false;
+            }
             out.astc = out.compressed = true;
             out.srgb = entry[18] != 0;
-            out.format = VK_FORMAT_R8G8B8A8_UNORM;  // the placeholder image (astc_pending): the decode is M4's
+            // The image holds the decoded texels (8 bits per channel; the compute shader decodes at upload), so it is an ordinary RGBA8 image whose block size is the
+            // footprint: the storage in memory is still blocks.
+            out.format = out.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
             return true;
         }
-        why = std::format("NVN format {} has no Vulkan mapping in the table (the driver's entry: {}x{} texels, {} bytes)", nvn_format, entry[8], entry[9], entry[16]);
+        why = std::format("NVN format {} has no Vulkan mapping in the table (the driver's entry: {}x{} texels, {} bytes, bits R{} G{} B{} A{} D{} S{}, sRGB {}, normalized {})", nvn_format, entry[8], entry[9], entry[16], entry[10], entry[11], entry[12],
+                          entry[13], entry[14], entry[15], entry[18], entry[19]);
         return false;
     }
     {
@@ -163,6 +185,74 @@ bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why) {
     if (out.format == VK_FORMAT_X8_D24_UNORM_PACK32 && !format_supported(out.format, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) out.format = VK_FORMAT_D32_SFLOAT;
     if (out.format == VK_FORMAT_D24_UNORM_S8_UINT && !format_supported(out.format, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) out.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
     return true;
+}
+
+// The vertex attribute formats come from the driver's own table too: the word at +20 of a format's 48-byte entry is the hardware's vertex attribute format (BindVertexAttribState,
+// sdk 0x47a1d0, ORs it into the attribute's method word: the size code in bits 21 to 26 and the type in bits 27 to 29, as the public Maxwell documentation names them).
+bool vk_vertex_format(u32 nvn_format, VkFormat& out, bool& integer, std::string& why) {
+    const u8* entry = nvn_format_entry(nvn_format);
+    if (!entry || entry[16] == 0) {
+        why = std::format("NVN format {} has no entry in the driver's format table", nvn_format);
+        return false;
+    }
+    u32 word;
+    std::memcpy(&word, entry + 20, 4);
+    const u32 size = (word >> 21) & 0x3F, type = (word >> 27) & 7;
+    struct Row {
+        u32 size;
+        VkFormat formats[7];  // by type 1 SNORM, 2 UNORM, 3 SINT, 4 UINT, 5 USCALED, 6 SSCALED, 7 FLOAT (undefined: none)
+    };
+    constexpr VkFormat U = VK_FORMAT_UNDEFINED;
+    static const Row rows[] = {
+        {0x01, {U, U, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_UINT, U, U, VK_FORMAT_R32G32B32A32_SFLOAT}},
+        {0x02, {U, U, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32_UINT, U, U, VK_FORMAT_R32G32B32_SFLOAT}},
+        {0x03, {VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_USCALED, VK_FORMAT_R16G16B16A16_SSCALED, VK_FORMAT_R16G16B16A16_SFLOAT}},
+        {0x04, {U, U, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32_UINT, U, U, VK_FORMAT_R32G32_SFLOAT}},
+        {0x05, {VK_FORMAT_R16G16B16_SNORM, VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16_SINT, VK_FORMAT_R16G16B16_UINT, VK_FORMAT_R16G16B16_USCALED, VK_FORMAT_R16G16B16_SSCALED, VK_FORMAT_R16G16B16_SFLOAT}},
+        {0x0a, {VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_USCALED, VK_FORMAT_R8G8B8A8_SSCALED, U}},
+        {0x0f, {VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16_SSCALED, VK_FORMAT_R16G16_SFLOAT}},
+        {0x12, {U, U, VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT, U, U, VK_FORMAT_R32_SFLOAT}},
+        {0x13, {VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8_SINT, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8_USCALED, VK_FORMAT_R8G8B8_SSCALED, U}},
+        {0x18, {VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_USCALED, VK_FORMAT_R8G8_SSCALED, U}},
+        {0x1b, {VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SINT, VK_FORMAT_R16_UINT, VK_FORMAT_R16_USCALED, VK_FORMAT_R16_SSCALED, VK_FORMAT_R16_SFLOAT}},
+        {0x1d, {VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SINT, VK_FORMAT_R8_UINT, VK_FORMAT_R8_USCALED, VK_FORMAT_R8_SSCALED, U}},
+        {0x30, {VK_FORMAT_A2B10G10R10_SNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_SINT_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_A2B10G10R10_USCALED_PACK32,
+                VK_FORMAT_A2B10G10R10_SSCALED_PACK32, U}},
+        {0x31, {U, U, U, U, U, U, VK_FORMAT_B10G11R11_UFLOAT_PACK32}},
+    };
+    for (const Row& r : rows) {
+        if (r.size != size) continue;
+        if (type < 1 || type > 7 || r.formats[type - 1] == VK_FORMAT_UNDEFINED) break;
+        out = r.formats[type - 1];
+        integer = type == 3 || type == 4;
+        return true;
+    }
+    why = std::format("NVN format {}: the driver's hardware attribute format 0x{:08x} (size code 0x{:x}, type {}) has no Vulkan vertex format here", nvn_format, word, size, type);
+    return false;
+}
+
+bool vk_format_is_integer(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT:
+        case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_S8_UINT:
+            return true;
+        default: return false;
+    }
+}
+
+const char* vk_integer_format_name(VkFormat f) {
+    switch (f) {
+#define NAME(x) \
+    case VK_FORMAT_##x: return #x;
+        NAME(R8_UINT) NAME(R8_SINT) NAME(R16_UINT) NAME(R16_SINT) NAME(R32_UINT) NAME(R32_SINT) NAME(R8G8_UINT) NAME(R8G8_SINT) NAME(R16G16_UINT) NAME(R16G16_SINT) NAME(R32G32_UINT)
+        NAME(R32G32_SINT) NAME(R8G8B8_UINT) NAME(R8G8B8_SINT) NAME(R16G16B16_UINT) NAME(R16G16B16_SINT) NAME(R32G32B32_UINT) NAME(R32G32B32_SINT) NAME(R8G8B8A8_UINT) NAME(R8G8B8A8_SINT)
+        NAME(R16G16B16A16_UINT) NAME(R16G16B16A16_SINT) NAME(R32G32B32A32_UINT) NAME(R32G32B32A32_SINT) NAME(A2B10G10R10_UINT_PACK32) NAME(S8_UINT)
+#undef NAME
+        default: return "(not an integer format)";
+    }
 }
 
 // Every row of the table against the driver's, for the self-test: the ids that disagree with a reason each.
@@ -237,8 +327,9 @@ std::map<ImageKey, VkImageRec*> g_registry;
 
 ImageKey key_of(const NvnTexture& t) { return {t.pool, t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits}; }
 
-std::array<u32, 6> view_key(const VkViewInfo& v, VkFormat format, VkImageViewType type) {
-    return {v.base_level, v.level_count, v.base_layer, v.layer_count, static_cast<u32>(type), static_cast<u32>(format)};
+std::array<u32, 10> view_key(const VkViewInfo& v, VkFormat format, VkImageViewType type, VkImageAspectFlags aspect) {
+    return {v.base_level, v.level_count, v.base_layer, v.layer_count, static_cast<u32>(type), static_cast<u32>(format), static_cast<u32>(aspect),
+            v.sampled ? (v.swizzle[0] | (v.swizzle[1] << 4) | (v.swizzle[2] << 8) | (v.swizzle[3] << 12) | 0x10000u) : 0u, 0, 0};
 }
 
 VkSampleCountFlagBits sample_count(u32 samples) {
@@ -286,7 +377,6 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     img->samples = sample_count(t.samples);
     const u32 max_dim = std::max({img->width, img->height, img->depth});
     img->levels = std::clamp(t.levels, 1u, static_cast<u32>(std::bit_width(max_dim)));
-    img->astc_pending = info.astc;
     bool storage = false;
     VkImageUsageFlags usage = usage_for(img->format, info, &storage);
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) texture_stop(t, std::format("the Vulkan format {} cannot be a transfer destination", static_cast<int>(img->format)));
@@ -316,14 +406,14 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     }
     VmaAllocationCreateInfo allocation{};
     allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    const u64 rough = u64{img->width} * img->height * img->depth * img->layers * info.bytes / std::max(info.block_width * info.block_height, 1u);
+    const u64 rough = info.astc ? u64{img->width} * img->height * img->depth * img->layers * 4 : u64{img->width} * img->height * img->depth * img->layers * info.bytes / std::max(info.block_width * info.block_height, 1u);
     if ((t.flags & kFlagCompressible) || rough >= (4u << 20)) allocation.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     vk_check(vmaCreateImage(v.vma, &ci, &allocation, &img->image, &img->allocation, nullptr), "vmaCreateImage");
     img->users.push_back(&t);
     vk_count(kVcImagesCreated);
-    if (img->astc_pending) vk_count(kVcAstcPending);
+    if (info.astc) vk_count(kVcAstcImages);
     std::string layout_why;
-    if (!info.astc && t.target != kTargetBuffer && !(t.flags & kFlagLinear)) {
+    if (t.target != kTargetBuffer && !(t.flags & kFlagLinear)) {
         if (vk_texture_layout(t.target, t.format, t.width, t.height, t.depth, img->levels, img->layout, layout_why)) {
             // The rule's size against the driver's: it can only be larger when the driver rounds up (compressible textures); never smaller.
             if (img->layout.source_bytes > t.size) texture_stop(t, std::format("the block-linear rule needs {} bytes, the driver sized the storage at {}", img->layout.source_bytes, t.size));
@@ -418,6 +508,7 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
     VkContext& v = vk();
     const u32 bytes = img.info.bytes, block_width = img.info.block_width, block_height = img.info.block_height;
     if (t.flags & kFlagLinear) {
+        if (img.info.astc) texture_stop(t, "a pitch-linear ASTC texture (the decode reads block-linear storage)");
         // pitch-linear: straight from the pool's buffer, rows `stride` bytes apart
         const u64 stride = t.stride ? t.stride : u64{(t.width + block_width - 1) / block_width} * bytes;
         if (img.levels != 1 || img.layers != 1 || img.type == VK_IMAGE_TYPE_3D) texture_stop(t, "a linear texture with levels, layers or slices");
@@ -474,9 +565,54 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         region.imageExtent = {g.width, g.height, g.depth};
         regions.push_back(region);
     }
-    barrier_all(cb);  // the shader's writes before the copy reads them
+    barrier_all(cb);  // the shader's writes before the copy (or the ASTC decode) reads them
+    VkBuffer copy_source = staging_buffer;
+    if (img.info.astc) {
+        // One more pass: the blocks in the staging buffer become 8-bit texels in a second buffer, which the copy then moves into the image. Each level's texels are
+        // layer after layer, slice after slice, rows of `width` texels.
+        u64 texel_bytes = 0;
+        std::vector<u64> texel_offsets;
+        for (const VkLevelGeometry& g : img.layout.levels) {
+            texel_offsets.push_back(texel_bytes);
+            texel_bytes += (u64{g.width} * g.height * g.depth * img.layout.layers * 4 + 15) & ~u64{15};
+        }
+        VkOwnedBuffer texels = vk_create_buffer(texel_bytes, VkBufferKind::DeviceScratch);
+        vk_queue_after(q, value, [texels]() mutable { vk_destroy_buffer(texels); });
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_astc_pipeline);
+        regions.clear();
+        u64 blocks_decoded = 0;
+        for (u32 level = 0; level < img.layout.levels.size(); ++level) {
+            const VkLevelGeometry& g = img.layout.levels[level];
+            AstcPush push{};
+            push.blocks = staging.address + g.staging_offset;
+            push.pixels = texels.address + texel_offsets[level];
+            push.blocks_across = g.width_blocks;
+            push.blocks_down = g.height_blocks;
+            push.block_width = block_width;
+            push.block_height = block_height;
+            push.width = g.width;
+            push.height = g.height;
+            push.srgb = img.info.srgb ? 1 : 0;
+            push.layer_blocks = g.width_blocks * g.height_blocks;
+            push.layer_texels = g.width * g.height;
+            vkCmdPushConstants(cb, g_astc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+            const u32 slices = img.layout.layers * g.depth;
+            vkCmdDispatch(cb, push.layer_blocks, slices, 1);
+            blocks_decoded += u64{push.layer_blocks} * slices;
+            VkBufferImageCopy2 region{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+            region.bufferOffset = texel_offsets[level];
+            region.bufferRowLength = g.width;
+            region.bufferImageHeight = g.height;
+            region.imageSubresource = {img.info.aspect, level, 0, img.layers};
+            region.imageExtent = {g.width, g.height, g.depth};
+            regions.push_back(region);
+        }
+        vk_count(kVcAstcBlocks, blocks_decoded);
+        barrier_all(cb);
+        copy_source = texels.buffer;
+    }
     VkCopyBufferToImageInfo2 copy{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
-    copy.srcBuffer = staging_buffer;
+    copy.srcBuffer = copy_source;
     copy.dstImage = img.image;
     copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     copy.regionCount = static_cast<u32>(regions.size());
@@ -487,8 +623,8 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
     (void)v;
 }
 
-bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overwrites_all, VkPoolData& pool, u64* version) {
-    if (img.astc_pending || img.info.depth || img.info.stencil) return false;
+bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overwrites_all, VkPoolData& pool, u64* version, bool count = true) {
+    if (img.info.depth || img.info.stencil) return false;
     if (use == VkTexUse::RenderTarget || (t.flags & kFlagCompressible)) return false;  // a render target's contents come from rendering
     if (overwrites_all) return false;
     *version = pool.host_visible ? vk_pool_sync_writes(pool) : vk_write_version();
@@ -498,7 +634,7 @@ bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overw
     }
     if (pool.host_visible && vk_pool_written_since(pool, t.offset, t.size, img.uploaded_version)) return true;
     if (pool.gpu_writes.load(std::memory_order_relaxed) != img.seen_gpu_writes) return true;
-    vk_count(kVcUploadsSkippedClean);
+    if (count) vk_count(kVcUploadsSkippedClean);
     return false;
 }
 
@@ -520,6 +656,16 @@ void vk_texture_init() {
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
     info.layout = g_pipeline_layout;
     vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &g_pipeline), "vkCreateComputePipelines (deswizzle)");
+    vkDestroyShaderModule(v.device, module, nullptr);
+
+    module_info.codeSize = sizeof kAstcSpirv;
+    module_info.pCode = kAstcSpirv;
+    vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (astc)");
+    range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(AstcPush)};
+    vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &g_astc_layout), "vkCreatePipelineLayout (astc)");
+    info.stage.module = module;
+    info.layout = g_astc_layout;
+    vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &g_astc_pipeline), "vkCreateComputePipelines (astc)");
     vkDestroyShaderModule(v.device, module, nullptr);
 }
 
@@ -584,11 +730,66 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
     if (use != VkTexUse::Source) img.rendered = true;
 }
 
+bool vk_texture_needs_prepare(NvnTexture& t, VkTexUse use) {
+    VkImageRec& img = *ensure(t);
+    if (!img.initialized) return true;
+    VkPoolData& pool = vk_pool_data(*t.pool);
+    u64 version = 0;
+    return needs_upload(img, t, use, false, pool, &version, false);
+}
+
 VkImageSubresourceRange vk_texture_range(NvnTexture& t, const VkViewInfo& view) {
     const VkImageRec& img = *ensure(t);
     VkImageSubresourceRange range{img.info.aspect, view.base_level, view.level_count ? view.level_count : img.levels - view.base_level, view.base_layer,
                                   view.layer_count ? view.layer_count : img.layers - view.base_layer};
     return range;
+}
+
+namespace {
+
+// The Vulkan view type of a view of the texture. A view a shader reads has the dimension its NVN target says (the view's own, else the texture's): a 2D array of one layer is
+// still an array, as the shader's instruction names the array binding; a view to render into is 2D or 2D array.
+VkImageViewType view_type_of(const VkImageRec& img, const NvnTexture& t, const VkViewInfo& view, const VkImageSubresourceRange& range) {
+    if (view.sampled) {
+        switch (view.target != ~0u ? view.target : t.target) {
+            case 0: return VK_IMAGE_VIEW_TYPE_1D;
+            case 1: return VK_IMAGE_VIEW_TYPE_2D;
+            case 2: return VK_IMAGE_VIEW_TYPE_3D;
+            case 3: return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+            case 4: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            case 8: return VK_IMAGE_VIEW_TYPE_CUBE;
+            case 9: return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+            default: texture_stop(t, std::format("a view with the NVN target {} cannot be sampled (multisample and rectangle textures are not bound to shaders yet)", view.target != ~0u ? view.target : t.target));
+        }
+    }
+    if (img.type == VK_IMAGE_TYPE_3D) return VK_IMAGE_VIEW_TYPE_3D;
+    if (img.type == VK_IMAGE_TYPE_1D) return range.layerCount > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+    if (img.cube && !view.attachment && range.layerCount % 6 == 0 && range.baseArrayLayer % 6 == 0) return range.layerCount == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    return range.layerCount > 1 || (!view.attachment && img.layers > 1 && view.layer_count == 0) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+}
+
+VkImageAspectFlags aspect_of(const VkImageRec& img, const VkViewInfo& view) {
+    if (!view.sampled || (!img.info.depth && !img.info.stencil)) return img.info.aspect;
+    if (img.info.depth && img.info.stencil) return view.ds_mode == 1 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    return img.info.aspect;
+}
+
+}  // namespace
+
+u32 vk_texture_view_class(NvnTexture& t, const VkViewInfo& view) {
+    VkImageRec& img = *ensure(t);
+    VkViewInfo probe = view;
+    probe.sampled = true;
+    const VkImageSubresourceRange range = vk_texture_range(t, probe);
+    switch (view_type_of(img, t, probe, range)) {
+        case VK_IMAGE_VIEW_TYPE_1D: return 0;
+        case VK_IMAGE_VIEW_TYPE_2D: return 1;
+        case VK_IMAGE_VIEW_TYPE_2D_ARRAY: return 2;
+        case VK_IMAGE_VIEW_TYPE_3D: return 3;
+        case VK_IMAGE_VIEW_TYPE_CUBE: return 4;
+        case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: return 5;
+        default: texture_stop(t, "a 1D array view is not bound to shaders (the descriptor set has no array of them)");
+    }
 }
 
 VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
@@ -600,16 +801,13 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
         if (!vk_format_info(view.format, other, why)) texture_stop(t, why);
         if (!other.astc) format = other.format;
     }
-    const VkImageSubresourceRange range = vk_texture_range(t, view);
-    VkImageViewType type;
-    if (img.type == VK_IMAGE_TYPE_3D) type = VK_IMAGE_VIEW_TYPE_3D;
-    else if (img.type == VK_IMAGE_TYPE_1D) type = range.layerCount > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
-    else if (img.cube && !view.attachment && range.layerCount % 6 == 0 && range.baseArrayLayer % 6 == 0) type = range.layerCount == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-    else type = range.layerCount > 1 || (!view.attachment && img.layers > 1 && view.layer_count == 0) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    VkImageSubresourceRange range = vk_texture_range(t, view);
+    range.aspectMask = aspect_of(img, view);
+    const VkImageViewType type = view_type_of(img, t, view, range);
     VkViewInfo resolved = view;
     resolved.level_count = range.levelCount;
     resolved.layer_count = range.layerCount;
-    const auto key = view_key(resolved, format, type);
+    const auto key = view_key(resolved, format, type, range.aspectMask);
     std::lock_guard lock(img.view_lock);
     if (const auto it = img.views.find(key); it != img.views.end()) return it->second;
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -617,6 +815,12 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
     info.viewType = type;
     info.format = format;
     info.subresourceRange = range;
+    if (view.sampled) {
+        VkComponentSwizzle components[4];
+        for (u32 i = 0; i < 4; ++i)
+            if (!nvn::swizzle(view.swizzle[i], components[i])) texture_stop(t, std::format("a texture swizzle of {}", view.swizzle[i]));
+        info.components = {components[0], components[1], components[2], components[3]};
+    }
     VkImageView created;
     vk_check(vkCreateImageView(vk().device, &info, nullptr, &created), "vkCreateImageView");
     img.views[key] = created;
@@ -631,7 +835,7 @@ void vk_measurement(const std::string& text) {
 void vk_texture_report(JsonWriter& json) {
     json.key("textures").begin_object();
     json.field("images_created", vk_counter(kVcImagesCreated)).field("images_shared_by_address", vk_counter(kVcImagesShared)).field("aliasing_not_served", vk_counter(kVcAliasUnserved));
-    json.field("astc_pending", vk_counter(kVcAstcPending)).field("uploads", vk_counter(kVcUploads)).field("upload_bytes", vk_counter(kVcUploadBytes)).field("uploads_skipped_clean", vk_counter(kVcUploadsSkippedClean));
+    json.field("astc_images", vk_counter(kVcAstcImages)).field("astc_blocks_decoded", vk_counter(kVcAstcBlocks)).field("uploads", vk_counter(kVcUploads)).field("upload_bytes", vk_counter(kVcUploadBytes)).field("uploads_skipped_clean", vk_counter(kVcUploadsSkippedClean));
     json.field("write_watch_checks", vk_counter(kVcWriteWatchChecks)).field("write_watch_dirty_pages", vk_counter(kVcWriteWatchDirtyPages)).field("write_watch_ms", static_cast<double>(vk_write_watch_ns()) / 1e6);
     {
         std::lock_guard lock(g_notes_lock);

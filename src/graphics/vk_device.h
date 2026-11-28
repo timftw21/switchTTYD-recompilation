@@ -37,9 +37,17 @@ struct VkContext {
     VkPhysicalDeviceMemoryProperties memory{};
     u64 host_pointer_alignment = 0x1000;  // VkPhysicalDeviceExternalMemoryHostPropertiesEXT::minImportedHostPointerAlignment
     bool validation = false;
-    // Optional: the device guarantees that invocations that diverged reconverge at the merge of a branch (VK_KHR_shader_maximal_reconvergence), and that a subgroup operation in
-    // uniform control flow sees the whole subgroup (VK_KHR_shader_subgroup_uniform_control_flow). Enabled when the device has them; the translator asks for the first.
+    // The device guarantees that invocations that diverged reconverge at the merge of a branch (VK_KHR_shader_maximal_reconvergence: required, 816 compute stages need it), and
+    // optionally that a subgroup operation in uniform control flow sees the whole subgroup (VK_KHR_shader_subgroup_uniform_control_flow, enabled when the device has it).
     bool maximal_reconvergence = false, subgroup_uniform_control_flow = false;
+    // Safety and diagnosis (vk_diag.h): robust image access (an out-of-range or null image access reads zero and writes nowhere instead of faulting; on by default, `run
+    // --robust-images off` is for measuring), the NVIDIA diagnostic checkpoints (the last command the GPU reached after a device loss) and VK_EXT_device_fault (the address of
+    // a fault), each enabled when the device offers it.
+    bool robust_images = false, checkpoints = false, device_fault = false;
+    bool tess_domain_origin = false;  // extendedDynamicState3TessellationDomainOrigin: set per draw that has a tessellation stage (when the device lacks it, the origin is the default)
+    // What a shader object's binary (vkGetShaderBinaryDataEXT) is valid for: it can be loaded again on a device with the same UUID and version.
+    u8 shader_binary_uuid[VK_UUID_SIZE] = {};
+    u32 shader_binary_version = 0;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     std::vector<std::string> extensions, features;  // what was enabled, for the report
 };

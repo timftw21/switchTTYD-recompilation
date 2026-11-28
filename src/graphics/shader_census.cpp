@@ -663,6 +663,10 @@ void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(c
         b.bytes.assign(blob, blob + v.stage.code_size);
         b.control.assign(v.bnsh + v.stage.control_offset, v.bnsh + v.stage.control_offset + 0x120);
         b.record.assign(v.bnsh + v.stage.stage_offset, v.bnsh + v.stage.stage_offset + 0x100);
+        b.bnsh = v.bnsh;
+        b.bnsh_size = v.bnsh_size;
+        b.record_offset = v.stage.stage_offset;
+        b.variation = v.stage.variation;
         visit(b);
         return true;
     });

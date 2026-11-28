@@ -19,11 +19,13 @@
 
 namespace ttyd {
 
+class JsonWriter;  // common/json.h
 struct KEvent;  // system/kernel.h: the kernel's event, which a guest thread can wait on (nvnSyncWait)
 // The Vulkan back end's records, hung off the objects they belong to (vk_resources.h, vk_texture.h, vk_queue.h).
 struct VkPoolData;
 struct VkTexData;
 struct VkQueueData;
+struct ShaderRow;
 
 // The object kinds the report counts.
 enum class NvnKind : u8 { Device, Queue, MemoryPool, Buffer, Texture, TexturePool, Sampler, SamplerPool, Program, Sync, Event, Window, CommandBuffer, Count };
@@ -144,6 +146,7 @@ struct NvnShaderStage {
     u64 code_size = 0, control_size = 0;
     u64 extra = 0;                    // the extra 64-bit value of nvnProgramSetShadersExt, 0 for nvnProgramSetShaders
     u64 code_hash = 0, control_hash = 0;
+    const ShaderRow* row = nullptr;   // the stage of the shader files this code is (vk_shaders.h), null when the index does not know it
 };
 
 struct NvnProgram : NvnHeader {
@@ -205,12 +208,13 @@ u64 nvn_gpu_time_ns();
 
 // ---- the GPU virtual address space (nvn_memory.cpp) ----------------------------------------------------------------------------
 
-// The GPU addresses are ours: a bump allocator from kGpuBase, 64 KiB aligned like the GPU's big pages, never reused, so the address of a
-// buffer or texture depends only on the order the game created its pools in. They are what nvnBufferGetAddress and
-// nvnTextureGetTextureAddress return and what command streams carry.
-inline constexpr u64 kGpuBase = 0x0000'0001'0000'0000ull;
-inline constexpr u64 kGpuPageSize = 0x1'0000;
+// The GPU addresses are the device's: a pool's address is the Vulkan device address of the buffer that holds it (vk_resources.cpp), so a shader that loads or stores through an
+// address the game gave it (LDG, STG) reaches the memory, and an address the game wrote into a uniform buffer is real. They are what nvnBufferGetAddress and
+// nvnTextureGetTextureAddress return and what command streams carry (they differ from run to run: nothing may be kept that depends on their value, the capture writes pool
+// offsets).
 NvnPool* nvn_pool_at_gpu(u64 gpu_address);         // the pool whose range holds the address, or null
+void nvn_address_space_report(JsonWriter& json);   // the span of the pools' addresses and the smallest alignment any has
+std::string nvn_describe_address(u64 gpu_address); // the pools around an address (for the message of a stop)
 void* nvn_gpu_to_host(u64 gpu_address, u64 size);  // the guest memory behind [address, address + size): null unless one CPU-visible pool holds all of it
 // The same for the host's own use (hashing shader code, capturing memory): any non-virtual pool, whatever its CPU access flags say (they bind the game, not us).
 void* nvn_gpu_memory(u64 gpu_address, u64 size);

@@ -13,6 +13,11 @@
 
 namespace ttyd {
 
+struct ShaderSpecialization {
+    u32 group[3] = {8, 8, 1};
+    u32 shared_words = 8192;
+};
+
 class ShaderObjectCreator {
 public:
     ShaderObjectCreator();   // starts Vulkan (throws Failure naming what the machine lacks) and makes the set layouts
@@ -20,8 +25,13 @@ public:
     // Creates the shader object of one stage; false (with the driver's result in `error`) when the driver refuses it.
     // (keep false: the object is destroyed at once, for measuring the driver's time on modules that are not needed afterwards)
     bool add(const std::string& hash, ShaderKind kind, const std::vector<u32>& spirv, std::string& error, bool keep = true);
-    // Creates the object of one stage (thread-safe: the layouts are fixed at construction). The caller owns the object and says to note() how it went.
-    bool compile(ShaderKind kind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error) const;
+    // Creates the object of one stage (thread-safe: the layouts are fixed at construction). The caller owns the object and says to note() how it went. A compute stage's workgroup
+    // size and shared memory are given at creation (shader_translate.h: specialization constants 0 to 3); `spec` null leaves the module's defaults (8 by 8 by 1, 32 KiB).
+    bool compile(ShaderKind kind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error, const ShaderSpecialization* spec = nullptr) const;
+    // The same from the binary a driver gave for an object of this device (vkGetShaderBinaryDataEXT, kept in a file): no compile. False when the driver does not take it.
+    bool compile_binary(ShaderKind kind, const void* data, u64 bytes, VkShaderEXT& shader, std::string& error) const;
+    bool binary_of(VkShaderEXT shader, std::vector<u8>& out) const;  // the object's binary, for a cache file
+    VkPipelineLayout pipeline_layout() const;                       // the one layout every stage is made with (the seven sets and the push constants)
     void note(bool ok, double seconds);  // counts one compile (thread-safe)
     u64 created() const { return created_; }  // the objects the driver accepted, kept or not
     u64 failed() const { return failed_; }
@@ -32,6 +42,7 @@ public:
     VkPushConstantRange push_range() const;
 
 private:
+    bool create(ShaderKind kind, VkShaderCodeTypeEXT code_type, const void* code, u64 bytes, VkShaderEXT& shader, std::string& error, const ShaderSpecialization* spec) const;
     struct State;
     State* state_;
     u64 created_ = 0, failed_ = 0;

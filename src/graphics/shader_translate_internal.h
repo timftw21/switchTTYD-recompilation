@@ -109,6 +109,7 @@ struct Tx {
     // ---- constant banks ---------------------------------------------------------------------------------------------------------------
     u32 cbuf_word(u32 bank, u32 byte_offset);       // c[bank][offset], offset known
     u32 cbuf_word_dynamic(u32 bank, u32 byte_offset_id);  // c[bank][R + imm]: the offset is a runtime byte offset
+    u32 bank_load(u32 bank, u32 byte_offset_id);         // the load itself (banks other than 1)
     std::map<u32, u32> bank_var;                    // bank -> the uniform variable
     u32 bank_block = 0;                             // the block type of a bank (made once)
     u32 bank_variable(u32 bank);
@@ -134,6 +135,21 @@ struct Tx {
     // Returns false when the instruction is not an M3a one (and records why).
     bool translate_alu(const MxInst& i);
     bool translate_io(const MxInst& i);
+
+    // ---- tessellation evaluation stages (shader_translate_tess.cpp) --------------------------------------------------------------------
+    // A tessellation evaluation invocation is one point of the domain. Its input vertex v of the patch is `gl_in[v]`; the SASS reaches it through a handle: ISBERD turns the
+    // vertex number (the invocation info's patch slot times its vertex count, plus v; the slot is 0 here, one patch per invocation) into the address of the vertex in the stage's
+    // input storage, and the ALD that reads it names that register. Here a handle is the vertex number itself, 0x80000000 where the code marks a vertex past the patch's size, and
+    // an ALD with a handle reads 0 for a number at or past gl_PatchVerticesIn. ISBERD is accepted only where its result is read as an ALD's vertex register: any other read of a
+    // register that holds a handle declines the stage.
+    u32 tess_input_component(u32 byte_address, u32 vertex_register, bool patch, bool output);
+    u32 tess_in_var(u32 location);                  // the per-vertex input of a generic location: vec4[32] (gl_MaxPatchVertices)
+    u32 patch_vertices_value();                     // gl_PatchVerticesIn
+    bool op_isberd(const MxInst& i);
+    u32 infer_tess_domain();                        // 1 triangles, 2 quads, 3 isolines, 0 when the code does not say (see the definition)
+    std::map<u32, u32> tess_in;                     // location -> variable
+    u32 tess_coord_in = 0, patch_vertices_in = 0;
+    bool handle_regs[255] = {}, next_write_is_handle = false, reading_handle = false;
 
     // ---- stage I/O (shader_translate.cpp) --------------------------------------------------------------------------------------------------
     u32 input_component(u32 byte_address);     // ALD [a]: the value of one 32-bit attribute word
@@ -161,7 +177,7 @@ struct Tx {
     bool pixel_stage() const { return stage.kind == ShaderKind::Pixel; }
     // an ALD/AST address classification
     struct Attr {
-        enum Kind { Generic, Position, PointSize, ClipDistance, Layer, ViewportIndex, VertexId, InstanceId, FragCoord, FrontFacing, PointCoord, PrimitiveId, Unknown } kind = Unknown;
+        enum Kind { Generic, Position, PointSize, ClipDistance, Layer, ViewportIndex, VertexId, InstanceId, FragCoord, FrontFacing, PointCoord, PrimitiveId, TessCoord, Unknown } kind = Unknown;
         u32 location = 0, component = 0;
     };
     static Attr classify_attribute(u32 byte_address);
@@ -188,6 +204,8 @@ struct Tx {
     bool flow_external(const MxInst& i);       // flow_test: an instruction that reads or writes anything outside the registers becomes a hash of its operands
     void flow_block_start(u32 block);          // flow_test: the block counter and the path hash (a stage that does not end within its budget ends there, in both emitters alike)
     void alu_test_timeout_exit();              // flow_test: the short epilogue of a stage that ran out of budget (the sink, the timeout flag and the path hash)
+    void guard_block_start(u32 block);         // options.hang_guard: spends one unit of the invocation's block budget; at zero, flags the stage in the host's buffer and returns
+    u32 guard_var = 0;                         // the invocation's remaining budget (0: the guard is off)
     u32 t_v2s32 = 0, t_v3s32 = 0, t_v3f32 = 0;
     u32 p_phys_u32 = 0, p_func_arr = 0;
     u32 sampled_var[6] = {}, sampler_var = 0, storage_var[5] = {}, type_table_var = 0;

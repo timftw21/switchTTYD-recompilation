@@ -13,8 +13,9 @@
 //    level, layer and 3D slice. Linear textures copy straight from the pool's buffer. CPU writes to a CPU-visible pool are found with the OS's write
 //    watch (vk_resources.h); GPU writes into a pool through buffers bump a counter that makes the pool's textures upload again. A texture that was
 //    rendered into or copied into takes no upload from memory unless the CPU wrote that memory.
-//  - ASTC (a block that is not 4x4 BC, ids above the BC range in the driver's format table) is made but left marked astc_pending and counted: the GPU
-//    has no ASTC here and the decode is M4's. Its contents are never faked.
+//  - ASTC (a block that is not 4x4 BC, ids above the BC range in the driver's format table) is decoded: the GPU has no ASTC, so the image is RGBA8 (sRGB or
+//    UNORM) and the upload runs a second compute pass (src/graphics/shaders/astc.comp) from the deswizzled blocks to texels, exact to the specification (the CPU
+//    reference is astc.h). The image holds texels, so a copy to or from an ASTC texture's blocks stops the run by name.
 //  - Render targets (the compressible flag, depth and stencil formats) take no upload from memory. A new image that nothing uploaded is cleared to
 //    zero once, so what a first read shows is defined.
 //
@@ -38,8 +39,12 @@ struct VkFormatInfo {
     u32 block_width = 1, block_height = 1, bytes = 0;
     bool depth = false, stencil = false, compressed = false, astc = false, srgb = false;
 };
-// The Vulkan format of an NVN format. False with the reason when the format has no mapping (ASTC answers true with astc set and format undefined).
+// The Vulkan format of an NVN format. False with the reason when the format has no mapping (ASTC answers true with astc set and the RGBA8 format its decoded texels have).
 bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why);
+// The Vulkan format of a vertex attribute's NVN format, from the driver's table (its hardware attribute format word); `integer` for the SINT and UINT types.
+bool vk_vertex_format(u32 nvn_format, VkFormat& out, bool& integer, std::string& why);
+bool vk_format_is_integer(VkFormat format);  // an unsigned or signed integer colour format (UINT and SINT): a shader's float inputs and the float texture arrays cannot take it
+const char* vk_integer_format_name(VkFormat format);  // its Vulkan name without the prefix (R8G8B8A8_UINT), for the message that stops a run that samples one
 
 // Every row of the NVN-format table against the driver's own entry: the ids that disagree, each with a reason (the vulkan self-test asserts none do).
 std::vector<std::pair<u32, std::string>> vk_format_table_problems();
@@ -73,6 +78,12 @@ struct VkViewInfo {
     u32 base_layer = 0, layer_count = 0;
     u32 format = 0;  // an NVN format that overrides the texture's (0: its own)
     bool attachment = false;  // a view to render into: 2D or 2D array whatever the texture's target
+    // A view a shader reads (sampled = true): the dimension is the NVN target `target` (~0: the texture's own: 1D 0, 2D 1, 3D 2, 1D array 3, 2D array 4, cube 8, cube array 9), the
+    // aspect of a depth-stencil format is `ds_mode` (0 depth, 1 stencil), and the four components are read through `swizzle` (NVN's 0 zero, 1 one, 2 to 5 R, G, B, A).
+    bool sampled = false;
+    u32 target = ~0u;
+    u32 ds_mode = 0;
+    u32 swizzle[4] = {2, 3, 4, 5};
 };
 
 struct VkImageRec {
@@ -86,13 +97,13 @@ struct VkImageRec {
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     bool cube = false;
     bool initialized = false;       // layout set and contents defined (cleared or uploaded)
-    bool uploaded = false, rendered = false, astc_pending = false;
+    bool uploaded = false, rendered = false;
     u64 uploaded_version = 0;       // the write version the last upload was taken at
     u64 seen_gpu_writes = 0;        // the pool's GPU-write counter at the last upload
     VkTextureLayout layout;
     GpuUse use;
     std::mutex view_lock;
-    std::map<std::array<u32, 6>, VkImageView> views;  // by base level, level count, base layer, layer count, view type and format
+    std::map<std::array<u32, 10>, VkImageView> views;  // by base level, level count, base layer, layer count, view type, format, aspect and the swizzle
     std::vector<NvnTexture*> users;
     std::string key_text;
 };
@@ -114,6 +125,10 @@ VkImageRec& vk_texture_image(NvnTexture& texture);
 void vk_texture_prepare(Context& c, VkQueueData& queue, NvnTexture& texture, VkTexUse use, bool overwrites_all);
 VkImageView vk_texture_view(NvnTexture& texture, const VkViewInfo& view);
 VkImageSubresourceRange vk_texture_range(NvnTexture& texture, const VkViewInfo& view);
+// The index of the view type a sampled view of the texture has in the global descriptor set (shader_translate.h: 0 1D, 1 2D, 2 2D array, 3 3D, 4 cube, 5 cube array).
+u32 vk_texture_view_class(NvnTexture& texture, const VkViewInfo& view);
+// Whether a use of the texture records anything (its layout, its zero fill, an upload): the draw ends its render pass only when one does.
+bool vk_texture_needs_prepare(NvnTexture& texture, VkTexUse use);
 
 void vk_texture_report(JsonWriter& json);
 // A measurement the self-test took (the cost of a write-watch check, VRAM in use), kept for the run report: a passed check prints no detail.

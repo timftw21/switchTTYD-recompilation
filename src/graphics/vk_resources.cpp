@@ -28,8 +28,8 @@ const char* const kCounterNames[kVcCount] = {
     "pools_imported", "pool_bytes_imported", "pools_device_local", "pool_bytes_device_local", "pools_shader_code_not_created", "pool_initial_bytes_copied",
     "submits", "splits", "clears", "buffer_fills", "copies_buffer_to_buffer", "copies_buffer_to_texture", "copies_texture_to_buffer", "copies_texture_to_texture",
     "uniform_updates", "barriers", "render_passes", "draws_not_rendered", "dispatches_not_rendered", "state_commands_recorded",
-    "images_created", "images_shared_by_address", "aliasing_not_served", "astc_pending_textures", "texture_uploads", "texture_upload_bytes", "texture_uploads_skipped_clean",
-    "write_watch_checks", "write_watch_dirty_pages", "screenshots", "reports_written", "fences_signalled", "gpu_waits_recorded",
+    "images_created", "images_shared_by_address", "aliasing_not_served", "astc_textures", "astc_blocks_decoded", "texture_uploads", "texture_upload_bytes", "texture_uploads_skipped_clean",
+    "write_watch_checks", "write_watch_dirty_pages", "screenshots", "reports_written", "fences_signalled", "gpu_waits_recorded", "draws_executed", "dispatches_executed",
 };
 static_assert(std::size(kCounterNames) == kVcCount);
 
@@ -128,20 +128,9 @@ void watch_device_pool(const NvnPool& pool) {
 #endif
 }
 
-// The device-local buffer of a CPU_NO_ACCESS pool and the guest's initial contents in it.
-void create_device_pool(VkPoolData& d) {
-    VkContext& v = vk();
+// The guest's initial contents of a CPU_NO_ACCESS pool into its device-local buffer (zero-filled first).
+void fill_device_pool(VkPoolData& d) {
     NvnPool& pool = *d.pool;
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = pool.size;
-    info.usage = pool_usage();
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VmaAllocationCreateInfo allocation{};
-    allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    allocation.flags = pool.size >= (1u << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
-    vk_check(vmaCreateBuffer(v.vma, &info, &allocation, &d.buffer, &d.allocation, nullptr), "vmaCreateBuffer (device-local pool)");
-    vk_count(kVcPoolsDevice);
-    vk_count(kVcPoolBytesDevice, pool.size);
     const std::vector<std::pair<u64, u64>> runs = nonzero_blocks(pool);
     vk_immediate([&](VkCommandBuffer cb) { vkCmdFillBuffer(cb, d.buffer, 0, VK_WHOLE_SIZE, 0); });
     u64 total = 0;
@@ -174,12 +163,31 @@ void create_device_pool(VkPoolData& d) {
     watch_device_pool(pool);
 }
 
+// The device-local buffer of a CPU_NO_ACCESS pool. Its contents are the guest's bytes as they were when the pool was made (`fill`), except for a shader-code pool, whose bytes
+// nothing reads as data: the buffer exists so that the pool has a device address, and its contents are copied when a command first uses the pool (vk_pool_data).
+void create_device_pool(VkPoolData& d, bool fill) {
+    VkContext& v = vk();
+    NvnPool& pool = *d.pool;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = pool.size;
+    info.usage = pool_usage();
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo allocation{};
+    allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    allocation.flags = pool.size >= (1u << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+    vk_check(vmaCreateBuffer(v.vma, &info, &allocation, &d.buffer, &d.allocation, nullptr), "vmaCreateBuffer (device-local pool)");
+    vk_count(kVcPoolsDevice);
+    vk_count(kVcPoolBytesDevice, pool.size);
+    if (fill) fill_device_pool(d);
+    else d.contents_pending = true;
+}
+
 VkPoolData* make_pool_data(NvnPool& pool) {
     auto* d = new VkPoolData();
     d->pool = &pool;
     d->size = pool.size;
     if (pool.cpu_visible) import_pool(*d);
-    else create_device_pool(*d);
+    else create_device_pool(*d, (pool.flags & kPoolShaderCode) == 0);
     VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     address.buffer = d->buffer;
     d->address = vkGetBufferDeviceAddress(vk().device, &address);
@@ -194,21 +202,35 @@ const char* vk_counter_name(VkCounterId id) { return kCounterNames[id]; }
 
 VkPoolData& vk_pool_data(NvnPool& pool) {
     std::lock_guard lock(g_pool_lock);
-    if (pool.vk) return *pool.vk;
     if (pool.virtual_pool) vk_stop("memory pool", "a virtual pool (sparse mappings) is used by a command: they are not implemented");
     if (pool.flags & kPoolPhysical) vk_stop("memory pool", "a physical pool is used by a command: they are not implemented");
-    pool.vk = make_pool_data(pool);
+    if (!pool.vk) pool.vk = make_pool_data(pool);
+    if (pool.vk->contents_pending) {  // a shader-code pool that a command reads or writes as data now
+        pool.vk->contents_pending = false;
+        fill_device_pool(*pool.vk);
+    }
     return *pool.vk;
 }
 
+// A pool that has no memory of its own to use (virtual and physical pools: a command that names one stops the run; the game creates none in the first 1,800 presents) still
+// takes a range of the GPU address space: from 0x7000'0000'0000 up, where this device's allocations have not been seen to reach (the run report lists the lowest and the highest
+// pool address, so a collision would show).
+u64 vk_reserve_address(u64 size) {
+    static std::atomic<u64> next{0x7000'0000'0000ull};
+    return next.fetch_add((size + 0xFFFF) & ~u64{0xFFFF});
+}
+
 void vk_pool_create(NvnPool& pool) {
-    if (pool.virtual_pool || (pool.flags & kPoolPhysical)) return;  // used by nothing, or stops the run when a command names it
-    if (!pool.cpu_visible && (pool.flags & kPoolShaderCode)) {
-        vk_count(kVcPoolsShaderCodeDeferred);  // shader code: a buffer only if something reads it as data
+    if (pool.virtual_pool || (pool.flags & kPoolPhysical)) {
+        pool.gpu_base = vk_reserve_address(pool.size);
         return;
     }
     std::lock_guard lock(g_pool_lock);
     if (!pool.vk) pool.vk = make_pool_data(pool);
+    if (pool.vk->contents_pending) vk_count(kVcPoolsShaderCodeDeferred);  // shader code: the contents are copied only if something reads it as data
+    // The game's addresses are the device's: a pool's GPU address is the device address of its buffer (so a shader's LDG and STG reach what the game gave it, and every
+    // address in a uniform buffer is real).
+    pool.gpu_base = pool.vk->address;
 }
 
 void vk_pool_destroy(NvnPool& pool) {
@@ -232,7 +254,7 @@ void vk_pool_destroy(NvnPool& pool) {
 
 VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what) {
     NvnPool* pool = nvn_pool_at_gpu(gpu_address);
-    if (!pool) vk_stop(what, std::format("the GPU address 0x{:x} is in no memory pool", gpu_address));
+    if (!pool) vk_stop(what, std::format("the GPU address 0x{:x} is in no memory pool ({})", gpu_address, nvn_describe_address(gpu_address)));
     const u64 offset = gpu_address - pool->gpu_base;
     if (offset + size > pool->size) vk_stop(what, std::format("the range 0x{:x}+0x{:x} runs past the end of its memory pool", gpu_address, size));
     VkPoolData& d = vk_pool_data(*pool);
@@ -342,11 +364,16 @@ VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind) {
             allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
             allocation.flags = size >= (32u << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
             break;
+        case VkBufferKind::Shared:
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            break;
     }
     VmaAllocationInfo result{};
     vk_check(vmaCreateBuffer(v.vma, &info, &allocation, &out.buffer, &out.allocation, &result), "vmaCreateBuffer");
     out.mapped = result.pMappedData;
-    if (kind == VkBufferKind::DeviceScratch) {
+    if (kind == VkBufferKind::DeviceScratch || kind == VkBufferKind::Shared) {
         VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         address.buffer = out.buffer;
         out.address = vkGetBufferDeviceAddress(v.device, &address);
@@ -403,7 +430,9 @@ void vk_immediate(const std::function<void(VkCommandBuffer)>& record) {
         std::lock_guard queue_guard(v.queue_lock);
         vk_check(vkQueueSubmit2(v.queue, 1, &submit, fence), "vkQueueSubmit2 (immediate)");
     }
-    vk_check(vkWaitForFences(v.device, 1, &fence, VK_TRUE, ~u64{0}), "vkWaitForFences (immediate)");
+    const VkResult waited = vkWaitForFences(v.device, 1, &fence, VK_TRUE, 30'000'000'000ull);  // every wait on the GPU has a limit (vk_queue.cpp)
+    if (waited == VK_TIMEOUT) vk_stop("wait", "an immediate GPU job (pool contents, a self-test step) did not finish within 30 s: a hang");
+    vk_check(waited, "vkWaitForFences (immediate)");
     vk_check(vkResetFences(v.device, 1, &fence), "vkResetFences (immediate)");
     vk_check(vkResetCommandBuffer(cb, 0), "vkResetCommandBuffer (immediate)");
 }

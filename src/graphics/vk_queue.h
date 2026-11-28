@@ -59,6 +59,7 @@ struct VkQueueData {
     std::vector<VkSemaphoreSubmitInfo> waits;  // GPU waits that the next submit carries
     u32 open_slot = 0;                         // the ring slot of the open command buffer
     RecordState* record = nullptr;
+    void* draw_data = nullptr;                 // the descriptor pools and constant-bank rings of the ring's command buffers (vk_draw.cpp)
     u32 running = 0;                           // completion actions being run (under action_lock)
     // completion
     std::mutex action_lock;
@@ -81,6 +82,8 @@ VkCommandBuffer vk_queue_cb(VkQueueData& queue);
 u64 vk_queue_open_value(VkQueueData& queue);
 // Ends the open command buffer and submits it (signalling its value); the next vk_queue_cb opens a new one. Returns the value signalled.
 u64 vk_queue_flush(VkQueueData& queue);
+// Waits until the queue's timeline has reached `value` (a submitted command buffer's value; the wait has the limit every GPU wait has).
+void vk_queue_wait(VkQueueData& queue, u64 value);
 // Waits until everything submitted has completed and its actions have run.
 void vk_queue_finish(VkQueueData& queue, u64 timeout_ns = ~u64{0});
 VkQueueData* vk_queue_registry(u32 index);

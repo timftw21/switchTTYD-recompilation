@@ -1,0 +1,109 @@
+#pragma once
+// The state a queue's commands set for the ones after them (step 4 M4): the render targets, the bound program and resources, and the render state a draw is made from. It lives
+// in the queue's VkQueueData and persists across submits (the hardware's registers do: the game sets the texture pool once, in a submit of its own).
+//
+// NVN's stage numbers (BindUniformBuffer and the others, the mask of BindProgram): vertex 0, fragment 1, geometry 2, tessellation control 3, tessellation evaluation 4,
+// compute 5. The translator numbers them vertex 0, tessellation control 1, tessellation evaluation 2, geometry 3, pixel 4, compute 5 (ShaderKind).
+
+#include <vector>
+
+#include "graphics/nvn_objects.h"
+#include "graphics/shader_translate.h"
+#include "graphics/vk_texture.h"
+
+namespace ttyd {
+
+inline constexpr u32 kNvnStages = 6;
+constexpr ShaderKind kind_of_nvn_stage(u32 stage) {
+    constexpr ShaderKind table[kNvnStages] = {ShaderKind::Vertex, ShaderKind::Pixel, ShaderKind::Geometry, ShaderKind::TessControl, ShaderKind::TessEval, ShaderKind::Compute};
+    return table[stage];
+}
+constexpr u32 nvn_stage_of_kind(ShaderKind kind) {
+    constexpr u32 table[kShaderKindCount] = {0, 3, 4, 2, 1, 5};
+    return table[static_cast<u32>(kind)];
+}
+
+struct Target {
+    NvnTexture* texture = nullptr;
+    VkViewInfo view;
+};
+
+struct BufferRange {
+    u64 address = 0, size = 0;
+    bool bound = false;
+};
+
+// One shader stage's bindings: what BindUniformBuffer(s), BindStorageBuffer(s), BindTexture(s) and BindImage(s) set, and the stage the program put there.
+struct StageBinding {
+    BufferRange uniform[16];  // uniform buffer index i is constant bank c[3 + i]
+    BufferRange storage[16];  // storage buffer i is the 16-byte descriptor at c0[(base + i) * 16]
+    u32 texture[64] = {};     // texture handle word i is at c2[0x20 + 8 i]
+    u32 image[64] = {};       // image handle word i is at c2[0x120 + 8 i]
+    u64 texture_bound = 0, image_bound = 0;  // bit i: index i has been bound
+    const struct ShaderRow* shader = nullptr;  // the stage the bound program has for this slot (vk_shaders.h)
+};
+
+struct VertexAttribState {
+    u32 stream = 0, format = 0, offset = 0;
+};
+struct VertexStreamState {
+    u32 stride = 0, divisor = 0;
+};
+
+// What the commands since the start of the queue's life have set. Words are the state objects' own packed words (nvn_enums.h and the getters at sdk 0x45c430..0x45d5f0
+// say what is in them); they are decoded when a draw needs them.
+struct DrawState {
+    StageBinding stage[kNvnStages];
+    // state objects
+    u32 blend[8][2] = {};      // by blend target: the two words of the BlendState bound for it
+    bool blend_set[8] = {};
+    u32 channel_mask = 0xFFFFFFFFu;
+    u32 color_state = 0x08030000u;  // the driver's default: logic op COPY, alpha test ALWAYS
+    u32 depth_stencil[2] = {0x22, 0x11181118u};
+    u32 polygon = 0x14;
+    u32 multisample[6] = {};
+    bool multisample_set = false;
+    // vertex
+    VertexAttribState attrib[32];
+    u32 attrib_count = 0;
+    VertexStreamState stream[32];
+    u32 stream_count = 0;
+    BufferRange vertex_buffer[32];
+    // viewports, scissors, depth range
+    float viewport[16][4] = {};    // x, y, width, height
+    float depth_range[16][2] = {};  // near, far
+    s32 scissor[16][4] = {};
+    u32 viewport_count = 1;
+    bool viewport_set = false, scissor_set = false, depth_range_set = false;
+    // the rest of the dynamic state
+    float blend_color[4] = {};
+    float alpha_ref = 0.0f;
+    float line_width = 1.0f, point_size = 1.0f;
+    float polygon_offset_factor = 0.0f, polygon_offset_units = 0.0f, polygon_offset_clamp = 0.0f;
+    u32 stencil_ref[2] = {}, stencil_value_mask[2] = {0xFF, 0xFF}, stencil_write_mask[2] = {0xFF, 0xFF};  // front, back
+    bool depth_bounds_enable = false;
+    float depth_bounds[2] = {0.0f, 1.0f};
+    bool depth_clamp = false, rasterizer_discard = false;
+    bool primitive_restart = false;
+    u32 primitive_restart_index = 0;
+    u32 sample_mask = 0xFFFFFFFFu;
+    float tess_inner[2] = {1.0f, 1.0f}, tess_outer[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    u32 patch_size = 3;
+    u64 texture_pool = 0, sampler_pool = 0;  // the NVNtexturePool and NVNsamplerPool objects (guest storage addresses)
+    const struct ShaderRow* program[kNvnStages] = {};  // the stages bound by BindProgram, by NVN stage
+};
+
+struct RecordState {
+    std::vector<Target> colors;
+    Target depth;
+    bool rendering = false;
+    VkRect2D area{};
+    u32 layers = 1;
+    s32 scissor[4] = {0, 0, 0, 0};  // the first scissor, for the clears
+    bool scissor_set = false;
+    s32 viewport[4] = {0, 0, 0, 0};
+    u64 deepest_seen = 0;
+    DrawState draw;
+};
+
+}  // namespace ttyd

@@ -30,7 +30,15 @@ struct NvnOptions {
     fs::path romfs_root;             // data/local/romfs
     bool paced = true;               // wait for the 60 Hz virtual vblank (the run's default)
     bool zero_counters = false;      // run --counters zero: counters that count rendering read 0 (a diagnostic; the default is to stop the run)
+    bool selftest = false;           // a self-test runs instead of the game: its draws have no program to draw with, so they are counted and not executed
+    fs::path shader_dir;             // data/local/shaders: the translated stages (index.tsv and <hash>.spv) the draws use
     bool vk_validation = false;      // run --vk-validation: the Khronos validation layer, its messages counted in the run report
+    bool robust_images = true;       // run --robust-images on|off: robustImageAccess2 when the device has it (off to measure its cost)
+    // run --shader-guard <blocks>: a diagnostic, never on in accuracy runs. Every stage is the one translated with a hang guard (shader --translate --hang-guard <blocks>, written to
+    // shader_guard_dir): an invocation that has run that many blocks sets a flag in a host-visible buffer and ends, so a loop that never ends is a reported stage and not a hung
+    // GPU. The flag is checked after every submit and stops the run naming the stage.
+    u32 shader_guard = 0;
+    fs::path shader_guard_dir;       // data/local/shaders-guard
     std::vector<u32> screenshots;    // run --screenshots 1,60,246: the presents whose window texture is written as a PNG (sorted)
     u32 screenshot_every = 0;        // run --screenshot-every K: every K-th present too
     fs::path screenshot_dir;         // data/local/runs/latest/frames

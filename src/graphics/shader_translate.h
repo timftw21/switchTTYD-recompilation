@@ -112,12 +112,17 @@ struct Unsupported {
 struct ShaderInterface {
     std::vector<ShaderAttribute> inputs, outputs;
     u32 banks_used = 0;      // bit b: constant bank b is read (other than bank 1)
+    // The two banks the runtime fills (the driver's own): c0 holds the storage buffer descriptors, c2 the bound texture and image handles (knowledge/README.md). The byte offsets a
+    // stage reads statically, in the order it reads them; `indirect`: it also reads with a register offset (any word of the bank).
+    std::vector<u32> c0_offsets, c2_offsets;
+    bool c0_indirect = false, c2_indirect = false;
     bool reads_c1 = false, indirect_c1 = false;
     bool writes_depth = false, writes_sample_mask = false, kills = false, reads_frag_coord = false, reads_front_facing = false, reads_point_coord = false;
     bool subgroup_ops = false;  // the stage ballots, votes or shuffles (SHFL, VOTE): what it computes depends on which lanes are active there (TranslateOptions::maximal_reconvergence)
     bool requires_maximal_reconvergence = false;  // the module needs VK_KHR_shader_maximal_reconvergence (the dispatcher's lockstep does): a device without it cannot take the module
     bool writes_position = false, writes_point_size = false, writes_layer = false, writes_viewport = false, reads_vertex_id = false, reads_instance_id = false;
     u32 clip_distances = 0;  // bit i: clip distance i is written
+    u32 tess_domain = 0;     // tessellation evaluation: 1 triangles, 2 quads, 3 isolines (inferred from the code: the files do not carry it; shader_translate_tess.cpp)
     u32 color_targets = 0;   // pixel: bit i: render target i is written
     FlowTier tier = FlowTier::Straight;
     std::string tier_reason; // why the structurizer did not take it (empty when it did)
@@ -125,6 +130,10 @@ struct ShaderInterface {
     std::vector<std::string> assumptions;  // per stage, for M4 (attribute types)
     std::vector<Unsupported> unsupported;  // empty when the stage translated
 };
+
+// The tessellation control stage the runtime puts before a tessellation evaluation stage when the game's program has none: `patch_vertices` vertices in and out, every generic
+// per-vertex location of `location_mask` copied, the levels from push constant bytes 64 to 83 (outer 0 to 3, inner 0 and 1). The module is the stage itself: shader_translate_tess.cpp.
+std::vector<u32> shader_passthrough_tess_control(u32 patch_vertices, u32 location_mask);
 
 struct TranslateOptions {
     bool force_dispatcher = false;  // for tests: use the universal fallback even where the structurizer would do
@@ -142,6 +151,12 @@ struct TranslateOptions {
     bool flow_test = false;
     u32 test_budget = 0;
     bool no_flush_tracking = false;  // emit every .FTZ flush instead of skipping the inputs already known to be flushed (the check compares the two)
+    // The hang guard (a diagnostic of `run --shader-guard`, never in accuracy runs; 0 is off and changes nothing in the module): every block start spends one unit of the
+    // invocation's budget of `hang_guard` blocks; when it is spent the invocation stores 1, `hang_guard_tag` (the first 32 bits of the stage's SHA-256) and the block number plus one
+    // into the first three words of the host-visible buffer whose device address the push constants carry in words 8 (low) and 9 (high), and returns. A loop that never ends is
+    // then a stage the host can name, not a GPU the operating system resets.
+    u32 hang_guard = 0;
+    u32 hang_guard_tag = 0;
     // A module that uses SHFL or VOTE asks for maximal reconvergence (SPV_KHR_maximal_reconvergence: the lanes that diverged at a branch are one subgroup again at its merge,
     // as Maxwell's reconvergence stack makes them): the device must offer VK_KHR_shader_maximal_reconvergence (this one does; vk_device.cpp enables it when it is there).
     bool maximal_reconvergence = true;
@@ -175,6 +190,17 @@ struct WarpUse {
     bool resolved = true;
 };
 WarpUse shader_warp_use(const ShaderStage& stage);
+
+// The dispatcher's lockstep runs the lanes at the lowest block number first (blocks are numbered in address order), which is what Maxwell's reconvergence stack does when every
+// reconvergence point (the target of an SSY, PBK or PCNT) lies after the blocks that lead to it. This follows every path a lane can take with its stack of tokens (a BRX goes to
+// every entry of its table, a pop to the nearest token of its kind) and counts the tokens that a lane carries through a block numbered above the token's target ("a merge at a
+// lower address than one of its arms"): there the lanes at the merge would run before the lanes still in the arm. `warp_after`: such a token has a warp operation (SHFL, VOTE,
+// FSWZADD) in one of its arms or at or after its target. `bounded` is false when the exploration hit its limit of states.
+struct WarpOrder {
+    u32 tokens = 0, below_arm = 0, warp_after = 0, states = 0;
+    bool bounded = true;
+};
+WarpOrder shader_warp_order(const ShaderStage& stage);
 
 // The mnemonic and form of an instruction as the queue names it ("FADD.reg").
 std::string shader_op_name(const MxInst& inst);

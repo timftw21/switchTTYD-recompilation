@@ -1,0 +1,31 @@
+#pragma once
+// Draws, dispatches and the state they are made from (DESIGN.txt section 4, step 4 M4): the state commands a queue's submit walks (Bind*, Set*) are recorded into the queue's
+// DrawState (vk_state.h), and a draw or a dispatch turns it into shader objects, descriptors, dynamic state and one Vulkan draw.
+
+#include <string_view>
+
+#include "graphics/vk_queue.h"
+
+namespace ttyd {
+
+// Records what a state command sets (BindProgram, BindUniformBuffer, BindTexture, SetViewport, BindBlendState and the rest).
+void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words);
+// A Draw* command (DrawArrays, DrawElementsInstanced, ...).
+void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words);
+void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at);
+// SetRenderTargets: the viewport and the scissor start as the size of the targets.
+void vk_draw_render_targets_set(VkQueueData& q);
+// A command buffer of the queue's ring is opened again: what it held (descriptor sets, the driver banks' memory) is free.
+void vk_draw_slot_reset(VkQueueData& q, u32 slot);
+void vk_draw_queue_destroy(VkQueueData& q);
+void vk_draw_report(JsonWriter& json);
+
+// True when the device's window origin mode is the lower left (NVN's default): y of a viewport or scissor counts from the bottom edge of the render target.
+bool vk_origin_lower_left();
+
+// From vk_queue.cpp: recording helpers the draws share.
+void vk_end_rendering(VkQueueData& q);
+void vk_begin_rendering(Context& c, VkQueueData& q);
+void vk_barrier_all(VkCommandBuffer cb);
+
+}  // namespace ttyd
