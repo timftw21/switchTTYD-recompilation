@@ -216,6 +216,9 @@ std::unique_lock<std::mutex> nvn_texture_hold();
 // The live texture whose NVNtexture is at `storage`, or null, from the runtime's own records (the caller holds nvn_texture_hold): it never reads the game's memory, which
 // may be freed under a stale pool registration (nvn_object_at reads the storage).
 NvnTexture* nvn_texture_live_at_held(u64 storage);
+// For a report made at a hang from another thread: the lock, if it can be had within `ms` milliseconds (owns_lock() says), and whether `t` is a live texture (lock held).
+std::unique_lock<std::mutex> nvn_texture_try_hold(u32 ms);
+bool nvn_texture_is_live_held(const NvnTexture* t);
 // The GPU's clock, nanoseconds since the run began: the guest's own CNTPCT clock (19.2 MHz), so timestamps a queue writes agree with the time the game reads.
 u64 nvn_gpu_time_ns();
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -116,6 +117,8 @@ struct Globals {
     } bindless;
 };
 
+std::atomic<Globals*> g_globals_made{nullptr};  // set once globals() has made them (vk_draw_slots_text reads them from another thread, at a hang)
+
 Globals& globals() {
     static Globals* g = new Globals();
     if (!g->creator) {
@@ -192,6 +195,7 @@ Globals& globals() {
             }
             vkUpdateDescriptorSets(v.device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
         }
+        g_globals_made.store(g, std::memory_order_release);
     }
     return *g;
 }
@@ -1590,6 +1594,13 @@ void note_textures(VkDiagCommand& note, DrawState& d, u32 nvn_stage, const Shade
     const u32 which = nvn_stage == 1 ? 1 : 0;
     for (u32 bank = 3; bank < 18 && note.stage_uniform_count[which] < 8; ++bank)
         if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.stage_uniform[which][note.stage_uniform_count[which]++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size};
+    for (const u32 offset : row.c0) {
+        const u32 slot = offset / 16 - kStorageBase[nvn_stage];
+        if (slot >= 16 || !b.storage[slot].bound || note.stage_storage_count[which] >= 4) continue;
+        bool seen = false;
+        for (u32 i = 0; i < note.stage_storage_count[which]; ++i) seen |= note.stage_storage[which][i].index == slot;
+        if (!seen) note.stage_storage[which][note.stage_storage_count[which]++] = {slot, b.storage[slot].address, b.storage[slot].size};
+    }
 }
 
 const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {
@@ -2106,6 +2117,34 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     }
     (void)value;
     vk_count(kVcDispatches);
+}
+
+std::string vk_draw_slots_text() {
+    const Globals* g = g_globals_made.load(std::memory_order_acquire);
+    if (!g) return "(the global arrays were never made)\n";
+    const auto hold = nvn_texture_try_hold(500);  // the slots name textures; a live one stays alive while this is held
+    if (!hold.owns_lock()) return "(the texture lock stayed busy for 500 ms: the entries are not listed)\n";
+    std::string text;
+    u32 dead[2] = {}, entries[2] = {};
+    for (u32 array = 0; array < 2; ++array) {
+        const std::vector<TexSlot>& slots = array == 0 ? g->sampled : g->storage;
+        for (u32 id = 0; id < slots.size(); ++id) {
+            const TexSlot& s = slots[id];
+            if (!s.view) continue;
+            ++entries[array];
+            // a pointer that a newer texture reuses is told apart by the creation id the entry kept
+            const bool alive = nvn_texture_is_live_held(s.texture) && s.texture->id == s.serial;
+            if (!alive) {
+                ++dead[array];
+                text += std::format("  {} {}: texture #{} (view class {}), NO LONGER ALIVE; last used by queue {} at timeline value {}\n", array == 0 ? "texture" : "image", id, s.serial, s.cls, s.used_queue, s.used_value);
+            } else {
+                const NvnTexture& t = *s.texture;
+                text += std::format("  {} {}: texture #{} (NVN format {}, {}x{}x{}, {} levels, view class {}); last used by queue {} at timeline value {}\n", array == 0 ? "texture" : "image", id, t.id, t.format, t.width,
+                                    t.height, t.depth, t.levels, s.cls, s.used_queue, s.used_value);
+            }
+        }
+    }
+    return std::format("{} texture entries hold a view ({} of a texture no longer alive), {} image entries ({} no longer alive):\n", entries[0], dead[0], entries[1], dead[1]) + text;
 }
 
 bool vk_draw_slot_full(VkQueueData& q) {

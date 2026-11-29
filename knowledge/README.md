@@ -563,6 +563,32 @@ Addresses are sdk offsets unless they name main.
     `data/local/reports/gpu-hang.txt`: every uniform buffer of the hung
     command in full, and whether its pool is CPU-visible (the GPU reads those
     bytes) or device-local.
+  - The third pin (present 1,019): the same first quad again (slot 0 texture
+    7792, 84x106 BC7 sRGB). No `gpu-hang.txt`: the recording thread was itself
+    waiting on the GPU (`vkWaitSemaphores`), so it never reached the stall
+    gate, where the file was written. A closer reading of the stage:
+    - Both loops are bounded as translated: L1 continues on
+      `FSET.BF.LT.CC RZ, R39, R38` with `@!P0 BRA CC.NEU` (Z clear: the
+      compare held), L2 on `FSETP.GE`, and R38 = min(R29, 0.9 x min(w, h))
+      with FMNMX's NMin (the predicate field decodes to PT: min). At most
+      about 76 steps each.
+    - It is translated as a dispatcher (index.tsv: "a loop with two exits"),
+      without lockstep (no SHFL or VOTE), so lanes of one quad can be in
+      different blocks at its implicit-LOD TEXS.
+    - Its `TEX.B` at 0x2f68 takes the handle from bank 2 (slot 13 or 28) or
+      from a storage buffer: `LDG.64` at 0x1288 from c0[0x540] (pixel storage
+      slot 3) at offset 0x770 or 0x7f0 (record 14 or 15 of 128 bytes, by
+      c7[0x60]). That id can be any entry of the global arrays.
+    - Every loss so far crashed the driver in our `VK_EXT_device_fault`
+      query (a write to 0 in `nvoglv64.dll+0xeaacfc`): the second call
+      passed the driver's `vendorBinarySize` back with no buffer for the
+      binary. It now passes 0, and the counts go to the file first.
+    - The completion thread writes the breadcrumbs and `gpu-hang.txt` the
+      moment it sees the stall. The file now also holds each stage's storage
+      buffers (the handle records), all of the command's textures (16), and
+      every non-null entry of the global texture and image arrays with
+      whether its texture is still alive: a bindless read of an entry whose
+      texture is gone reaches a destroyed view, which faults the GPU.
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present

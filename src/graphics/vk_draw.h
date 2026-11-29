@@ -2,7 +2,9 @@
 // Draws, dispatches and the state they are made from (DESIGN.txt section 4, step 4 M4): the state commands a queue's submit walks (Bind*, Set*) are recorded into the queue's
 // DrawState (vk_state.h), and a draw or a dispatch turns it into shader objects, descriptors, dynamic state and one Vulkan draw.
 
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "graphics/vk_queue.h"
 
@@ -22,6 +24,9 @@ void vk_draw_slot_reset(VkQueueData& q, u32 slot);
 bool vk_draw_slot_full(VkQueueData& q);
 void vk_draw_queue_destroy(VkQueueData& q);
 void vk_draw_report(JsonWriter& json);
+// For gpu-hang.txt (any thread, at a hang): every entry of the global texture and image arrays that is not null, one line each: the texture whose view it holds, and whether
+// that texture is still alive (when not, its image may be destroyed, and a bindless read of the id reaches freed memory).
+std::string vk_draw_slots_text();
 
 // True when the device's window origin mode is the lower left (NVN's default): y of a viewport or scissor counts from the bottom edge of the render target.
 bool vk_origin_lower_left();

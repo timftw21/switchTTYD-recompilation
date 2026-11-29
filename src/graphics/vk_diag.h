@@ -39,10 +39,13 @@ struct VkDiagCommand {
         u8 stage = 0, slot = 0, levels = 0, base_level = 0;  // NVN stage (0 vertex, 1 pixel, 4 tessellation evaluation, 5 compute) and the handle slot (bank 2 byte 0x20 + 8 slot)
         u32 id = 0, format = 0, width = 0, height = 0, depth = 0;
     };
-    Texture textures[6];
+    Texture textures[16];
     u32 texture_count = 0;
     Bound stage_uniform[2][8];  // every uniform buffer the first stage [0] (vertex or compute) and the pixel stage [1] read, written in full to gpu-hang.txt at a hang
     u32 stage_uniform_count[2] = {};
+    // and their storage buffers (c0 slots): a bindless stage can load its texture handles from one (change_layer's pixel stage, LDG at 0x1288)
+    Bound stage_storage[2][4];
+    u32 stage_storage_count[2] = {};
 };
 
 // Notes a command about to be recorded into `cb` and sets the checkpoint that follows it; returns its number (1 on).
@@ -63,6 +66,9 @@ u64 vk_diag_commands_noted();
 // writes the device-lost report. Without the gate the recording thread went on calling the driver during the reset, and the driver crashed there first (M5b, presents 989 and 992).
 inline constexpr u64 kVkDiagStallMs = 750;
 void vk_diag_set_stalled(bool stalled);
+// The completion thread has just set the gate: the breadcrumbs and gpu-hang.txt are written now, from host memory and with no driver call, while the GPU is still hung and
+// before the reset. (They were written only when the recording thread reached its next command; when it was itself waiting on the GPU, the loss came first and nothing was.)
+void vk_diag_stall_seen(u32 queue, u64 completed, u64 submitted, u64 since_progress_ms);
 
 // The run report's "diagnostics" object: what is on (checkpoints, device fault, robust images, the guard), the commands noted and the last 24 of them.
 void vk_diag_report(JsonWriter& json);

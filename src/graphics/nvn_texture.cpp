@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <set>
+#include <thread>
 #include <unordered_map>
 
 #include "graphics/nvn_internal.h"
@@ -53,6 +55,15 @@ NvnTexture* nvn_texture_live_at_held(u64 storage) {
     const auto it = g_by_storage.find(storage);
     return it == g_by_storage.end() ? nullptr : it->second;
 }
+
+std::unique_lock<std::mutex> nvn_texture_try_hold(u32 ms) {
+    std::unique_lock lock(g_texture_lock, std::defer_lock);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!lock.try_lock() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return lock;
+}
+
+bool nvn_texture_is_live_held(const NvnTexture* t) { return g_textures.contains(const_cast<NvnTexture*>(t)); }
 
 void nvn_textures_for_each(const std::function<void(const NvnTexture&)>& visit) {
     std::lock_guard lock(g_texture_lock);

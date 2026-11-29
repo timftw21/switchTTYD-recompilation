@@ -119,6 +119,7 @@ void completion_loop(VkQueueData* q) {
             if (stalled) vk_diag_set_stalled(stalled = false);
         } else if (!stalled && now - last_progress > std::chrono::milliseconds(kVkDiagStallMs)) {
             vk_diag_set_stalled(stalled = true);
+            vk_diag_stall_seen(q->index, completed, q->submitted.load(), static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress).count()));
         }
         std::vector<std::function<void()>> ready;
         u64 next = 0;
