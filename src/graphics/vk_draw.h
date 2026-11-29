@@ -17,6 +17,9 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at);
 void vk_draw_render_targets_set(VkQueueData& q);
 // A command buffer of the queue's ring is opened again: what it held (descriptor sets, the driver banks' memory) is free.
 void vk_draw_slot_reset(VkQueueData& q, u32 slot);
+// True when the open command buffer has no room for the per-stage descriptor sets and driver banks of one more draw or dispatch (2,048 sets, 8 MiB of banks per command
+// buffer): the caller submits it first, and the command goes into a new one.
+bool vk_draw_slot_full(VkQueueData& q);
 void vk_draw_queue_destroy(VkQueueData& q);
 void vk_draw_report(JsonWriter& json);
 

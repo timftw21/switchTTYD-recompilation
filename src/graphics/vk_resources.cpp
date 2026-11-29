@@ -35,7 +35,7 @@ const char* const kCounterNames[kVcCount] = {
     "images_created", "images_shared_by_address", "aliasing_not_served", "astc_textures", "astc_blocks_decoded", "texture_uploads", "texture_upload_bytes", "texture_uploads_skipped_clean",
     "write_watch_checks", "write_watch_dirty_pages", "screenshots", "reports_written", "fences_signalled", "gpu_waits_recorded", "draws_executed", "dispatches_executed",
     "occlusion_scopes", "occlusion_resets", "occlusion_reports", "occlusion_reports_nonzero", "occlusion_samples_reported",
-    "texel_reads_from_gpu_images",
+    "texel_reads_from_gpu_images", "command_buffers_split_for_descriptor_room",
 };
 static_assert(std::size(kCounterNames) == kVcCount);
 

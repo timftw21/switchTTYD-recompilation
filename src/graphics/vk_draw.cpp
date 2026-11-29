@@ -683,13 +683,14 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
         textures.emplace_back(registered_texture(d, item.id, item.image ? "an image handle" : "a texture handle"), item.image);
     }
     // The sampled arrays are float arrays (the translator reads every texture as float): an integer-format texture sampled through them is not read right, so it stops the run by name.
-    for (auto& [r, image] : textures) {
+    for (size_t i = 0; i < textures.size(); ++i) {
+        const auto& [r, image] = textures[i];
         if (image) continue;
         VkFormatInfo format_info;
         std::string why;
         if (vk_format_info(r.view.format ? r.view.format : r.texture->format, format_info, why) && vk_format_is_integer(format_info.format))
-            vk_stop("texture", std::format("texture {} (NVN format {}, Vulkan {}) is an integer format and a shader samples it: the texture arrays are float arrays and the translator has no integer sampling", r.texture->id,
-                                           r.view.format ? r.view.format : r.texture->format, vk_integer_format_name(format_info.format)));
+            vk_stop("texture", std::format("stage {} samples integer texture {} (handle id {}, NVN format {}, Vulkan {}): the translator has no integer sampling", items[i].row->hash.substr(0, 12), r.texture->id,
+                                           items[i].id, r.view.format ? r.view.format : r.texture->format, vk_integer_format_name(format_info.format)));
     }
     bool needs = false;
     for (auto& [r, image] : textures) needs |= vk_texture_needs_prepare(*r.texture, image ? VkTexUse::Dest : VkTexUse::Source);
@@ -839,6 +840,12 @@ constexpr u32 kStorageBase[kNvnStages] = {0x11, 0x51, 0x41, 0x21, 0x31, 0x31};  
 // 0x84 + 4 i; its sibling at 0x4728a0 writes the storage descriptors at word 0xc4 + 4 i), whatever the bank c[3 + i] does: the hardware's compute launch has room for the banks c3 to c7
 // only, so the shader reads a block of a higher binding through that address (a load of the address pair, then global loads at the block's offsets).
 constexpr u32 kComputeUniformBase = 0x21;
+// c0[0x644] of a vertex stage is the draw's base instance (gl_BaseInstance). The driver writes it there (and the base vertex at 0x640) for an instanced draw with a base:
+// nvnCommandBufferDrawElementsInstanced (sdk 0x46db50) and DrawArraysInstanced (0x46dab0) first call MME macro 16 with the word offset 0x190 (= 0x640 / 4), then the draw
+// macro with the base vertex and base instance as its last parameters. Maxwell's instance id (ALD 0x2f8) does not include the base; all 15 of the game's stages that read
+// c0[0x644] (all vertex stages) add it to the instance id just loaded and use it for nothing else (an index into instance transforms). Here the draw passes the base instance
+// as Vulkan's firstInstance, so the InstanceIndex the translator reads for ALD 0x2f8 already includes it: the word stays 0 and their sum is Maxwell's. (No stage reads 0x640.)
+constexpr u32 kBaseInstanceOffset = 0x644;
 
 // `groups`: a dispatch's group counts (x, y, z), which a compute stage reads from c0[0x200], [0x204] and [0x208]: the grid size (the pattern in the game's code is `group y * c0[0x200] +
 // group x`, the linear index of a workgroup; it is the only meaning of the word that fits every read, and the runtime does not give any other word of c0 a value).
@@ -856,6 +863,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         const u32 index = offset / 16;
         if (groups && offset >= 0x200 && offset < 0x20C && offset % 4 == 0) continue;
         if (groups && index >= kComputeUniformBase && index < kComputeUniformBase + 16 && offset % 16 < 8) continue;  // a uniform buffer's address (the size word is not read by any stage)
+        if (!groups && nvn_stage == 0 && offset == kBaseInstanceOffset) continue;  // the base instance: 0 (see kBaseInstanceOffset)
         if (index < kStorageBase[nvn_stage] || index >= kStorageBase[nvn_stage] + 16 || offset % 16 >= 8) {
             std::string bound;  // what the game has bound for this stage, for the evidence of what the word is
             for (u32 i = 0; i < 16; ++i)
@@ -884,6 +892,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     for (const u32 offset : row.c0) {
         const u32 index = offset / 16;
         if (groups && offset >= 0x200 && offset < 0x20C) continue;
+        if (!groups && nvn_stage == 0 && offset == kBaseInstanceOffset) continue;  // not a storage descriptor: the base instance, left 0
         if (groups && index >= kComputeUniformBase && index < kComputeUniformBase + 16) {
             if (!binding.uniform[index - kComputeUniformBase].bound)
                 vk_stop("draw", std::format("stage {} ({}) reads uniform buffer slot {} through c0 offset 0x{:x}, which the game has not bound for this stage: its address would be 0", row.hash.substr(0, 12), shader_kind_name(row.kind),
@@ -2026,6 +2035,13 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     }
     (void)value;
     vk_count(kVcDispatches);
+}
+
+bool vk_draw_slot_full(VkQueueData& q) {
+    if (!q.cb || !q.draw_data) return false;
+    const SlotData& s = queue_draw(q).slot[q.open_slot];
+    constexpr u32 kMostSetsPerCommand = 5;  // a draw builds one per stage it runs (vertex, tessellation, pixel: 3 at most), a dispatch one
+    return s.sets_used + kMostSetsPerCommand > kSetsPerSlot || s.ring_used + kMostSetsPerCommand * kBankBytes > kRingBytes;
 }
 
 void vk_draw_slot_reset(VkQueueData& q, u32 slot) {

@@ -1088,6 +1088,13 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
     const Cmd kind = kind_of(opcode, name);
     // run --gpu-sync before-dispatch (and command): the work recorded so far is finished before a dispatch is recorded
     if (kind == Cmd::Dispatch && vk_diag_gpu_sync_before_dispatch() && q.cb) vk_queue_flush(q);
+    // One submit of the game's can hold more draws than one command buffer has descriptor sets and bank memory for (a submit of more than 1,024 draws in the prologue stopped the
+    // run): the open command buffer goes first and the draw starts a new one. A draw records all its state into the buffer it is in (shaders, sets, push constants, dynamic
+    // state; the global set is bound again in a new buffer), and an occlusion query ends with its rendering scope, so nothing spans the split.
+    if ((kind == Cmd::Draw || kind == Cmd::Dispatch) && vk_draw_slot_full(q)) {
+        vk_queue_flush(q);
+        vk_count(kVcSplitsForDescriptors);
+    }
     // The captures (vk_framecap.h, vk_gpu_timing.h, diagnostics/perf.h): commands that do GPU work are timed, and in a captured frame followed by the GPU diff of what they wrote.
     const bool work = kind >= Cmd::ClearColor && kind <= Cmd::Dispatch;
     std::optional<PerfScope> zone;
