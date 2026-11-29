@@ -10,6 +10,7 @@
 #include <mutex>
 #include <tuple>
 
+#include "diagnostics/perf.h"
 #include "graphics/astc.h"
 #include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
@@ -776,6 +777,7 @@ static void note_transfer(VkQueueData& q, VkCommandBuffer cb, const char* kind, 
 
 void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use, bool overwrites_all) {
     (void)c;
+    PerfScope zone(PerfZone::VkTexturePrepare);
     VkImageRec& img = *ensure(t);
     VkPoolData& pool = vk_pool_data(*t.pool);
     VkCommandBuffer cb = vk_queue_cb(q);

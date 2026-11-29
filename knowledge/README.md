@@ -663,3 +663,32 @@ Addresses are sdk offsets unless they name main.
   own on the same thread and writes the same frame. A fiber can only be
   resumed on the guest thread it last ran on; switching from another thread
   stops the run by name.
+- **Debug captures (2026-11-28):** F9 in `ttyd` takes a frame capture
+  (graphics/vk_framecap.h) and F10 a performance capture
+  (diagnostics/perf.h), into `data/local/debug`; `run --frame-capture <n>`
+  and `--perf-capture <n>[:<frames>]` take them headless, and `ttyd-tool
+  frame` / `ttyd-tool perf` read them.
+  - Ownership is found on the GPU (shaders/capture_diff.comp): after each
+    command, its region of each image it writes is compared with a shadow
+    copy, so only the results come back. A 932-command frame of the
+    opening movie stalled the game 112 ms (10.9 GB compared on the GPU,
+    0.58 GB read back); reading every command's targets back to the CPU had
+    taken about 16 s and 11.7 GB. The files take about 12 s more on a
+    thread of their own (about 100 MB).
+  - A copy of the depth aspect of `D24_UNORM_S8_UINT` gives 32-bit words
+    whose top byte is undefined: two copies of the same depth image differed
+    there. Only the low 24 bits are compared and decoded.
+  - A texel's owner is the last command that changed its value. The title
+    screen redraws most of the picture with the values it already holds, so
+    a pixel's chain goes on through the last command whose region covers it,
+    marked as assumed.
+  - First profile, play mode, title screen (present 551, 150 frames): the
+    cadence holds; the game's main thread (`MainThread`, which also records
+    the GPU commands) is busy 15 ms of each 33.3 ms frame (draw recording
+    5.9 ms, descriptors 2.9 ms, present 1.5 ms, command translation 1.3 ms),
+    the GPU 6.7 ms. Hot runtime functions: `nvn_programs_report` (the
+    per-present frame summary of graphics/capture.cpp, written in play too)
+    0.76 ms, `nvn_pool_at_gpu` 0.73 ms, heap frees 0.69 ms, the
+    `note_value` statistics map 0.46 ms. Headless at present 400 the main
+    thread needs 4.1 ms and the GPU 2.4 ms. A sampler suspension costs about
+    19 µs.

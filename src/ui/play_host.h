@@ -7,6 +7,8 @@
 //   audio thread (SDL's): audio_output.cpp's callback, fed by the ring the SDK renderer's thread fills
 //
 // Keys: F1 or the gamepad's Guide button opens and closes the settings window; while it is open the game's controller is released. Closing the window ends the run.
+// Debugging (written to data/local/debug, the progress shown bottom left): F9 captures the next frame whole (graphics/vk_framecap.h; the pixel under the mouse is followed through
+// it), Shift+F9 also keeps a preview of what each command changed; F10 starts a 5-second performance capture (diagnostics/perf.h) and ends it early when pressed again.
 
 #include <SDL3/SDL.h>
 
@@ -36,9 +38,12 @@ public:
     // A scripted session (`ttyd --script <file>`, a test aid, not in the usage text): lines "<seconds> <command> ..." from the first pump on, run on the main thread:
     //   set display.fullscreen|display.vsync|audio.mute true|false      set display.scaling fit|integer|stretch      set display.filter linear|nearest
     //   set display.window <w>x<h>      set audio.volume <0 to 1>      ui open|close      ui page <0 to 6>      capture keyboard|gamepad <target>      mark <label>      note <text>      quit
+    //   debug frame [deep] [<u>,<v>]   a frame capture (as F9; the probe at that fraction of the picture)      debug perf [<frames>]   a performance capture (as F10)
     // `set` edits the settings window's working copy and is taken and applied as a widget's edit is; `capture` starts the rebinding the Rebind button starts (the next key goes to it).
     // `mark` writes the display's and the audio's numbers since the last mark. Every step is logged to stderr and listed in the run's report. False with the reason for a bad file.
     bool set_script(const fs::path& path, std::string& error);
+    // Where the debug captures go (data/local/debug).
+    void set_debug_root(fs::path root) { debug_root_ = std::move(root); }
 
     // PlayHost
     std::vector<std::string> instance_extensions() override;
@@ -54,6 +59,15 @@ private:
     void rebuild_bindings();
     void update_diagnostics();
     void handle_capture(const SDL_Event& event);
+    // The debug captures (F9, Shift+F9, F10, and the script's `debug` steps): the text of the request's context, and the toasts of their progress.
+    std::string request_frame_capture(bool deep, const char* trigger);
+    std::string request_perf_capture(u32 frames, const char* trigger);
+    std::string capture_context() const;
+    void update_toasts();
+    fs::path debug_root_ = "data/local/debug";
+    double script_probe_[2] = {-1, -1};  // a script's probe for its `debug frame` step
+    std::string capture_note_;  // the last answer to a request (shown with the toasts for a few seconds)
+    std::chrono::steady_clock::time_point capture_note_until_{}, last_toasts_{};
 
     Settings settings_;
     fs::path settings_path_;

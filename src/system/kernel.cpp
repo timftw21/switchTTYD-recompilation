@@ -10,6 +10,7 @@
 #include <cstdio>
 
 #include "cpu/stop.h"
+#include "diagnostics/perf.h"
 #include "system/kernel.h"
 
 namespace ttyd {
@@ -196,6 +197,7 @@ void svc_dispatch(Context& c, u32 number, u64 site);
 }  // namespace
 
 void kernel_svc(Context& c, u32 number, u64 site) {
+    PerfScope zone(PerfZone::Svc);
     if (!g_trace) {
         svc_dispatch(c, number, site);
         return;

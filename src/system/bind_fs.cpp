@@ -45,6 +45,7 @@
 #endif
 
 #include "cpu/arena.h"
+#include "diagnostics/perf.h"
 #include "system/bindings.h"
 #include "system/kernel.h"
 #include "system/native.h"
@@ -675,6 +676,8 @@ TTYD_NATIVE(_ZN2nn2fs15CreateDirectoryEPKc) {
 
 // nn::Result OpenFile(FileHandle* out, const char* path, int mode)
 TTYD_NATIVE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
+    PerfScope zone(PerfZone::FsOpen);
+    perf_count(PerfCounter::FsOpens);
     Path path;
     const u32 r = parse_path(arg_ptr<const char>(c, 1), path);
     if (r != 0) return set_result(c, r);
@@ -712,6 +715,7 @@ namespace {
 
 // Reads for both ReadFile overloads: `exact` is the overload that fails when the file is too short.
 u32 read_native(const File& file, s64 offset, u8* out, u64 size, bool exact, u64* read) {
+    PerfScope zone(PerfZone::FsRead);
     if (!(file.mode & kOpenRead)) return kReadNotPermitted;
     if (offset < 0) return kInvalidOffset;
     u64 length = 0;
@@ -738,6 +742,8 @@ u32 read_native(const File& file, s64 offset, u8* out, u64 size, bool exact, u64
     }
     ++g_fs.reads;
     g_fs.read_bytes += count;
+    perf_count(PerfCounter::FsReads);
+    perf_count(PerfCounter::FsReadBytes, count);
     if (read) *read = count;
     return 0;
 }

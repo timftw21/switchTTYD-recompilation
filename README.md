@@ -23,6 +23,11 @@ Step 5 (play) has begun:
   the first cutscene after it; Mario cannot be controlled yet.
 - Settings are kept in `data\user\settings.json`, and saves are written so
   that an interruption never leaves a half-written one.
+- Debug captures, for reporting problems: **F9** captures the next frame
+  whole (point the mouse at a wrong pixel first; Shift+F9 also keeps what
+  each draw changed), **F10** records five seconds of performance (press
+  it again to stop early). Each writes a folder in `data\local\debug` with
+  a `summary.txt`; `ttyd-tool frame` and `ttyd-tool perf` read them.
 - Sound is not played yet.
 
 Nothing is playable from start to end yet.

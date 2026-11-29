@@ -10,11 +10,15 @@
 #include <map>
 #include <unordered_map>
 
+#include "common/json.h"
 #include "common/sha256.h"
+#include "diagnostics/perf.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
+#include "graphics/texel.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_framecap.h"
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
@@ -1401,6 +1405,239 @@ void push_parameters(VkCommandBuffer cb, VkQueueData& q, DrawState& d, s32 base_
     vkCmdPushConstants(cb, globals().layout, VK_SHADER_STAGE_ALL, 0, sizeof push, push);
 }
 
+// ---- the frame capture's record of a draw or dispatch (vk_framecap.h) ------------------------------------------------------------------
+
+const char* blend_factor_name(VkBlendFactor f) {
+    static const char* const names[] = {"ZERO", "ONE", "SRC_COLOR", "ONE_MINUS_SRC_COLOR", "DST_COLOR", "ONE_MINUS_DST_COLOR", "SRC_ALPHA", "ONE_MINUS_SRC_ALPHA", "DST_ALPHA", "ONE_MINUS_DST_ALPHA",
+                                        "CONSTANT_COLOR", "ONE_MINUS_CONSTANT_COLOR", "CONSTANT_ALPHA", "ONE_MINUS_CONSTANT_ALPHA", "SRC_ALPHA_SATURATE", "SRC1_COLOR", "ONE_MINUS_SRC1_COLOR", "SRC1_ALPHA", "ONE_MINUS_SRC1_ALPHA"};
+    return static_cast<u32>(f) < std::size(names) ? names[f] : "?";
+}
+const char* blend_op_name(VkBlendOp o) {
+    static const char* const names[] = {"ADD", "SUBTRACT", "REVERSE_SUBTRACT", "MIN", "MAX"};
+    return static_cast<u32>(o) < std::size(names) ? names[o] : "?";
+}
+const char* compare_name(VkCompareOp o) {
+    static const char* const names[] = {"NEVER", "LESS", "EQUAL", "LESS_OR_EQUAL", "GREATER", "NOT_EQUAL", "GREATER_OR_EQUAL", "ALWAYS"};
+    return static_cast<u32>(o) < std::size(names) ? names[o] : "?";
+}
+const char* stencil_op_name(VkStencilOp o) {
+    static const char* const names[] = {"KEEP", "ZERO", "REPLACE", "INCREMENT_AND_CLAMP", "DECREMENT_AND_CLAMP", "INVERT", "INCREMENT_AND_WRAP", "DECREMENT_AND_WRAP"};
+    return static_cast<u32>(o) < std::size(names) ? names[o] : "?";
+}
+const char* topology_name(VkPrimitiveTopology t) {
+    static const char* const names[] = {"POINT_LIST", "LINE_LIST", "LINE_STRIP", "TRIANGLE_LIST", "TRIANGLE_STRIP", "TRIANGLE_FAN", "LINE_LIST_WITH_ADJACENCY", "LINE_STRIP_WITH_ADJACENCY", "TRIANGLE_LIST_WITH_ADJACENCY",
+                                        "TRIANGLE_STRIP_WITH_ADJACENCY", "PATCH_LIST"};
+    return static_cast<u32>(t) < std::size(names) ? names[t] : "?";
+}
+const char* wrap_name(VkSamplerAddressMode m) {
+    static const char* const names[] = {"REPEAT", "MIRRORED_REPEAT", "CLAMP_TO_EDGE", "CLAMP_TO_BORDER", "MIRROR_CLAMP_TO_EDGE"};
+    return static_cast<u32>(m) < std::size(names) ? names[m] : "?";
+}
+const char* stage_name(const ShaderRow& row) {
+    switch (row.kind) {
+        case ShaderKind::Vertex: return "vertex";
+        case ShaderKind::Pixel: return "pixel";
+        case ShaderKind::Compute: return "compute";
+        case ShaderKind::TessEval: return "tessellation evaluation";
+        case ShaderKind::TessControl: return "tessellation control";
+        default: return "geometry";
+    }
+}
+
+void sampler_json(JsonWriter& j, const u8* state) {
+    u32 modes;
+    std::memcpy(&modes, state + 44, 4);
+    float lod_min, lod_max, bias, aniso, border[4];
+    std::memcpy(&lod_min, state + 8, 4);
+    std::memcpy(&lod_max, state + 12, 4);
+    std::memcpy(&bias, state + 16, 4);
+    std::memcpy(&aniso, state + 20, 4);
+    std::memcpy(border, state + 28, 16);
+    j.begin_object();
+    const char* axes[3] = {"wrap_u", "wrap_v", "wrap_w"};
+    for (u32 i = 0; i < 3; ++i) {
+        VkSamplerAddressMode m;
+        j.field(axes[i], nvn::wrap_mode((modes >> (4 * i)) & 0xF, m) ? wrap_name(m) : "?");
+    }
+    const u32 min = (modes >> 16) & 0xF, mag = (modes >> 20) & 0xF;
+    VkFilter filter = VK_FILTER_NEAREST;
+    VkSamplerMipmapMode mip = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    bool uses_mips = false;
+    const bool known = nvn::min_filter(min, filter, mip, uses_mips);
+    j.field("min_filter", known ? (filter == VK_FILTER_LINEAR ? "LINEAR" : "NEAREST") : "?").field("mip_filter", !known ? "?" : !uses_mips ? "NONE" : mip == VK_SAMPLER_MIPMAP_MODE_LINEAR ? "LINEAR" : "NEAREST");
+    j.field("mag_filter", mag ? "LINEAR" : "NEAREST").field("lod_min", static_cast<double>(lod_min)).field("lod_max", static_cast<double>(lod_max)).field("lod_bias", static_cast<double>(bias)).field("max_anisotropy", static_cast<double>(aniso));
+    if (((modes >> 24) & 3) == 1) {
+        VkCompareOp op;
+        j.field("compare", nvn::compare_op(modes >> 26, op) ? compare_name(op) : "?");
+    }
+    if (const u32 reduction = (modes >> 12) & 0xF) j.field("reduction", reduction == 1 ? "MIN" : reduction == 2 ? "MAX" : "?");
+    j.key("border").begin_array();
+    for (const float b : border) j.value(static_cast<double>(b));
+    j.end_array().end_object();
+}
+
+void target_json(JsonWriter& j, const Target& t) {
+    const VkImageRec& img = vk_texture_image(*t.texture);
+    j.begin_object().field("texture", t.texture->id).field("nvn_format", t.view.format ? t.view.format : t.texture->format).field("size", std::format("{}x{}", std::max(img.width >> t.view.base_level, 1u), std::max(img.height >> t.view.base_level, 1u)));
+    j.field("level", t.view.base_level).field("layer", t.view.base_layer).field("samples", static_cast<u32>(img.samples)).end_object();
+}
+
+// What a draw (or a dispatch, `draw` null) runs with, as one JSON object; the uniform buffers to read back, and every sampled texture noted (vk_framecap_sampled).
+std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, const u32* groups, const std::vector<const StageBinding*>& stages, const std::vector<const ShaderRow*>& rows, std::vector<FcUniform>& uniforms) {
+    auto bits_of = [](u32 word, u32 lo, u32 count) { return (word >> lo) & ((1u << count) - 1u); };
+    JsonWriter j;
+    j.begin_object();
+    if (draw) {
+        VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        j.field("primitive", nvn::topology(draw->mode, topology) ? topology_name(topology) : "?").field("nvn_primitive", draw->mode).field("count", draw->count).field("first", draw->first);
+        j.field("instances", draw->instance_count).field("base_vertex", static_cast<s64>(draw->base_vertex)).field("base_instance", draw->base_instance);
+        if (draw->indexed) j.field("index_type", draw->index_type == 1 ? "u16" : draw->index_type == 2 ? "u32" : "u8").field("index_address", std::format("0x{:x}", draw->index_address));
+        if (d.primitive_restart) j.field("primitive_restart_index", std::format("0x{:x}", d.primitive_restart_index));
+    } else if (groups) {
+        j.key("groups").begin_array().value(groups[0]).value(groups[1]).value(groups[2]).end_array();
+        if (!rows.empty()) j.key("workgroup").begin_array().value(rows[0]->group[0]).value(rows[0]->group[1]).value(rows[0]->group[2]).end_array();
+    }
+    j.key("stages").begin_array();
+    for (const ShaderRow* row : rows) {
+        j.begin_object().field("stage", stage_name(*row)).field("hash", row->base_hash.empty() ? row->hash : row->base_hash).field("inspect", std::format("ttyd-tool inspect --shader {}", (row->base_hash.empty() ? row->hash : row->base_hash).substr(0, 12)));
+        if (!row->base_hash.empty()) j.field("variant", std::format("integer inputs u{:x} s{:x}, zeroed outputs {:x}", row->variant_unsigned, row->variant_signed, row->variant_zero_outputs));
+        j.field("draws_so_far", row->draws).end_object();
+    }
+    j.end_array();
+    if (draw) {
+        const RecordState& r = *q.record;
+        j.key("color_targets").begin_array();
+        for (const Target& t : r.colors) {
+            if (t.texture) target_json(j, t);
+            else j.null();
+        }
+        j.end_array();
+        if (r.depth.texture) {
+            j.key("depth_target");
+            target_json(j, r.depth);
+        }
+        j.key("blend").begin_array();
+        const u32 enables = bits_of(d.color_state, 8, 8);
+        for (u32 i = 0; i < r.colors.size() && i < 8; ++i) {
+            const u32 mask = bits_of(d.channel_mask, 4 * i, 4);
+            std::string write;
+            for (u32 c = 0; c < 4; ++c)
+                if (mask & (1u << c)) write += "RGBA"[c];
+            j.begin_object().field("target", i).field("enabled", ((enables >> i) & 1) != 0).field("write_mask", write.empty() ? std::string("none") : write);
+            if ((enables >> i) & 1) {
+                u32 src_rgb = 2, dst_rgb = 1, src_a = 2, dst_a = 1, mode_rgb = 1, mode_a = 1;
+                if (d.blend_set[i]) {
+                    src_rgb = bits_of(d.blend[i][1], 0, 7);
+                    dst_rgb = bits_of(d.blend[i][1], 8, 7);
+                    src_a = bits_of(d.blend[i][1], 16, 7);
+                    dst_a = bits_of(d.blend[i][1], 24, 7);
+                    mode_rgb = bits_of(d.blend[i][0], 24, 3);
+                    mode_a = bits_of(d.blend[i][0], 28, 3);
+                }
+                VkBlendFactor f;
+                VkBlendOp o;
+                j.field("color", std::format("{} * {} {} {} * {}", nvn::blend_factor(src_rgb, f) ? blend_factor_name(f) : "?", "src", nvn::blend_op(mode_rgb, o) ? blend_op_name(o) : "?", nvn::blend_factor(dst_rgb, f) ? blend_factor_name(f) : "?", "dst"));
+                j.field("alpha", std::format("{} * {} {} {} * {}", nvn::blend_factor(src_a, f) ? blend_factor_name(f) : "?", "src", nvn::blend_op(mode_a, o) ? blend_op_name(o) : "?", nvn::blend_factor(dst_a, f) ? blend_factor_name(f) : "?", "dst"));
+            }
+            j.end_object();
+        }
+        j.end_array();
+        j.key("blend_constant").begin_array();
+        for (const float c : d.blend_color) j.value(static_cast<double>(c));
+        j.end_array();
+        if (const u32 logic = bits_of(d.color_state, 16, 8); logic != 3) j.field("logic_op", logic);
+        {
+            VkCompareOp func = VK_COMPARE_OP_ALWAYS;
+            nvn::compare_op(bits_of(d.depth_stencil[0], 4, 4), func);
+            j.key("depth").begin_object().field("test", bits_of(d.depth_stencil[0], 0, 1) != 0).field("write", bits_of(d.depth_stencil[0], 1, 1) != 0).field("func", compare_name(func));
+            if (d.depth_bounds_enable) j.key("bounds").begin_array().value(static_cast<double>(d.depth_bounds[0])).value(static_cast<double>(d.depth_bounds[1])).end_array();
+            j.field("clamp", d.depth_clamp).end_object();
+        }
+        if (bits_of(d.depth_stencil[0], 2, 1)) {
+            j.key("stencil").begin_array();
+            for (u32 face = 0; face < 2; ++face) {
+                const u32 shift = face ? 16 : 0, w1 = d.depth_stencil[1];
+                VkCompareOp func = VK_COMPARE_OP_ALWAYS;
+                VkStencilOp fail = VK_STENCIL_OP_KEEP, pass = VK_STENCIL_OP_KEEP, depth_fail = VK_STENCIL_OP_KEEP;
+                nvn::compare_op(bits_of(w1, shift, 4), func);
+                nvn::stencil_op(bits_of(w1, shift + 4, 4), fail);
+                nvn::stencil_op(bits_of(w1, shift + 8, 4), pass);
+                nvn::stencil_op(bits_of(w1, shift + 12, 4), depth_fail);
+                j.begin_object().field("face", face ? "back" : "front").field("func", compare_name(func)).field("fail", stencil_op_name(fail)).field("pass", stencil_op_name(pass)).field("depth_fail", stencil_op_name(depth_fail));
+                j.field("ref", d.stencil_ref[face]).field("read_mask", d.stencil_value_mask[face]).field("write_mask", d.stencil_write_mask[face]).end_object();
+            }
+            j.end_array();
+        }
+        {
+            const u32 polygon = d.polygon;
+            const u32 cull = bits_of(polygon, 0, 2);
+            j.key("raster").begin_object().field("cull", cull == 0 ? "none" : cull == 1 ? "front" : cull == 2 ? "back" : "front and back").field("front_face_nvn", bits_of(polygon, 2, 1) ? "clockwise" : "counter-clockwise");
+            j.field("polygon_mode", bits_of(polygon, 3, 2) == 0 ? "point" : bits_of(polygon, 3, 2) == 1 ? "line" : "fill").field("depth_bias_enables", bits_of(polygon, 15, 4));
+            if (d.polygon_offset_factor != 0 || d.polygon_offset_units != 0) j.field("depth_bias", std::format("factor {} units {} clamp {}", d.polygon_offset_factor, d.polygon_offset_units, d.polygon_offset_clamp));
+            j.field("rasterizer_discard", d.rasterizer_discard).field("line_width", static_cast<double>(d.line_width)).field("alpha_to_coverage", d.multisample_set && bits_of(d.multisample[0], 1, 1));
+            j.field("sample_mask", std::format("0x{:x}", d.sample_mask)).field("window_origin_lower_left", vk_origin_lower_left()).end_object();
+        }
+        j.key("viewport").begin_array();
+        for (u32 i = 0; i < 4; ++i) j.value(static_cast<double>(d.viewport[0][i]));
+        j.value(static_cast<double>(d.depth_range_set ? d.depth_range[0][0] : 0.0f)).value(static_cast<double>(d.depth_range_set ? d.depth_range[0][1] : 1.0f)).end_array();
+        if (d.viewport_count > 1) j.field("viewport_count", d.viewport_count);
+        j.key("scissor").begin_array().value(d.scissor[0][0]).value(d.scissor[0][1]).value(d.scissor[0][2]).value(d.scissor[0][3]).end_array();
+        j.field("viewport_and_scissor_space", "render target memory: row 0 is the bottom of the picture when the origin is the lower left");
+        j.key("vertex_attributes").begin_array();
+        for (u32 i = 0; i < d.attrib_count && i < 32; ++i)
+            if ((rows[0]->input_locations >> i) & 1) j.begin_object().field("location", i).field("nvn_format", d.attrib[i].format).field("stream", d.attrib[i].stream).field("offset", d.attrib[i].offset).end_object();
+        j.end_array();
+        j.key("vertex_streams").begin_array();
+        for (u32 s = 0; s < d.stream_count && s < 32; ++s)
+            if (d.vertex_buffer[s].bound) j.begin_object().field("stream", s).field("stride", d.stream[s].stride).field("divisor", d.stream[s].divisor).field("address", std::format("0x{:x}", d.vertex_buffer[s].address)).field("size", d.vertex_buffer[s].size).end_object();
+        j.end_array();
+    }
+    j.key("textures").begin_array();
+    for (size_t s = 0; s < stages.size(); ++s) {
+        const StageUse use = handles_used(*stages[s], *rows[s]);
+        for (const bool image : {false, true})
+            for (const u32 h : image ? use.images : use.textures) {
+                const Registered reg = registered_texture(d, h & 0xFFFFF, "a handle");
+                const NvnTexture& t = *reg.texture;
+                if (!image) vk_framecap_sampled(*reg.texture, reg.view.base_level, reg.view.level_count ? reg.view.level_count : t.levels - reg.view.base_level);
+                j.begin_object().field("stage", stage_name(*rows[s])).field("kind", image ? "image" : "texture").field("id", h & 0xFFFFF).field("texture", t.id).field("nvn_format", reg.view.format ? reg.view.format : t.format);
+                j.field("format", texel::format_name(vk_texture_image(*reg.texture).format)).field("nvn_target", reg.view.target != ~0u ? reg.view.target : t.target);
+                j.field("size", std::format("{}x{}x{}", t.width, t.height, t.depth)).field("levels", t.levels);
+                j.field("view", std::format("levels {}+{} layers {}+{} swizzle {}{}{}{}", reg.view.base_level, reg.view.level_count, reg.view.base_layer, reg.view.layer_count, reg.view.swizzle[0], reg.view.swizzle[1], reg.view.swizzle[2], reg.view.swizzle[3]));
+                if (!image) {
+                    const u32 sampler_id = h >> 20;
+                    j.field("sampler", sampler_id);
+                    if (NvnDescriptorPool* pool = sampler_pool_of(d); pool && sampler_id < pool->entries.size()) {
+                        j.key("sampler_state");
+                        sampler_json(j, pool->entries[sampler_id].state);
+                    }
+                }
+                j.end_object();
+            }
+    }
+    j.end_array();
+    j.key("uniform_buffers").begin_array();
+    for (size_t s = 0; s < stages.size(); ++s)
+        for (u32 i = 0; i < 16; ++i) {
+            const BufferRange& u = stages[s]->uniform[i];
+            if (!u.bound || u.size == 0) continue;
+            const std::string label = std::format("{} c{}", stage_name(*rows[s]), 3 + i);
+            j.begin_object().field("binding", label).field("address", std::format("0x{:x}", u.address)).field("size", u.size).end_object();
+            const VkBufferRange range = vk_resolve(u.address, std::min<u64>(u.size, 256), "the frame capture's read of a uniform buffer");
+            uniforms.push_back({label, range.buffer, range.offset, u.size, u.address});
+        }
+    j.end_array();
+    j.key("storage_buffers").begin_array();
+    for (size_t s = 0; s < stages.size(); ++s)
+        for (u32 i = 0; i < 16; ++i) {
+            const BufferRange& b = stages[s]->storage[i];
+            if (b.bound && b.size) j.begin_object().field("stage", stage_name(*rows[s])).field("index", i).field("address", std::format("0x{:x}", b.address)).field("size", b.size).end_object();
+        }
+    j.end_array();
+    j.end_object();
+    return j.text();
+}
+
 }  // namespace
 
 void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words) {
@@ -1484,7 +1721,14 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         bindings.push_back(&d.stage[1]);
         rows.push_back(pixel);
     }
-    bind_handles(c, q, d, bindings, rows);
+    {
+        PerfScope zone(PerfZone::VkDescriptors);
+        bind_handles(c, q, d, bindings, rows);
+    }
+    if (vk_framecap_recording()) {
+        std::vector<FcUniform> uniforms;
+        vk_framecap_detail(capture_detail(q, d, &draw, nullptr, bindings, rows, uniforms), std::move(uniforms));
+    }
     if (vk_dump_recording()) vk_dump_note_draw(describe_work(d, bindings, rows, draw.indexed ? "draw-indexed" : "draw", draw.count));
     vk_begin_rendering(c, q);
     VkCommandBuffer cb = vk_queue_cb(q);
@@ -1501,6 +1745,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vkCmdBindShadersEXT(cb, 5, stages, objects);
     }
     for (size_t s = 0; s < rows.size(); ++s) {
+        PerfScope zone(PerfZone::VkDescriptors);
         const u32 stage = nvn_stage_of_kind(rows[s]->kind);
         const VkDescriptorSet set = build_stage_set(c, q, d, stage, *rows[s]);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
@@ -1526,6 +1771,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         if (vk_diag_gpu_sync_on() || vk_diag_trace_on()) vk_diag_detail(seq, sync_detail(q, d, bindings, rows));
         vk_diag_trace(seq);
     }
+    vk_framecap_query_begin(cb);
     if (draw.indexed) {
         VkIndexType type;
         u32 bytes;
@@ -1538,6 +1784,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     } else {
         vkCmdDraw(cb, draw.count, draw.instance_count, draw.first, draw.base_instance);
     }
+    vk_framecap_query_end(cb);
     vk_count(kVcDraws);
     (void)r;
 }
@@ -1557,7 +1804,18 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     const_cast<ShaderRow&>(compute).draws++;
     Globals& g = globals();
     vk_end_rendering(q);
-    bind_handles(c, q, d, {&d.stage[5]}, {&compute});
+    {
+        PerfScope zone(PerfZone::VkDescriptors);
+        bind_handles(c, q, d, {&d.stage[5]}, {&compute});
+    }
+    if (vk_framecap_recording()) {  // the frame capture: the state, and the images the stage can write (read back after it)
+        std::vector<FcUniform> uniforms;
+        vk_framecap_detail(capture_detail(q, d, nullptr, at + 1, {&d.stage[5]}, {&compute}, uniforms), std::move(uniforms));
+        for (const u32 h : handles_used(d.stage[5], compute).images) {
+            const Registered r = registered_texture(d, h & 0xFFFFF, "an image handle");
+            vk_framecap_writes(q, *r.texture, r.view);
+        }
+    }
     VkCommandBuffer cb = vk_queue_cb(q);
     SlotData& slot = slot_data(q);
     const u64 value = vk_queue_open_value(q);
@@ -1583,7 +1841,9 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
         if (vk_diag_gpu_sync_on() || vk_diag_trace_on()) vk_diag_detail(seq, sync_detail(q, d, {&d.stage[5]}, {&compute}));
         vk_diag_trace(seq);
     }
+    vk_framecap_query_begin(cb);
     vkCmdDispatch(cb, at[1], at[2], at[3]);
+    vk_framecap_query_end(cb);
     vk_barrier_all(cb);
     if (vk_dump_recording()) {  // the images the stage can write, after it ran
         vk_dump_note_draw(describe_work(d, {&d.stage[5]}, {&compute}, "dispatch", at[1] * at[2] * at[3]));

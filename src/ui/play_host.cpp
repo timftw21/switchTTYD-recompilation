@@ -7,6 +7,8 @@
 #include <format>
 #include <print>
 
+#include "diagnostics/perf.h"
+#include "graphics/vk_framecap.h"
 #include "system/platform_state.h"
 
 namespace ttyd {
@@ -186,6 +188,13 @@ void PlayHostImpl::poll_events(bool& keep_running) {
             handle_capture(event);  // the next key or pad input is the new binding's, not the overlay's or the game's
             continue;
         }
+        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && (event.key.scancode == SDL_SCANCODE_F9 || event.key.scancode == SDL_SCANCODE_F10)) {  // the debug captures
+            capture_note_ = event.key.scancode == SDL_SCANCODE_F9 ? request_frame_capture((event.key.mod & SDL_KMOD_SHIFT) != 0, (event.key.mod & SDL_KMOD_SHIFT) ? "Shift+F9" : "F9")
+                                                                 : request_perf_capture(150, "F10");
+            capture_note_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            std::println(stderr, "play: {}", capture_note_);
+            continue;
+        }
         if (ui_ && ((event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode == SDL_SCANCODE_F1) ||
                     (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE))) {
             ui_->toggle();
@@ -300,6 +309,25 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
             return "page " + words[2];
         }
     }
+    if (verb == "debug" && words.size() >= 2) {
+        if (words[1] == "perf") return request_perf_capture(words.size() >= 3 ? static_cast<u32>(std::atoi(words[2].c_str())) : 150, "script");
+        if (words[1] == "frame") {
+            bool deep = false;
+            double u = -1, v = -1;
+            for (size_t i = 2; i < words.size(); ++i) {
+                if (words[i] == "deep") deep = true;
+                else if (const size_t comma = words[i].find(','); comma != std::string::npos) {
+                    u = std::atof(words[i].substr(0, comma).c_str());
+                    v = std::atof(words[i].substr(comma + 1).c_str());
+                }
+            }
+            script_probe_[0] = u;
+            script_probe_[1] = v;
+            const std::string answer = request_frame_capture(deep, "script");
+            script_probe_[0] = script_probe_[1] = -1;
+            return answer;
+        }
+    }
     if (verb == "capture" && words.size() >= 3 && ui_) return ui_->script_capture(words[2], words[1] == "gamepad") ? "waiting for a key for " + words[2] : "no binding for " + words[2];
     if (verb == "mark") {
         std::string out = words.size() > 1 ? words[1] : "";
@@ -411,6 +439,10 @@ bool PlayHostImpl::pump() {
         dirty_ = false;
         last_save_ = now;
     }
+    if (now - last_toasts_ >= std::chrono::milliseconds(100)) {
+        update_toasts();
+        last_toasts_ = now;
+    }
     if (now - last_diagnostics_ >= std::chrono::milliseconds(500)) {
         update_diagnostics();
         last_diagnostics_ = now;
@@ -441,6 +473,76 @@ void PlayHostImpl::stopping(JsonWriter& report) {
         for (const std::string& line : script_log_) report.value(line);
         report.end_array();
     }
+}
+
+
+// ---- the debug captures (F9, Shift+F9, F10) --------------------------------------------------------------------------------------------
+
+std::string PlayHostImpl::capture_context() const {
+    std::string text;
+    int w = 0, h = 0;
+    if (window_) SDL_GetWindowSizeInPixels(window_, &w, &h);
+    const bool fullscreen = window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
+    text += std::format("play: window {}x{} pixels {}, scaling {}, filter {}, vsync {}\n", w, h, fullscreen ? "fullscreen" : "windowed", settings_.display.scaling, settings_.display.filter, settings_.display.vsync ? "on" : "off");
+    text += std::format("play: {} controller, language {}, settings window {}\n", docked_ ? "docked" : "handheld", settings_.platform.language, ui_ && ui_->is_open() ? "open" : "closed");
+    if (display_) {
+        const DisplayStats d = display_->stats();
+        text += std::format("play: game {:.1f} fps, display pass {:.2f} ms (max {:.2f}), swap chain {}x{} {}, {} presented, {} dropped\n", d.game_fps, d.pass_ms_mean, d.pass_ms_max, d.width, d.height, d.present_mode, d.images_presented,
+                            d.frames_dropped);
+    }
+    if (audio_ && audio_->is_open()) {
+        const AudioOutputStats a = audio_->stats();
+        text += std::format("play: audio {} Hz to {} channels, {} underruns\n", a.device_rate, a.device_channels, a.ring.underrun_events);
+    }
+    return text;
+}
+
+std::string PlayHostImpl::request_frame_capture(bool deep, const char* trigger) {
+    FrameCaptureRequest request;
+    request.root = debug_root_;
+    request.deep = deep;
+    request.trigger = trigger;
+    request.context = capture_context();
+    if (script_probe_[0] >= 0) {
+        request.probe_u = script_probe_[0];
+        request.probe_v = script_probe_[1];
+    } else if (window_ && display_ && SDL_GetMouseFocus() == window_) {  // the pixel under the mouse, as a fraction of the picture
+        float mx = 0, my = 0;
+        SDL_GetMouseState(&mx, &my);
+        const float density = SDL_GetWindowPixelDensity(window_);
+        s32 rect[4];
+        if (display_->picture_rect(rect)) {
+            const double u = (mx * density - rect[0]) / rect[2], v = (my * density - rect[1]) / rect[3];
+            if (u >= 0 && u < 1 && v >= 0 && v < 1) {
+                request.probe_u = u;
+                request.probe_v = v;
+            }
+        }
+    }
+    std::string why;
+    if (!vk_framecap_request(request, why)) return "frame capture: " + why;
+    return request.probe_u >= 0 ? std::format("frame capture of the next frame{}, following the pixel at ({:.3f}, {:.3f})", deep ? " (deep)" : "", request.probe_u, request.probe_v)
+                                : std::format("frame capture of the next frame{}", deep ? " (deep)" : "");
+}
+
+std::string PlayHostImpl::request_perf_capture(u32 frames, const char* trigger) {
+    PerfRequest request;
+    request.root = debug_root_;
+    request.frames = frames ? frames : 150;
+    request.trigger = trigger;
+    request.context = capture_context();
+    std::string why;
+    if (!perf_request(request, why)) return "performance capture: " + why;
+    return why.empty() ? std::format("performance capture of the next {} frames (F10 again ends it early)", request.frames) : "performance capture: " + why;
+}
+
+void PlayHostImpl::update_toasts() {
+    if (!ui_) return;
+    std::vector<std::string> lines;
+    if (!capture_note_.empty() && std::chrono::steady_clock::now() < capture_note_until_) lines.push_back(capture_note_);
+    if (const std::string s = vk_framecap_status(); !s.empty()) lines.push_back("F9 frame capture: " + s);
+    if (const std::string s = perf_status(); !s.empty()) lines.push_back("F10 performance capture: " + s);
+    ui_->set_toasts(std::move(lines));
 }
 
 }  // namespace ttyd

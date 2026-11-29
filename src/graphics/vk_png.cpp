@@ -9,6 +9,7 @@
 #include <stb_image_write.h>
 
 #include "graphics/vk_png.h"
+#include "diagnostics/perf.h"
 
 #include <algorithm>
 #include <chrono>
@@ -37,13 +38,18 @@ bool g_busy = false;
 std::thread g_writer;
 bool g_started = false;
 
+std::mutex g_encoder_lock;  // stb_image_write's compression level is a global: one encode at a time sets and uses it
+
 bool write_file(const fs::path& path, u32 width, u32 height, const std::vector<u8>& rgb) {
     std::error_code ignored;
     fs::create_directories(path.parent_path(), ignored);
+    std::lock_guard encoder(g_encoder_lock);
+    stbi_write_png_compression_level = 8;
     return stbi_write_png(display(path).c_str(), static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), static_cast<int>(width) * 3) != 0;
 }
 
 void writer_loop() {
+    perf_thread_register("png writer");
     for (;;) {
         Job job;
         {
@@ -101,6 +107,26 @@ std::vector<VkShot> vk_png_shots() {
     std::vector<VkShot> out = g_shots;
     std::sort(out.begin(), out.end(), [](const VkShot& a, const VkShot& b) { return a.frame < b.frame; });
     return out;
+}
+
+bool vk_png_write_channels(const fs::path& path, u32 width, u32 height, u32 channels, const u8* data, int level) {
+    std::error_code ignored;
+    fs::create_directories(path.parent_path(), ignored);
+    std::lock_guard encoder(g_encoder_lock);
+    stbi_write_png_compression_level = std::clamp(level, 0, 9);
+    return stbi_write_png(display(path).c_str(), static_cast<int>(width), static_cast<int>(height), static_cast<int>(channels), data, static_cast<int>(width * channels)) != 0;
+}
+
+bool vk_png_read_channels(const fs::path& path, u32& width, u32& height, u32& channels, std::vector<u8>& data) {
+    int w = 0, h = 0, n = 0;
+    unsigned char* pixels = stbi_load(display(path).c_str(), &w, &h, &n, 0);
+    if (!pixels) return false;
+    width = static_cast<u32>(w);
+    height = static_cast<u32>(h);
+    channels = static_cast<u32>(n);
+    data.assign(pixels, pixels + static_cast<size_t>(w) * h * n);
+    stbi_image_free(pixels);
+    return true;
 }
 
 bool vk_png_read(const fs::path& path, u32& width, u32& height, std::vector<u8>& rgb) {

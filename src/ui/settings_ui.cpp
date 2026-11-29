@@ -99,6 +99,11 @@ Settings SettingsUi::current() const {
     return working_;
 }
 
+void SettingsUi::set_toasts(std::vector<std::string> lines) {
+    std::lock_guard lock(lock_);
+    toasts_ = std::move(lines);
+}
+
 void SettingsUi::set_diagnostics(std::vector<std::string> lines) {
     std::lock_guard lock(lock_);
     diagnostics_ = std::move(lines);
@@ -294,6 +299,17 @@ void SettingsUi::page_advanced() {
 
 void SettingsUi::draw() {
     std::lock_guard lock(lock_);
+    if (!toasts_.empty()) {  // the debug captures' progress, bottom left, never interactive
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(8, vp->Size.y - 8), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.6f);
+        if (ImGui::Begin("##toasts", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                             ImGuiWindowFlags_NoInputs)) {
+            for (const std::string& line : toasts_) ImGui::TextUnformatted(line.c_str());
+        }
+        ImGui::End();
+    }
     if (working_.advanced.show_overlay && !diagnostics_.empty()) {  // the statistics in the corner, never interactive
         ImGui::SetNextWindowPos(ImVec2(8, 8));
         ImGui::SetNextWindowBgAlpha(0.45f);

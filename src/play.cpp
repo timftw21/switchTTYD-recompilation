@@ -38,6 +38,8 @@ constexpr const char* kUsage = R"(usage: ttyd [--settings <file>] [--game <dir>]
        ttyd --selftest-audio-game
        ttyd --selftest-ui
 Play the game (needs ttyd-tool extract and recompile first). F1 or the gamepad's Guide button opens the settings; closing the window ends the run.
+Debugging: F9 captures the next frame whole (the pixel under the mouse is traced through it; Shift+F9 also keeps each command's changes), F10 records
+5 seconds of performance (F10 again ends it early). Both write to data/local/debug; ttyd-tool frame and ttyd-tool perf read them.
 )";
 
 int run_audio_selftest(const fs::path& wav) {
@@ -127,6 +129,7 @@ int main(int argc, char** argv) {
         if (!keys_override.empty()) paths.keys = keys_override;
         else if (!game_override.empty()) paths.keys = game_override / "Keys";
         PlayHostImpl host(settings, settings_path, control.supported_languages, notes);
+        host.set_debug_root(paths.local / "debug");
         std::string error;
         if (!host.init_window(error)) fail("the window: {}", error);
         if (!script_path.empty() && !host.set_script(script_path, error)) fail("the script {}: {}", display(script_path), error);

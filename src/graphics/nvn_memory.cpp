@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <map>
 
+#include "diagnostics/perf.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_diag.h"
@@ -158,11 +159,14 @@ using namespace ttyd;
 
 // bool nvnMemoryPoolInitialize(NVNmemoryPool* pool, const NVNmemoryPoolBuilder* builder)
 NVN_FN(MemoryPoolInitialize) {
+    PerfScope zone(PerfZone::NvnPoolCreate);
     const u64 storage = arg(c, 0), builder = arg(c, 1);
     const u64 device = nvn_driver_value(c, "MemoryPoolBuilderGetDevice", {builder});
     const u32 flags = static_cast<u32>(nvn_driver_value(c, "MemoryPoolBuilderGetFlags", {builder}));
     const u64 memory = nvn_driver_value(c, "MemoryPoolBuilderGetMemory", {builder});
     const u64 size = nvn_driver_value(c, "MemoryPoolBuilderGetSize", {builder});
+    perf_count(PerfCounter::PoolsCreated);
+    perf_count(PerfCounter::PoolBytes, size);
     const bool is_virtual = (flags & kPoolVirtual) != 0;
     // The driver maps the memory into the GPU service, which needs whole pages; a virtual pool has no storage of its own.
     if (size == 0 || (size & (kPage - 1)) != 0 || (!is_virtual && (memory == 0 || (memory & (kPage - 1)) != 0))) return set_result(c, 0);

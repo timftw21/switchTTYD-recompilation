@@ -15,6 +15,7 @@
 //   a command handle has bit 0 set, its length above bit 48 and its address in between (nvnQueueSubmitCommands, 0x45c0d0)
 //   nvnQueueGetError returns 0 (no error) when the GPU raised none, which it cannot here
 
+#include "diagnostics/perf.h"
 #include "graphics/capture.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
@@ -69,6 +70,7 @@ NVN_FN(QueueFinalize) {
 // void nvnQueueFinish(NVNqueue*): returns when everything submitted has completed (the timeline has passed it and the completion thread has done what it
 // owed: syncs signalled, reports written). nvnQueueFlush: the work goes to the GPU now (it always does at the end of a submit here).
 NVN_FN(QueueFinish) {
+    PerfScope zone(PerfZone::NvnQueueFinish);
     NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
     {
         std::lock_guard lock(g_submit_lock);
@@ -116,6 +118,7 @@ NVN_FN(QueueWaitSync) {
 
 // void nvnQueueSubmitCommands(NVNqueue*, int numCommands, const NVNcommandHandle* handles)
 NVN_FN(QueueSubmitCommands) {
+    PerfScope zone(PerfZone::NvnSubmit);
     NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
     const s32 count = static_cast<s32>(arg32(c, 1));
     const u64* handles = arg_ptr<const u64>(c, 2);
@@ -157,6 +160,7 @@ NVN_FN(SyncWait) {
     const u64 timeout = arg(c, 1);
     constexpr u64 kLongest = u64{1} << 60;  // ~0 is no limit; so is anything longer than this (36 years: the host clock cannot add it to now)
     const s64 wait_ns = timeout >= kLongest ? -1 : static_cast<s64>(timeout);
+    PerfScope zone(PerfZone::NvnSyncWait);
     const bool signalled = event_wait(*state->event, wait_ns, false) == result::kSuccess;
     set_result(c, signalled ? 1 : 2);
 }
@@ -199,6 +203,7 @@ NVN_FN(EventSignal) {
 // void nvnQueuePresentTexture(NVNqueue*, NVNwindow*, int textureIndex): queues the texture for the flip its interval allows, writes the
 // frame's summary and counts the present; the run ends here when it asked for this many.
 NVN_FN(QueuePresentTexture) {
+    PerfScope zone(PerfZone::NvnPresent);
     NvnWindow* window = nvn_object_at<NvnWindow>(arg(c, 1));
     const u32 index = arg32(c, 2);
     if (index >= window->texture_count) nvn_unsupported(c, __func__, "a texture index the window does not have");

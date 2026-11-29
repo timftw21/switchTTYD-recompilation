@@ -517,6 +517,11 @@ void vk_init(const NvnOptions& options) {
     chain->robustness2.robustBufferAccess2 = VK_TRUE;
     chain->robustness2.nullDescriptor = VK_TRUE;
     v.tess_domain_origin = chain->eds3.extendedDynamicState3TessellationDomainOrigin != VK_FALSE;
+    // the captures' measurements (vk_gpu_timing.h): all optional, enabled with the rest of the structs when offered
+    v.timestamp_bits = v.properties.limits.timestampComputeAndGraphics ? families[v.queue_family].timestampValidBits : 0;
+    v.timestamp_period = v.properties.limits.timestampPeriod;
+    v.host_query_reset = chain->v12.hostQueryReset != VK_FALSE;
+    v.pipeline_statistics = chain->core.features.pipelineStatisticsQuery != VK_FALSE;
     v.robust_images = options.robust_images && chain->robustness2.robustImageAccess2 != VK_FALSE;
     chain->robustness2.robustImageAccess2 = v.robust_images ? VK_TRUE : VK_FALSE;
     chain->v13.robustImageAccess = options.robust_images && chain->v13.robustImageAccess != VK_FALSE ? VK_TRUE : VK_FALSE;

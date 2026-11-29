@@ -54,6 +54,11 @@ struct VkContext {
     bool nv_diagnostics = false;  // run --nv-diagnostics: VK_NV_device_diagnostics_config was enabled with its checkpoint and tracking flags
     bool occlusion_precise = false;   // occlusionQueryPrecise: the samples-passed counter's queries count samples, not "some or none"
     bool tess_domain_origin = false;  // extendedDynamicState3TessellationDomainOrigin: set per draw that has a tessellation stage (when the device lacks it, the origin is the default)
+    // The captures' GPU measurements (vk_gpu_timing.h): timestamps on the queue family (timestamp_bits > 0, timestamp_period nanoseconds per tick), host query reset and pipeline
+    // statistics queries, each enabled when the device offers it.
+    u32 timestamp_bits = 0;
+    float timestamp_period = 1.0f;
+    bool host_query_reset = false, pipeline_statistics = false;
     // What a shader object's binary (vkGetShaderBinaryDataEXT) is valid for: it can be loaded again on a device with the same UUID and version.
     u8 shader_binary_uuid[VK_UUID_SIZE] = {};
     u32 shader_binary_version = 0;

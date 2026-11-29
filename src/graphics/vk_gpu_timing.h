@@ -1,0 +1,51 @@
+#pragma once
+// GPU time of the game's commands for the performance capture (diagnostics/perf.h; DESIGN.txt section 7).
+//
+// While it is on, every draw, dispatch, clear, copy and buffer update the back end records is bracketed by two timestamps (vkCmdWriteTimestamp2, all commands) in a ring of queries.
+// The completion thread reads them once the command buffer is done, resets them on the host (hostQueryReset) and adds them up by frame (the present the command's work belongs to),
+// by program (the vertex and pixel stages, or the compute stage) and by kind. Every command is fenced by full memory barriers already (vk_queue.h), so the intervals are close to
+// each command's own time on the GPU, including the uploads and barriers it needed.
+//
+// Off (the default) it costs one relaxed load per command. It needs timestamps on the queue family and host query reset; without them it stays off and says so.
+
+#include <string>
+#include <vector>
+
+#include "common/json.h"
+#include "graphics/vk_queue.h"
+
+namespace ttyd {
+
+struct ShaderRow;
+
+bool vk_gpu_timing_supported(std::string* why = nullptr);
+// Turns the timing on or off (any thread; the next command sees it). Turning it on clears the sums.
+void vk_gpu_timing_enable(bool on);
+bool vk_gpu_timing_on();
+// Around one command on the recording thread: the slot of the first timestamp (~0u when off or the ring is full), then the second timestamp and what the command was.
+u32 vk_gpu_timing_begin(VkQueueData& queue);
+void vk_gpu_timing_end(VkQueueData& queue, u32 slot, const char* kind, const ShaderRow* first, const ShaderRow* second);
+// The present (vk_present): the commands recorded after it belong to the next frame.
+void vk_gpu_timing_present(u64 frame);
+// Every command that was timed has been read (the capture's analysis waits for it).
+bool vk_gpu_timing_settled();
+
+struct VkGpuFrameTime {
+    u64 frame = 0;           // the present that shows the work
+    u32 commands = 0;
+    double busy_ms = 0;      // the sum of the commands' intervals
+    double span_ms = 0;      // from the first command's start to the last one's end
+};
+std::vector<VkGpuFrameTime> vk_gpu_timing_frames();
+// Programs and kinds by GPU time, the slowest single commands, and the ring's counts (timed, dropped for a full ring).
+void vk_gpu_timing_report(JsonWriter& json, u32 frames, u32 top);
+// The programs, slowest first: "vs=<hash12> ps=<hash12>" with the total and per-frame milliseconds (for summary.txt).
+struct VkGpuProgramTime {
+    std::string program;
+    const char* kind = "";
+    u64 count = 0;
+    double total_ms = 0, max_us = 0;
+};
+std::vector<VkGpuProgramTime> vk_gpu_timing_programs();
+
+}  // namespace ttyd

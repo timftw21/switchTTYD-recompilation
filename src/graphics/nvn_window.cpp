@@ -20,6 +20,7 @@
 #include <set>
 
 #include "common/time_scale.h"
+#include "diagnostics/perf.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
@@ -201,6 +202,7 @@ u32 nvn_window_acquire(NvnWindow& window) {
             wake = g_display.epoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(due) * vblank_real_seconds()));
             if (held && wake > now + std::chrono::milliseconds(1)) wake = now + std::chrono::milliseconds(1);
         }
+        PerfScope zone(PerfZone::NvnAcquireWait);
         std::this_thread::sleep_until(wake);
     }
 }

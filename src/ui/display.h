@@ -74,6 +74,8 @@ public:
     void push_event(const SDL_Event& event);        // the main thread: the thread's ImGui sees it
     void set_overlay_active(bool active) { overlay_active_.store(active, std::memory_order_relaxed); }
     DisplayStats stats() const;
+    // Where the game's picture was drawn in the swap chain by the last pass (x, y, width, height in pixels); false before the first.
+    bool picture_rect(s32 out[4]) const;
     void report(JsonWriter& json) const;
 
 private:
@@ -150,6 +152,7 @@ private:
 
     mutable std::mutex stats_lock_;
     DisplayStats stats_;
+    s32 picture_[4] = {};  // under stats_lock_
     u64 pass_count_ = 0;
     double pass_ms_sum_ = 0;
     u64 fps_frames_ = 0;

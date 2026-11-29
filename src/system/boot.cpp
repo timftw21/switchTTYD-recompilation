@@ -33,7 +33,9 @@
 #include "common/time_scale.h"
 #include "cpu/report_watchdog.h"
 #include "cpu/stop.h"
+#include "diagnostics/perf.h"
 #include "graphics/nvn.h"
+#include "graphics/vk_framecap.h"
 #include "system/bindings.h"
 #include "system/input.h"
 #include "system/kernel.h"
@@ -359,6 +361,9 @@ struct Ending {
     json.end_array();
     json.end_object();
 
+    report_watchdog_phase("the performance capture (an open window is ended and analysed)");
+    perf_finish(10);
+    perf_report(json);
     report_watchdog_phase("the platform and graphics sections (the graphics layer waits for the GPU)");
     platform_report(json);
     if (g_run.options.selftest.empty() || g_run.options.selftest == "graphics" || g_run.options.selftest == "vulkan") nvn_report(json);
@@ -578,6 +583,26 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.crash_file = paths.local / "reports" / "crash-forensics.bin";
         nvn_start(nvn);
         if (options.host) options.host->graphics_ready();
+        // run --frame-capture and --perf-capture: the debug captures ttyd takes with F9 and F10, armed for a present (data/local/debug)
+        std::string why;
+        if (options.frame_capture) {
+            FrameCaptureRequest request;
+            request.root = paths.local / "debug";
+            request.present = options.frame_capture;
+            request.deep = options.frame_capture_deep;
+            request.probe_u = options.frame_probe_u;
+            request.probe_v = options.frame_probe_v;
+            request.trigger = std::format("run --frame-capture {}", options.frame_capture);
+            if (!vk_framecap_request(request, why)) std::println(stderr, "run: no frame capture: {}", why);
+        }
+        if (options.perf_capture) {
+            PerfRequest request;
+            request.root = paths.local / "debug";
+            request.start_present = options.perf_capture;
+            request.frames = options.perf_capture_frames;
+            request.trigger = std::format("run --perf-capture {}:{}", options.perf_capture, options.perf_capture_frames);
+            if (!perf_request(request, why)) std::println(stderr, "run: no performance capture: {}", why);
+        }
     }
 
     AudioOptions audio;  // the SDK's renderer, driven natively (bind_audio.cpp); muted, with --capture full it also writes audio.wav
@@ -604,6 +629,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     double cpu_before = host_process_cpu_seconds();
     auto cpu_before_time = g_run.started;
     int busy_windows = 0;
+    perf_thread_register(options.host ? "main (window events, coordinator)" : "main (coordinator)");
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         const auto now = std::chrono::steady_clock::now();
@@ -629,6 +655,8 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         if (progress != last_progress) {
             last_progress = progress;
             last_progress_time = now;
+        } else if (vk_framecap_busy() || perf_busy()) {
+            last_progress_time = now;  // a debug capture slows the frame it records down: not a hang
         } else if (now - last_progress_time > std::chrono::seconds(10)) {
             end.reason = "hang";
             end.message = "no guest thread made progress for 10 s (every thread is blocked or spinning)";

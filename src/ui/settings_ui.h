@@ -45,6 +45,8 @@ public:
     Settings current() const;
     // Text lines for the Advanced page and the corner overlay (the host fills them from the display's and the audio's statistics).
     void set_diagnostics(std::vector<std::string> lines);
+    // Short notices shown over the picture whether or not the window is open (the debug captures' progress: F9, F10).
+    void set_toasts(std::vector<std::string> lines);
     // The player pressed "Close" or the host asked to: whether a window-size or fullscreen change is waiting is the host's to see in take_changes.
 
 private:
@@ -65,6 +67,7 @@ private:
     std::vector<std::string> languages_, devices_;
     std::vector<SettingsNote> notes_;
     std::vector<std::string> diagnostics_;
+    std::vector<std::string> toasts_;
     bool changed_ = false;
     std::atomic<bool> open_{false};
     // the rebinding in progress

@@ -70,6 +70,10 @@ struct RunOptions {
     u32 probe_address = 0, probe_register = 0;
     bool dump_draws = false;   // --dump-draws: with --dump-targets, a dump after every draw
     u32 dump_targets = 0;      // --dump-targets <present>: every image a pass wrote in that present's work, to data/local/runs/latest/targets (0: off)
+    u32 frame_capture = 0;     // --frame-capture <present>: the frame capture F9 takes in ttyd (graphics/vk_framecap.h), of that present's work, to data/local/debug
+    bool frame_capture_deep = false;  // --frame-capture-deep: also a preview of each command's changed region
+    double frame_probe_u = -1, frame_probe_v = -1;  // --frame-probe <u>,<v>: the pixel followed through the frame, as fractions of the picture (default: the centre)
+    u32 perf_capture = 0, perf_capture_frames = 150;  // --perf-capture <present>[:<frames>]: the performance capture F10 takes (diagnostics/perf.h), from that present
 };
 
 struct BootOptions {

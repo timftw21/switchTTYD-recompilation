@@ -6,13 +6,17 @@
 #include <chrono>
 #include <cstring>
 #include <format>
+#include <optional>
 
+#include "diagnostics/perf.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_dump.h"
+#include "graphics/vk_framecap.h"
+#include "graphics/vk_gpu_timing.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
@@ -101,6 +105,7 @@ void gpu_sync_wait(VkQueueData& q, u64 value) {
 }
 
 void completion_loop(VkQueueData* q) {
+    perf_thread_register(std::format("vk completion {}", q->index));
     u64 last_completed = 0;
     auto last_progress = std::chrono::steady_clock::now();
     bool stalled = false;
@@ -134,7 +139,10 @@ void completion_loop(VkQueueData* q) {
             }
         }
         if (!ready.empty()) {
-            for (auto& fn : ready) fn();
+            {
+                PerfScope zone(PerfZone::CompletionAction);
+                for (auto& fn : ready) fn();
+            }
             {
                 std::lock_guard lock(q->action_lock);
                 q->running -= static_cast<u32>(ready.size());
@@ -142,6 +150,7 @@ void completion_loop(VkQueueData* q) {
             }
             q->done_cv.notify_all();
         } else if (next) {
+            PerfScope zone(PerfZone::CompletionWait);
             wait_timeline(*q, next, 1'000'000);  // a smaller value may be registered meanwhile: it is found within a millisecond
         }
     }
@@ -608,6 +617,7 @@ void clear_texture(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     if (probe.info.depth || probe.info.stencil || probe.info.compressed) vk_stop("ClearTexture", "a depth, stencil or compressed texture (nvnCommandBufferClearTexture clears colour)");
     const Sub s = subresource_for(probe, view, region);
     vk_texture_prepare(c, q, *tex, VkTexUse::Dest, s.whole_level);
+    if (vk_framecap_recording()) vk_framecap_writes(q, *tex, view);
     VkImageRec& img = vk_texture_image(*tex);
     VkClearColorValue value{};
     std::memcpy(value.float32, at + 14, 16);
@@ -669,6 +679,7 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     if (range.offset % probe.info.bytes != 0 || ((probe.info.depth || probe.info.stencil) && range.offset % 4 != 0))
         vk_stop("copy", std::format("a buffer address (pool offset 0x{:x}) that is not a multiple of the {}-byte texel block of NVN format {}", range.offset, probe.info.bytes, tex->format));
     vk_texture_prepare(c, q, *tex, to_texture ? VkTexUse::Dest : VkTexUse::Source, to_texture && s.whole_level);
+    if (to_texture && vk_framecap_recording()) vk_framecap_writes(q, *tex, view);
     VkImageRec& img = vk_texture_image(*tex);
     note_range(q, range);
     barrier_all(cb);
@@ -751,6 +762,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
     }
     vk_texture_prepare(c, q, *src, VkTexUse::Source, false);
     vk_texture_prepare(c, q, *dst, VkTexUse::Dest, ds.whole_level);
+    if (vk_framecap_recording()) vk_framecap_writes(q, *dst, dst_view);
     const VkImageRec& si = vk_texture_image(*src);
     const VkImageRec& di = vk_texture_image(*dst);
     barrier_all(cb);
@@ -1007,6 +1019,7 @@ u64 vk_queue_open_value(VkQueueData& q) {
 u64 vk_queue_flush(VkQueueData& q) {
     if (!q.cb) return q.submitted.load();
     end_rendering(q);
+    PerfScope zone(PerfZone::VkQueueSubmit);
     if (VkOcclusion& oc = *q.occlusion; oc.begun > oc.flushed) {  // the results of this command buffer's scopes are read when it is done
         const u64 first = oc.flushed, last = oc.begun;
         oc.flushed = last;
@@ -1075,6 +1088,30 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
     const Cmd kind = kind_of(opcode, name);
     // run --gpu-sync before-dispatch (and command): the work recorded so far is finished before a dispatch is recorded
     if (kind == Cmd::Dispatch && vk_diag_gpu_sync_before_dispatch() && q.cb) vk_queue_flush(q);
+    // The captures (vk_framecap.h, vk_gpu_timing.h, diagnostics/perf.h): commands that do GPU work are timed, and in a captured frame followed by the GPU diff of what they wrote.
+    const bool work = kind >= Cmd::ClearColor && kind <= Cmd::Dispatch;
+    std::optional<PerfScope> zone;
+    if (work && g_perf_zones_on.load(std::memory_order_relaxed)) zone.emplace(kind == Cmd::Draw ? PerfZone::VkDraw : kind == Cmd::Dispatch ? PerfZone::VkDispatch : PerfZone::VkTransfer);
+    const bool captured = work && vk_framecap_recording();
+    if (captured) {
+        FcCommand fc = FcCommand::Update;
+        const char* label = "update";
+        switch (kind) {
+            case Cmd::Draw: fc = FcCommand::Draw; label = name == "DrawArrays" ? "draw" : name == "DrawArraysInstanced" ? "draw instanced" : name == "DrawElementsInstanced" ? "draw indexed instanced" : "draw indexed"; break;
+            case Cmd::Dispatch: fc = FcCommand::Dispatch; label = "dispatch"; break;
+            case Cmd::ClearColor: case Cmd::ClearColori: case Cmd::ClearColorui: fc = FcCommand::ClearColor; label = "clear color target"; break;
+            case Cmd::ClearDepthStencil: fc = FcCommand::ClearDepthStencil; label = "clear depth/stencil target"; break;
+            case Cmd::ClearTexture: case Cmd::ClearTexturei: case Cmd::ClearTextureui: fc = FcCommand::ClearTexture; label = "clear texture"; break;
+            case Cmd::CopyBT: fc = FcCommand::CopyToTexture; label = "copy buffer to texture"; break;
+            case Cmd::CopyTT: fc = FcCommand::CopyToTexture; label = "copy texture to texture"; break;
+            case Cmd::CopyTB: fc = FcCommand::CopyOther; label = "copy texture to buffer"; break;
+            case Cmd::CopyBB: fc = FcCommand::CopyOther; label = "copy buffer to buffer"; break;
+            case Cmd::ClearBuffer: label = "fill buffer"; break;
+            default: label = "update uniform buffer"; break;
+        }
+        vk_framecap_command_begin(q, fc, label, kind == Cmd::ClearColor || kind == Cmd::ClearColori || kind == Cmd::ClearColorui ? at[1] : 0);
+    }
+    const u32 timing = work && !captured ? vk_gpu_timing_begin(q) : ~0u;
     switch (kind) {
         case Cmd::Unknown: vk_stop("command", std::format("nvnCommandBuffer{} has no Vulkan translation (and is not state a draw would use)", name));
         case Cmd::State:
@@ -1086,6 +1123,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         case Cmd::SetRenderTargets:
             set_render_targets(q, at, c);
             vk_draw_render_targets_set(q);
+            if (vk_framecap_recording()) vk_framecap_targets_set(q);
             break;
         case Cmd::Draw: vk_draw_command(c, q, opcode, name, at, words); break;
         case Cmd::Dispatch: vk_dispatch_command(c, q, at); break;
@@ -1174,6 +1212,12 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         case Cmd::ReportCounter: report_later(q, false, at[1], u64_at(at + 2)); break;
         case Cmd::ResetCounter: reset_counter(q, at[1]); break;
     }
+    if (timing != ~0u) {
+        const DrawState& d = q.record->draw;
+        const char* label = kind == Cmd::Draw ? "draw" : kind == Cmd::Dispatch ? "dispatch" : kind <= Cmd::ClearTextureui ? "clear" : kind == Cmd::ClearBuffer || kind == Cmd::Update ? "update" : "copy";
+        vk_gpu_timing_end(q, timing, label, kind == Cmd::Draw ? d.program[0] : kind == Cmd::Dispatch ? d.program[5] : nullptr, kind == Cmd::Draw ? d.program[1] : nullptr);
+    }
+    if (captured) vk_framecap_command_end(q);
     // A clear, copy, fill or update is noted (and checkpointed) as a command: the driver may run it as a kernel of its own, and a fault in one is then told from a fault in the draw
     // that follows it in the same command buffer (D1: the faulting code of the scene-change resets is the same at every run, in every mode of the layer).
     if (kind >= Cmd::ClearColor && kind <= Cmd::Update && q.cb) {
@@ -1309,6 +1353,9 @@ void vk_timing_report(JsonWriter& json) {
 
 void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 frame) {
     VkQueueData& q = *nq.vk;
+    vk_framecap_present(c, q, window, index, frame);  // the frame capture: ends the captured frame (its picture and sampled textures) or starts the next one
+    vk_gpu_timing_present(frame);
+    perf_present(frame);
     vk_dump_sampled_flush(q);     // run --dump-targets: the textures the dumped frame sampled, then the frame's work is behind us
     vk_dump_note_present(frame);
     // The work submitted so far is what draws this frame: the texture is free again when it completes.
@@ -1390,6 +1437,7 @@ void vk_drain() {
         if (VkQueueData* q = vk_queue_registry(i)) vk_queue_finish(*q, 5'000'000'000ull);
     vk_png_flush();
     vk_dump_finish();
+    vk_framecap_finish(30);  // a frame capture being written gets to finish (its files are listed in the report)
 }
 
 // ---- reports ------------------------------------------------------------------------------------------------------------------------------
@@ -1432,6 +1480,7 @@ void vk_queue_report(JsonWriter& json) {
     json.field("precise_queries", vk().occlusion_precise).field("ring_slots", kOcclusionSlots).end_object();
     vk_timing_report(json);
     vk_dump_report(json);
+    vk_framecap_report(json);
     json.key("not_rendered").begin_object().field("draws_not_rendered", vk_counter(kVcDrawsNotRendered)).field("dispatches_not_rendered", vk_counter(kVcDispatchesNotRendered));
     json.field("note", "only a self-test's draws (no program bound) are counted and not executed; the game's draws are in `draws`").end_object();
     vk_draw_report(json);

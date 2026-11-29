@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "common/memory.h"
+#include "diagnostics/perf.h"
 
 #ifdef TTYD_HAVE_FFMPEG
 extern "C" {
@@ -671,6 +672,7 @@ bool MovieDecoder::open(const MovieTrack& track, u32 threads, u32 max_chunk_byte
 }
 
 bool MovieDecoder::decode(const u8* data, u64 size, s64 pts_us, bool end_of_stream, std::vector<MovieFrame>& out, std::string& error) {
+    PerfScope zone(PerfZone::Movie);
     Impl& d = *impl_;
     if (d.eos_seen) return true;  // nothing follows the end of the stream
     AVPacket* packet = nullptr;

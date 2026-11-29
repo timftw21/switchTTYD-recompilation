@@ -15,6 +15,7 @@
 
 #include "common/time_scale.h"
 #include "cpu/stop.h"
+#include "diagnostics/perf.h"
 #include "system/kernel.h"
 
 namespace ttyd {
@@ -313,6 +314,7 @@ u32 cancel_synchronization(u32 handle) {
 }  // namespace
 
 u32 thread_block(std::unique_lock<std::mutex>& lock, KThread& t, s64 timeout_ns) {
+    PerfScope zone(PerfZone::KernelBlocked);
     t.wake.store(0, std::memory_order_relaxed);
     t.state.store(ThreadState::Blocked, std::memory_order_release);
     lock.unlock();

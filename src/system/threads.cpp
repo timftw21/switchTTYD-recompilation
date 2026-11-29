@@ -14,6 +14,7 @@
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
 #include "cpu/stop.h"
+#include "diagnostics/perf.h"
 #include "system/kernel.h"
 
 namespace ttyd {
@@ -36,6 +37,7 @@ void entry_returned(Context& c) { guest_stop(c, StopReason::NoReturnReturned, c.
 void host_main(void* raw) {
     KThread& t = *static_cast<KThread*>(raw);
     t_current = &t;
+    perf_thread_register({}, t.id);  // the sampler of the performance capture sees it (diagnostics/perf.h)
     stop_set_current_context(&t.ctx);
     cpu_thread_init(t.ctx);
     t.state.store(ThreadState::Running, std::memory_order_release);
@@ -119,6 +121,7 @@ u32 start_thread(u32 handle) {
 
 [[noreturn]] void exit_thread() {
     KThread* t = t_current;
+    perf_thread_exiting();
     std::unique_lock lock(kernel_lock());
     t->state.store(ThreadState::Exited, std::memory_order_release);
     --g_live_threads;
@@ -130,6 +133,7 @@ u32 start_thread(u32 handle) {
 }
 
 u32 sleep_thread(s64 nanoseconds) {
+    PerfScope zone(PerfZone::KernelSleep);
     if (nanoseconds <= 0) host_yield();  // 0, -1 and -2 are the three kinds of yield
     else host_sleep_ns(guest_to_real_ns(static_cast<u64>(nanoseconds)));  // the guest's sleep in real time (run --time-scale)
     return result::kSuccess;

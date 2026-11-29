@@ -10,6 +10,7 @@
 #include <unordered_map>
 
 #include "common/sha256.h"
+#include "diagnostics/perf.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/shader_census.h"
 #include "graphics/nvn_objects.h"
@@ -252,6 +253,7 @@ void make_object(Shaders& s, ShaderRow& row) {
 }
 
 void worker_loop(Shaders* s) {
+    perf_thread_register("shader worker");
     std::unique_lock guard(s->lock);
     for (;;) {
         s->work_ready.wait(guard, [&] { return s->stop || !s->jobs.empty(); });
@@ -259,7 +261,11 @@ void worker_loop(Shaders* s) {
         ShaderRow* row = s->jobs.front();
         s->jobs.pop_front();
         guard.unlock();
-        make_object(*s, *row);
+        {
+            PerfScope zone(PerfZone::ShaderCompile);
+            make_object(*s, *row);
+        }
+        perf_count(PerfCounter::ShaderObjectsMade);
         guard.lock();
     }
 }
@@ -397,12 +403,15 @@ VkShaderEXT vk_shader_object(const ShaderRow& const_row, bool wait) {
             for (u32 i = 0; i < kWorkers; ++i) s.workers.emplace_back(worker_loop, &s);
         }
         row.state.store(1);
+        perf_count(PerfCounter::ShaderObjectsQueued);
         s.jobs.push_back(&row);
         ++s.requested;
         s.work_ready.notify_one();
     }
     if (!wait) return VK_NULL_HANDLE;
     if (row.state.load() < 2) {
+        PerfScope zone(PerfZone::VkShaderWait);
+        perf_count(PerfCounter::ShaderWaits);
         const auto started = std::chrono::steady_clock::now();
         const bool done = s.result_ready.wait_for(guard, std::chrono::seconds(180), [&] { return row.state.load() >= 2; });
         ++s.waits;

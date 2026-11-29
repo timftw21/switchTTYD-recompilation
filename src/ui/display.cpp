@@ -9,6 +9,7 @@
 #include <cmath>
 #include <format>
 
+#include "diagnostics/perf.h"
 #include "graphics/vk_device.h"
 
 namespace ttyd {
@@ -453,6 +454,7 @@ void Display::shutdown_imgui() {
 }
 
 void Display::run() {
+    perf_thread_register("display");
     if (swapchain_ == VK_NULL_HANDLE) {  // started minimised: the overlay waits for the first real swap chain
         std::string error;
         if (!create_swapchain(error)) vk_stop("display", error);
@@ -465,6 +467,7 @@ void Display::run() {
         {
             std::unique_lock lock(mail_lock_);
             const auto wait = overlay_active_.load(std::memory_order_relaxed) ? std::chrono::milliseconds(8) : std::chrono::milliseconds(50);
+            PerfScope zone(PerfZone::DisplayWait);
             mail_cv_.wait_for(lock, wait, [&] { return stop_.load() || mail_.has_value() || !events_.empty() || redraw_; });
             fresh = std::move(mail_);
             mail_.reset();
@@ -558,6 +561,7 @@ void Display::rectangle(const PresentedFrame& frame, s32 position[2], s32 size[2
 
 void Display::pass(bool new_frame) {
     (void)new_frame;
+    PerfScope pass_zone(PerfZone::DisplayPass);
     const auto began = std::chrono::steady_clock::now();
     VkContext& v = vk();
     if (swapchain_stale_ || swapchain_ == VK_NULL_HANDLE) {
@@ -587,7 +591,11 @@ void Display::pass(bool new_frame) {
         if (const VkResult r = vkWaitSemaphores(v.device, &wait, kWaitNs); r != VK_SUCCESS) vk_stop("display", std::format("the display's own submit did not complete within 2 s (VkResult {})", static_cast<int>(r)));
     }
     u32 image_index = 0;
-    const VkResult acquired = vkAcquireNextImageKHR(v.device, swapchain_, 200'000'000ull, slot.acquire, VK_NULL_HANDLE, &image_index);
+    VkResult acquired;
+    {
+        PerfScope zone(PerfZone::DisplayAcquire);
+        acquired = vkAcquireNextImageKHR(v.device, swapchain_, 200'000'000ull, slot.acquire, VK_NULL_HANDLE, &image_index);
+    }
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
         swapchain_stale_ = true;
         std::lock_guard lock(stats_lock_);
@@ -623,6 +631,13 @@ void Display::pass(bool new_frame) {
         push.target_size[0] = static_cast<s32>(extent_.width);
         push.target_size[1] = static_cast<s32>(extent_.height);
         rectangle(f, push.picture_position, push.picture_size);
+        {
+            std::lock_guard lock(stats_lock_);
+            picture_[0] = push.picture_position[0];
+            picture_[1] = push.picture_position[1];
+            picture_[2] = push.picture_size[0];
+            picture_[3] = push.picture_size[1];
+        }
         const float iw = 1.0f / static_cast<float>(std::max(f.width, 1u)), ih = 1.0f / static_cast<float>(std::max(f.height, 1u));
         push.source_from[0] = static_cast<float>(f.crop[0]) * iw;
         push.source_to[0] = static_cast<float>(f.crop[0] + f.crop[2]) * iw;
@@ -690,6 +705,7 @@ void Display::pass(bool new_frame) {
         lock_queue_if_shared(lock);
         vk_check(vkQueueSubmit2(v.present_queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit2 (display)");
         slot.value = value;
+        PerfScope zone(PerfZone::DisplayPresent);
         presented = vkQueuePresentKHR(v.present_queue, &present);  // may wait for the vertical blank: on a queue of its own it holds up nothing
     }
     if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) {
@@ -711,6 +727,12 @@ void Display::pass(bool new_frame) {
 DisplayStats Display::stats() const {
     std::lock_guard lock(stats_lock_);
     return stats_;
+}
+
+bool Display::picture_rect(s32 out[4]) const {
+    std::lock_guard lock(stats_lock_);
+    for (u32 i = 0; i < 4; ++i) out[i] = picture_[i];
+    return picture_[2] > 0 && picture_[3] > 0;
 }
 
 void Display::report(JsonWriter& json) const {

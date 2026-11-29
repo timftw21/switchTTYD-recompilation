@@ -31,5 +31,9 @@ void vk_png_flush();
 std::vector<VkShot> vk_png_shots();
 // Reads a PNG back as 8-bit RGB (the self-test's check of what was written).
 bool vk_png_read(const fs::path& path, u32& width, u32& height, std::vector<u8>& rgb);
+// Lossless images of any bytes (the frame capture's raw texels and ownership maps, vk_framecap.h): `channels` 8-bit channels per pixel (1 to 4), rows from the top, on the calling
+// thread. `level` is the zlib effort (1 fast to 9 small). The reader gives the file's own channel count.
+bool vk_png_write_channels(const fs::path& path, u32 width, u32 height, u32 channels, const u8* data, int level = 2);
+bool vk_png_read_channels(const fs::path& path, u32& width, u32& height, u32& channels, std::vector<u8>& data);
 
 }  // namespace ttyd

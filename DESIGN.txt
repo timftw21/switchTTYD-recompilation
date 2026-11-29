@@ -377,6 +377,17 @@ JSON results and failure exit codes:
                    the GPU hang (diagnostic only, never in accuracy runs).
                    Every GPU wait has a time limit, and a lost device names
                    the last commands that ran
+                   (--frame-capture and --perf-capture take the debug captures
+                   below at a chosen present)
+  frame            read a frame capture: one frame taken apart command by
+                   command (the images each wrote, which command last changed
+                   each texel, every command's state, statistics and GPU time,
+                   the problems found); --pixel x,y traces a pixel back
+                   through the commands and images that made it
+  perf             read a performance capture: frame times, per-thread CPU
+                   time by runtime zone, a stack-sampling profile mapped to
+                   guest functions, GPU time per command, hitches and a
+                   verdict on what limits the frame; --baseline compares two
   bench            benchmark scenarios
   batch            run a manifest of the above in parallel
 
@@ -478,6 +489,10 @@ In game, a settings overlay (F1 or a controller shortcut) provides:
 Support keyboard, mouse and controller navigation, persistent settings,
 restore-defaults and clear errors. Opening the overlay sends the game the same
 focus messages as the HOME menu. Keep diagnostics in a separate advanced view.
+Two keys take debug captures for later analysis, in data/local/debug: F9 the
+next frame (graphics: every command, image and texel owner, following the
+pixel under the mouse) and F10 five seconds of performance (frame times,
+zones, sampled stacks, GPU time, hitches). Until pressed they cost a load per zone.
 
 12. Enhancements
 

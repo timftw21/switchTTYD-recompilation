@@ -1,0 +1,90 @@
+#version 450
+// The frame capture's diff (src/graphics/vk_framecap.cpp): after a command, the region it can have written of one image, copied to `current` (rows of the region, tightly packed),
+// against the image as it was (`shadow`: the whole level, rows of the image's width). Each texel whose bytes differ gets the command's number in `owner` (one 32-bit word per texel of
+// the image), and the command's slot in `stats` counts them, their bounding box, the NaNs they bring in, and the probed texel's new bytes. The caller then copies the region into
+// `shadow`, so the next command is compared with this one's result. Format-blind: texels are compared as bytes (1, 2, 4, 8 or 16 per texel); only the NaN check knows the format.
+//
+// stats (16 words): 0 texels changed, 1 lowest x, 2 lowest y, 3 highest x, 4 highest y (memory coordinates), 5 texels that became NaN, 6 the probe changed, 7..10 its new words.
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer RwWords { uint w[]; };
+
+layout(push_constant) uniform Parameters {
+    Words current;   // the region after the command
+    Words shadow;    // the image before it
+    RwWords owner;   // per texel of the image
+    RwWords stats;   // the command's slot
+    uint rx, ry, rw, rh;  // the region (rows: a 3D level's slices are stacked)
+    uint width;      // the image's width in texels
+    uint bpt;        // bytes per texel
+    uint command;    // the command's number (1 on)
+    uint nan_mode;   // 0 none, 1 32-bit floats, 2 16-bit floats, 3 B10G11R11
+    uint probe_x, probe_y;  // memory coordinates; ~0: none
+    uint mask;       // the bits of each word that hold the texel (0x00FFFFFF for a 24-bit depth copied as 32 bits, whose top byte is undefined)
+} p;
+
+uint texel_word(Words b, uint byte_offset, uint k) {
+    if (p.bpt >= 4u) return b.w[byte_offset / 4u + k];
+    const uint word = b.w[byte_offset / 4u];
+    const uint shift = (byte_offset & 3u) * 8u;
+    return p.bpt == 2u ? (word >> shift) & 0xFFFFu : (word >> shift) & 0xFFu;
+}
+
+bool half_nan(uint h) { return (h & 0x7C00u) == 0x7C00u && (h & 0x3FFu) != 0u; }
+bool small_nan(uint v, uint mantissa_bits) { return ((v >> mantissa_bits) & 31u) == 31u && (v & ((1u << mantissa_bits) - 1u)) != 0u; }
+
+bool any_nan(uint words[4], uint n) {
+    bool nan = false;
+    for (uint k = 0u; k < n; ++k) {
+        const uint v = words[k];
+        if (p.nan_mode == 1u) nan = nan || ((v & 0x7F800000u) == 0x7F800000u && (v & 0x7FFFFFu) != 0u);
+        else if (p.nan_mode == 2u) nan = nan || half_nan(v & 0xFFFFu) || (p.bpt >= 4u && half_nan(v >> 16));
+        else if (p.nan_mode == 3u) nan = nan || small_nan(v & 0x7FFu, 6u) || small_nan((v >> 11) & 0x7FFu, 6u) || small_nan(v >> 22, 5u);
+    }
+    return nan;
+}
+
+void main() {
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    const bool inside = id.x < p.rw && id.y < p.rh;
+    const uint x = p.rx + id.x, y = p.ry + id.y;
+    bool changed = false, nan_in = false;
+    uint now[4] = uint[4](0u, 0u, 0u, 0u), before[4] = uint[4](0u, 0u, 0u, 0u);
+    const uint n = max(p.bpt / 4u, 1u);
+    if (inside) {
+        const uint cur = (id.y * p.rw + id.x) * p.bpt, old = (y * p.width + x) * p.bpt;
+        for (uint k = 0u; k < n; ++k) {
+            now[k] = texel_word(p.current, cur, k) & p.mask;
+            before[k] = texel_word(p.shadow, old, k) & p.mask;
+            changed = changed || now[k] != before[k];
+        }
+        if (changed) {
+            p.owner.w[y * p.width + x] = p.command;
+            if (p.nan_mode != 0u) nan_in = any_nan(now, n) && !any_nan(before, n);
+            if (x == p.probe_x && y == p.probe_y) {
+                p.stats.w[6] = 1u;
+                for (uint k = 0u; k < 4u; ++k) p.stats.w[7u + k] = now[k];
+            }
+        }
+    }
+    // one atomic of each kind per subgroup
+    const uint count = subgroupAdd(changed ? 1u : 0u);
+    const uint nans = subgroupAdd(nan_in ? 1u : 0u);
+    const uint x0 = subgroupMin(changed ? x : 0xFFFFFFFFu), y0 = subgroupMin(changed ? y : 0xFFFFFFFFu);
+    const uint x1 = subgroupMax(changed ? x : 0u), y1 = subgroupMax(changed ? y : 0u);
+    if (subgroupElect() && count != 0u) {
+        atomicAdd(p.stats.w[0], count);
+        atomicMin(p.stats.w[1], x0);
+        atomicMin(p.stats.w[2], y0);
+        atomicMax(p.stats.w[3], x1);
+        atomicMax(p.stats.w[4], y1);
+        if (nans != 0u) atomicAdd(p.stats.w[5], nans);
+    }
+}

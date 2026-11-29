@@ -1,4 +1,5 @@
 #include "system/log.h"
+#include "diagnostics/perf.h"
 
 #include <atomic>
 #include <chrono>
@@ -61,6 +62,7 @@ void drain_locked() {
 }
 
 void writer_main() {
+    perf_thread_register("log writer");
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         std::lock_guard lock(g_read);

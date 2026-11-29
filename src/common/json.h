@@ -27,6 +27,8 @@ public:
         return raw(std::to_string(number));
     }
     JsonWriter& null();
+    // A value that is already JSON text (another writer's whole output), placed as it is.
+    JsonWriter& json(std::string_view text) { return raw(text); }
 
     template <class T>
     JsonWriter& field(std::string_view name, const T& v) {

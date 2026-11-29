@@ -1,4 +1,5 @@
 #include "ui/audio_output.h"
+#include "diagnostics/perf.h"
 
 #include <SDL3/SDL.h>
 
@@ -146,6 +147,7 @@ void AudioOutput::close() {
 }
 
 void AudioOutput::sink(void* self, const s16* frames, u32 frame_count, u32 channels, u32 rate) {
+    PerfScope zone(PerfZone::AudioMix);
     AudioOutput& o = *static_cast<AudioOutput*>(self);
     const u64 format = pack_format(channels, rate);
     if (AudioRing* ring = o.ring_ptr_.load(std::memory_order_acquire); ring && o.open_format_.load(std::memory_order_relaxed) == format) {

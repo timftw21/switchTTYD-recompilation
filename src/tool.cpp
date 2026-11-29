@@ -14,6 +14,7 @@
 #include "common/sha256.h"
 #include "install/assets.h"
 #include "diagnostics/compare.h"
+#include "diagnostics/capture_tool.h"
 #include "diagnostics/crash_ring.h"
 #include "graphics/astc.h"
 #include "graphics/maxwell_decode.h"
@@ -97,6 +98,13 @@ commands:
                --dump-targets <n>  a diagnostic: every image a pass wrote in present n's work (render targets, clears, copies, the images a dispatch
                                 writes, and the textures its draws sample) as a PNG preview plus per-channel min, max and mean, in
                                 data/local/runs/latest/targets (src/graphics/vk_dump.h); --dump-draws adds a dump after every draw
+               --frame-capture <n>  the frame capture ttyd takes with F9 (src/graphics/vk_framecap.h): present n's work taken apart command by command into
+                                data/local/debug/frame-<time>-p<n> (the images each command wrote, which command wrote each texel, every command's state, statistics
+                                and GPU time, the problems found); --frame-probe <u>,<v> the pixel followed through it (fractions of the picture, default the centre);
+                                --frame-capture-deep also a preview of what each command changed
+               --perf-capture <n>[:<frames>]  the performance capture ttyd takes with F10 (src/diagnostics/perf.h): from present n, <frames> presents
+                                (default 150) of frame times, per-thread CPU time, runtime zones, a 1 kHz stack sampler, GPU time per command, into
+                                data/local/debug/perf-<time>-p<n> (summary.txt, perf.json, stacks.folded)
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
                --language <c>   the system language code the console reports (default en-US; ja, en-GB, fr-CA, es-419, ...)
                --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)
@@ -110,6 +118,11 @@ commands:
                                 answered by occlusion queries) and those of the other counters, which stop the run by default, too
                --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
                                 ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
+  frame      read a frame capture (default: the newest in data/local/debug): its summary and problems; --pixel <x>,<y> traces a pixel of the
+               picture to the commands that made it (owner in each image, the chain through the images they sampled); --command <n> prints one command whole;
+               --bundle <dir> another capture
+  perf       read a performance capture (default: the newest): the verdict, threads, systems, hot functions, GPU programs and hitches; --baseline <dir>
+               compares it with an earlier one; --bundle <dir> another capture
   crash-report  the crash forensics file of the last run as JSON: the last 256 commands it noted, and what the exception handlers and the device-lost report wrote (default
                data/local/reports/crash-forensics.bin; --file <path>)
   compare    image comparison with masks and tolerances (src/diagnostics/compare.h: what it allows for and the reference catalogue format)
@@ -372,6 +385,7 @@ int main(int argc, char** argv) {
     std::string inspect_shader;  // inspect --shader <hash>
     fs::path crash_file;         // crash-report --file
     std::string crash_child_mode;  // crash-test --child <own|other|lost> <file>: the deliberate fault of the crash ring's self-test (not in the usage text)
+    CaptureToolOptions capture_tool;  // frame, perf: --bundle, --pixel, --command, --baseline
     std::vector<std::string> positional;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -439,6 +453,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--dump-draws") {
             run_options.dump_draws = true;
+            continue;
+        }
+        if (arg == "--frame-capture-deep") {
+            run_options.frame_capture_deep = true;
             continue;
         }
         if (arg == "--full") {
@@ -549,7 +567,29 @@ int main(int argc, char** argv) {
             run_options.probe_stage = text.substr(0, a);
             run_options.probe_address = static_cast<u32>(std::strtoul(text.substr(a + 1, b - a - 1).c_str(), nullptr, 16));
             run_options.probe_register = static_cast<u32>(std::strtoul(text.substr(b + 1).c_str(), nullptr, 10));
-        } else if (arg == "--dump-targets") run_options.dump_targets = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        } else if (arg == "--frame-probe" || arg == "--pixel") {  // u,v (fractions of the picture) or x,y (pixels)
+            const std::string text = display(value);
+            const size_t comma = text.find(',');
+            if (comma == std::string::npos) {
+                std::print(stderr, "{} takes two numbers separated by a comma\n{}", arg, kUsage);
+                return 2;
+            }
+            if (arg == "--pixel") {
+                capture_tool.pixel_x = std::atoi(text.substr(0, comma).c_str());
+                capture_tool.pixel_y = std::atoi(text.substr(comma + 1).c_str());
+            } else {
+                run_options.frame_probe_u = std::atof(text.substr(0, comma).c_str());
+                run_options.frame_probe_v = std::atof(text.substr(comma + 1).c_str());
+            }
+        } else if (arg == "--perf-capture") {  // <present>[:<frames>]
+            const std::string text = display(value);
+            run_options.perf_capture = static_cast<u32>(std::max(1, std::atoi(text.c_str())));
+            if (const size_t colon = text.find(':'); colon != std::string::npos) run_options.perf_capture_frames = static_cast<u32>(std::clamp(std::atoi(text.c_str() + colon + 1), 1, 3600));
+        } else if (arg == "--frame-capture") run_options.frame_capture = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        else if (arg == "--bundle") capture_tool.bundle = value;
+        else if (arg == "--baseline") capture_tool.baseline = value;
+        else if (arg == "--command") capture_tool.command = std::atoi(display(value).c_str());
+        else if (arg == "--dump-targets") run_options.dump_targets = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--screenshot-every") run_options.screenshot_every = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
         else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
@@ -645,6 +685,8 @@ int main(int argc, char** argv) {
         else if (command == "inspect") code = inspect_shader_mode ? command_inspect_shader(paths, inspect_shader, result) : command_inspect(paths, positional[0], positional[1], window, result);
         else if (command == "shader") code = command_shader(paths, shader_options, result);
         else if (command == "compare") code = command_compare(paths, compare_command, result);
+        else if (command == "frame") code = command_frame(paths, capture_tool, result);
+        else if (command == "perf") code = command_perf(paths, capture_tool, result);
         else if (command == "movie") code = command_movie(paths, movie_path, shader_options.threads, result);
         else if (command == "crash-report") {
             code = crash_ring_read(crash_file.empty() ? paths.local / "reports" / "crash-forensics.bin" : crash_file, result) ? 0 : 1;
