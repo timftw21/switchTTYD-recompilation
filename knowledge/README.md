@@ -537,6 +537,19 @@ Addresses are sdk offsets unless they name main.
   file before the fault query. Unpaced at the title screen the markers cost
   about a tenth of the frame time (1.58 against 1.76 ms median), so headless
   runs leave them off.
+  - The first pin (present 2,855, after a save was loaded): the breadcrumbs
+    and the driver's checkpoints agree on draw #2053568, the first of 13
+    quads in a 1600x900 scope right after a texture clear: vertex stage
+    `0f79b3cb7821`, pixel stage `142df96294c8` (`change_layer.bfsha`). The
+    pixel stage ray-marches: a loop from 0x6f8 to 0x838 samples texture slot
+    0 each step, counts R39 up by 1.0 from 1.0, and ends when the sample
+    crosses the ray or the count reaches R38 = min(R29, 0.9 x max(width,
+    height)), the size coming from two TXQs of slot 0. A float count stops
+    moving at 2^24, so a bound that large, or one the comparisons never meet
+    (NaN), never ends. Which input runs away is not known yet: the stall
+    report now also names the hung command's textures (id, format, size,
+    levels) and the first 64 bytes of its uniform buffers. The driver's
+    `VK_EXT_device_fault` query crashed it again (after the checkpoints).
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present

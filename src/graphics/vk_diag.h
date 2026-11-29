@@ -33,6 +33,16 @@ struct VkDiagCommand {
     };
     Bound storage[4], uniform[3];
     u32 storage_count = 0, uniform_count = 0;
+    // For the report of a command the GPU did not finish (the breadcrumbs name it): the textures its stages bind at the slots they read, and the pixel stage's uniform buffers
+    // (`uniform` holds the first stage's). A hung pixel stage's loop can take its bound from a texture's size (the hang of 2026-11-29: change_layer's ray march).
+    struct Texture {
+        u8 stage = 0, slot = 0, levels = 0, base_level = 0;  // NVN stage (0 vertex, 1 pixel, 4 tessellation evaluation, 5 compute) and the handle slot (bank 2 byte 0x20 + 8 slot)
+        u32 id = 0, format = 0, width = 0, height = 0, depth = 0;
+    };
+    Texture textures[6];
+    u32 texture_count = 0;
+    Bound pixel_uniform[3];
+    u32 pixel_uniform_count = 0;
 };
 
 // Notes a command about to be recorded into `cb` and sets the checkpoint that follows it; returns its number (1 on).

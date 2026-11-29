@@ -1561,6 +1561,37 @@ void note_bindings(VkDiagCommand& note, const DrawState& d, u32 nvn_stage, const
         if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.uniform[note.uniform_count++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size};
 }
 
+// The textures a stage binds at the slots it reads, and for a pixel stage its uniform buffers, into the note (VkDiagCommand::textures): what the report of a command the GPU did
+// not finish names. Called after bind_handles, which resolved the same handles; only where the breadcrumbs can name a command (play), and with no hashing (a draw's cost).
+void note_textures(VkDiagCommand& note, DrawState& d, u32 nvn_stage, const ShaderRow& row) {
+    if (!vk().buffer_marker) return;
+    const StageBinding& b = d.stage[nvn_stage];
+    const NvnDescriptorPool* pool = texture_pool_of(d);
+    for (const u32 offset : row.c2) {
+        if (!pool || offset < 0x20 || offset >= 0x120 || (offset - 0x20) % 8 != 0 || note.texture_count >= std::size(note.textures)) continue;
+        const u32 slot = (offset - 0x20) / 8;
+        const u32 id = b.texture[slot] & 0xFFFFF;
+        if (!(b.texture_bound & (u64{1} << slot)) || id >= pool->entries.size()) continue;
+        const NvnDescriptorPool::Entry& entry = pool->entries[id];
+        const NvnTexture* texture = entry.object ? nvn_object_at<NvnTexture>(entry.object) : nullptr;
+        if (!texture) continue;
+        const ViewState v = decode_view_state(entry.state);
+        VkDiagCommand::Texture& t = note.textures[note.texture_count++];
+        t.stage = static_cast<u8>(nvn_stage);
+        t.slot = static_cast<u8>(slot);
+        t.id = texture->id;
+        t.format = v.has_format ? v.format : texture->format;
+        t.width = texture->width;
+        t.height = texture->height;
+        t.depth = texture->depth;
+        t.levels = static_cast<u8>(std::min<u32>(texture->levels, 255));
+        t.base_level = static_cast<u8>(v.has_levels ? std::min<u32>(v.base_level, 255) : 0);
+    }
+    if (nvn_stage == 1)
+        for (u32 bank = 3; bank < 18 && note.pixel_uniform_count < 3; ++bank)
+            if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.pixel_uniform[note.pixel_uniform_count++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size};
+}
+
 const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {
     const ShaderRow* row = d.program[stage];
     if (!row) vk_stop("draw", std::format("a draw with no {} stage bound", what));
@@ -1980,6 +2011,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         note.d = draw.mode;
         note.queue = q.index;
         note_bindings(note, d, 0, vertex);
+        note_textures(note, d, 0, vertex);
+        if (pixel) note_textures(note, d, 1, *pixel);
         const u64 seq = vk_diag_mark(cb, note);
         if (vk_diag_gpu_sync_on() || vk_diag_trace_on()) vk_diag_detail(seq, sync_detail(q, d, bindings, rows));
         vk_diag_trace(seq);
@@ -2054,6 +2087,7 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
         note.c = at[3];
         note.queue = q.index;
         note_bindings(note, d, 5, compute);
+        note_textures(note, d, 5, compute);
         const u64 seq = vk_diag_mark(cb, note);
         if (vk_diag_gpu_sync_on() || vk_diag_trace_on()) vk_diag_detail(seq, sync_detail(q, d, {&d.stage[5]}, {&compute}));
         vk_diag_trace(seq);

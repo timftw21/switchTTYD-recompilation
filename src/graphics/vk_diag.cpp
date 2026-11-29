@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "diagnostics/crash_ring.h"
+#include "graphics/nvn_objects.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
 
@@ -125,6 +126,34 @@ u64 crumb_seq(u32 low, u64 noted) {
     return seq;
 }
 
+// The command the breadcrumbs name as not finished, in full: the textures its stages bound (id, NVN format, size, levels) and the first 64 bytes of its uniform buffers as the
+// guest's memory holds them now (the game may have written them again since the command was recorded; a GPU-only pool's memory is what the game last wrote there).
+std::string hung_detail(const Note& n) {
+    const VkDiagCommand& c = n.command;
+    static const char* const stage_names[6] = {"vs", "ps", "gs", "tcs", "tes", "cs"};
+    std::string text;
+    for (u32 i = 0; i < c.texture_count; ++i) {
+        const VkDiagCommand::Texture& t = c.textures[i];
+        text += std::format(" {} slot {} = texture {} (NVN format {}, {}x{}x{}, {} levels, view from level {});", stage_names[t.stage < 6 ? t.stage : 0], t.slot, t.id, t.format, t.width, t.height, t.depth, t.levels, t.base_level);
+    }
+    auto heads = [&](const char* stage, const VkDiagCommand::Bound* list, u32 count) {
+        for (u32 i = 0; i < count; ++i) {
+            const u32 bytes = static_cast<u32>(std::min<u64>(list[i].size, 64)) & ~3u;
+            text += std::format(" {} c{} at 0x{:x}+0x{:x}:", stage, list[i].index, list[i].address, list[i].size);
+            const u32* words = bytes ? static_cast<const u32*>(nvn_gpu_memory(list[i].address, bytes)) : nullptr;
+            if (!words) {
+                text += " (not in a live pool);";
+                continue;
+            }
+            for (u32 w = 0; w < bytes / 4; ++w) text += std::format(" {:08x}", words[w]);
+            text += ";";
+        }
+    };
+    heads(std::string_view(c.kind) == "dispatch" ? "cs" : "vs", c.uniform, c.uniform_count);
+    heads("ps", c.pixel_uniform, c.pixel_uniform_count);
+    return text;
+}
+
 // The breadcrumbs as text, for the forensics file: per queue that has any, what the front end reached and what had finished, and the command that had not.
 std::string crumbs_text() {
     if (!g_crumbs.words) return {};
@@ -136,11 +165,13 @@ std::string crumbs_text() {
         text += std::format(" queue {}: the GPU's front end reached #{}; every command before #{} had finished, and #{} had not (when work was pending: in a hang, the hung command):", q, reached,
                             finished_before, finished_before);
         const Note& n = g_ring[finished_before % kRing];
-        text += n.seq == finished_before ? " " + describe(n) + ";" : " (no longer in the ring of notes);";
+        text += n.seq == finished_before ? " " + describe(n) + ";" + hung_detail(n) : " (no longer in the ring of notes);";
         if (reached > finished_before) text += std::format(" the {} after it were read ahead;", reached - finished_before);
     }
     return text.empty() ? " (no breadcrumb written yet)" : text;
 }
+
+std::atomic<bool> g_crumbs_written{false};  // the breadcrumbs went to the forensics file at a stall: the loss that follows does not write them again (the crash area is 8 KiB)
 
 // The stall gate (vk_diag.h): set by a queue's completion thread when the GPU has work and makes no progress, cleared when it moves again.
 std::atomic<bool> g_stalled{false};
@@ -151,7 +182,10 @@ void wait_while_stalled() {
     const std::string line = std::format("the GPU has made no progress for {} ms with work pending (at command {}, present {}): recording waits, so that a reset reaches the device-lost report and not "
                                          "a driver call\n", kVkDiagStallMs, g_seq.load(), g_present.load());
     crash_ring_append(line.c_str(), true);
-    if (g_crumbs.words) crash_ring_append(("GPU breadcrumbs at the stall:" + crumbs_text() + "\n").c_str(), true);  // host memory: no driver call
+    if (g_crumbs.words) {  // host memory: no driver call
+        crash_ring_append(("GPU breadcrumbs at the stall:" + crumbs_text() + "\n").c_str(), true);
+        g_crumbs_written.store(true);
+    }
     std::unique_lock lock(g_stall_lock);
     if (!g_stall_cv.wait_for(lock, std::chrono::seconds(10), [] { return !g_stalled.load(); }))
         crash_ring_append("the GPU stall lasted 10 s without a device loss being reported: recording goes on\n", true);
@@ -378,7 +412,7 @@ std::string vk_diag_note_device_lost(const char* where) {
     // (a driver that holds its lock while it resets) or the recording thread dies in the driver first.
     vk_diag_set_stalled(true);
     crash_ring_append(std::format("DEVICE_LOST seen at {} (last command noted {}, present {}): asking the driver for its report\n", where, g_seq.load(), g_present.load()).c_str(), true);
-    if (g_crumbs.words) crash_ring_append(("GPU breadcrumbs at the loss:" + crumbs_text() + "\n").c_str(), true);  // before any driver call (one crashed in its report, present 16278)
+    if (g_crumbs.words && !g_crumbs_written.exchange(true)) crash_ring_append(("GPU breadcrumbs at the loss:" + crumbs_text() + "\n").c_str(), true);  // before any driver call (one crashed in its report, present 16278)
     const std::string report = vk_diag_device_lost_report();
     const std::string line = std::format("DEVICE_LOST at {} (last command noted {}):{}\n", where, g_seq.load(), report);
     crash_ring_append(line.c_str(), true);
@@ -393,7 +427,6 @@ std::string vk_diag_device_lost_report() {
     static std::mutex lock;
     std::lock_guard guard(lock);
     std::string text;
-    if (g_crumbs.words) text += " breadcrumbs:" + crumbs_text();
     u64 low = ~u64{0}, high = 0;
     if (v.checkpoints && vkGetQueueCheckpointDataNV) {
         u32 count = 0;
