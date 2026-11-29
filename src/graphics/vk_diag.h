@@ -41,8 +41,8 @@ struct VkDiagCommand {
     };
     Texture textures[6];
     u32 texture_count = 0;
-    Bound pixel_uniform[3];
-    u32 pixel_uniform_count = 0;
+    Bound stage_uniform[2][8];  // every uniform buffer the first stage [0] (vertex or compute) and the pixel stage [1] read, written in full to gpu-hang.txt at a hang
+    u32 stage_uniform_count[2] = {};
 };
 
 // Notes a command about to be recorded into `cb` and sets the checkpoint that follows it; returns its number (1 on).

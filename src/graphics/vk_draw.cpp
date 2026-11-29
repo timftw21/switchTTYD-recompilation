@@ -1587,9 +1587,9 @@ void note_textures(VkDiagCommand& note, DrawState& d, u32 nvn_stage, const Shade
         t.levels = static_cast<u8>(std::min<u32>(texture->levels, 255));
         t.base_level = static_cast<u8>(v.has_levels ? std::min<u32>(v.base_level, 255) : 0);
     }
-    if (nvn_stage == 1)
-        for (u32 bank = 3; bank < 18 && note.pixel_uniform_count < 3; ++bank)
-            if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.pixel_uniform[note.pixel_uniform_count++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size};
+    const u32 which = nvn_stage == 1 ? 1 : 0;
+    for (u32 bank = 3; bank < 18 && note.stage_uniform_count[which] < 8; ++bank)
+        if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.stage_uniform[which][note.stage_uniform_count[which]++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size};
 }
 
 const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {

@@ -550,6 +550,19 @@ Addresses are sdk offsets unless they name main.
     report now also names the hung command's textures (id, format, size,
     levels) and the first 64 bytes of its uniform buffers. The driver's
     `VK_EXT_device_fault` query crashed it again (after the checkpoints).
+  - The second pin (present 1,108): the same draw, the first of the 13
+    quads; slot 0 was texture 7794 (NVN format 78, 84x106, 7 levels), so a
+    right size query bounds the march near 76 to 95 steps. With Maxwell's
+    FMNMX (the operand that is not NaN) the bound stays finite whatever the
+    uniforms hold, and both loops (0x778 to 0x838 and 0x890 to 0x950: the
+    disassembly prints branch targets 0x80 low) end; only a NaN or a bound of
+    2^24 or more runs them away. Words 6, 7, 14 and 15 of the vertex stage's
+    c7 held odd values (0x0d5ff337, 0x1ce4010f, 0x3426f237, 0xf0f0fe40)
+    where another draw of the same layout has zeros, and the bound reads
+    c7[0xb8], past the 64 bytes kept. A stall now writes
+    `data/local/reports/gpu-hang.txt`: every uniform buffer of the hung
+    command in full, and whether its pool is CPU-visible (the GPU reads those
+    bytes) or device-local.
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present

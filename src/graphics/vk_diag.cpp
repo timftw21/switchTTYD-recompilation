@@ -126,8 +126,10 @@ u64 crumb_seq(u32 low, u64 noted) {
     return seq;
 }
 
-// The command the breadcrumbs name as not finished, in full: the textures its stages bound (id, NVN format, size, levels) and the first 64 bytes of its uniform buffers as the
-// guest's memory holds them now (the game may have written them again since the command was recorded; a GPU-only pool's memory is what the game last wrote there).
+fs::path g_reports_dir;  // data/local/reports (vk_diag_gpu_sync_start)
+
+// The command the breadcrumbs name as not finished: the textures its stages bound (id, NVN format, size, levels), for the forensics line. Its uniform buffers go to
+// gpu-hang.txt in full (write_hang_file): the forensics file's crash area is 8 KiB.
 std::string hung_detail(const Note& n) {
     const VkDiagCommand& c = n.command;
     static const char* const stage_names[6] = {"vs", "ps", "gs", "tcs", "tes", "cs"};
@@ -136,22 +138,43 @@ std::string hung_detail(const Note& n) {
         const VkDiagCommand::Texture& t = c.textures[i];
         text += std::format(" {} slot {} = texture {} (NVN format {}, {}x{}x{}, {} levels, view from level {});", stage_names[t.stage < 6 ? t.stage : 0], t.slot, t.id, t.format, t.width, t.height, t.depth, t.levels, t.base_level);
     }
-    auto heads = [&](const char* stage, const VkDiagCommand::Bound* list, u32 count) {
-        for (u32 i = 0; i < count; ++i) {
-            const u32 bytes = static_cast<u32>(std::min<u64>(list[i].size, 64)) & ~3u;
-            text += std::format(" {} c{} at 0x{:x}+0x{:x}:", stage, list[i].index, list[i].address, list[i].size);
-            const u32* words = bytes ? static_cast<const u32*>(nvn_gpu_memory(list[i].address, bytes)) : nullptr;
+    return text;
+}
+
+// gpu-hang.txt: the hung command and every uniform buffer its stages read, word by word, as the guest's memory holds them at the stall, and whether that memory is the GPU's own
+// (a CPU-visible pool: imported, the GPU reads these very bytes) or a device-local pool's (the GPU has its own copy). The words the game may have written since the command was
+// recorded are the only difference from what the GPU read. A plain file: the process is alive at a stall.
+void write_hang_file(const Note& n) {
+    if (g_reports_dir.empty()) return;
+    const fs::path path = g_reports_dir / "gpu-hang.txt";
+    std::FILE* f = std::fopen(display(path).c_str(), "wb");
+    if (!f) return;
+    const VkDiagCommand& c = n.command;
+    std::fprintf(f, "The command the GPU did not finish (GPU breadcrumbs): %s\n", describe(n).c_str());
+    std::fprintf(f, "textures:%s\n", hung_detail(n).c_str());
+    const bool dispatch = std::string_view(c.kind) == "dispatch";
+    for (u32 s = 0; s < 2; ++s)
+        for (u32 i = 0; i < c.stage_uniform_count[s]; ++i) {
+            const VkDiagCommand::Bound& b = c.stage_uniform[s][i];
+            const u32 bytes = static_cast<u32>(std::min<u64>(b.size, 0x1000)) & ~3u;
+            const bool shared = bytes && nvn_gpu_to_host(b.address, bytes);
+            std::fprintf(f, "\n%s c%u at 0x%llx, 0x%llx bytes (%s):\n", s == 0 ? (dispatch ? "compute" : "vertex") : "pixel", b.index, static_cast<unsigned long long>(b.address), static_cast<unsigned long long>(b.size),
+                         shared ? "a CPU-visible pool: the GPU reads these bytes" : "a device-local pool: the GPU reads its own copy");
+            const u32* words = bytes ? static_cast<const u32*>(nvn_gpu_memory(b.address, bytes)) : nullptr;
             if (!words) {
-                text += " (not in a live pool);";
+                std::fprintf(f, "  (not in a live pool)\n");
                 continue;
             }
-            for (u32 w = 0; w < bytes / 4; ++w) text += std::format(" {:08x}", words[w]);
-            text += ";";
+            for (u32 w = 0; w < bytes / 4; ++w) {
+                if (w % 8 == 0) std::fprintf(f, "  %04x:", w * 4);
+                float v;
+                std::memcpy(&v, &words[w], 4);
+                std::fprintf(f, " %08x(%g)", words[w], static_cast<double>(v));
+                if (w % 8 == 7 || w + 1 == bytes / 4) std::fprintf(f, "\n");
+            }
         }
-    };
-    heads(std::string_view(c.kind) == "dispatch" ? "cs" : "vs", c.uniform, c.uniform_count);
-    heads("ps", c.pixel_uniform, c.pixel_uniform_count);
-    return text;
+    std::fclose(f);
+    crash_ring_append(std::format("the hung command's uniform buffers, word by word: {}\n", display(path)).c_str(), true);
 }
 
 // The breadcrumbs as text, for the forensics file: per queue that has any, what the front end reached and what had finished, and the command that had not.
@@ -185,6 +208,12 @@ void wait_while_stalled() {
     if (g_crumbs.words) {  // host memory: no driver call
         crash_ring_append(("GPU breadcrumbs at the stall:" + crumbs_text() + "\n").c_str(), true);
         g_crumbs_written.store(true);
+        const u64 noted = g_seq.load();
+        for (u32 q = 0; q < kCrumbQueues; ++q)
+            if (const u64 hung = crumb_seq(g_crumbs.words[2 * q + 1], noted); hung && g_ring[hung % kRing].seq == hung) {
+                write_hang_file(g_ring[hung % kRing]);
+                break;
+            }
     }
     std::unique_lock lock(g_stall_lock);
     if (!g_stall_cv.wait_for(lock, std::chrono::seconds(10), [] { return !g_stalled.load(); }))
@@ -313,6 +342,7 @@ void vk_diag_gpu_sync_start(const NvnOptions& options) {
     g_trace.from = options.trace_from;
     g_trace.to = options.trace_to;
     g_trace.stage = options.trace_stage;
+    if (!options.crash_file.empty()) g_reports_dir = options.crash_file.parent_path();
     if (g_trace.from) g_trace.file = std::fopen(display(options.crash_file.parent_path() / "command-trace.txt").c_str(), "wb");
 }
 
