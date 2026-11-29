@@ -198,6 +198,13 @@ struct TranslateOptions {
     // programs: the pixel stage's read of it does not matter, or the console gives it whatever the slot held), Vulkan's interface match needs the output to exist: bit n of
     // `zero_outputs` declares location n an output and sets it to 0.0 before the code runs. Zero is the plain module, byte for byte.
     u32 zero_outputs = 0;
+    // The sampled arrays are declared with a float sampled type, and Vulkan wants the type to match the format's numeric type: on the console the texture's format decides, so
+    // one stage can read float and integer textures. Bit i of `unsigned_textures` / `signed_textures` says the texture the draw binds at handle slot i (bank 2 byte 0x20 + 8 i)
+    // has a UINT / SINT format: the samples and fetches through that slot's handle read it through an image of that sampled type, declared on the same binding (aliasing a
+    // binding with another sampled type is allowed), and the results are the integers' bits, as the hardware delivers them. The runtime asks for this variant per draw
+    // (vk_shaders.cpp); both zero is the plain module, byte for byte.
+    u32 unsigned_textures = 0;
+    u32 signed_textures = 0;
 };
 
 struct TranslateResult {

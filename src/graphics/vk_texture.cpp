@@ -248,6 +248,16 @@ bool vk_format_is_integer(VkFormat f) {
     }
 }
 
+bool vk_format_is_signed_integer(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+            return true;
+        default: return false;
+    }
+}
+
 const char* vk_integer_format_name(VkFormat f) {
     switch (f) {
 #define NAME(x) \

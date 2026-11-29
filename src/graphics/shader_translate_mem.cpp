@@ -70,21 +70,35 @@ u32 Tx::lane_id() {
     return builtin_u32(spv::BuiltIn::SubgroupLocalInvocationId, lane_var);
 }
 
-u32 Tx::image_type(u32 dim) {
+u32 Tx::image_type(u32 dim, int kind) {
     static const spv::Dim dims[6] = {spv::Dim::Dim1D, spv::Dim::Dim2D, spv::Dim::Dim2D, spv::Dim::Dim3D, spv::Dim::Cube, spv::Dim::Cube};
     static const u32 arrayed[6] = {0, 0, 1, 0, 0, 1};
-    // Depth 2 (no indication): one declaration serves plain sampling and depth-compare sampling of the same descriptor.
+    // Depth 2 (no indication): one declaration serves plain sampling and depth-compare sampling of the same descriptor. An integer texture is never a depth texture.
+    if (kind != 0) return m.type_image(kind == 1 ? t_u32 : t_s32, dims[dim], 0, arrayed[dim], 0, 1, spv::ImageFormat::Unknown);
     return m.type_image(t_f32, dims[dim], 2, arrayed[dim], 0, 1, spv::ImageFormat::Unknown);
 }
 
-// A texture handle's image of descriptor array `dim`: the index is the handle's texture id (low 20 bits), non-uniform (it differs between invocations).
+int Tx::texture_kind(u32 handle) {
+    if (!options.unsigned_textures && !options.signed_textures) return 0;
+    const auto it = c2_static_offsets.find(handle);
+    if (it == c2_static_offsets.end() || it->second < 0x20 || it->second >= 0x120 || (it->second - 0x20) % 8 != 0) return 0;
+    const u32 slot = (it->second - 0x20) / 8;
+    if ((options.unsigned_textures >> slot) & 1) return 1;
+    if ((options.signed_textures >> slot) & 1) return 2;
+    return 0;
+}
+
+// A texture handle's image of descriptor array `dim`: the index is the handle's texture id (low 20 bits), non-uniform (it differs between invocations). The image's sampled type
+// is the texture's (texture_kind): an integer texture is read through a second variable on the same binding.
 u32 Tx::image_of(u32 dim, u32 handle) {
-    if (!sampled_var[dim]) {
-        const u32 array = m.type_runtime_array(image_type(dim));
-        sampled_var[dim] = m.global_variable(m.type_pointer(spv::StorageClass::UniformConstant, array), spv::StorageClass::UniformConstant);
-        m.decorate(sampled_var[dim], spv::Decoration::DescriptorSet, {0});
-        m.decorate(sampled_var[dim], spv::Decoration::Binding, {dim});
-        interface_ids.push_back(sampled_var[dim]);
+    const int kind = texture_kind(handle);
+    u32& var = kind == 0 ? sampled_var[dim] : sampled_int_var[kind - 1][dim];
+    if (!var) {
+        const u32 array = m.type_runtime_array(image_type(dim, kind));
+        var = m.global_variable(m.type_pointer(spv::StorageClass::UniformConstant, array), spv::StorageClass::UniformConstant);
+        m.decorate(var, spv::Decoration::DescriptorSet, {0});
+        m.decorate(var, spv::Decoration::Binding, {dim});
+        interface_ids.push_back(var);
         m.capability(spv::Capability::RuntimeDescriptorArray);
         m.capability(spv::Capability::ShaderNonUniform);
         m.capability(spv::Capability::SampledImageArrayDynamicIndexing);
@@ -98,8 +112,8 @@ u32 Tx::image_of(u32 dim, u32 handle) {
         index = clamp_index(index, kSampledArrayCount - 1, 1);
     }
     m.decorate(index, spv::Decoration::NonUniform);
-    const u32 image = image_type(dim);
-    const u32 chain = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::UniformConstant, image), {sampled_var[dim], index});
+    const u32 image = image_type(dim, kind);
+    const u32 chain = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::UniformConstant, image), {var, index});
     m.decorate(chain, spv::Decoration::NonUniform);
     const u32 loaded = m.op(spv::Op::OpLoad, image, {chain});
     m.decorate(loaded, spv::Decoration::NonUniform);
@@ -121,7 +135,7 @@ u32 Tx::sampled_image_of(u32 dim, u32 handle) {
     m.decorate(chain, spv::Decoration::NonUniform);
     const u32 sampler = m.op(spv::Op::OpLoad, m.type_sampler(), {chain});
     m.decorate(sampler, spv::Decoration::NonUniform);
-    const u32 combined = m.op(spv::Op::OpSampledImage, m.type_sampled_image(image_type(dim)), {image, sampler});
+    const u32 combined = m.op(spv::Op::OpSampledImage, m.type_sampled_image(image_type(dim, texture_kind(handle))), {image, sampler});
     m.decorate(combined, spv::Decoration::NonUniform);
     return combined;
 }

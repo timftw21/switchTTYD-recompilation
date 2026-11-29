@@ -198,7 +198,10 @@ u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
     std::vector<u32>* seen = bank == 0 ? &result.iface.c0_offsets : (bank == 2 ? &result.iface.c2_offsets : nullptr);
     if (seen && std::find(seen->begin(), seen->end(), byte_offset) == seen->end()) seen->push_back(byte_offset);
     const u32 word = bank_load(bank, cu(byte_offset));
-    if (bank == 2) c2_static_ids.insert(word);  // a handle the runtime wrote at this offset and checked (the bounds hardening trusts it)
+    if (bank == 2) {
+        c2_static_ids.insert(word);  // a handle the runtime wrote at this offset and checked (the bounds hardening trusts it)
+        c2_static_offsets[word] = byte_offset;  // where it was read (TranslateOptions::unsigned_textures names slots by offset)
+    }
     return word;
 }
 

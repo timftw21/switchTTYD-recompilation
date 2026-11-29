@@ -36,7 +36,7 @@ struct Shaders {
         const ShaderRow* row;
     };
     std::unordered_map<u64, Resolved> by_address;
-    std::map<std::tuple<const ShaderRow*, u32, u32, u32>, std::unique_ptr<ShaderRow>> variants;  // vertex stages with integer inputs (under `lock`)
+    std::map<std::tuple<const ShaderRow*, u32, u32, u32, u32, u32>, std::unique_ptr<ShaderRow>> variants;  // stages with integer vertex inputs or integer textures (under `lock`)
     u64 variant_count = 0;
     // the workers
     std::mutex lock;
@@ -152,6 +152,8 @@ bool translate_variant(const ShaderRow& row, std::vector<u32>& spirv, std::strin
     options.unsigned_inputs = row.variant_unsigned;
     options.signed_inputs = row.variant_signed;
     options.zero_outputs = row.variant_zero_outputs;
+    options.unsigned_textures = row.variant_unsigned_textures;
+    options.signed_textures = row.variant_signed_textures;
     if (probe) {  // run --probe: the offset is the address the disassembly prints less the code's start
         options.probe_offset = static_cast<s32>(nvn_options().probe_address) - static_cast<s32>(stage.code_start);
         options.probe_register = nvn_options().probe_register;
@@ -197,7 +199,7 @@ void make_object(Shaders& s, ShaderRow& row) {
         std::vector<u32> spirv;
         if (probe) {
             translate_variant(row, spirv, error, true);
-        } else if (row.variant_unsigned || row.variant_signed || row.variant_zero_outputs) {
+        } else if (row.variant_unsigned || row.variant_signed || row.variant_zero_outputs || row.variant_unsigned_textures || row.variant_signed_textures) {
             translate_variant(row, spirv, error);
         } else {
             try {
@@ -443,15 +445,17 @@ VkShaderEXT vk_shader_object(const ShaderRow& const_row, bool wait) {
     return row.object;
 }
 
-const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_mask, u32 signed_mask, u32 zero_outputs) {
-    if (unsigned_mask == 0 && signed_mask == 0 && zero_outputs == 0) return base;
+const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_mask, u32 signed_mask, u32 zero_outputs, u32 unsigned_textures, u32 signed_textures) {
+    if (unsigned_mask == 0 && signed_mask == 0 && zero_outputs == 0 && unsigned_textures == 0 && signed_textures == 0) return base;
     Shaders& s = shaders();
     std::lock_guard guard(s.lock);
-    const auto key = std::make_tuple(&base, unsigned_mask, signed_mask, zero_outputs);
+    const auto key = std::make_tuple(&base, unsigned_mask, signed_mask, zero_outputs, unsigned_textures, signed_textures);
     if (const auto it = s.variants.find(key); it != s.variants.end()) return *it->second;
     auto row = std::make_unique<ShaderRow>();
     row->base_hash = base.hash;
+    // the name of the binary cache file: a vertex variant's as before; integer textures add their slots
     row->hash = std::format("{}-u{:x}s{:x}z{:x}", base.hash, unsigned_mask, signed_mask, zero_outputs);
+    if (unsigned_textures || signed_textures) row->hash += std::format("-tu{:x}ts{:x}", unsigned_textures, signed_textures);
     row->kind = base.kind;
     row->translated = base.translated;
     row->blob_bytes = base.blob_bytes;
@@ -470,6 +474,9 @@ const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_ma
     row->variant_unsigned = unsigned_mask;
     row->variant_signed = signed_mask;
     row->variant_zero_outputs = zero_outputs;
+    row->variant_unsigned_textures = unsigned_textures;
+    row->variant_signed_textures = signed_textures;
+    for (u32 i = 0; i < 3; ++i) row->group[i] = base.group[i];  // a compute stage's workgroup size (its specialization constants, and its binary's name)
     ++s.variant_count;
     return *s.variants.emplace(key, std::move(row)).first->second;
 }

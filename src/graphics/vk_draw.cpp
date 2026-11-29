@@ -309,6 +309,24 @@ Registered registered_texture(DrawState& d, u32 id, const char* what) {
     return registered_entry(entry, texture);
 }
 
+// The bound texture slots of a stage whose texture has an integer format (bit i: the handle at bank 2 byte 0x20 + 8 i), unsigned and signed. The stage runs as the variant that
+// reads those slots as integers (TranslateOptions::unsigned_textures): the sampled arrays are float arrays, and Vulkan wants the sampled type to match the format. Only
+// handles the stage reads at a constant offset of bank 2 count; an integer texture reached any other way still stops the run in bind_handles (the game sampled an R32_UINT
+// texture at present 12247 of a play session, 2026-11-29).
+void integer_textures(DrawState& d, const StageBinding& binding, const ShaderRow& row, u32& unsigned_mask, u32& signed_mask) {
+    unsigned_mask = signed_mask = 0;
+    for (const u32 offset : row.c2) {
+        if (offset < 0x20 || offset >= 0x120 || (offset - 0x20) % 8 != 0) continue;
+        const u32 slot = (offset - 0x20) / 8;
+        if (!(binding.texture_bound & (u64{1} << slot))) continue;
+        const Registered r = registered_texture(d, binding.texture[slot] & 0xFFFFF, "a texture handle");
+        VkFormatInfo info;
+        std::string why;
+        if (!vk_format_info(r.view.format ? r.view.format : r.texture->format, info, why) || !vk_format_is_integer(info.format)) continue;
+        (vk_format_is_signed_integer(info.format) ? signed_mask : unsigned_mask) |= 1u << slot;
+    }
+}
+
 VkSampler sampler_for(Globals& g, const u8* state) {
     const u64 key = hash_bytes(state, 48);
     if (const auto it = g.sampler_cache.find(key); it != g.sampler_cache.end()) return it->second;
@@ -653,12 +671,13 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
         u32 id;
         bool image;
         const ShaderRow* row;  // the stage that names it (for the messages of a stop)
+        size_t stage;          // its index in `stages` and `rows`
     };
     std::vector<Item> items;
     for (size_t s = 0; s < stages.size(); ++s) {
         const StageUse use = handles_used(*stages[s], *rows[s]);
-        for (const u32 h : use.textures) items.push_back({h & 0xFFFFF, false, rows[s]});
-        for (const u32 h : use.images) items.push_back({h & 0xFFFFF, true, rows[s]});
+        for (const u32 h : use.textures) items.push_back({h & 0xFFFFF, false, rows[s], s});
+        for (const u32 h : use.images) items.push_back({h & 0xFFFFF, true, rows[s], s});
     }
     // the samplers first (nothing to prepare)
     for (size_t s = 0; s < stages.size(); ++s) {
@@ -682,14 +701,21 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
                                            item.row->hash.substr(0, 12), item.row->c2_indirect ? "with a" : "without a"));
         textures.emplace_back(registered_texture(d, item.id, item.image ? "an image handle" : "a texture handle"), item.image);
     }
-    // The sampled arrays are float arrays (the translator reads every texture as float): an integer-format texture sampled through them is not read right, so it stops the run by name.
+    // The sampled arrays are float arrays: an integer-format texture is read right only by a stage that runs as the variant reading its slot as integers (integer_textures).
+    // One reached another way (a register offset into bank 2) is not read right, so it stops the run by name.
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto& [r, image] = textures[i];
         if (image) continue;
         VkFormatInfo format_info;
         std::string why;
-        if (vk_format_info(r.view.format ? r.view.format : r.texture->format, format_info, why) && vk_format_is_integer(format_info.format))
-            vk_stop("texture", std::format("stage {} samples integer texture {} (handle id {}, NVN format {}, Vulkan {}): the translator has no integer sampling", items[i].row->hash.substr(0, 12), r.texture->id,
+        if (!vk_format_info(r.view.format ? r.view.format : r.texture->format, format_info, why) || !vk_format_is_integer(format_info.format)) continue;
+        const ShaderRow& row = *items[i].row;
+        const u32 covered = row.variant_unsigned_textures | row.variant_signed_textures;
+        bool read_as_integer = false;
+        for (u32 slot = 0; slot < 32; ++slot)
+            if (((covered >> slot) & 1) && (stages[items[i].stage]->texture[slot] & 0xFFFFF) == items[i].id) read_as_integer = true;
+        if (!read_as_integer)
+            vk_stop("texture", std::format("stage {} samples integer texture {} (handle id {}, NVN format {}, Vulkan {}) through a handle that is not a bound slot it reads at a constant offset: the translator reads it as float", row.hash.substr(0, 12), r.texture->id,
                                            items[i].id, r.view.format ? r.view.format : r.texture->format, vk_integer_format_name(format_info.format)));
     }
     bool needs = false;
@@ -1881,23 +1907,31 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     const u32 missing_outputs = pixel && !tess_eval ? pixel->input_locations & ~vertex.output_locations : 0;
     for (u32 location = 0; location < 32; ++location)
         if ((missing_outputs >> location) & 1) note_value("pixel input the vertex stage does not write (location)", location);
-    const VkShaderEXT vertex_object = vk_shader_object(vk_shader_vertex_variant(vertex, unsigned_inputs, signed_inputs, missing_outputs), true);
-    const VkShaderEXT pixel_object = pixel ? vk_shader_object(*pixel, true) : VK_NULL_HANDLE;
-    const VkShaderEXT tess_eval_object = tess_eval ? vk_shader_object(*tess_eval, true) : VK_NULL_HANDLE;
+    // Each stage that reads an integer texture through a bound handle runs as the variant that reads that slot as integers (integer_textures).
+    u32 vertex_tu = 0, vertex_ts = 0, pixel_tu = 0, pixel_ts = 0, tess_tu = 0, tess_ts = 0;
+    integer_textures(d, d.stage[0], vertex, vertex_tu, vertex_ts);
+    if (pixel) integer_textures(d, d.stage[1], *pixel, pixel_tu, pixel_ts);
+    if (tess_eval) integer_textures(d, d.stage[4], *tess_eval, tess_tu, tess_ts);
+    const ShaderRow& vertex_row = vk_shader_vertex_variant(vertex, unsigned_inputs, signed_inputs, missing_outputs, vertex_tu, vertex_ts);
+    const ShaderRow* pixel_row = pixel ? &vk_shader_texture_variant(*pixel, pixel_tu, pixel_ts) : nullptr;
+    const ShaderRow* tess_eval_row = tess_eval ? &vk_shader_texture_variant(*tess_eval, tess_tu, tess_ts) : nullptr;
+    const VkShaderEXT vertex_object = vk_shader_object(vertex_row, true);
+    const VkShaderEXT pixel_object = pixel ? vk_shader_object(*pixel_row, true) : VK_NULL_HANDLE;
+    const VkShaderEXT tess_eval_object = tess_eval ? vk_shader_object(*tess_eval_row, true) : VK_NULL_HANDLE;
     const VkShaderEXT tess_control_object = tess_eval ? tess_control_object_for(d.patch_size, tess_eval->input_locations) : VK_NULL_HANDLE;
     const_cast<ShaderRow&>(vertex).draws++;
     if (pixel) const_cast<ShaderRow&>(*pixel).draws++;
     if (tess_eval) const_cast<ShaderRow&>(*tess_eval).draws++;
     Globals& g = globals();
     std::vector<const StageBinding*> bindings{&d.stage[0]};
-    std::vector<const ShaderRow*> rows{&vertex};
+    std::vector<const ShaderRow*> rows{&vertex_row};  // the rows the draw runs (a variant carries its base's banks and handles)
     if (tess_eval) {
         bindings.push_back(&d.stage[4]);
-        rows.push_back(tess_eval);
+        rows.push_back(tess_eval_row);
     }
     if (pixel) {
         bindings.push_back(&d.stage[1]);
-        rows.push_back(pixel);
+        rows.push_back(pixel_row);
     }
     {
         PerfScope zone(PerfZone::VkDescriptors);
@@ -1974,13 +2008,16 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
         return;
     }
     DrawState& d = q.record->draw;
-    const ShaderRow& compute = require_stage(d, 5, "compute");
+    const ShaderRow& compute_base = require_stage(d, 5, "compute");
     {
         std::lock_guard lock(stats().lock);
         ++stats().dispatches;
     }
+    u32 compute_tu = 0, compute_ts = 0;
+    integer_textures(d, d.stage[5], compute_base, compute_tu, compute_ts);
+    const ShaderRow& compute = vk_shader_texture_variant(compute_base, compute_tu, compute_ts);  // integer textures through bound handles: the variant that reads them as integers
     const VkShaderEXT object = vk_shader_object(compute, true);
-    const_cast<ShaderRow&>(compute).draws++;
+    const_cast<ShaderRow&>(compute_base).draws++;
     Globals& g = globals();
     vk_end_rendering(q);
     {

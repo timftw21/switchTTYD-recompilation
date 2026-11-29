@@ -92,11 +92,20 @@ u32 emit(Tx& t, const Request& r) {
         t.note_unsupported(std::format("{}: a texture offset from a register that is not a known constant", shader_op_name(*t.inst)));
         return t.m.constant_composite(t.t_v4f32, {t.f_zero, t.f_zero, t.f_zero, t.f_zero});
     }
+    // An integer texture (TranslateOptions::unsigned_textures): the instruction returns a vector of its sampled type, made a vec4 of floats with the same bits (the registers hold
+    // the bits; st_reg_f stores them unchanged).
+    const int kind = t.texture_kind(r.handle);
+    const u32 result_type = kind == 0 ? t.t_v4f32 : t.m.type_vector(kind == 1 ? t.t_u32 : t.t_s32, 4);
+    auto as_float_bits = [&](u32 value) { return kind == 0 ? value : t.m.op(spv::Op::OpBitcast, t.t_v4f32, {value}); };
+    if (kind != 0 && r.dref) {
+        t.note_unsupported(std::format("{}: a depth compare on an integer texture", shader_op_name(*t.inst)));
+        return t.m.constant_composite(t.t_v4f32, {t.f_zero, t.f_zero, t.f_zero, t.f_zero});
+    }
     if (r.fetch) {
         const u32 image = t.image_of(r.dim, r.handle);
         std::vector<u32> ops{image, coord, 0x2u | (const_offset ? 0x8u : 0u), r.lod ? r.lod : t.c0};
         if (const_offset) ops.push_back(const_offset);
-        return t.m.op(spv::Op::OpImageFetch, t.t_v4f32, ops);
+        return as_float_bits(t.m.op(spv::Op::OpImageFetch, result_type, ops));
     }
     const u32 combined = t.sampled_image_of(r.dim, r.handle);
     if (r.gather) {
@@ -107,7 +116,7 @@ u32 emit(Tx& t, const Request& r) {
             ops.push_back(const_offset ? 0x8u : 0x10u);
             ops.push_back(const_offset ? const_offset : offset);
         }
-        return t.m.op(r.dref ? spv::Op::OpImageDrefGather : spv::Op::OpImageGather, t.t_v4f32, ops);
+        return as_float_bits(t.m.op(r.dref ? spv::Op::OpImageDrefGather : spv::Op::OpImageGather, result_type, ops));
     }
     const bool fragment = t.stage.kind == ShaderKind::Pixel;
     Lod mode = r.lod_mode;
@@ -131,8 +140,8 @@ u32 emit(Tx& t, const Request& r) {
     if (const_offset) ops.push_back(const_offset);
     const spv::Op op = r.dref ? (explicit_lod ? spv::Op::OpImageSampleDrefExplicitLod : spv::Op::OpImageSampleDrefImplicitLod)
                               : (explicit_lod ? spv::Op::OpImageSampleExplicitLod : spv::Op::OpImageSampleImplicitLod);
-    const u32 result = t.m.op(op, r.dref ? t.t_f32 : t.t_v4f32, ops);
-    if (!r.dref) return result;
+    const u32 result = t.m.op(op, r.dref ? t.t_f32 : result_type, ops);
+    if (!r.dref) return as_float_bits(result);
     return t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {result, result, result, result});
 }
 
@@ -357,9 +366,16 @@ void op_tld4(Tx& t, const MxInst& i) {
     const u32 x = t.ld_reg_f(i.ra()), y = t.ld_reg_f(i.ra() == kMxRZ ? kMxRZ : i.ra() + 1);
     const u32 coord = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2f32, {x, y});
     const u32 combined = t.sampled_image_of(D2, r.handle);
+    // an integer texture (TranslateOptions::unsigned_textures): gathered as its sampled type, kept as the same bits
+    const int kind = t.texture_kind(r.handle);
+    const u32 gather_type = kind == 0 ? t.t_v4f32 : t.m.type_vector(kind == 1 ? t.t_u32 : t.t_s32, 4);
+    auto gather = [&](std::vector<u32> ops) {
+        const u32 value = t.m.op(spv::Op::OpImageGather, gather_type, ops);
+        return kind == 0 ? value : t.m.op(spv::Op::OpBitcast, t.t_v4f32, {value});
+    };
     u32 result;
     if (offset_mode == 0) {
-        result = t.m.op(spv::Op::OpImageGather, t.t_v4f32, {combined, coord, t.cu(component)});
+        result = gather({combined, coord, t.cu(component)});
     } else {
         t.m.capability(spv::Capability::ImageGatherExtended);
         u32 texel[4];
@@ -368,7 +384,7 @@ void op_tld4(Tx& t, const MxInst& i) {
             const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
             const u32 ox = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6))), oy = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)));
             const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
-            const u32 gathered = t.m.op(spv::Op::OpImageGather, t.t_v4f32, {combined, coord, t.cu(component), 0x10u, offset});
+            const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
             texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, j});
         }
         result = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {texel[0], texel[1], texel[2], texel[3]});

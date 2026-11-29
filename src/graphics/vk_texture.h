@@ -44,6 +44,7 @@ bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why);
 // The Vulkan format of a vertex attribute's NVN format, from the driver's table (its hardware attribute format word); `integer` for the SINT and UINT types.
 bool vk_vertex_format(u32 nvn_format, VkFormat& out, bool& integer, std::string& why);
 bool vk_format_is_integer(VkFormat format);  // an unsigned or signed integer colour format (UINT and SINT): a shader's float inputs and the float texture arrays cannot take it
+bool vk_format_is_signed_integer(VkFormat format);  // of those, the SINT ones
 const char* vk_integer_format_name(VkFormat format);  // its Vulkan name without the prefix (R8G8B8A8_UINT), for the message that stops a run that samples one
 
 // Every row of the NVN-format table against the driver's own entry: the ids that disagree, each with a reason (the vulkan self-test asserts none do).

@@ -590,6 +590,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     std::vector<std::string> create_failures;
     u64 flush_stages = 0, flush_bytes_tracked = 0, flush_bytes_plain = 0, flush_objects_plain = 0, flush_failed_plain = 0;
     double flush_seconds_tracked = 0, flush_seconds_plain = 0;
+    u64 integer_variants_valid = 0, integer_variants_invalid = 0;  // a targeted run (--only): the integer-texture variants
+    std::vector<std::string> integer_variant_messages;
 
     // The records (shader_record.h): validated modules, and created ones. A salted run is a measurement of cold work: it reads and writes no record.
     // (`--full` with `--only` would replace the record by the few stages of the run: it neither reads nor writes one then)
@@ -745,6 +747,23 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                         if (creator) pending.push_back({compiler->submit(row.kind, std::move(u.spirv)), module_hash, blob.hash.substr(0, 12), true});
                     }
                 }
+                if (!options.only.empty()) {
+                    // A targeted run also builds the integer-texture variants the runtime asks for (TranslateOptions::unsigned_textures): every texture slot the stage reads at
+                    // a constant offset of bank 2, read as unsigned and then as signed integers, validated like the module itself.
+                    u32 slots = 0;
+                    for (const u32 offset : r.iface.c2_offsets)
+                        if (offset >= 0x20 && offset < 0x120 && (offset - 0x20) % 8 == 0) slots |= 1u << ((offset - 0x20) / 8);
+                    for (int sign = 0; slots && sign < 2; ++sign) {
+                        TranslateOptions variant = topt;
+                        (sign ? variant.signed_textures : variant.unsigned_textures) = slots;
+                        TranslateResult v = translate_shader(stage, variant);
+                        std::string vmessage;
+                        bool vavailable = true;
+                        const bool vvalid = v.ok && spirv_validate(v.spirv, vmessage, vavailable);
+                        ++(vvalid ? integer_variants_valid : integer_variants_invalid);
+                        if (!vvalid && integer_variant_messages.size() < 10) integer_variant_messages.push_back(std::format("{} {}: {}", blob.hash.substr(0, 12), sign ? "signed" : "unsigned", v.ok ? vmessage : v.error));
+                    }
+                }
                 while (pending.size() > 24) settle_front();
                 row.ok = true;
                 ++translated;
@@ -836,7 +855,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     std::vector<std::pair<std::string, Queue>> ranked(queue.begin(), queue.end());
     std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second.stages != b.second.stages ? a.second.stages > b.second.stages : a.first < b.first; });
     const double total_seconds = std::chrono::duration<double>(Clock::now() - started).count();
-    const bool ok = validator_available && invalid == 0 && malformed == 0 && blocked == 0;
+    const bool ok = validator_available && invalid == 0 && malformed == 0 && blocked == 0 && integer_variants_invalid == 0;
     result.field("mode", "translate").field("ok", ok);
     result.key("stages").begin_object().field("distinct", stages).field("translated_and_valid", translated).field("blocked_by_unsupported_instructions", blocked).field("malformed", malformed);
     result.field("invalid_spirv", invalid).field("spirv_validator_available", validator_available);
@@ -858,6 +877,11 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     result.key("timing").begin_object().field("translate_seconds", translate_seconds).field("validate_seconds", validate_seconds).field("total_seconds", total_seconds).field("instructions_translated_or_attempted", instructions_total);
     result.field("spirv_bytes", spirv_total).end_object();
     result.key("files").begin_object().field("directory", display(directory)).field("written_changed", files_changed).field("unchanged", files_unchanged).field("removed", files_removed).end_object();
+    if (!options.only.empty()) {
+        result.key("integer_texture_variants").begin_object().field("valid", integer_variants_valid).field("invalid", integer_variants_invalid).key("messages").begin_array();
+        for (const std::string& m : integer_variant_messages) result.value(m);
+        result.end_array().end_object();
+    }
     result.key("m3b_queue").begin_array();
     for (const auto& [what, q] : ranked)
         result.begin_object().field("blocker", what).field("stages_blocked", q.stages).field("instances", q.instances).field("example_stage", q.example_hash).field("example_offset", std::format("0x{:x}", q.example_offset)).end_object();

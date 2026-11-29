@@ -236,7 +236,10 @@ struct Tx {
     u32 t_v2s32 = 0, t_v3s32 = 0, t_v3f32 = 0;
     u32 p_phys_u32 = 0, p_func_arr = 0;
     u32 sampled_var[6] = {}, sampler_var = 0, storage_var[5] = {}, type_table_var = 0;
-    u32 image_type(u32 dim);                                 // the float sampled image type of descriptor array `dim`: 1D, 2D, 2D array, 3D, cube, cube array
+    std::map<u32, u32> c2_static_offsets;                    // the same words by id: the bank-2 byte offset each was read at
+    u32 sampled_int_var[2][6] = {};                          // the sampled arrays again with an unsigned [0] and a signed [1] sampled type (TranslateOptions::unsigned_textures)
+    int texture_kind(u32 handle);                            // 0 float, 1 unsigned, 2 signed: what the options say of the slot the handle was read from (a handle from anywhere else: float)
+    u32 image_type(u32 dim, int kind = 0);                   // the sampled image type of descriptor array `dim` (1D, 2D, 2D array, 3D, cube, cube array), float or of an integer kind
     u32 sampled_image_of(u32 dim, u32 handle);               // OpSampledImage from set 0: image `handle & 0xFFFFF` of array `dim`, sampler `handle >> 20`
     u32 image_of(u32 dim, u32 handle);                       // the image alone (fetch, size queries)
     u32 storage_image_of(u32 dim, u32 handle);               // set 0 storage image arrays 7..11 (the id is the handle's low 20 bits; untrusted ids are clamped)

@@ -52,6 +52,7 @@ struct ShaderRow {
     // A variant of a vertex stage (vk_shader_vertex_variant): the stage translated again with integer vertex inputs; `hash` is then the base's with a suffix (it names the binary cache
     // file) and `base_hash` the stage's own.
     u32 variant_unsigned = 0, variant_signed = 0, variant_zero_outputs = 0;
+    u32 variant_unsigned_textures = 0, variant_signed_textures = 0;  // any stage: the bound texture slots read as integers (TranslateOptions::unsigned_textures)
     std::string base_hash;
 };
 
@@ -69,7 +70,12 @@ VkShaderEXT vk_shader_object(const ShaderRow& row, bool wait);
 // there; shader_translate.h): translated from the blob the game set and made into a shader object like any other (a worker thread, the binary cache), kept for the run. The result
 // is a row to pass to vk_shader_object; it is `base` itself when both masks are 0. The row stands for `base` in every other way (its banks, inputs and outputs are the same).
 // `zero_outputs` are generic locations the draw's pixel stage reads that the vertex stage never writes: declared as outputs set to 0.0 (TranslateOptions::zero_outputs).
-const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_mask, u32 signed_mask, u32 zero_outputs = 0);
+const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_mask, u32 signed_mask, u32 zero_outputs = 0, u32 unsigned_textures = 0, u32 signed_textures = 0);
+// Any stage translated again so that the textures bound at the slots of `unsigned_textures` / `signed_textures` (bit i: bank 2 byte 0x20 + 8 i) are read as integers
+// (TranslateOptions::unsigned_textures); `base` itself when both are 0.
+inline const ShaderRow& vk_shader_texture_variant(const ShaderRow& base, u32 unsigned_textures, u32 signed_textures) {
+    return vk_shader_vertex_variant(base, 0, 0, 0, unsigned_textures, signed_textures);
+}
 // The one creator (its layouts are every draw's pipeline layout).
 ShaderObjectCreator& vk_shader_creator();
 void vk_shaders_report(JsonWriter& json);
