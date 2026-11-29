@@ -127,6 +127,7 @@ struct Recording {
     u64 readback_bytes = 0, diffed_bytes = 0;
     double frame_ms = 0;  // the captured frame's recording, start to end (the game waits that long)
     u32 sampled_written = 0, sampled_skipped = 0;
+    u32 uniform_reads = 0, uniform_unread = 0;  // uniform buffer heads read back, and those without a buffer
     // the GPU diff
     std::map<ImageKey, GpuImage> gpu;
     VkOwnedBuffer stats;  // kSlots x 16 words, host-visible: read once the frame's work is done
@@ -1295,6 +1296,11 @@ void write_finish(Recording& rec) {
     j.begin_object().field("format", "ttyd frame capture 1").field("present", rec.frame).field("started_at", rec.started_at).field("trigger", rec.request.trigger);
     j.field("recording_ms", std::chrono::duration<double, std::milli>(Clock::now() - rec.started).count()).field("readback_bytes", rec.readback_bytes);
     j.field("frame_recording_ms", rec.frame_ms).field("gpu_diffed_bytes", rec.diffed_bytes).field("diff_slots", rec.slots_used).field("diff_slots_dropped", rec.slots_dropped);
+    {
+        u64 dumps = 0;
+        for (const auto& [command, list] : g_w.uniforms) dumps += list.size();
+        j.key("uniform_heads").begin_object().field("read", rec.uniform_reads).field("without_buffer", rec.uniform_unread).field("written", dumps).end_object();
+    }
     j.field("orientation", "every image is stored top row first, as the picture shows it; memory row 0 is the bottom of the picture (NVN's default lower-left window origin) when flipped is true");
     j.field("ownership", "a texel's owner is the last command that changed its value in this frame; a command that writes the value a texel already holds leaves no mark (owner 0: unchanged)");
     j.field("flipped", g_w.flip);
@@ -1702,7 +1708,11 @@ void vk_framecap_command_end(VkQueueData& q) {
     }
     for (const FcUniform& u : c.uniforms) {
         const u64 bytes = std::min<u64>(u.size, 256) & ~u64{3};
-        if (!u.buffer || bytes == 0) continue;
+        if (!u.buffer || bytes == 0) {
+            ++rec.uniform_unread;
+            continue;
+        }
+        ++rec.uniform_reads;
         VkCommandBuffer cb = vk_queue_cb(q);
         VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
         vk_barrier_all(cb);

@@ -50,7 +50,7 @@ struct Shaders {
     double spirv_seconds = 0, binary_seconds = 0;
     u64 waits = 0;
     double wait_seconds = 0;
-    u64 identify_calls = 0, identified = 0, identified_by_blob_hash = 0, not_found = 0;
+    u64 identify_calls = 0, identified = 0, identified_by_blob_hash = 0, not_found = 0, bindless_stages = 0;
 };
 
 Shaders& shaders() {
@@ -380,7 +380,22 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash) {
     }
     ++s.identified;
     s.by_address[code_address] = {head_hash, found};
-    const_cast<ShaderRow*>(found)->code_address = code_address;  // where a variant of the stage is translated from
+    ShaderRow& row = *const_cast<ShaderRow*>(found);
+    row.code_address = code_address;  // where a variant of the stage is translated from
+    if (!row.bindless_checked) {  // ShaderRow::bindless: a texture instruction in a bindless form (the handle in a register)
+        row.bindless_checked = true;
+        if (const void* code = nvn_gpu_memory(code_address, row.blob_bytes); code && row.blob_bytes) {
+            ShaderBlob blob;
+            blob.hash = row.hash;
+            blob.slot = static_cast<u32>(row.kind);
+            blob.bytes.assign(static_cast<const u8*>(code), static_cast<const u8*>(code) + row.blob_bytes);
+            ShaderStage stage;
+            std::string problem;
+            if (shader_blob_to_stage(blob, stage, problem))
+                row.bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
+            if (row.bindless) ++s.bindless_stages;
+        }
+    }
     return found;
 }
 
@@ -446,6 +461,8 @@ const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_ma
     row->c2 = base.c2;
     row->c0_indirect = base.c0_indirect;
     row->c2_indirect = base.c2_indirect;
+    row->bindless = base.bindless;
+    row->bindless_checked = true;
     row->input_locations = base.input_locations;
     row->output_locations = base.output_locations;
     row->color_targets = base.color_targets;
@@ -472,7 +489,7 @@ void vk_shaders_report(JsonWriter& json) {
     Shaders& s = shaders();
     std::lock_guard guard(s.lock);
     json.key("shaders").begin_object().field("index_rows", s.rows.size()).field("directory", display(s.directory)).field("binary_cache", display(s.cache_directory));
-    json.field("stages_identified", s.identified).field("identified_by_blob_hash", s.identified_by_blob_hash).field("stages_not_in_the_index", s.not_found);
+    json.field("stages_identified", s.identified).field("identified_by_blob_hash", s.identified_by_blob_hash).field("stages_not_in_the_index", s.not_found).field("bindless_stages", s.bindless_stages);
     u64 used = 0, draws = 0;
     for (const auto& r : s.rows) {
         used += r->state.load() != 0;

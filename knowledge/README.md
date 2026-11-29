@@ -692,3 +692,33 @@ Addresses are sdk offsets unless they name main.
     `note_value` statistics map 0.46 ms. Headless at present 400 the main
     thread needs 4.1 ms and the GPU 2.4 ms. A sampler suspension costs about
     19 µs.
+- **Bindless texture handles (2026-11-28):** 2,672 of the 10,479 stages the
+  game sets have a texture instruction in a bindless form (TEX, TLD, TLD4,
+  TXD, TXQ or TMML with the handle in a register). The handles come from the
+  game's own uniform buffers, not from the driver's bank 2: the lighting pass
+  of the boat scene loops over up to 32 lights (count at c14[0x710]) and
+  samples each one's projector texture through the handle at c14[8 i]; the
+  floor reflections (shaders/reflection.bfsha) fetch the G-buffer and the
+  depth-stencil through the handles at c14[8], [0x10] and [0x18] (pool ids
+  258, 260 and 262; the high word of each 64-bit handle is 1). The runtime
+  bound only bank 2's handles, so such a read found whatever an earlier draw
+  had left under the id: text-like garbage on the sea, streaks under Mario
+  and Luigi's reflections, coming and going with what was drawn before. A
+  draw with such a stage now makes the global arrays hold the whole texture
+  and sampler pools (vk_draw.cpp bind_pools): about 3,580 textures at the
+  opening, 13 ms when the pools change, about 0.46 ms per command buffer
+  otherwise (1.6 per frame in the prologue). Walking the pools must never
+  read the game's NVNtexture storage (a stale registration's storage can be
+  freed memory) and must not keep texture pointers across a finalize (they
+  are deleted at once).
+- **Movie sound (2026-11-28):** the movie player plays its decoded PCM
+  through an `nn::audio::AudioOut` (opened at main 0x845d90, next to the
+  32 KiB PCM buffers at 0x84756c), not through the renderer. Its frames are
+  now mixed into the renderer's quantum (bind_audio.cpp
+  mix_audio_out_locked); the opening movie gives about 2.7 million frames
+  at 48 kHz stereo.
+- **Frame capture fixes (2026-11-28):** the uniform buffer heads were never
+  read back: `f(g(..., v), std::move(v))` moved the vector before `g` filled
+  it (Windows evaluates arguments right to left). A draw can keep a uniform
+  binding into a pool the game finalized; the capture notes it instead of
+  resolving it (which stopped the run).

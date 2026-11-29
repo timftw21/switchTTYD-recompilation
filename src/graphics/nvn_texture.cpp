@@ -13,8 +13,10 @@
 // any field this list misses.
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <set>
+#include <unordered_map>
 
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
@@ -39,7 +41,17 @@ constexpr u32 kKindCompressible = 0x70;
 namespace {
 std::mutex g_texture_lock;
 std::set<NvnTexture*> g_textures;  // live textures
+std::atomic<u64> g_texture_finalizes{0};
+std::unordered_map<u64, NvnTexture*> g_by_storage;  // live textures by the game's NVNtexture storage address
 }  // namespace
+
+u64 nvn_texture_finalize_count() { return g_texture_finalizes.load(std::memory_order_acquire); }
+
+NvnTexture* nvn_texture_live_at(u64 storage) {
+    std::lock_guard lock(g_texture_lock);
+    const auto it = g_by_storage.find(storage);
+    return it == g_by_storage.end() ? nullptr : it->second;
+}
 
 void nvn_textures_for_each(const std::function<void(const NvnTexture&)>& visit) {
     std::lock_guard lock(g_texture_lock);
@@ -144,6 +156,7 @@ NVN_FN(TextureInitialize) {
     {
         std::lock_guard lock(g_texture_lock);
         g_textures.insert(texture);
+        g_by_storage[storage] = texture;
     }
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, texture);
@@ -156,7 +169,9 @@ NVN_FN(TextureFinalize) {
     {
         std::lock_guard lock(g_texture_lock);
         g_textures.erase(texture);
+        if (const auto it = g_by_storage.find(storage); it != g_by_storage.end() && it->second == texture) g_by_storage.erase(it);
     }
+    g_texture_finalizes.fetch_add(1, std::memory_order_release);  // before the delete: vk_draw.cpp bind_pools must not keep a pointer to it
     vk_lifetime_texture_finalized(*texture, vk_diag_present_now(), c.x[30]);  // run --lifetime-check: dead from here on
     vk_texture_detach(*texture);  // the image goes when no queue uses it any more (and no other texture shares it)
     nvn_unregister_object(*texture);
@@ -481,6 +496,7 @@ static void register_texture(Context& c) {
     entry.object = arg(c, 2);
     std::memset(entry.state, 0, sizeof entry.state);
     if (arg(c, 3)) std::memcpy(entry.state, arg_ptr<const u8>(c, 3), 16);  // a texture view is 16 bytes (sdk 0x45eb00)
+    ++pool.generation;
     if (vk_lifetime_on()) vk_lifetime_texture_registered(pool, arg32(c, 1), arg(c, 2) ? nvn_object_at<NvnTexture>(arg(c, 2)) : nullptr, c.x[30]);  // run --lifetime-check
 }
 NVN_FN(TexturePoolRegisterTexture) { register_texture(c); }
@@ -499,6 +515,7 @@ NVN_FN(SamplerPoolRegisterSampler) {
     NvnDescriptorPool::Entry& entry = entry_at(c, pool, arg32(c, 1));
     entry.object = arg(c, 2);
     std::memcpy(entry.state, arg_ptr<const u8>(c, 2) + 8, 48);
+    ++pool.generation;
 }
 // void nvnSamplerPoolRegisterSamplerBuilder(NVNsamplerPool*, int id, const NVNsamplerBuilder*)
 NVN_FN(SamplerPoolRegisterSamplerBuilder) {
@@ -506,6 +523,7 @@ NVN_FN(SamplerPoolRegisterSamplerBuilder) {
     NvnDescriptorPool::Entry& entry = entry_at(c, pool, arg32(c, 1));
     entry.object = 0;
     std::memcpy(entry.state, arg_ptr<const u8>(c, 2), 48);
+    ++pool.generation;
 }
 namespace ttyd {
 void nvn_link_texture() {}

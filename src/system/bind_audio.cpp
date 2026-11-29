@@ -150,6 +150,7 @@ struct State {
     // AudioOut.
     struct OutBuffer {
         u64 buffer = 0;       // the guest's AudioOutBuffer
+        u64 data = 0;         // its samples (interleaved PCM16, the output's channels), as appended
         u64 frames = 0;       // its length
         u64 played = 0;       // frames of it already played
     };
@@ -164,9 +165,13 @@ struct State {
         u64 carry = 0;                 // CNTPCT ticks that did not make a whole frame yet, times the rate
         u64 played_frames = 0;
         u32 pending_signals = 0;       // releases whose event has not been signalled yet
+        // The frames the clock played and the next quantum of the renderer has not mixed yet (take_device_output): a ring sized when the output opens, so that the renderer
+        // thread, which advances and mixes, never allocates.
+        std::vector<s16> fifo;
+        size_t fifo_head = 0, fifo_frames = 0;
     };
     std::map<u64, Out> outs;           // by the guest's AudioOut address
-    u64 out_opened = 0, out_appended = 0;
+    u64 out_opened = 0, out_appended = 0, out_frames_mixed = 0, out_frames_dropped = 0, out_rate_mismatches = 0;
     std::map<std::string, float> device_volume;
 } g;
 
@@ -203,6 +208,37 @@ void audio_thread_entry(Context& c) {
 
 constexpr u32 kCommandPcm16 = 1, kCommandAdpcm = 2, kCommandPcmFloat = 3;  // data source commands (header byte +5, sdk 0x2089e8, 0x208ca8; ADPCM by order)
 constexpr u32 kCommandUpsample = 0x11, kCommandDeviceSink = 0x13;           // sdk 0x20c3bc (Upsample) and 0x20c550 (DeviceSink) write these types
+
+// Adds the AudioOut frames the clock has played (the movies' sound: the game's movie player plays its decoded PCM through an AudioOut, main 0x845d90) to a quantum of the
+// renderer: up to `frames` of each output's ring, at the output's volume, its channels onto the quantum's first ones (a mono output onto both of a stereo pair), clamped
+// to 16 bits. Before this, AudioOut only kept time: its buffers were released on schedule and never heard, and every movie was silent (2026-11-28). An output at another
+// rate than the quantum's is not mixed (counted). Nothing here allocates. (Callers hold g.lock.)
+void mix_audio_out_locked(std::vector<s16>& out, u32 frames, u32 channels, u32 rate) {
+    for (auto& [address, o] : g.outs) {
+        if (o.fifo_frames == 0 || o.channels == 0) continue;
+        const size_t capacity = o.fifo.size() / o.channels;
+        if (o.rate != rate) {
+            ++g.out_rate_mismatches;
+            o.fifo_head = 0;
+            o.fifo_frames = 0;
+            continue;
+        }
+        const u32 take = static_cast<u32>(std::min<size_t>(frames, o.fifo_frames));
+        for (u32 f = 0; f < take; ++f) {
+            const s16* in = &o.fifo[((o.fifo_head + f) % capacity) * o.channels];
+            s16* to = &out[static_cast<size_t>(f) * channels];
+            for (u32 ch = 0; ch < channels; ++ch) {
+                const u32 from = o.channels == 1 ? (ch < 2 ? 0u : ~0u) : ch;
+                if (from >= o.channels) continue;
+                const s32 value = static_cast<s32>(to[ch]) + static_cast<s32>(static_cast<float>(in[from]) * o.volume);
+                to[ch] = static_cast<s16>(std::clamp(value, -32768, 32767));
+            }
+        }
+        o.fifo_head = (o.fifo_head + take) % capacity;
+        o.fifo_frames -= take;
+        g.out_frames_mixed += take;
+    }
+}
 
 // Takes the device sinks' output out of a processed command list: for each enabled DeviceSink command, its input mix buffers
 // (count at +304, 16-bit indexes from +308, in the list's mix buffer array) as interleaved 16-bit frames. The int32 to int16 rule is
@@ -266,12 +302,25 @@ void take_device_output(const u8* list) {
             first_sink = false;
         }
     }
+    u32 push_channels = channels_seen, push_rate = rate;
     {
         std::lock_guard lock(g.lock);
         g.stats.output_hash = hash;
         g.stats.peak_sample = peak;
         g.stats.peak_voices = std::max<u32>(g.stats.peak_voices, voice_count);
         g.upsample_lists += upsample;
+        // AudioOut, the movies' sound: what its clock played since the last quantum is mixed into this one. A list without a device sink still carries it, in the format the
+        // output last had.
+        bool audio_out = false;
+        for (const auto& [address, o] : g.outs) audio_out |= o.fifo_frames != 0;
+        if (audio_out) {
+            if (push_channels == 0) {
+                push_channels = g.stats.channels ? g.stats.channels : 2;
+                push_rate = g.stats.rate ? g.stats.rate : rate;
+                out.assign(static_cast<size_t>(frames) * push_channels, 0);
+            }
+            mix_audio_out_locked(out, frames, push_channels, push_rate);
+        }
         if (channels_seen != 0) {
             g.stats.output_frames += frames;
             g.stats.channels = channels_seen;
@@ -289,8 +338,8 @@ void take_device_output(const u8* list) {
         }
     }
     // The play path: the quantum goes to the output sink (a lock-free ring, src/audio/audio_ring.h), outside the lock. No sink in a headless run: nothing is played.
-    if (channels_seen != 0) {
-        if (const AudioOutputFunction sink = g_output_sink.function.load(std::memory_order_acquire)) sink(g_output_sink.user.load(std::memory_order_relaxed), out.data(), frames, channels_seen, rate);
+    if (push_channels != 0) {
+        if (const AudioOutputFunction sink = g_output_sink.function.load(std::memory_order_acquire)) sink(g_output_sink.user.load(std::memory_order_relaxed), out.data(), frames, push_channels, push_rate);
     }
 }
 
@@ -310,6 +359,21 @@ void advance_locked(State::Out& out, u64 now) {
     while (frames > 0 && !out.queue.empty()) {
         State::OutBuffer& front = out.queue.front();
         const u64 take = std::min(frames, front.frames - front.played);
+        // what was played goes to the ring the renderer's next quantum mixes (the oldest frames make room when the renderer has not taken them)
+        const size_t capacity = out.channels ? out.fifo.size() / out.channels : 0;
+        if (capacity != 0 && front.data != 0) {
+            const s16* samples = reinterpret_cast<const s16*>(front.data) + front.played * out.channels;
+            for (u64 f = 0; f < take; ++f) {
+                if (out.fifo_frames == capacity) {
+                    out.fifo_head = (out.fifo_head + 1) % capacity;
+                    --out.fifo_frames;
+                    ++g.out_frames_dropped;
+                }
+                const size_t at = (out.fifo_head + out.fifo_frames) % capacity;
+                std::memcpy(&out.fifo[at * out.channels], samples + f * out.channels, out.channels * sizeof(s16));
+                ++out.fifo_frames;
+            }
+        }
         front.played += take;
         out.played_frames += take;
         frames -= take;
@@ -631,6 +695,7 @@ u32 open_audio_out(Context& c, u64 audio_out, u64 event, u64 parameter) {
     out.event = event;
     out.rate = rate;
     out.channels = channels;
+    out.fifo.assign(static_cast<size_t>(rate / 5) * channels, 0);  // 200 ms: forty quanta of the renderer
     out.last_tick = guest_cntpct();
     g.outs[audio_out] = std::move(out);
     ++g.out_opened;
@@ -702,6 +767,7 @@ TTYD_NATIVE(_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuf
     const u32 sample_bytes = 2;  // PCM16, the only format an AudioOut here has
     State::OutBuffer entry;
     entry.buffer = buffer;
+    entry.data = *reinterpret_cast<const u64*>(buffer + 8);
     entry.frames = data_size / (static_cast<u64>(out->channels) * sample_bytes);
     if (out->queue.empty()) out->last_tick = guest_cntpct();  // a buffer appended to an idle output starts playing now
     out->queue.push_back(entry);
@@ -825,7 +891,7 @@ void audio_report(JsonWriter& json) {
     std::vector<u32> busy;
     AudioStats stats;
     std::string wav_path;
-    u64 out_opened, out_appended, upsample_lists, resyncs, systems_started;
+    u64 out_opened, out_appended, out_mixed, out_dropped, out_mismatches, upsample_lists, resyncs, systems_started;
     u32 busy_max;
     u64 quantum;
     bool truncated;
@@ -836,6 +902,9 @@ void audio_report(JsonWriter& json) {
         stats = g.stats;
         out_opened = g.out_opened;
         out_appended = g.out_appended;
+        out_mixed = g.out_frames_mixed;
+        out_dropped = g.out_frames_dropped;
+        out_mismatches = g.out_rate_mismatches;
         upsample_lists = g.upsample_lists;
         resyncs = g.resyncs;
         systems_started = g.systems_started;
@@ -882,7 +951,7 @@ void audio_report(JsonWriter& json) {
     json.field("command_lists_with_upsample", upsample_lists);
     if (wav_path.empty()) json.key("wav").null();
     else json.field("wav", wav_path).field("wav_truncated", truncated);
-    json.key("audio_out").begin_object().field("opened", out_opened).field("buffers_appended", out_appended).field("buffers_released", stats.audio_out_released).field("frames_played", stats.audio_out_frames).end_object();
+    json.key("audio_out").begin_object().field("opened", out_opened).field("buffers_appended", out_appended).field("buffers_released", stats.audio_out_released).field("frames_played", stats.audio_out_frames).field("frames_mixed", out_mixed).field("frames_dropped", out_dropped).field("rate_mismatches", out_mismatches).end_object();
     json.end_object();
 }
 

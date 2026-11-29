@@ -28,7 +28,7 @@ Step 5 (play) has begun:
   each draw changed), **F10** records five seconds of performance (press
   it again to stop early). Each writes a folder in `data\local\debug` with
   a `summary.txt`; `ttyd-tool frame` and `ttyd-tool perf` read them.
-- Sound is not played yet.
+- Sound plays, the movies' included.
 
 Nothing is playable from start to end yet.
 [DESIGN.txt](DESIGN.txt) describes the whole plan.

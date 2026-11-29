@@ -281,8 +281,16 @@ int command_frame(const InstallPaths& paths, const CaptureToolOptions& options, 
             img.height = static_cast<u32>(e.number_or("height", 0)) * static_cast<u32>(std::max(1.0, e.number_or("slices", 1)));
             img.bpt = static_cast<u32>(e.number_or("bytes_per_texel", 0));
             img.vk_format = static_cast<u32>(e.number_or("vk_format", 0));
-            img.raw_png = e.string_or("raw_png");
-            img.owner_png = e.string_or("owner_png").empty() ? std::string() : e.string_or("owner_raw_png");
+            // the bundle records paths from the game's working directory; the file in the bundle's images folder wins, wherever the reader runs
+            auto in_bundle = [&dir](std::string recorded) -> std::string {
+                if (recorded.empty()) return recorded;
+                const size_t slash = recorded.find_last_of("/\\");
+                const fs::path local = dir / "images" / (slash == std::string::npos ? recorded : recorded.substr(slash + 1));
+                std::error_code ec;
+                return fs::exists(local, ec) ? local.string() : recorded;
+            };
+            img.raw_png = in_bundle(e.string_or("raw_png"));
+            img.owner_png = e.string_or("owner_png").empty() ? std::string() : in_bundle(e.string_or("owner_raw_png"));
             img.presented = e.bool_or("presented", false);
             images[img.name] = std::move(img);
         }

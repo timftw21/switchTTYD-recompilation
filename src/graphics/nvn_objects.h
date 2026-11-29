@@ -138,6 +138,7 @@ struct NvnDescriptorPool : NvnHeader {
         u8 state[48] = {};            // the texture view (32 bytes of driver-layout state) or the sampler's 48 bytes at registration
     };
     std::vector<Entry> entries;       // by id, sized on first use
+    u64 generation = 0;               // counts the registrations (vk_draw.cpp bind_pools: a draw finds the global arrays as the pool is, or brings them up to it)
 };
 
 // One shader stage of a program: the code the game gave and a hash of it and of its control section (the identity step 1's BNSH
@@ -208,6 +209,10 @@ NvnDevice* nvn_device();  // the one device, null before nvnDeviceInitialize
 
 // Every live texture, in creation order (the frame summary and the full capture list them).
 void nvn_textures_for_each(const std::function<void(const NvnTexture&)>& visit);
+u64 nvn_texture_finalize_count();  // textures finalized so far: a pointer to a texture kept since a lower count may be to a deleted one
+// The live texture whose NVNtexture is at `storage`, or null, from the runtime's own records: it never reads the game's memory, which may be freed under a stale pool
+// registration (nvn_object_at reads the storage).
+NvnTexture* nvn_texture_live_at(u64 storage);
 // The GPU's clock, nanoseconds since the run began: the guest's own CNTPCT clock (19.2 MHz), so timestamps a queue writes agree with the time the game reads.
 u64 nvn_gpu_time_ns();
 
