@@ -83,6 +83,65 @@ std::string describe(const Note& n) {
     return text;
 }
 
+// ---- GPU breadcrumbs (VK_AMD_buffer_marker) -------------------------------------------------------------------------------------------------------------------
+//
+// Before each noted command the GPU writes the command's number (its low 32 bits) twice into host memory: word 2 q when the front end of queue q reaches it (top of pipe), word
+// 2 q + 1 when every command before it has finished (bottom of pipe). The memory is the host's, so after a hang it is read without asking the driver anything: after the
+// checkpoint and fault queries had crashed the user-mode driver (2026-11-29, present 16278), nothing said which command the GPU was on. "Finished before #N" with N the
+// command after the last finished one names the command that did not finish; the front end's number says how far the GPU had read ahead.
+constexpr u32 kCrumbQueues = 8;
+struct Crumbs {
+    std::once_flag made;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    volatile u32* words = nullptr;
+};
+Crumbs g_crumbs;
+
+bool crumbs_ready() {
+    std::call_once(g_crumbs.made, [] {
+        VkContext& v = vk();
+        if (!v.buffer_marker || !vkCmdWriteBufferMarkerAMD) return;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = kCrumbQueues * 8;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocation.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;  // read after a loss with no driver call (no invalidate)
+        VmaAllocationInfo result{};
+        if (vmaCreateBuffer(v.vma, &info, &allocation, &g_crumbs.buffer, &g_crumbs.allocation, &result) != VK_SUCCESS || !result.pMappedData) return;
+        g_crumbs.words = static_cast<volatile u32*>(result.pMappedData);
+        for (u32 i = 0; i < kCrumbQueues * 2; ++i) g_crumbs.words[i] = 0;
+    });
+    return g_crumbs.words != nullptr;
+}
+
+// The full command number whose low 32 bits are `low`, the latest noted at or below `noted`.
+u64 crumb_seq(u32 low, u64 noted) {
+    if (!low) return 0;
+    u64 seq = (noted & ~u64{0xFFFFFFFF}) | low;
+    if (seq > noted) seq -= u64{1} << 32;
+    return seq;
+}
+
+// The breadcrumbs as text, for the forensics file: per queue that has any, what the front end reached and what had finished, and the command that had not.
+std::string crumbs_text() {
+    if (!g_crumbs.words) return {};
+    const u64 noted = g_seq.load();
+    std::string text;
+    for (u32 q = 0; q < kCrumbQueues; ++q) {
+        const u64 reached = crumb_seq(g_crumbs.words[2 * q], noted), finished_before = crumb_seq(g_crumbs.words[2 * q + 1], noted);
+        if (!reached && !finished_before) continue;
+        text += std::format(" queue {}: the GPU's front end reached #{}; every command before #{} had finished, and #{} had not (when work was pending: in a hang, the hung command):", q, reached,
+                            finished_before, finished_before);
+        const Note& n = g_ring[finished_before % kRing];
+        text += n.seq == finished_before ? " " + describe(n) + ";" : " (no longer in the ring of notes);";
+        if (reached > finished_before) text += std::format(" the {} after it were read ahead;", reached - finished_before);
+    }
+    return text.empty() ? " (no breadcrumb written yet)" : text;
+}
+
 // The stall gate (vk_diag.h): set by a queue's completion thread when the GPU has work and makes no progress, cleared when it moves again.
 std::atomic<bool> g_stalled{false};
 std::mutex g_stall_lock;
@@ -92,6 +151,7 @@ void wait_while_stalled() {
     const std::string line = std::format("the GPU has made no progress for {} ms with work pending (at command {}, present {}): recording waits, so that a reset reaches the device-lost report and not "
                                          "a driver call\n", kVkDiagStallMs, g_seq.load(), g_present.load());
     crash_ring_append(line.c_str(), true);
+    if (g_crumbs.words) crash_ring_append(("GPU breadcrumbs at the stall:" + crumbs_text() + "\n").c_str(), true);  // host memory: no driver call
     std::unique_lock lock(g_stall_lock);
     if (!g_stall_cv.wait_for(lock, std::chrono::seconds(10), [] { return !g_stalled.load(); }))
         crash_ring_append("the GPU stall lasted 10 s without a device loss being reported: recording goes on\n", true);
@@ -143,6 +203,11 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
         crash_ring_record(seq, text);
     }
     if (vk().checkpoints && vkCmdSetCheckpointNV) vkCmdSetCheckpointNV(cb, reinterpret_cast<const void*>(static_cast<uintptr_t>(seq)));
+    if (crumbs_ready()) {  // the breadcrumbs (above): reached, and everything before it finished
+        const VkDeviceSize at = (command.queue % kCrumbQueues) * 8;
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_crumbs.buffer, at, static_cast<u32>(seq));
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_crumbs.buffer, at + 4, static_cast<u32>(seq));
+    }
     return seq;
 }
 
@@ -313,6 +378,7 @@ std::string vk_diag_note_device_lost(const char* where) {
     // (a driver that holds its lock while it resets) or the recording thread dies in the driver first.
     vk_diag_set_stalled(true);
     crash_ring_append(std::format("DEVICE_LOST seen at {} (last command noted {}, present {}): asking the driver for its report\n", where, g_seq.load(), g_present.load()).c_str(), true);
+    if (g_crumbs.words) crash_ring_append(("GPU breadcrumbs at the loss:" + crumbs_text() + "\n").c_str(), true);  // before any driver call (one crashed in its report, present 16278)
     const std::string report = vk_diag_device_lost_report();
     const std::string line = std::format("DEVICE_LOST at {} (last command noted {}):{}\n", where, g_seq.load(), report);
     crash_ring_append(line.c_str(), true);
@@ -327,6 +393,7 @@ std::string vk_diag_device_lost_report() {
     static std::mutex lock;
     std::lock_guard guard(lock);
     std::string text;
+    if (g_crumbs.words) text += " breadcrumbs:" + crumbs_text();
     u64 low = ~u64{0}, high = 0;
     if (v.checkpoints && vkGetQueueCheckpointDataNV) {
         u32 count = 0;
@@ -343,6 +410,7 @@ std::string vk_diag_device_lost_report() {
             }
         }
         if (!count) text += " the driver reported no checkpoint;";
+        crash_ring_append(("DEVICE_LOST checkpoints (before the fault query, which can crash the driver):" + text + "\n").c_str(), true);
     }
     const u64 total = g_seq.load();
     if (total) {
@@ -379,6 +447,7 @@ void vk_diag_report(JsonWriter& json) {
     json.key("diagnostics").begin_object();
     json.field("checkpoints", v.checkpoints).field("device_fault_report", v.device_fault).field("robust_image_access", v.robust_images).field("shader_guard_blocks", g_guard_budget);
     json.field("commands_noted", total).field("nv_device_diagnostics_config", v.nv_diagnostics);
+    json.field("breadcrumbs", v.buffer_marker ? (g_crumbs.words ? crumbs_text() : std::string(" (none written)")) : std::string("off (on in play through the window)"));
     sync_report(json);
     if (g_guard.mapped) {
         vmaInvalidateAllocation(v.vma, g_guard.allocation, 0, 64);

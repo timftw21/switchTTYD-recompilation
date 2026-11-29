@@ -548,6 +548,9 @@ void vk_init(const NvnOptions& options) {
         uniform_flow.pNext = nullptr;
         // The diagnostic extensions (vk_diag.h): the checkpoints need no feature; the fault report asks for its feature on its own.
         v.checkpoints = names.contains(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        // The breadcrumbs (vk_diag.cpp) cost about a tenth of the frame time unpaced (two marker writes per command: 1.58 against 1.76 ms median at the title screen), so they are
+        // on where a hang cannot be run again: play, through the window. A headless run that hangs is rerun with --gpu-sync instead.
+        v.buffer_marker = options.present && names.contains(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         if (names.contains(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
             VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             ask.pNext = &fault;
@@ -593,6 +596,7 @@ void vk_init(const NvnOptions& options) {
         if (memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
         if (v.checkpoints) extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        if (v.buffer_marker) extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         if (v.device_fault) extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         if (v.nv_diagnostics) extensions.push_back(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
         if (options.present) {
@@ -627,6 +631,7 @@ void vk_init(const NvnOptions& options) {
     if (v.robust_images) v.features.emplace_back("robustImageAccess2 and robustImageAccess (optional, on by default)");
     if (v.occlusion_precise) v.features.emplace_back("occlusionQueryPrecise (optional: the samples-passed counter)");
     if (v.checkpoints) v.features.emplace_back("VK_NV_device_diagnostic_checkpoints (optional)");
+    if (v.buffer_marker) v.features.emplace_back("VK_AMD_buffer_marker (optional: GPU breadcrumbs)");
     if (v.device_fault) v.features.emplace_back("VK_EXT_device_fault (optional)");
     if (v.nv_diagnostics) v.features.emplace_back("VK_NV_device_diagnostics_config (run --nv-diagnostics: shader debug info, resource tracking, automatic checkpoints, shader error reporting)");
 

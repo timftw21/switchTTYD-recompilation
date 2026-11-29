@@ -522,6 +522,21 @@ Addresses are sdk offsets unless they name main.
     waiting, to tell the command-buffer boundary from the recording ahead;
     (3) plain runs through the window, ten, to measure the rate the player
     sees.
+- **Hangs in play (2026-11-29):** the user saw a handful of device losses after
+  the 750 ms stall in long play sessions. At present 16,278 the last frame
+  recorded held four dispatches of the mip-chain stage `01f7b49eaaee` (the
+  stage of most pins above), but nothing said what the GPU was running: the
+  user-mode driver crashed (a write to 0 in `nvoglv64.dll`) while it was
+  asked for its checkpoints and fault report, before either reached the
+  file. Play through the window now writes GPU breadcrumbs
+  (`VK_AMD_buffer_marker`, which the RTX 5060 Ti driver 621.40 offers): per
+  noted command, its number when the front end reaches it and when every
+  command before it has finished, in host-coherent memory that the stall
+  gate and the loss read without a driver call ("every command before #N
+  had finished": #N is the hung command). The checkpoints are written to the
+  file before the fault query. Unpaced at the title screen the markers cost
+  about a tenth of the frame time (1.58 against 1.76 ms median), so headless
+  runs leave them off.
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present

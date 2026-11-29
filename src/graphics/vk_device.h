@@ -51,6 +51,7 @@ struct VkContext {
     // --robust-images off` is for measuring), the NVIDIA diagnostic checkpoints (the last command the GPU reached after a device loss) and VK_EXT_device_fault (the address of
     // a fault), each enabled when the device offers it.
     bool robust_images = false, checkpoints = false, device_fault = false;
+    bool buffer_marker = false;  // VK_AMD_buffer_marker: the GPU breadcrumbs in host memory (vk_diag.cpp), read after a hang without a driver call
     bool nv_diagnostics = false;  // run --nv-diagnostics: VK_NV_device_diagnostics_config was enabled with its checkpoint and tracking flags
     bool occlusion_precise = false;   // occlusionQueryPrecise: the samples-passed counter's queries count samples, not "some or none"
     bool tess_domain_origin = false;  // extendedDynamicState3TessellationDomainOrigin: set per draw that has a tessellation stage (when the device lacks it, the origin is the default)
