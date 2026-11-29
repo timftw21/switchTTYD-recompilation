@@ -710,7 +710,10 @@ Addresses are sdk offsets unless they name main.
   otherwise (1.6 per frame in the prologue). Walking the pools must never
   read the game's NVNtexture storage (a stale registration's storage can be
   freed memory) and must not keep texture pointers across a finalize (they
-  are deleted at once).
+  are deleted at once). It holds the runtime's texture lock while it touches
+  textures: another guest thread can finalize textures while the render
+  thread records, and `ensure()` on a texture being detached wrote into
+  freed memory (heap corruption at present 5161 of a play session).
 - **Movie sound (2026-11-28):** the movie player plays its decoded PCM
   through an `nn::audio::AudioOut` (opened at main 0x845d90, next to the
   32 KiB PCM buffers at 0x84756c), not through the renderer. Its frames are

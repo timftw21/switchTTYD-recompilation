@@ -47,8 +47,9 @@ std::unordered_map<u64, NvnTexture*> g_by_storage;  // live textures by the game
 
 u64 nvn_texture_finalize_count() { return g_texture_finalizes.load(std::memory_order_acquire); }
 
-NvnTexture* nvn_texture_live_at(u64 storage) {
-    std::lock_guard lock(g_texture_lock);
+std::unique_lock<std::mutex> nvn_texture_hold() { return std::unique_lock(g_texture_lock); }
+
+NvnTexture* nvn_texture_live_at_held(u64 storage) {
     const auto it = g_by_storage.find(storage);
     return it == g_by_storage.end() ? nullptr : it->second;
 }
@@ -170,8 +171,10 @@ NVN_FN(TextureFinalize) {
         std::lock_guard lock(g_texture_lock);
         g_textures.erase(texture);
         if (const auto it = g_by_storage.find(storage); it != g_by_storage.end() && it->second == texture) g_by_storage.erase(it);
+        // Under the lock, before the detach and the delete: vk_draw.cpp bind_pools, which holds the lock while it touches textures, either finds the texture gone and
+        // the count moved, or finishes with it before this finalize goes on.
+        g_texture_finalizes.fetch_add(1, std::memory_order_release);
     }
-    g_texture_finalizes.fetch_add(1, std::memory_order_release);  // before the delete: vk_draw.cpp bind_pools must not keep a pointer to it
     vk_lifetime_texture_finalized(*texture, vk_diag_present_now(), c.x[30]);  // run --lifetime-check: dead from here on
     vk_texture_detach(*texture);  // the image goes when no queue uses it any more (and no other texture shares it)
     nvn_unregister_object(*texture);

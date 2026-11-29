@@ -540,6 +540,8 @@ bool samplable(const Registered& r) {
     return !vk_format_is_integer(info.format);
 }
 
+// Stamps the pools' slots, and the images of their textures, with the open command buffer. The caller holds nvn_texture_hold(); the textures are touched only while
+// none was finalized since the walk that listed them.
 void stamp_pools(Globals& g, VkQueueData& q) {
     const u64 value = vk_queue_open_value(q);
     for (const u32 id : g.bindless.texture_ids) {
@@ -550,7 +552,8 @@ void stamp_pools(Globals& g, VkQueueData& q) {
         g.samplers[id].used_value = value;
         g.samplers[id].used_queue = q.index;
     }
-    for (NvnTexture* t : g.bindless.textures_used) gpu_use_note(vk_texture_image(*t).use, q, value);
+    if (nvn_texture_finalize_count() == g.bindless.finalizes)
+        for (NvnTexture* t : g.bindless.textures_used) gpu_use_note(vk_texture_image(*t).use, q, value);
     g.bindless.value = value;
     g.bindless.queue = q.index;
 }
@@ -558,6 +561,9 @@ void stamp_pools(Globals& g, VkQueueData& q) {
 void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     Globals& g = globals();
     auto& b = g.bindless;
+    // The textures stay alive while this holds the lock: another guest thread can finalize textures (and the runtime delete them) while this thread records, and the
+    // walk touches every registered texture, not only the ones a draw binds (a race with a finalize corrupted the heap, 2026-11-29).
+    const auto hold = nvn_texture_hold();
     const NvnDescriptorPool* textures = texture_pool_of(d);
     const NvnDescriptorPool* samplers = sampler_pool_of(d);
     const u64 texture_generation = textures ? textures->generation : 0, sampler_generation = samplers ? samplers->generation : 0;
@@ -595,7 +601,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
         for (u32 id = 0; id < count; ++id) {
             const NvnDescriptorPool::Entry& entry = textures->entries[id];
             if (!entry.object) continue;
-            NvnTexture* t = nvn_texture_live_at(entry.object);  // never nvn_object_at: a stale registration's storage can be memory the game freed (a host fault reading it)
+            NvnTexture* t = nvn_texture_live_at_held(entry.object);  // never nvn_object_at: a stale registration's storage can be memory the game freed (a host fault reading it)
             if (!t || !t->pool || !std::binary_search(pools.begin(), pools.end(), static_cast<const NvnPool*>(t->pool))) continue;
             Registered r = registered_entry(entry, t);
             if (!samplable(r)) continue;
@@ -739,7 +745,10 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
                 slot.used_value = value;
                 slot.used_queue = q.index;
             }
-        if (bindless && (g.bindless.value != value || g.bindless.queue != q.index)) stamp_pools(g, q);  // the pools' slots too, when a settle above moved the command to another buffer
+        if (bindless && (g.bindless.value != value || g.bindless.queue != q.index)) {  // the pools' slots too, when a settle above moved the command to another buffer
+            const auto hold = nvn_texture_hold();
+            stamp_pools(g, q);
+        }
     }
 }
 

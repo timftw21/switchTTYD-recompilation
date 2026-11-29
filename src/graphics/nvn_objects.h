@@ -210,9 +210,12 @@ NvnDevice* nvn_device();  // the one device, null before nvnDeviceInitialize
 // Every live texture, in creation order (the frame summary and the full capture list them).
 void nvn_textures_for_each(const std::function<void(const NvnTexture&)>& visit);
 u64 nvn_texture_finalize_count();  // textures finalized so far: a pointer to a texture kept since a lower count may be to a deleted one
-// The live texture whose NVNtexture is at `storage`, or null, from the runtime's own records: it never reads the game's memory, which may be freed under a stale pool
-// registration (nvn_object_at reads the storage).
-NvnTexture* nvn_texture_live_at(u64 storage);
+// The lock of the runtime's texture records. Held, it keeps every live texture alive: nvnTextureFinalize takes it before it detaches and deletes one (another guest
+// thread can finalize textures while the render thread records).
+std::unique_lock<std::mutex> nvn_texture_hold();
+// The live texture whose NVNtexture is at `storage`, or null, from the runtime's own records (the caller holds nvn_texture_hold): it never reads the game's memory, which
+// may be freed under a stale pool registration (nvn_object_at reads the storage).
+NvnTexture* nvn_texture_live_at_held(u64 storage);
 // The GPU's clock, nanoseconds since the run began: the guest's own CNTPCT clock (19.2 MHz), so timestamps a queue writes agree with the time the game reads.
 u64 nvn_gpu_time_ns();
 
