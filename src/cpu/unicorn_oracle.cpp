@@ -2,6 +2,8 @@
 
 #include <cstring>
 
+#include "recompiler/a64.h"
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -52,6 +54,16 @@ const Api& load_api(const fs::path& path) {
 #endif
     if (!library) fail("cannot load {}: run third_party/unicorn/build.cmd again", display(path));
     api.version = symbol<decltype(api.version)>(library, "uc_version");
+    unsigned major = 0, minor = 0;
+    api.release = api.version(&major, &minor);
+    if (api.release != 0x020104ff) {
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(library));
+#else
+        dlclose(library);
+#endif
+        fail("{} has Unicorn version 0x{:08x}; expected 2.1.4 final", display(path), api.release);
+    }
     api.open = symbol<decltype(api.open)>(library, "uc_open");
     api.close = symbol<decltype(api.close)>(library, "uc_close");
     api.ctl = symbol<decltype(api.ctl)>(library, "uc_ctl");
@@ -60,13 +72,12 @@ const Api& load_api(const fs::path& path) {
     api.reg_read_batch = symbol<decltype(api.reg_read_batch)>(library, "uc_reg_read_batch");
     api.mem_map = symbol<decltype(api.mem_map)>(library, "uc_mem_map");
     api.mem_map_ptr = symbol<decltype(api.mem_map_ptr)>(library, "uc_mem_map_ptr");
+    api.mem_read = symbol<decltype(api.mem_read)>(library, "uc_mem_read");
+    api.emu_stop = symbol<decltype(api.emu_stop)>(library, "uc_emu_stop");
     api.mem_write = symbol<decltype(api.mem_write)>(library, "uc_mem_write");
     api.emu_start = symbol<decltype(api.emu_start)>(library, "uc_emu_start");
     api.hook_add = symbol<decltype(api.hook_add)>(library, "uc_hook_add");
     api.hook_del = symbol<decltype(api.hook_del)>(library, "uc_hook_del");
-    unsigned major = 0, minor = 0;
-    api.version(&major, &minor);
-    if (major != 2 || minor != 1) fail("{} is Unicorn {}.{}; ttyd-tool expects 2.1.4 (run third_party/unicorn/build.cmd)", display(path), major, minor);
     loaded = true;
     return api;
 }
@@ -150,26 +161,73 @@ void Oracle::read_state(Context& c) {
     if (error != uc::kErrOk) fail("Unicorn: cannot read the pc: {}", api_.strerror(error));
 }
 
-int Oracle::run(u64 begin, u64 until, u64 count) { return api_.emu_start(engine_, begin, until, 0, count); }
+int Oracle::run(u64 begin, u64 until, u64 count) {
+    alignment_fault_ = false;
+    const int error = api_.emu_start(engine_, begin, until, 0, count);
+    return alignment_fault_ ? kAlignmentFault : error;
+}
 
-std::string Oracle::error_text(int code) const { return api_.strerror(code); }
+std::string Oracle::version_text() const {
+    return std::format("{}.{}.{}", api_.release >> 24, (api_.release >> 16) & 255, (api_.release >> 8) & 255);
+}
 
-void Oracle::on_store(void*, int, uint64_t address, int size, int64_t, void* user) {
+std::string Oracle::error_text(int code) const { return code == kAlignmentFault ? "misaligned Cortex-A57 atomic access" : api_.strerror(code); }
+
+// Unicorn permits some unaligned acquire/release accesses. Check the actual
+// instruction and its base register before accepting a reference call on a generated input.
+void Oracle::check_alignment(u64 address, unsigned width) {
+    if (width <= 1 || (address & (width * 2 - 1)) == 0) return;
+    u64 pc{};
+    int id = uc::kRegPc;
+    void* value = &pc;
+    if (api_.reg_read_batch(engine_, &id, &value, 1) != uc::kErrOk) fail("cannot read Unicorn's instruction address");
+    u32 word{};
+    if (api_.mem_read(engine_, pc, &word, sizeof word) != uc::kErrOk) fail("cannot read Unicorn's active instruction");
+    const auto insn = a64::decode(word);
+    using a64::Op;
+    if (insn.op < Op::Ldxr || insn.op > Op::Casp) return;
+    const bool pair = insn.op == Op::Ldxp || insn.op == Op::Stxp || insn.op == Op::Casp;
+    const unsigned alignment = pair ? (insn.size == 64 ? 16 : 8) : insn.access;
+    u64 base{};
+    id = ids_[insn.rn.num];  // X0..X30, then SP
+    value = &base;
+    if (api_.reg_read_batch(engine_, &id, &value, 1) != uc::kErrOk) fail("cannot read Unicorn's atomic base register");
+    if (base & (alignment - 1)) {
+        alignment_fault_ = true;
+        api_.emu_stop(engine_);
+    }
+}
+
+void Oracle::on_access(void*, int type, uint64_t address, int size, int64_t, void* user) {
     Oracle& self = *static_cast<Oracle*>(user);
-    // The store has not happened yet: what the host memory holds is the old value. Long accesses are split.
-    for (int done = 0; done < size; done += 16) {
-        StoreRecord record;
-        record.address = address + static_cast<u64>(done);
-        record.size = static_cast<u32>(std::min(16, size - done));
-        std::memcpy(record.before, reinterpret_cast<const void*>(record.address), record.size);
-        self.stores_.push_back(record);
+    // A callback precedes Unicorn's permission checks. Save only the intersection
+    // with writable host-backed data, including partial stores across a page boundary.
+    if (size <= 0) return;
+    self.check_alignment(address, static_cast<unsigned>(size));
+    if (type != uc::kMemWrite) return;
+    for (const Watch& w : self.watched_) {
+        u64 at = std::max<u64>(address, w.begin);
+        if (at > w.end || at - address >= static_cast<u64>(size)) continue;
+        u64 remaining = std::min(w.end - at + 1, static_cast<u64>(size) - (at - address));
+        while (remaining) {
+            StoreRecord record{};
+            record.address = at;
+            record.size = static_cast<u32>(std::min<u64>(sizeof record.before, remaining));
+            std::memcpy(record.before, reinterpret_cast<const void*>(at), record.size);
+            self.stores_.push_back(record);
+            remaining -= record.size;
+            at += record.size;
+        }
     }
 }
 
 void Oracle::watch_stores(u64 begin, u64 end) {
-    if (hook_ != 0) api_.hook_del(engine_, hook_);
-    const int error = api_.hook_add(engine_, &hook_, uc::kHookMemWrite, reinterpret_cast<void*>(&Oracle::on_store), this, begin, end);
-    if (error != uc::kErrOk) fail("Unicorn: cannot watch stores: {}", api_.strerror(error));
+    if (watched_.empty()) {
+        size_t hook;
+        const int error = api_.hook_add(engine_, &hook, uc::kHookMemRead | uc::kHookMemWrite, reinterpret_cast<void*>(&Oracle::on_access), this, 1, 0);
+        if (error != uc::kErrOk) fail("Unicorn: cannot watch stores: {}", api_.strerror(error));
+    }
+    watched_.push_back({begin, end});
 }
 
 }  // namespace ttyd

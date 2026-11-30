@@ -53,6 +53,7 @@ bool host_thread_start(void (*fn)(void*), void* arg, u64 stack_bytes, HostThread
     return true;
 }
 
+void host_thread_close(HostThread& thread) { if (thread.handle) CloseHandle(thread.handle); }
 void host_thread_exit() { ExitThread(0); }
 
 void host_park(std::atomic<u32>& word, u32 undesired, s64 timeout_ns) {
@@ -134,6 +135,12 @@ bool host_thread_start(void (*fn)(void*), void* arg, u64 stack_bytes, HostThread
     return true;
 }
 
+void host_thread_close(HostThread& thread) {
+    if (auto* handle = static_cast<pthread_t*>(thread.handle)) {
+        pthread_detach(*handle);
+        delete handle;
+    }
+}
 void host_thread_exit() { pthread_exit(nullptr); }
 
 void host_park(std::atomic<u32>& word, u32 undesired, s64 timeout_ns) {
@@ -155,6 +162,7 @@ void host_thread_resume(const HostThread&) {}
 u64 host_thread_ip(const HostThread&) { return 0; }
 bool host_in_own_image(u64) { return true; }
 double host_thread_cpu_seconds(const HostThread& thread) {
+    if (!thread.handle) return 0;
     clockid_t clock;
     timespec t{};
     if (pthread_getcpuclockid(*static_cast<pthread_t*>(thread.handle), &clock) != 0 || clock_gettime(clock, &t) != 0) return 0;

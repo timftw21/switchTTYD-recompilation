@@ -46,6 +46,8 @@ struct FrameCaptureRequest {
 bool vk_framecap_request(const FrameCaptureRequest& request, std::string& why);
 // "" when idle, else "waiting for the frame", "recording", "writing 12 of 40", "saved <dir>" (8 s), "failed: <why>".
 std::string vk_framecap_status();
+void vk_framecap_first_submit(VkQueueData& queue);
+u64 vk_framecap_completed_present();
 bool vk_framecap_busy();       // armed, recording or writing
 bool vk_framecap_recording();  // the commands being recorded belong to the captured frame (the recording thread)
 

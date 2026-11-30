@@ -43,6 +43,17 @@ struct AstcPush {
 };
 static_assert(sizeof(AstcPush) == 56);
 
+const u32 kDepthStencilSpirv[] =
+#include "depth_stencil_copy.comp.spv.inc"
+    ;
+struct DepthStencilPush {
+    u64 guest, depth, stencil;
+    u32 width, height, count, row_length, image_height, guest24, host24, to_image;
+};
+static_assert(sizeof(DepthStencilPush) == 56);
+VkPipelineLayout g_depth_stencil_layout = VK_NULL_HANDLE;
+VkPipeline g_depth_stencil_pipeline = VK_NULL_HANDLE;
+
 VkPipelineLayout g_pipeline_layout = VK_NULL_HANDLE;
 VkPipeline g_pipeline = VK_NULL_HANDLE;
 VkPipelineLayout g_astc_layout = VK_NULL_HANDLE;
@@ -336,11 +347,11 @@ namespace {
 
 // ---- the image registry ---------------------------------------------------------------------------------------------------------------
 
-using ImageKey = std::tuple<const NvnPool*, u64, u32, u32, u32, u32, u32, u32, u32>;  // pool, offset, target, width, height, depth, levels, samples, layout flags
+using ImageKey = std::tuple<const NvnPool*, u64, u32, u32, u32, u32, u32, u32, u32, u32>;  // pool, offset, target, width, height, depth, levels, samples, layout flags, row stride
 std::mutex g_registry_lock;
 std::map<ImageKey, VkImageRec*> g_registry;
 
-ImageKey key_of(const NvnTexture& t) { return {t.pool, t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits}; }
+ImageKey key_of(const NvnTexture& t) { return {t.pool, t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits, (t.flags & kFlagLinear) ? t.stride : 0u}; }
 
 std::array<u32, 10> view_key(const VkViewInfo& v, VkFormat format, VkImageViewType type, VkImageAspectFlags aspect) {
     return {v.base_level, v.level_count, v.base_layer, v.layer_count, static_cast<u32>(type), static_cast<u32>(format), static_cast<u32>(aspect),
@@ -356,7 +367,7 @@ VkSampleCountFlagBits sample_count(u32 samples) {
     }
 }
 
-VkImageUsageFlags usage_for(VkFormat format, const VkFormatInfo& info, bool* storage) {
+VkImageUsageFlags usage_for(VkFormat format, const VkFormatInfo& info) {
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(vk().physical, format, &p);
     const VkFormatFeatureFlags f = p.optimalTilingFeatures;
@@ -367,7 +378,6 @@ VkImageUsageFlags usage_for(VkFormat format, const VkFormatInfo& info, bool* sto
     if ((f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && !info.depth && !info.stencil) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (f & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    *storage = (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     return usage;
 }
 
@@ -392,8 +402,7 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     img->samples = sample_count(t.samples);
     const u32 max_dim = std::max({img->width, img->height, img->depth});
     img->levels = std::clamp(t.levels, 1u, static_cast<u32>(std::bit_width(max_dim)));
-    bool storage = false;
-    VkImageUsageFlags usage = usage_for(img->format, info, &storage);
+    const VkImageUsageFlags usage = usage_for(img->format, info);
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) texture_stop(t, std::format("the Vulkan format {} cannot be a transfer destination", static_cast<int>(img->format)));
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     // A square 2D array of six layers or more can be looked at as a cube (the game's texture descriptors choose the view's target, not the texture: a view of type cube over an image
@@ -427,6 +436,7 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     const u64 rough = info.astc ? u64{img->width} * img->height * img->depth * img->layers * 4 : u64{img->width} * img->height * img->depth * img->layers * info.bytes / std::max(info.block_width * info.block_height, 1u);
     if ((t.flags & kFlagCompressible) || rough >= (4u << 20)) allocation.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     vk_check(vmaCreateImage(v.vma, &ci, &allocation, &img->image, &img->allocation, nullptr), "vmaCreateImage");
+    img->usage = ci.usage;
     img->users.push_back(&t);
     vk_lifetime_image_created(img, t);  // run --lifetime-check
     vk_count(kVcImagesCreated);
@@ -544,7 +554,8 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         copy.regionCount = 1;
         copy.pRegions = &region;
         barrier_all(cb);
-        vkCmdCopyBufferToImage2(cb, &copy);
+        if (img.info.depth && img.info.stencil) vk_copy_depth_stencil(q, img, pool.address + region.bufferOffset, region, true);
+        else vkCmdCopyBufferToImage2(cb, &copy);
         barrier_all(cb);
         vk_count(kVcUploadBytes, stride * img.height / block_height);
         return;
@@ -636,23 +647,24 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
     copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     copy.regionCount = static_cast<u32>(regions.size());
     copy.pRegions = regions.data();
-    vkCmdCopyBufferToImage2(cb, &copy);
+    if (img.info.depth && img.info.stencil) {
+        for (const auto& region : regions) vk_copy_depth_stencil(q, img, staging.address + region.bufferOffset, region, true);
+    } else vkCmdCopyBufferToImage2(cb, &copy);
     barrier_all(cb);
     vk_count(kVcUploadBytes, img.layout.staging_bytes);
     (void)v;
 }
 
 bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overwrites_all, VkPoolData& pool, u64* version, bool count = true) {
-    if (img.info.depth || img.info.stencil) return false;
+    if (img.info.depth != img.info.stencil) return false;
     if (use == VkTexUse::RenderTarget || (t.flags & kFlagCompressible)) return false;  // a render target's contents come from rendering
+    *version = pool.host_visible ? vk_pool_sync_writes(pool, t.offset, t.size) : vk_write_version();
     if (overwrites_all) return false;
-    *version = pool.host_visible ? vk_pool_sync_writes(pool) : vk_write_version();
     if (!img.uploaded) {
         if (img.rendered && !pool.host_visible) return false;  // rendered into before it was ever read: memory is stale
         return true;
     }
-    if (pool.host_visible && vk_pool_written_since(pool, t.offset, t.size, img.uploaded_version)) return true;
-    if (pool.gpu_writes.load(std::memory_order_relaxed) != img.seen_gpu_writes) return true;
+    if (vk_pool_written_since(pool, t.offset, t.size, img.uploaded_version)) return true;
     if (count) vk_count(kVcUploadsSkippedClean);
     return false;
 }
@@ -660,32 +672,75 @@ bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overw
 }  // namespace
 
 void vk_texture_init() {
-    VkContext& v = vk();
-    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    module_info.codeSize = sizeof kDeswizzleSpirv;
-    module_info.pCode = kDeswizzleSpirv;
-    VkShaderModule module;
-    vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (deswizzle)");
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DeswizzlePush)};
-    VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &range;
-    vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &g_pipeline_layout), "vkCreatePipelineLayout (deswizzle)");
-    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
-    info.layout = g_pipeline_layout;
-    vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &g_pipeline), "vkCreateComputePipelines (deswizzle)");
-    vkDestroyShaderModule(v.device, module, nullptr);
+    auto make_pipeline = [](const auto& code, u32 push_size, VkPipelineLayout& layout, VkPipeline& pipeline) {
+        VkDevice device = vk().device;
+        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module_info.codeSize = sizeof code;
+        module_info.pCode = code;
+        VkShaderModule module;
+        vk_check(vkCreateShaderModule(device, &module_info, nullptr, &module), "vkCreateShaderModule (texture transfer)");
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size};
+        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &range;
+        vk_check(vkCreatePipelineLayout(device, &li, nullptr, &layout), "vkCreatePipelineLayout (texture transfer)");
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+        pi.layout = layout;
+        vk_check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline), "vkCreateComputePipelines (texture transfer)");
+        vkDestroyShaderModule(device, module, nullptr);
+    };
+    make_pipeline(kDeswizzleSpirv, sizeof(DeswizzlePush), g_pipeline_layout, g_pipeline);
+    make_pipeline(kAstcSpirv, sizeof(AstcPush), g_astc_layout, g_astc_pipeline);
+    make_pipeline(kDepthStencilSpirv, sizeof(DepthStencilPush), g_depth_stencil_layout, g_depth_stencil_pipeline);
+}
 
-    module_info.codeSize = sizeof kAstcSpirv;
-    module_info.pCode = kAstcSpirv;
-    vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (astc)");
-    range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(AstcPush)};
-    vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &g_astc_layout), "vkCreatePipelineLayout (astc)");
-    info.stage.module = module;
-    info.layout = g_astc_layout;
-    vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &g_astc_pipeline), "vkCreateComputePipelines (astc)");
-    vkDestroyShaderModule(v.device, module, nullptr);
+void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& img, VkDeviceAddress guest, const VkBufferImageCopy2& region, bool to_image) {
+    // The SDK uses Maxwell's Z24S8 (TIC 0x29, stencil in the low byte) and ZF32_X24S8.
+    // Vulkan buffer transfers address one aspect at a time. Both depth planes use four bytes per texel.
+    const auto extent = region.imageExtent;
+    const u64 n = u64{extent.width} * extent.height * extent.depth * region.imageSubresource.layerCount;
+    if (!n || n > UINT32_MAX) vk_stop("copy", "depth/stencil region exceeds the packed buffer address range");
+    VkOwnedBuffer planes = vk_create_buffer(n * 4 + ((n + 3) & ~u64{3}), VkBufferKind::DeviceScratch);
+    vk_queue_after(q, vk_queue_open_value(q), [planes]() mutable { vk_destroy_buffer(planes); });
+    VkCommandBuffer cb = vk_queue_cb(q);
+    auto convert = [&] {
+        const DepthStencilPush push{guest, planes.address, planes.address + n * 4, extent.width, extent.height, static_cast<u32>(n),
+                                    region.bufferRowLength ? region.bufferRowLength : extent.width, region.bufferImageHeight ? region.bufferImageHeight : extent.height,
+                                    img.nvn_format == 53, img.format == VK_FORMAT_D24_UNORM_S8_UINT, to_image};
+        const u32 groups = static_cast<u32>((n + 255) / 256);
+        const u32 nx = std::min(groups, 65535u);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_depth_stencil_pipeline);
+        vkCmdPushConstants(cb, g_depth_stencil_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vkCmdDispatch(cb, nx, (groups + nx - 1) / nx, 1);
+    };
+    VkBufferImageCopy2 copies[2]{region, region};
+    for (auto& copy : copies) copy.bufferRowLength = copy.bufferImageHeight = 0;
+    copies[0].bufferOffset = 0;
+    copies[0].imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    copies[1].bufferOffset = n * 4;
+    copies[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (to_image) {
+        convert();
+        barrier_all(cb);
+        VkCopyBufferToImageInfo2 ci{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
+        ci.srcBuffer = planes.buffer;
+        ci.dstImage = img.image;
+        ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.regionCount = 2;
+        ci.pRegions = copies;
+        vkCmdCopyBufferToImage2(cb, &ci);
+    } else {
+        VkCopyImageToBufferInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+        ci.srcImage = img.image;
+        ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.dstBuffer = planes.buffer;
+        ci.regionCount = 2;
+        ci.pRegions = copies;
+        vkCmdCopyImageToBuffer2(cb, &ci);
+        barrier_all(cb);
+        convert();
+    }
 }
 
 VkTexData* vk_texture_attach(NvnTexture& texture) {
@@ -805,9 +860,6 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
     if (upload) {
         record_upload(q, cb, value, img, t, pool);
         note_transfer(q, cb, "texture upload", t, img, pool.address + t.offset, img.layout.staging_bytes);  // a marker after the upload: after a device loss the checkpoints say whether it was reached
-        img.uploaded = true;
-        img.uploaded_version = version;
-        img.seen_gpu_writes = pool.gpu_writes.load(std::memory_order_relaxed);
         vk_count(kVcUploads);
     } else if (fresh) {
         // a defined start: nothing uploaded, nothing rendered yet (a compressed image cannot be cleared; it is uploaded before anything reads it)
@@ -815,6 +867,10 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
             clear_zero(cb, img);
             note_transfer(q, cb, "texture first clear", t, img, 0, 0);
         }
+    }
+    if (upload || overwrites_all) {
+        img.uploaded = true;  // subsequent reads preserve GPU writes until the backing store changes
+        img.uploaded_version = version;
     }
     if (use != VkTexUse::Source) img.rendered = true;
 }
@@ -884,10 +940,11 @@ u32 vk_texture_view_class(NvnTexture& t, const VkViewInfo& view) {
 VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
     VkImageRec& img = *ensure(t);
     VkFormat format = img.format;
-    if (view.format && view.format != t.format) {
+    const u32 effective_format = view.format ? view.format : t.format;
+    if (effective_format != img.nvn_format) {
         VkFormatInfo other;
         std::string why;
-        if (!vk_format_info(view.format, other, why)) texture_stop(t, why);
+        if (!vk_format_info(effective_format, other, why)) texture_stop(t, why);
         if (!other.astc) format = other.format;
     }
     VkImageSubresourceRange range = vk_texture_range(t, view);
@@ -899,7 +956,12 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
     const auto key = view_key(resolved, format, type, range.aspectMask);
     std::lock_guard lock(img.view_lock);
     if (const auto it = img.views.find(key); it != img.views.end()) return it->second;
+    VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    if (format != img.format) {
+        usage.usage = img.usage & usage_for(format, img.info);
+        info.pNext = &usage;
+    }
     info.image = img.image;
     info.viewType = type;
     info.format = format;

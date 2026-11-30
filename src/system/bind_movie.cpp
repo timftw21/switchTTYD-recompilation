@@ -272,12 +272,12 @@ struct OutputSlot {
 };
 
 struct DecoderState {
-    std::mutex state_lock, codec_lock;
+    std::mutex state_lock;
     s32 type = 0, format = 0, mode = 0;
     bool video = false;
     std::unique_ptr<MovieDecoder> codec;
     MovieTrack track;
-    u64 events = 0;  // movie::DecoderEvents*: four nn::os::EventType pointers
+    std::atomic<u64> events{0};  // movie::DecoderEvents*: four nn::os::EventType pointers
     bool configured = false, running = false, eos_emitted = false, format_signalled = false;
     std::vector<InputSlot> inputs;
     std::deque<s32> free_inputs, pending_free;
@@ -286,7 +286,7 @@ struct DecoderState {
     u32 acquired = 0;
     u32 backlog_limit = 0;
     s32 last_error = 0;
-    DecoderRecord record;
+    DecoderRecord record, published;  // published is read and written under g_stats.lock
 
     u32 backlog() const { return static_cast<u32>(ready.size()) + acquired; }
 };
@@ -298,8 +298,9 @@ DecoderState& decoder_of(Context& c, GuestObject* o) {
 
 // Signals one of the game's four decoder events from the calling guest thread (the SDK's own nn::os::SignalEvent). Never called with a lock held.
 void signal(Context& c, const DecoderState& d, DecoderEvent which) {
-    if (!d.events) return;
-    const u64 event = *reinterpret_cast<const u64*>(d.events + 8ull * which);
+    const u64 events = d.events.load();
+    if (!events) return;
+    const u64 event = *reinterpret_cast<const u64*>(events + 8ull * which);
     if (!event) return;
     static const u64 signal_event = symbol_address("_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
     if (!signal_event) stop_with(c, 0, "movie::Decoder: the SDK has no nn::os::SignalEvent to signal the game's decoder events with");
@@ -307,12 +308,14 @@ void signal(Context& c, const DecoderState& d, DecoderEvent which) {
 }
 
 void finish_record(DecoderState& d) {
-    d.record.decode_seconds = d.codec ? d.codec->decode_seconds() : d.record.decode_seconds;
+    std::lock_guard state(d.state_lock);
     if (d.codec) {
+        d.record.decode_seconds = d.codec->decode_seconds();
         d.record.packets = d.codec->packets();
         d.record.frames = d.codec->frames();
     }
     std::lock_guard lock(g_stats.lock);
+    std::erase(g_stats.live, &d);
     g_stats.finished.push_back(d.record);
 }
 
@@ -327,6 +330,16 @@ using Fn = void (*)(Context&);
 constexpr u32 kExtractorSlots = 16, kDecoderSlots = 19;
 constexpr u32 kExtractorEntry = kEntryBase, kDecoderEntry = kEntryBase + kExtractorSlots;
 
+void free_guest_object(Context& c, GuestObject* object, u32 entry) {
+    MovieSetup setup;
+    {
+        std::lock_guard lock(g_stats.lock);
+        setup = g_movie;
+    }
+    if (!setup.allocator_set) stop_with(c, entry, "movie object deleted before SetAllocator");
+    guest_call(c, setup.release, {reinterpret_cast<u64>(object), setup.user_data});
+}
+
 void extractor_destroy(Context& c, GuestObject* o) {
     if (o->impl) delete reinterpret_cast<ExtractorState*>(o->impl);
     o->impl = 0;
@@ -336,8 +349,7 @@ void ext_d1(Context& c) { extractor_destroy(c, arg_ptr<GuestObject>(c, 0)); }
 void ext_d0(Context& c) {  // the deleting destructor: the library frees the object with the allocator it was given (SetAllocator)
     GuestObject* o = arg_ptr<GuestObject>(c, 0);
     extractor_destroy(c, o);
-    if (!g_movie.allocator_set) stop_with(c, kExtractorEntry + 1, "movie::Extractor deleted before movie::SetAllocator gave the library the game's allocator");
-    guest_call(c, g_movie.release, {reinterpret_cast<u64>(o), g_movie.user_data});
+    free_guest_object(c, o, kExtractorEntry + 1);
 }
 MOVIE_STUB(ext_set_data_source_path, kExtractorEntry + 2, "movie::Extractor::SetDataSource(const char*): the game has not been seen to open a movie by name (it hands the file's bytes over)")
 void ext_set_data_source_memory(Context& c) {  // (const void* data, int size)
@@ -409,7 +421,7 @@ void ext_track_index(Context& c) {  // (unsigned long* track): the track of the 
     if (!out) return set_status(c, kInvalidArgument);
     std::lock_guard lock(e.lock);
     u64 track = 0;
-    if (!e.core.sample_track(track)) return set_status(c, kNoBuffer);
+    if (!e.core.sample_track(track)) return set_status(c, e.core.read_error() ? kFailed : kNoBuffer);
     *out = track;
     set_status(c, kOk);
 }
@@ -420,7 +432,7 @@ void ext_read(Context& c) {  // (Buffer*): the next sample's bytes at the buffer
     std::lock_guard lock(e.lock);
     u64 size = 0;
     s64 unused = 0;
-    if (!e.core.sample_time_us(unused)) return set_status(c, kNoBuffer);
+    if (!e.core.sample_time_us(unused)) return set_status(c, e.core.read_error() ? kFailed : kNoBuffer);
     const u64 room = b->capacity > static_cast<u64>(b->offset) ? b->capacity - static_cast<u64>(b->offset) : 0;
     if (!e.core.read_sample(b->base + b->offset, room, size))
         stop_with(c, kExtractorEntry + 10, std::format("movie::Extractor::Read: a sample of {} bytes does not fit the buffer ({} bytes of room)", size, room));
@@ -439,7 +451,7 @@ void ext_sample_time(Context& c) {  // (long* microseconds)
     if (!out) return set_status(c, kInvalidArgument);
     std::lock_guard lock(e.lock);
     s64 us = 0;
-    if (!e.core.sample_time_us(us)) return set_status(c, kNoBuffer);
+    if (!e.core.sample_time_us(us)) return set_status(c, e.core.read_error() ? kFailed : kNoBuffer);
     *out = us;
     set_status(c, kOk);
 }
@@ -448,18 +460,11 @@ MOVIE_STUB(ext_buffered_range, kExtractorEntry + 14, "movie::Extractor::GetBuffe
 MOVIE_STUB(ext_set_data_source_reader, kExtractorEntry + 15, "movie::Extractor::SetDataSource(ClientStreamReader*, const char*): the game has not been seen to stream a movie through a reader")
 
 // Decoder slots (_ZTVN5movie7DecoderE).
-void dec_destroy(DecoderState& d) {
-    if (d.configured || d.record.packets || d.record.type) finish_record(d);
-}
 void dec_d1(Context& c) {
     GuestObject* o = arg_ptr<GuestObject>(c, 0);
     if (o->impl) {
         DecoderState* d = reinterpret_cast<DecoderState*>(o->impl);
-        {
-            std::lock_guard lock(g_stats.lock);
-            std::erase(g_stats.live, d);
-        }
-        dec_destroy(*d);
+        finish_record(*d);
         delete d;
     }
     o->impl = 0;
@@ -467,8 +472,7 @@ void dec_d1(Context& c) {
 void dec_d0(Context& c) {
     GuestObject* o = arg_ptr<GuestObject>(c, 0);
     dec_d1(c);
-    if (!g_movie.allocator_set) stop_with(c, kDecoderEntry + 1, "movie::Decoder deleted before movie::SetAllocator gave the library the game's allocator");
-    guest_call(c, g_movie.release, {reinterpret_cast<u64>(o), g_movie.user_data});
+    free_guest_object(c, o, kDecoderEntry + 1);
 }
 
 // Reads what Configure needs out of the track's MediaData (the one Extractor::GetTrackConfiguration filled, which the game hands over unchanged).
@@ -514,8 +518,14 @@ void dec_configure(Context& c) {  // (MediaData*)
     for (InputSlot& s : d.inputs) s.memory.assign(input_bytes, 0);
     d.outputs.assign(d.video ? kVideoOutputs : kAudioOutputs, {});
     d.backlog_limit = d.video ? kVideoBacklog : kAudioBacklog;
+    d.running = false;
+    d.ready.clear();
+    d.acquired = 0;
+    d.eos_emitted = false;
+    d.format_signalled = false;
     d.configured = true;
     d.record.configured = true;
+    { std::lock_guard stats(g_stats.lock); d.published = d.record; }
     set_status(c, kOk);
 }
 void dec_register_events(Context& c) {  // (DecoderEvents*)
@@ -527,6 +537,7 @@ void dec_register_events(Context& c) {  // (DecoderEvents*)
 void dec_output_format(Context& c) {  // (MediaData*): what a decoded buffer is
     DecoderState& d = decoder_of(c, arg_ptr<GuestObject>(c, 0));
     MediaTable& table = table_of(c, arg_ptr<GuestMediaData>(c, 1));
+    std::lock_guard lock(d.state_lock);
     if (!d.configured) return set_status(c, kBadState);
     table.values.clear();
     if (d.video) {
@@ -568,12 +579,10 @@ void dec_stop(Context& c) {
     set_status(c, kOk);
 }
 // Drops everything in flight: the codec's frames, the decoded buffers, the inputs the game still held.
-void dec_reset_all(DecoderState& d) {
-    {
-        std::lock_guard codec(d.codec_lock);
-        if (d.codec) d.codec->flush();
-    }
+void dec_reset_all(DecoderState& d, bool stop) {
     std::lock_guard lock(d.state_lock);
+    if (stop) d.running = false;
+    if (d.codec) d.codec->flush();
     for (OutputSlot& o : d.outputs) {
         o.state = OutputSlot::State::Free;
         o.frame = {};
@@ -587,19 +596,16 @@ void dec_reset_all(DecoderState& d) {
         d.free_inputs.push_back(static_cast<s32>(i));
     }
     d.eos_emitted = false;
+    d.format_signalled = false;
 }
 void dec_reset(Context& c) {
     DecoderState& d = decoder_of(c, arg_ptr<GuestObject>(c, 0));
-    dec_reset_all(d);
-    {
-        std::lock_guard lock(d.state_lock);
-        d.running = false;
-    }
+    dec_reset_all(d, true);
     set_status(c, kOk);
 }
 void dec_flush(Context& c) {
     DecoderState& d = decoder_of(c, arg_ptr<GuestObject>(c, 0));
-    dec_reset_all(d);
+    dec_reset_all(d, false);
     signal(c, d, kInputAvailable);
     set_status(c, kOk);
 }
@@ -658,31 +664,27 @@ void dec_send_input(Context& c) {  // (int index, int offset, int size, long pts
     const s32 index = static_cast<s32>(arg32(c, 1)), offset = static_cast<s32>(arg32(c, 2)), size = static_cast<s32>(arg32(c, 3));
     const s64 pts = static_cast<s64>(arg(c, 4));
     const u32 flags = arg32(c, 5);
-    const u8* data = nullptr;
+    bool output = false, input = false, format = false;
     {
         std::lock_guard lock(d.state_lock);
         if (!d.running || index < 0 || static_cast<size_t>(index) >= d.inputs.size() || !d.inputs[static_cast<size_t>(index)].acquired) return set_status(c, kInvalidArgument);
         InputSlot& s = d.inputs[static_cast<size_t>(index)];
         if (offset < 0 || size < 0 || static_cast<u64>(offset) + static_cast<u64>(size) > s.memory.size())
             stop_with(c, kDecoderEntry + 11, std::format("movie::Decoder::SendInputBufferForDecode: range {} + {} is outside the input buffer of {} bytes", offset, size, s.memory.size()));
-        data = s.memory.data() + offset;
-    }
-    if (flags & ~4u) stop_with(c, kDecoderEntry + 11, std::format("movie::Decoder::SendInputBufferForDecode: flags {:#x} (only 0 and 4, end of stream, have been seen)", flags));
-    const bool eos = (flags & 4u) != 0;
-    std::vector<MovieFrame> frames;
-    {
-        std::lock_guard codec(d.codec_lock);
+        const u8* data = s.memory.data() + offset;
+        if (flags & ~4u) stop_with(c, kDecoderEntry + 11, std::format("movie::Decoder: unsupported input flags {:#x}", flags));
+        const bool eos = (flags & 4u) != 0;
+        std::vector<MovieFrame> frames;
         std::string error;
         if (!(eos && d.eos_emitted) && !d.codec->decode(data, static_cast<u64>(size), pts, eos, frames, error)) {
             d.last_error = kFailed;
             d.record.error = error;
+            {
+                std::lock_guard stats(g_stats.lock);
+                d.published = d.record;
+            }
             stop_with(c, kDecoderEntry + 11, "movie::Decoder: " + error);
         }
-    }
-    bool output = false, input = false, format = false;
-    {
-        std::lock_guard lock(d.state_lock);
-        InputSlot& s = d.inputs[static_cast<size_t>(index)];
         s.acquired = false;
         if (eos) d.eos_emitted = true;
         ++d.record.packets;
@@ -699,9 +701,10 @@ void dec_send_input(Context& c) {  // (int index, int offset, int size, long pts
             d.pending_free.push_back(index);
         }
         d.record.ended = d.eos_emitted;
-    }
-    {
-        std::lock_guard lock(g_stats.lock);
+        d.record.decode_seconds = d.codec->decode_seconds();
+        d.record.frames = d.codec->frames();
+        std::lock_guard stats(g_stats.lock);
+        d.published = d.record;
         note_activity();
     }
     if (format) signal(c, d, kFormatChanged);
@@ -736,36 +739,26 @@ void dec_get_output_buffer(Context& c) {  // (int index, Buffer*): the decoded b
     const s32 index = static_cast<s32>(arg32(c, 1));
     GuestBuffer* b = arg_ptr<GuestBuffer>(c, 2);
     if (!b || !b->base) return set_status(c, kInvalidArgument);
-    s64 video_pts = 0;
-    u64 bytes = 0;
-    bool counted = false;
-    {
-        std::lock_guard lock(d.state_lock);
-        if (index < 0 || static_cast<size_t>(index) >= d.outputs.size() || d.outputs[static_cast<size_t>(index)].state != OutputSlot::State::Acquired) return set_status(c, kInvalidArgument);
-        const MovieFrame& f = d.outputs[static_cast<size_t>(index)].frame;
-        if (f.data.size() > b->capacity)
-            stop_with(c, kDecoderEntry + 13, std::format("movie::Decoder::GetOutputBuffer: a decoded buffer of {} bytes does not fit the game's buffer ({} bytes)", f.data.size(), b->capacity));
-        // the copy happens under the lock: the slot cannot be released while it is read (one 2 MB copy a frame)
-        if (!f.data.empty()) std::memcpy(b->base, f.data.data(), f.data.size());
-        b->offset = 0;
-        b->size = static_cast<s32>(f.data.size());
-        bytes = f.data.size();
-        video_pts = f.pts_us;
-        counted = f.flags == 0 && !f.data.empty();
-        if (counted) {
-            ++d.record.frames_taken;
-            d.record.bytes_taken += bytes;
-        }
-    }
-    if (counted) {
-        std::lock_guard lock(g_stats.lock);
+    std::lock_guard lock(d.state_lock);
+    if (index < 0 || static_cast<size_t>(index) >= d.outputs.size() || d.outputs[index].state != OutputSlot::State::Acquired) return set_status(c, kInvalidArgument);
+    const MovieFrame& frame = d.outputs[index].frame;
+    if (frame.data.size() > b->capacity)
+        stop_with(c, kDecoderEntry + 13, std::format("movie::Decoder::GetOutputBuffer: decoded buffer of {} bytes exceeds capacity {}", frame.data.size(), b->capacity));
+    if (!frame.data.empty()) std::memcpy(b->base, frame.data.data(), frame.data.size());
+    b->offset = 0;
+    b->size = static_cast<s32>(frame.data.size());
+    if (frame.flags == 0 && !frame.data.empty()) {
+        ++d.record.frames_taken;
+        d.record.bytes_taken += frame.data.size();
+        std::lock_guard stats(g_stats.lock);
+        d.published = d.record;
         note_activity();
         if (!d.video) {
             g_stats.audio_rate = d.track.sample_rate;
-            g_stats.audio_samples_taken += bytes / (2ull * static_cast<u64>(std::max(d.track.channels, 1)));
-        } else if (g_stats.audio_rate > 0) {
+            g_stats.audio_samples_taken += frame.data.size() / (2ull * static_cast<u64>(std::max(d.track.channels, 1)));
+        } else if (g_stats.audio_rate > 0 && g_stats.sync_ms.size() < 20000) {
             const double audio_ms = 1000.0 * static_cast<double>(g_stats.audio_samples_taken) / g_stats.audio_rate;
-            if (g_stats.sync_ms.size() < 20000) g_stats.sync_ms.push_back(static_cast<float>(static_cast<double>(video_pts) / 1000.0 - audio_ms));
+            g_stats.sync_ms.push_back(static_cast<float>(static_cast<double>(frame.pts_us) / 1000.0 - audio_ms));
         }
     }
     set_status(c, kOk);
@@ -775,6 +768,7 @@ void dec_output_size(Context& c) {  // (int* bytes, int* count)
     s32* bytes = arg_ptr<s32>(c, 1);
     s32* count = arg_ptr<s32>(c, 2);
     if (!bytes || !count) return set_status(c, kInvalidArgument);
+    std::lock_guard lock(d.state_lock);
     if (!d.configured) return set_status(c, kBadState);
     *bytes = d.video ? d.track.width * d.track.height * 3 / 2 : static_cast<s32>(kAudioChunkBytes);
     *count = 1;
@@ -870,11 +864,11 @@ void init_vtables() {
 }  // namespace
 
 void movie_report(JsonWriter& json) {
+    std::lock_guard lock(g_stats.lock);
     json.key("movie").begin_object().field("allocator_set", g_movie.allocator_set);
     json.field("allocate", std::format("0x{:016x}", g_movie.allocate)).field("free", std::format("0x{:016x}", g_movie.release));
     json.field("reallocate", std::format("0x{:016x}", g_movie.reallocate)).field("user_data", std::format("0x{:016x}", g_movie.user_data));
     json.field("core_mask_set", g_movie.core_mask_set).field("core_mask", g_movie.core_mask);
-    std::lock_guard lock(g_stats.lock);
     json.field("extractors", g_stats.extractors).field("decoders", g_stats.decoders);
     json.key("decoder_runs").begin_array();
     for (const DecoderRecord& r : g_stats.finished) {
@@ -884,12 +878,7 @@ void movie_report(JsonWriter& json) {
         json.end_object();
     }
     for (const DecoderState* d : g_stats.live) {
-        DecoderRecord r = d->record;
-        if (d->codec) {
-            r.decode_seconds = d->codec->decode_seconds();
-            r.packets = d->codec->packets();
-            r.frames = d->codec->frames();
-        }
+        const DecoderRecord& r = d->published;
         json.begin_object().field("kind", r.video ? "video" : "audio").field("live", true).field("type", r.type).field("packets_sent", r.packets).field("frames_decoded", r.frames).field("buffers_taken", r.frames_taken);
         json.field("bytes_taken", r.bytes_taken).field("decode_seconds", r.decode_seconds).field("max_backlog", r.max_backlog).field("ended", r.ended).end_object();
     }
@@ -917,6 +906,7 @@ using namespace ttyd;
 // Recorded, and used for one thing: the library frees an Extractor or a Decoder it deletes (the deleting destructor in the vtable) with the allocator it was given; the game allocated
 // those 16-byte objects itself on the same heap. The buffers the native player makes (movie::Buffer(size_t), the decoders' input and output memory) are host memory.
 TTYD_NATIVE(_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_) {
+    std::lock_guard lock(g_stats.lock);
     g_movie.allocate = arg(c, 0);
     g_movie.release = arg(c, 1);
     g_movie.reallocate = arg(c, 2);
@@ -926,6 +916,7 @@ TTYD_NATIVE(_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_) {
 
 // movie::SetCoreMask(unsigned long mask)
 TTYD_NATIVE(_ZN5movie11SetCoreMaskEm) {
+    std::lock_guard lock(g_stats.lock);
     g_movie.core_mask = arg(c, 0);
     g_movie.core_mask_set = true;
 }
@@ -1060,6 +1051,7 @@ TTYD_NATIVE(_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11D
     d->video = vp9;
     d->record.type = type;
     d->record.video = vp9;
+    d->published = d->record;
     o->vptr = reinterpret_cast<u64>(&g_decoder_vtable[2]);
     DecoderState* raw = d.release();
     o->impl = reinterpret_cast<u64>(raw);

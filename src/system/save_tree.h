@@ -13,6 +13,7 @@
 // is put back. Runs keep their tree in data/local/runs/save (the run's own copy of a console save: `run --save`), play keeps the player's in data/user/save.
 
 #include <functional>
+#include <memory>
 #include <string_view>
 
 #include "common/file.h"
@@ -29,15 +30,23 @@ SaveTreePaths save_tree_paths(const fs::path& committed);
 fs::path save_tree_user_dir(const fs::path& data_user);
 
 // A file whose new contents replace the old ones atomically: written to `<path>.tmp`, flushed, then renamed over `path`. A stop leaves the old file whole (and maybe a stale
-// `.tmp`, which the next write replaces). False on any failure, with `path` as it was. Never throws.
+// `.tmp`, which the next write replaces). A directory sync failure after replacement reports failure even though the new file is visible.
 bool atomic_write_file(const fs::path& path, std::string_view contents);
 
 // Replaces `to` with a copy of `from`; with `flush` every copied file is flushed to the disk. Never throws (it runs on guest threads); false on any failure.
 bool save_tree_copy(const fs::path& from, const fs::path& to, bool flush);
-// The commit above. False when it could not be made, with `committed` as it was.
+// The commit above. Returns true once publication and directory sync complete.
 bool save_tree_commit(const SaveTreePaths& paths);
 // What a start does about a stop in the middle of a commit (see above), and then removes the work tree and the leftovers. Never throws.
-void save_tree_recover(const SaveTreePaths& paths);
+bool save_tree_recover(const SaveTreePaths& paths);
+// Create a first save and persist newly created directory entries.
+bool save_tree_prepare(const fs::path& committed);
+bool save_tree_install(const SaveTreePaths& paths, const fs::path& source);
+bool save_import_disjoint(const fs::path& source, const SaveTreePaths& paths);
+bool save_path_is_plain(const fs::path& path);
+#ifdef _WIN32
+std::shared_ptr<void> hold_save_directory(const fs::path& path);
+#endif
 
 // The self-test (ttyd-tool selftest): a save and a load, a stop at each point of a commit, a commit that fails.
 void save_tree_selftest(const std::function<void(std::string_view, bool)>& check);

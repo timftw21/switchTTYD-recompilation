@@ -71,10 +71,11 @@ struct DrawState {
     BufferRange vertex_buffer[32];
     // viewports, scissors, depth range
     float viewport[16][4] = {};    // x, y, width, height
+    DrawState() { for (auto& range : depth_range) range[1] = 1.0f; }
     float depth_range[16][2] = {};  // near, far
     s32 scissor[16][4] = {};
     u32 viewport_count = 1;
-    bool viewport_set = false, scissor_set = false, depth_range_set = false;
+    bool viewport_set = false, scissor_set = false;
     // the rest of the dynamic state
     float blend_color[4] = {};
     float alpha_ref = 0.0f;

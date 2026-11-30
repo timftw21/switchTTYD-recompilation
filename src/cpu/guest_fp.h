@@ -73,48 +73,71 @@ G_INLINE F nan3(Context& c, F op1, F op2, F addend) {
     else return fv(fp_nan3_64(c, fb(op1), fb(op2), fb(addend)));
 }
 
+template<class F> G_INLINE bool is_nan_bits(F value) {
+    using U = FBits<F>;
+    return (fb(value) & (~U{0} >> 1)) > fb(static_cast<F>(__builtin_inf()));
+}
+
+enum class FpProduct { Multiply, Divide, Fused };
+void check_tininess(Context& c, f32 a, f32 b, f32 addend, FpProduct op);
+void check_tininess(Context& c, f64 a, f64 b, f64 addend, FpProduct op);
+template<class F> G_INLINE bool minimum_normal(F result) {
+    using U = FBits<F>;
+    return (fb(result) & (~U{0} >> 1)) == (U{1} << (sizeof(F) == 4 ? 23 : 52));
+}
+
+// FPSR is observable even when a numeric result is constant or discarded.
 // ---- arithmetic -------------------------------------------------------------------------------
 
 template <class F>
 G_INLINE F fadd(Context& c, F a, F b) {
+#pragma clang fp exceptions(strict)
     F r = a + b;
-    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    if (__builtin_expect(is_nan_bits(r), 0)) r = nan2(c, a, b);
     return r;
 }
 template <class F>
 G_INLINE F fsub(Context& c, F a, F b) {
+#pragma clang fp exceptions(strict)
     F r = a - b;
-    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    if (__builtin_expect(is_nan_bits(r), 0)) r = nan2(c, a, b);
     return r;
 }
 template <class F>
 G_INLINE F fmul(Context& c, F a, F b) {
+#pragma clang fp exceptions(strict)
     F r = a * b;
-    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    if (__builtin_expect(minimum_normal(r), 0)) check_tininess(c, a, b, F{0}, FpProduct::Multiply);
+    if (__builtin_expect(is_nan_bits(r), 0)) r = nan2(c, a, b);
     return r;
 }
 template <class F>
 G_INLINE F fdiv(Context& c, F a, F b) {
+#pragma clang fp exceptions(strict)
     F r = a / b;
-    if (__builtin_expect(r != r, 0)) r = nan2(c, a, b);
+    if (__builtin_expect(minimum_normal(r), 0)) check_tininess(c, a, b, F{0}, FpProduct::Divide);
+    if (__builtin_expect(is_nan_bits(r), 0)) r = nan2(c, a, b);
     return r;
 }
 template <class F>
 G_INLINE F fsqrt(Context& c, F a) {
+#pragma clang fp exceptions(strict)
     F r;
     if constexpr (sizeof(F) == 4) r = __builtin_sqrtf(a);
     else r = __builtin_sqrt(a);
-    if (__builtin_expect(r != r, 0)) r = nan1(c, a);
+    if (__builtin_expect(is_nan_bits(r), 0)) r = nan1(c, a);
     return r;
 }
 // FMADD and friends: op1 * op2 + addend with one rounding. The caller negates the operands (by flipping
 // the sign bit) for FMSUB, FNMADD and FNMSUB exactly like the Arm ARM's FPNeg before FPMulAdd.
 template <class F>
 G_INLINE F fmuladd(Context& c, F op1, F op2, F addend) {
+#pragma clang fp exceptions(strict)
     F r;
     if constexpr (sizeof(F) == 4) r = __builtin_fmaf(op1, op2, addend);
     else r = __builtin_fma(op1, op2, addend);
-    if (__builtin_expect(r != r, 0)) r = nan3(c, op1, op2, addend);
+    if (__builtin_expect(minimum_normal(r), 0)) check_tininess(c, op1, op2, addend, FpProduct::Fused);
+    if (__builtin_expect(is_nan_bits(r), 0)) r = nan3(c, op1, op2, addend);
     return r;
 }
 template <class F>
@@ -233,7 +256,7 @@ G_INLINE F frint(Context& c, F a) {
         else if constexpr (Mode == 5) r = __builtin_nearbyint(a);
         else r = __builtin_rint(a);
     }
-    if (__builtin_expect(r != r, 0)) r = nan1(c, a);
+    if (__builtin_expect(is_nan_bits(r), 0)) r = nan1(c, a);
     return r;
 }
 
@@ -327,21 +350,29 @@ G_INLINE f64 fcvt_to_f64(Context& c, f32 a) {
     return r;
 }
 G_INLINE f32 fcvt_to_f32(Context& c, f64 a) {
+#pragma clang fp exceptions(strict)
     const f32 r = static_cast<f32>(a);
     if (__builtin_expect(r != r, 0)) return fv(static_cast<u32>(fp_convert_nan(c, fb(a), 64, 32)));
     return r;
 }
 G_INLINE f32 fcvt_f16_to_f32(Context& c, u16 h) {
+    if ((c.fpcr & kFpcrAhp) && (h & 0x7c00) == 0x7c00)
+        return fv((u32(h & 0x8000) << 16) | (143u << 23) | (u32(h & 0x3ff) << 13));
     const f32 r = _cvtsh_ss(h);
     if (__builtin_expect(r != r, 0)) return fv(static_cast<u32>(fp_convert_nan(c, h, 16, 32)));
     return r;
 }
 G_INLINE f64 fcvt_f16_to_f64(Context& c, u16 h) {
+    if (c.fpcr & kFpcrAhp) return static_cast<f64>(fcvt_f16_to_f32(c, h));
     const f64 r = static_cast<f64>(_cvtsh_ss(h));
     if (__builtin_expect(r != r, 0)) return fv(fp_convert_nan(c, h, 16, 64));
     return r;
 }
 G_INLINE u16 fcvt_f32_to_f16(Context& c, f32 a) {
+    if (c.fpcr & kFpcrAhp) {
+        if (is_nan_bits(a)) { c.fpsr |= kFpsrIoc; return static_cast<u16>((fb(a) >> 16) & 0x8000); }
+        return fp_f64_to_f16(c, fb(static_cast<f64>(a)));
+    }
     const u16 r = _cvtss_sh(a, _MM_FROUND_CUR_DIRECTION);
     if (__builtin_expect(a != a, 0)) return static_cast<u16>(fp_convert_nan(c, fb(a), 32, 16));
     return r;
@@ -388,7 +419,7 @@ template <class F>
 G_INLINE F fmulx(Context& c, F a, F b) {
     if (__builtin_expect(a != a || b != b, 0)) return nan2(c, a, b);
     if ((__builtin_isinf(a) && b == 0) || (a == 0 && __builtin_isinf(b))) return __builtin_signbit(a) != __builtin_signbit(b) ? static_cast<F>(-2.0) : static_cast<F>(2.0);
-    return a * b;
+    return fmul(c, a, b);
 }
 
 }  // namespace ttyd

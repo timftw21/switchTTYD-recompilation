@@ -91,7 +91,8 @@ std::atomic<u64> g_peak_host{0}, g_peak_vram{0};
 u64 host_memory_now(u64* vram_out = nullptr) {
     const u64 vram = nvn_vram_use_bytes();
     const u64 priv = memory_use().private_bytes;
-    const u64 host = priv > vram ? priv - vram : 0;
+    // Pagefile sections on Windows and shared memfd mappings on Linux are outside the private counter.
+    const u64 host = (priv > vram ? priv - vram : 0) + arena_demand_committed();
     for (u64 seen = g_peak_host.load(); host > seen && !g_peak_host.compare_exchange_weak(seen, host);) {}
     for (u64 seen = g_peak_vram.load(); vram > seen && !g_peak_vram.compare_exchange_weak(seen, vram);) {}
     if (vram_out) *vram_out = vram;
@@ -241,9 +242,12 @@ void write_threads(JsonWriter& json, bool sample_host) {
     if (sample_host) index.build(*tables_installed());
     json.key("threads").begin_array();
     threads_for_each([&](KThread& t) {
+        std::unique_lock state_lock(kernel_lock());
         const ThreadState state = t.state.load();
+        const bool stable = state == ThreadState::Blocked || current_thread() == &t;
+        const HostThread host = t.host;
         json.begin_object().field("id", t.id).field("state", thread_state_name(state));
-        const std::string name = thread_name(t);
+        const std::string name = stable ? thread_name(t) : std::string{};
         if (!name.empty()) json.field("name", name);
         json.field("priority", static_cast<s64>(t.priority.load())).field("core_mask", t.core_mask.load()).field("ideal_core", static_cast<s64>(t.ideal_core.load()));
         write_address(json, "entry", t.entry);
@@ -254,18 +258,29 @@ void write_threads(JsonWriter& json, bool sample_host) {
             if (t.wait_key) json.field("key", hex64(t.wait_key));
             json.end_object();
         }
-        json.field("svc_count", t.svc_count.load());
+        const u64 epoch = t.report_epoch.load();
+        const u64 calls = t.svc_count.load();
         const u32 last = t.last_svc.load();
-        if (t.svc_count.load()) {
+        const u64 site = t.last_svc_site.load(), lr = t.report_lr.load();
+        const bool coherent = !(epoch & 1) && epoch == t.report_epoch.load();
+        json.field("svc_count", calls);
+        if (coherent && calls) {
             json.key("last_svc").begin_object().field("number", last).field("name", svc_name(last));
-            write_address(json, "site", t.last_svc_site.load());
+            write_address(json, "site", site);
             json.end_object();
         }
-        json.field("cpu_seconds", host_thread_cpu_seconds(t.host));
-        if (sample_host && state != ThreadState::Exited) {
-            host_thread_suspend(t.host);
-            const u64 ip = host_thread_ip(t.host);
-            host_thread_resume(t.host);
+        if (stable) write_backtrace(json, "backtrace", site, t.ctx);
+        else if (coherent && state == ThreadState::Running) {
+            Context sampled{};
+            sampled.x[30] = lr;
+            write_backtrace(json, "backtrace", site, sampled);
+        }
+        state_lock.unlock();
+        json.field("cpu_seconds", host.handle ? host_thread_cpu_seconds(host) : 0.0);
+        if (sample_host && host.handle && &t != current_thread() && state != ThreadState::Exited) {
+            host_thread_suspend(host);
+            const u64 ip = host_thread_ip(host);
+            host_thread_resume(host);
             if (ip) {
                 json.key("host_ip").begin_object().field("rip", hex64(ip));
                 json.field("in_translated_code_or_runtime", host_in_own_image(ip));
@@ -274,7 +289,6 @@ void write_threads(JsonWriter& json, bool sample_host) {
                 json.end_object();
             }
         }
-        if (state != ThreadState::Exited && state != ThreadState::Created) write_backtrace(json, "backtrace", t.last_svc_site.load(), t.ctx);
         json.end_object();
     });
     json.end_array();
@@ -290,6 +304,9 @@ struct Ending {
 };
 
 [[noreturn]] void finish(const Ending& ending) {
+    static std::atomic_flag reporting;
+    if (reporting.test_and_set(std::memory_order_acq_rel))
+        for (;;) host_sleep_ns(1'000'000'000);
     Ending end = ending;
     if (!g_run.options.selftest.empty()) end.expected = end.reason == selftest_expected_end(g_run.options.selftest) && selftest_failures() == 0;
     report_watchdog_start(end.reason.c_str(), end.message.c_str());  // a report that blocks or never ends still ends the process (report_watchdog.h)
@@ -299,8 +316,6 @@ struct Ending {
     const double cpu = host_process_cpu_seconds() - g_run.cpu_at_start;
     JsonWriter json;
     json.begin_object().field("command", "run").field("mode", g_run.options.headless ? "headless" : "play");
-    json.field("ok", end.expected);
-    json.key("end").begin_object().field("reason", end.reason).field("message", end.message).field("expected", end.expected).end_object();
     if (g_run.options.host) {  // play: the display thread and the audio stop here, before the graphics section counts what is left
         json.key("play").begin_object();
         g_run.options.host->stopping(json);
@@ -367,6 +382,13 @@ struct Ending {
     report_watchdog_phase("the platform and graphics sections (the graphics layer waits for the GPU)");
     platform_report(json);
     if (g_run.options.selftest.empty() || g_run.options.selftest == "graphics" || g_run.options.selftest == "vulkan") nvn_report(json);
+    if (end.expected && g_run.options.frame_capture && vk_framecap_completed_present() != g_run.options.frame_capture) {
+        end.expected = false;
+        end.reason = "capture_missing";
+        end.message = std::format("no completed capture for present {}", g_run.options.frame_capture);
+    }
+    json.field("ok", end.expected);
+    json.key("end").begin_object().field("reason", end.reason).field("message", end.message).field("expected", end.expected).end_object();
 
     report_watchdog_phase("memory use");
     json.key("memory").begin_object();
@@ -374,7 +396,7 @@ struct Ending {
     u64 vram_final = 0;
     const u64 host_final = host_memory_now(&vram_final);
     json.field("host_bytes", host_final).field("peak_host_bytes", g_peak_host.load()).field("vram_bytes", vram_final).field("peak_vram_bytes", g_peak_vram.load());
-    json.field("limit_bytes", private_memory_limit()).field("limit_is_on", "host_bytes (private minus vram)").field("within_limit", g_peak_host.load() <= private_memory_limit());
+    json.field("limit_bytes", private_memory_limit()).field("limit_is_on", "host_bytes (private minus vram, plus committed shared guest pages)").field("within_limit", g_peak_host.load() <= private_memory_limit());
     json.field("vram_limit_bytes", kVramLimit).field("vram_within_limit", g_peak_vram.load() <= kVramLimit);
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu).field("time_scale", g_run.options.time_scale_milli / 1000.0);
@@ -433,17 +455,24 @@ s64 days_from_civil(s64 year, s64 month, s64 day) {
 
 // "2026-01-02T03:04:05Z", "2026-01-02T03:04:05+09:00" or the same without a zone (UTC): the instant and the offset it was given in.
 bool parse_iso_time(const std::string& text, s64& posix, s32& offset) {
-    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, used = 0;
-    if (std::sscanf(text.c_str(), "%d-%d-%dT%d:%d:%d%n", &year, &month, &day, &hour, &minute, &second, &used) < 6) return false;
-    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) return false;
+    if ((text.size() != 19 && text.size() != 20 && text.size() != 25) || text[4] != '-' || text[7] != '-' || text[10] != 'T' || text[13] != ':' || text[16] != ':') return false;
+    auto number = [&](size_t at, size_t length) {
+        int value = 0;
+        for (size_t i = at; i < at + length; ++i) {
+            if (text[i] < '0' || text[i] > '9') return -1;
+            value = value * 10 + text[i] - '0';
+        }
+        return value;
+    };
+    const int year = number(0,4), month = number(5,2), day = number(8,2), hour = number(11,2), minute = number(14,2), second = number(17,2);
+    if (year < 0 || month < 1 || day < 1 || !std::chrono::year_month_day{std::chrono::year(year), std::chrono::month(month), std::chrono::day(day)}.ok() ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return false;
     offset = 0;
-    const char* rest = text.c_str() + used;
-    if (*rest == '+' || *rest == '-') {
-        int zone_hours = 0, zone_minutes = 0;
-        if (std::sscanf(rest + 1, "%d:%d", &zone_hours, &zone_minutes) < 1) return false;
-        offset = (zone_hours * 3600 + zone_minutes * 60) * (*rest == '-' ? -1 : 1);
-    } else if (*rest != 0 && std::string_view(rest) != "Z") {
-        return false;
+    if (text.size() == 20 && text[19] != 'Z') return false;
+    if (text.size() == 25) {
+        const int hours = number(20,2), minutes = number(23,2);
+        if ((text[19] != '+' && text[19] != '-') || text[22] != ':' || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return false;
+        offset = (hours * 3600 + minutes * 60) * (text[19] == '-' ? -1 : 1);
     }
     posix = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset;
     return true;
@@ -667,7 +696,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         if (host_now > private_memory_limit()) {
             end.reason = "memory_limit";
             const u64 limit = private_memory_limit();
-            end.message = limit % (u64{1} << 30) == 0 ? std::format("the run's host memory (private bytes minus VRAM) passed {} GiB", limit >> 30) : std::format("the run's host memory (private bytes minus VRAM) passed {} MiB", limit >> 20);
+            end.message = limit % (u64{1} << 30) == 0 ? std::format("the run's host memory passed {} GiB", limit >> 30) : std::format("the run's host memory passed {} MiB", limit >> 20);
             finish(end);
         }
         if (vram_now > kVramLimit) {

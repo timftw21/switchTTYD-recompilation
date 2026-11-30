@@ -87,6 +87,7 @@ VOID CALLBACK fiber_start(LPVOID) {
     pop_frame(c, *reinterpret_cast<const u64*>(start.slot));
     const GuestFn entry = dispatch_find(c.x[30]);
     if (!entry) guest_stop(c, StopReason::DispatchMiss, c.x[30], c.x[30], "a new fiber's entry");
+    FpScope fp(c, FpDomain::Guest);
     entry(c);
     guest_stop(c, StopReason::NoReturnReturned, c.x[30], 0, "a fiber's entry function returned (the SDK's entry switches away and never returns)");
 }

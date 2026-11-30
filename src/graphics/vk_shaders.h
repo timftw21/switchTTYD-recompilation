@@ -5,8 +5,8 @@
 // interface the translator found, the size of the blob and the FNV-1a hash of its first 128 bytes (the identity nvn_program.cpp gives a stage the game sets), the compute
 // workgroup size from the BNSH reflection, and the bytes of the driver's banks c0 and c2 it reads.
 //
-// A stage the game sets (nvnProgramSetShaders: the GPU address of its code) is identified by the head hash and, where several stages share one, by the SHA-256 of the whole blob
-// at that address. A shader object is made the first time a draw needs it, on one of up to three worker threads (the same limit as the CompileQueue), from the driver's own
+// A stage the game sets (nvnProgramSetShaders: the GPU address of its code) uses the head hash to find candidate sizes and verifies the whole blob's SHA-256 at every registration.
+// Variants retain the verified source bytes. A shader object is made the first time a draw needs it, on one of up to three worker threads (the same limit as the CompileQueue), from the driver's own
 // binary when the cache directory has one for this driver (vkGetShaderBinaryDataEXT) and from the SPIR-V otherwise; the game's thread waits for the result only in a headless
 // run, and the report says how often and how long.
 
@@ -24,6 +24,7 @@
 
 namespace ttyd {
 
+struct ShaderBlob;
 struct ShaderRow {
     std::string hash;  // SHA-256 of the blob, 64 hex digits
     ShaderKind kind = ShaderKind::Vertex;
@@ -38,7 +39,6 @@ struct ShaderRow {
     // The stage names a texture by a handle in a register (the bindless forms of TEX, TLD, TLD4, TXD, TXQ and TMML): a handle from the game's own data, not from bank 2, so a draw
     // with it makes the global arrays hold the whole texture and sampler pools (vk_draw.cpp bind_pools). Read from the code when the stage is first identified.
     bool bindless = false;
-    bool bindless_checked = false;
     u32 input_locations = 0;   // vertex: bit n is generic attribute n read by the stage
     u32 output_locations = 0;
     u32 color_targets = 0;
@@ -47,8 +47,7 @@ struct ShaderRow {
     VkShaderEXT object = VK_NULL_HANDLE;
     std::string error;
     u64 draws = 0;  // times a draw bound it
-    // The code's address in the guest's GPU memory, as the game last set it (the blob a variant is translated from).
-    u64 code_address = 0;
+    std::shared_ptr<const ShaderBlob> source;  // registered code, shared with variants
     // A variant of a vertex stage (vk_shader_vertex_variant): the stage translated again with integer vertex inputs; `hash` is then the base's with a suffix (it names the binary cache
     // file) and `base_hash` the stage's own.
     u32 variant_unsigned = 0, variant_signed = 0, variant_zero_outputs = 0;

@@ -40,7 +40,9 @@ public:
 
     // Runs from `begin` until the pc reaches `until`, or `count` instructions have run (0: no limit). Returns the
     // Unicorn error code (0 when the run ended normally, whatever the reason).
+    static constexpr int kAlignmentFault = -1;
     int run(u64 begin, u64 until, u64 count);
+    std::string version_text() const;
     std::string error_text(int code) const;
 
     // Records every store into [begin, end] (inclusive) made by later runs, in order, in stores().
@@ -49,11 +51,14 @@ public:
 
 private:
     static constexpr size_t kRegisters = 31 + 1 + 1 + 2 + 2 + 32;
-    static void on_store(void* engine, int type, uint64_t address, int size, int64_t value, void* user);
+    bool alignment_fault_{};
+    void check_alignment(u64 address, unsigned width);
+    static void on_access(void* engine, int type, uint64_t address, int size, int64_t value, void* user);
 
     const uc::Api& api_;
     void* engine_ = nullptr;
-    size_t hook_ = 0;
+    struct Watch { u64 begin, end; };
+    std::vector<Watch> watched_;
     std::array<int, kRegisters> ids_{};
     std::vector<StoreRecord> stores_;
 };

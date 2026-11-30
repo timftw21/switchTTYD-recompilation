@@ -16,6 +16,7 @@
 #include "cpu/dispatch.h"
 #include "cpu/guest.h"
 #include "cpu/stop.h"
+#include "cpu/report_watchdog.h"
 
 namespace ttyd {
 
@@ -65,7 +66,6 @@ public:
         ctx_.tpidrro_el0 = tls;
         ctx_.thread_id = 1;
         cpu_thread_init(ctx_);
-        stop_set_current_context(&ctx_);
     }
 
     const GuestTables& tables() const { return tables_; }
@@ -105,7 +105,7 @@ public:
             ++k;
         }
         ctx_.x[30] = kReturnMarker;
-        fn_(ctx_);
+        run_with_context(fn_, ctx_);
         return ctx_.x[0];
     }
     // Calls another exported function by name (the function begun last stays current).
@@ -124,7 +124,7 @@ public:
         ctx_.v[1] = V128{b_bits, 0};
         ctx_.x[30] = kReturnMarker;
         ctx_.sp = stack_top_;
-        fn_(ctx_);
+        run_with_context(fn_, ctx_);
         return ctx_.v[0][0];
     }
     u64 call_int_fp(u64 x0) {
@@ -132,7 +132,7 @@ public:
         ctx_.x[0] = x0;
         ctx_.x[30] = kReturnMarker;
         ctx_.sp = stack_top_;
-        fn_(ctx_);
+        run_with_context(fn_, ctx_);
         return ctx_.x[0];
     }
 
@@ -958,8 +958,11 @@ void test_fft(Smoke& s) {
                     peak = std::max(peak, std::abs(acc));
                 }
                 auto close = [&](double scale) {
-                    for (u32 k = 0; k < n; ++k)
-                        if (std::abs(std::complex<double>(out[2 * k], out[2 * k + 1]) - want[k] * scale) > 2e-4 * peak * scale + 1e-5) return false;
+                    const double tolerance = 2e-4 * peak * scale + 1e-5;
+                    for (u32 k = 0; k < n; ++k) {
+                        const std::complex<double> bin(out[2 * k], out[2 * k + 1]);
+                        if (!std::isfinite(bin.real()) || !std::isfinite(bin.imag()) || std::abs(bin - want[k] * scale) > tolerance) return false;
+                    }
                     return true;
                 };
                 const bool ok = close(1.0) || (inverse && close(1.0 / n));
@@ -1061,7 +1064,9 @@ int command_cpu(const InstallPaths& paths, const CpuOptions& options, JsonWriter
     const GuestTables& tables = guest_tables();
     tables_install(&tables);
     stop_set_hook(on_stop);
-    stop_set_report_file(display(paths.local / "reports" / "cpu-stop.json"));
+    const auto stop_path = display(paths.local / "reports" / "cpu-stop.json");
+    stop_set_report_file(stop_path);
+    report_watchdog_configure(stop_path.c_str(), 0, true);
     std::println(stderr, "cpu: mapping the linked images into the guest arena");
     arena_reserve_or_restart();
     arena_map_images(tables, paths.local / "recompiler");
@@ -1072,7 +1077,7 @@ int command_cpu(const InstallPaths& paths, const CpuOptions& options, JsonWriter
 #ifdef TTYD_HAVE_GUEST_TESTS
     if (unicorn) {
         map_guest_images(*oracle, tables);
-        result.key("unicorn").begin_object().field("library", display(uc::library_path(paths.local))).field("cpu_model", "Cortex-A57").field("version", "2.1.4").end_object();
+        result.key("unicorn").begin_object().field("library", display(uc::library_path(paths.local))).field("cpu_model", "Cortex-A57").field("version", oracle->version_text()).end_object();
         const CheckFilter filter{options.only, options.cases};
         if (options.unicorn) {
             std::println(stderr, "cpu: instruction cases against Unicorn");

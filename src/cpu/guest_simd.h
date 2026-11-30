@@ -191,7 +191,12 @@ G_INLINE V128 vshl_reg_impl(Context* c, V128 a, V128 b) {
         const __int128 v = x[i];
         __int128 w;
         if (s >= 0) {
-            w = s >= 100 ? (v != 0 ? (v < 0 ? -(static_cast<__int128>(1) << 100) : (static_cast<__int128>(1) << 100)) : 0) : v << s;
+            constexpr int width = sizeof(T) * 8;
+            if (s < width) w = v << s;
+            else if constexpr (Sat) {
+                const __int128 limit = static_cast<__int128>(1) << width;
+                w = v == 0 ? 0 : v < 0 ? -limit : limit;
+            } else w = 0;
         } else {
             const int n = -s > 100 ? 100 : -s;
             w = Round ? (v + (static_cast<__int128>(1) << (n - 1))) >> n : v >> n;
@@ -496,7 +501,7 @@ template <class T, int Acc> G_INLINE V128 vqdmull(Context& c, V128 acc, V128 a, 
     Vec<W> r = as<W>(acc);
     bool sat = false;
     for (int i = 0; i < Lanes<W>; ++i) {
-        const __int128 prod = static_cast<__int128>(x[i]) * y[i] * 2;
+        const __int128 prod = clamp_to<W>(static_cast<__int128>(x[i]) * y[i] * 2, sat);
         __int128 v = prod;
         if (Acc > 0) v = static_cast<__int128>(r[i]) + prod;
         else if (Acc < 0) v = static_cast<__int128>(r[i]) - prod;
@@ -597,7 +602,16 @@ template <class T> G_INLINE V128 vadalp(V128 acc, V128 a) { return fr<Wide<T>>(a
 
 // ---- floating-point lanes ----------------------------------------------------------------------------------------------
 
-template <class F> G_INLINE bool any_nan(Vec<F> r) { return any_set(__builtin_bit_cast(V128, r != r)); }
+template <class F> G_INLINE bool any_nan(Vec<F> r) {
+    using U = FBits<F>;
+    const Vec<U> mag = as<U>(fr<F>(r)) & static_cast<U>(~U{0} >> 1);
+    return any_set(__builtin_bit_cast(V128, mag > fb(static_cast<F>(__builtin_inf()))));
+}
+template<class F> G_INLINE bool any_minimum_normal(Vec<F> r) {
+    using U = FBits<F>;
+    const Vec<U> mag = as<U>(fr<F>(r)) & static_cast<U>(~U{0} >> 1);
+    return any_set(__builtin_bit_cast(V128, mag == (U{1} << (sizeof(F) == 4 ? 23 : 52))));
+}
 
 template <class F> G_INLINE V128 vfadd(Context& c, V128 a, V128 b) {
     const Vec<F> x = as<F>(a), y = as<F>(b);
@@ -618,6 +632,9 @@ template <class F> G_INLINE V128 vfsub(Context& c, V128 a, V128 b) {
 template <class F> G_INLINE V128 vfmul(Context& c, V128 a, V128 b) {
     const Vec<F> x = as<F>(a), y = as<F>(b);
     Vec<F> r = x * y;
+    if (__builtin_expect(any_minimum_normal<F>(r), 0))
+        for (int i = 0; i < Lanes<F>; ++i)
+            if (minimum_normal(r[i])) check_tininess(c, x[i], y[i], F{0}, FpProduct::Multiply);
     if (__builtin_expect(any_nan<F>(r), 0))
         for (int i = 0; i < Lanes<F>; ++i)
             if (r[i] != r[i]) r[i] = nan2(c, x[i], y[i]);
@@ -626,6 +643,9 @@ template <class F> G_INLINE V128 vfmul(Context& c, V128 a, V128 b) {
 template <class F> G_INLINE V128 vfdiv(Context& c, V128 a, V128 b) {
     const Vec<F> x = as<F>(a), y = as<F>(b);
     Vec<F> r = x / y;
+    if (__builtin_expect(any_minimum_normal<F>(r), 0))
+        for (int i = 0; i < Lanes<F>; ++i)
+            if (minimum_normal(r[i])) check_tininess(c, x[i], y[i], F{0}, FpProduct::Divide);
     if (__builtin_expect(any_nan<F>(r), 0))
         for (int i = 0; i < Lanes<F>; ++i)
             if (r[i] != r[i]) r[i] = nan2(c, x[i], y[i]);
@@ -636,13 +656,16 @@ template <class F> G_INLINE V128 vfsqrt(Context& c, V128 a) {
     Vec<F> r = __builtin_elementwise_sqrt(x);
     if (__builtin_expect(any_nan<F>(r), 0))
         for (int i = 0; i < Lanes<F>; ++i)
-            if (r[i] != r[i]) r[i] = nan1(c, x[i]);
+            if (is_nan_bits(r[i])) r[i] = nan1(c, x[i]);
     return fr<F>(r);
 }
 // FMLA / FMLS: acc + n*m (FMLS negates n first), fused.
 template <class F> G_INLINE V128 vfmla(Context& c, V128 acc, V128 n, V128 m) {
     const Vec<F> x = as<F>(n), y = as<F>(m), z = as<F>(acc);
     Vec<F> r = __builtin_elementwise_fma(x, y, z);
+    if (__builtin_expect(any_minimum_normal<F>(r), 0))
+        for (int i = 0; i < Lanes<F>; ++i)
+            if (minimum_normal(r[i])) check_tininess(c, x[i], y[i], z[i], FpProduct::Fused);
     if (__builtin_expect(any_nan<F>(r), 0))
         for (int i = 0; i < Lanes<F>; ++i)
             if (r[i] != r[i]) r[i] = nan3(c, x[i], y[i], z[i]);
@@ -653,6 +676,9 @@ template <class F> G_INLINE V128 vfmls(Context& c, V128 acc, V128 n, V128 m) {
     Vec<F> nx = x;
     for (int i = 0; i < Lanes<F>; ++i) nx[i] = fneg(x[i]);
     Vec<F> r = __builtin_elementwise_fma(nx, y, z);
+    if (__builtin_expect(any_minimum_normal<F>(r), 0))
+        for (int i = 0; i < Lanes<F>; ++i)
+            if (minimum_normal(r[i])) check_tininess(c, nx[i], y[i], z[i], FpProduct::Fused);
     if (__builtin_expect(any_nan<F>(r), 0))
         for (int i = 0; i < Lanes<F>; ++i)
             if (r[i] != r[i]) r[i] = nan3(c, nx[i], y[i], z[i]);

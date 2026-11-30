@@ -17,6 +17,7 @@ struct HostThread {
 // Starts a host thread running fn(arg) with `stack_bytes` of stack reserved (committed as it is used). False on failure.
 bool host_thread_start(void (*fn)(void*), void* arg, u64 stack_bytes, HostThread& out);
 [[noreturn]] void host_thread_exit();
+void host_thread_close(HostThread& thread);
 
 // Waits while `word` holds `undesired`, until another thread stores a different value and calls host_unpark, or until
 // the timeout (nanoseconds; negative: none) passes. May return early; callers re-check the word.

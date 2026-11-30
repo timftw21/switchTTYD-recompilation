@@ -371,6 +371,7 @@ u64 original_address(std::string_view symbol) {
 void call_original(Context& c, u64 address) {
     const GuestFn fn = address ? dispatch_find(address) : nullptr;
     if (!fn) guest_stop(c, StopReason::DispatchMiss, c.x[30], address, "a wrapper's translated original is missing (generate again)");
+    FpScope fp(c, FpDomain::Guest);
     fn(c);
 }
 
@@ -418,6 +419,7 @@ u64 guest_call(Context& c, u64 target, std::initializer_list<u64> args) {
     unsigned i = 0;
     for (const u64 a : args) c.x[i++] = a;
     c.x[30] = runtime_entry_address(0);
+    FpScope fp(c, FpDomain::Guest);
     fn(c);
     return c.x[0];
 }

@@ -1,6 +1,8 @@
 #include "system/save_tree.h"
 
+#include <array>
 #include <cstdio>
+#include <mutex>
 #include <cstring>
 #include <format>
 #include <string>
@@ -21,16 +23,10 @@
 
 namespace ttyd {
 
-fs::path SaveTreePaths::marker() const { return fs::path(next.string() + ".complete"); }
+fs::path SaveTreePaths::marker() const { return fs::path(next) += ".complete"; }
 
 SaveTreePaths save_tree_paths(const fs::path& committed) {
-    SaveTreePaths p;
-    const std::string name = display(committed.filename());
-    p.committed = committed;
-    p.work = committed.parent_path() / (name + ".work");
-    p.next = committed.parent_path() / (name + ".next");
-    p.previous = committed.parent_path() / (name + ".previous");
-    return p;
+    return {committed, fs::path(committed) += ".work", fs::path(committed) += ".next", fs::path(committed) += ".previous"};
 }
 
 fs::path save_tree_user_dir(const fs::path& data_user) { return data_user / "save"; }
@@ -54,33 +50,104 @@ bool flush_file(const fs::path& path) {
 #endif
 }
 
-bool write_marker(const fs::path& marker) {
-    {
-        FILE* f = nullptr;
+bool sync_directory(const fs::path& path) {
 #ifdef _WIN32
-        if (_wfopen_s(&f, marker.c_str(), L"wb") != 0) return false;
+    (void)path;
+    return true;
 #else
-        f = std::fopen(marker.c_str(), "wb");
+    const int fd = open(path.empty() ? "." : path.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return false;
+    const bool ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
 #endif
-        if (!f) return false;
-        std::fputs("complete\n", f);
-        std::fclose(f);
+}
+
+bool linked(const fs::path& path, std::error_code& ec) {
+#ifdef _WIN32
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES) return (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) ec = std::error_code(error, std::system_category());
+    return false;
+#else
+    const auto status = fs::symlink_status(path, ec);
+    if (ec == std::errc::no_such_file_or_directory) ec.clear();
+    return fs::is_symlink(status);
+#endif
+}
+
+bool ensure_directory(const fs::path& path) {
+    if (path.empty()) return true;
+    std::error_code ec;
+    if (fs::is_directory(path, ec)) return true;
+    if (path == path.root_path() || !ensure_directory(path.parent_path())) return false;
+    fs::create_directory(path, ec);
+    return !ec && sync_directory(path.parent_path());
+}
+
+bool copy_save_file(const fs::path& from, const fs::path& to, bool flush) {
+#ifdef _WIN32
+    HANDLE src = CreateFileW(from.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (src == INVALID_HANDLE_VALUE) return false;
+    std::shared_ptr<void> input(src, CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(src, &info) || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    HANDLE dst = CreateFileW(to.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (dst == INVALID_HANDLE_VALUE) return false;
+    std::shared_ptr<void> output(dst, CloseHandle);
+    std::array<u8, 16 * 1024> buffer;
+    DWORD count = 0;
+    while (ReadFile(src, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr)) {
+        if (!count) return !flush || FlushFileBuffers(dst);
+        DWORD written = 0;
+        if (!WriteFile(dst, buffer.data(), count, &written, nullptr) || written != count) return false;
     }
-    return flush_file(marker);
+    return false;
+#else
+    std::error_code ec;
+    return fs::copy_file(from, to, ec) && (!flush || flush_file(to));
+#endif
+}
+
+bool copy_contents(const fs::path& from, const fs::path& to, bool flush) {
+    std::error_code ec;
+    if (linked(from, ec) || ec || !fs::is_directory(from, ec)) return false;
+    if (!ensure_directory(to)) return false;
+#ifdef _WIN32
+    const auto source_dir = hold_save_directory(from);
+    const auto destination_dir = hold_save_directory(to);
+    if (!source_dir || !destination_dir) return false;
+#endif
+    for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& source = it->path();
+        const fs::path dest = to / source.filename();
+        if (linked(source, ec) || ec) return false;
+        if (it->is_directory(ec)) {
+            if (!copy_contents(source, dest, flush)) return false;
+        } else if (ec || !it->is_regular_file(ec) || !copy_save_file(source, dest, flush)) return false;
+    }
+    return !ec && (!flush || sync_directory(to));
 }
 
 }  // namespace
 
+bool save_tree_prepare(const fs::path& committed) { return ensure_directory(committed); }
+
 bool atomic_write_file(const fs::path& path, std::string_view contents) {
+    static std::mutex write_mutex;
+    std::lock_guard lock(write_mutex);
     std::error_code ec;
-    if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), ec);
-    const fs::path temporary = fs::path(path.string() + ".tmp");
+    if (!ensure_directory(path.parent_path())) return false;
+    const fs::path temporary = fs::path(path) += ".tmp";
+    fs::remove(temporary, ec);
+    if (ec) return false;
     {
         FILE* f = nullptr;
 #ifdef _WIN32
-        if (_wfopen_s(&f, temporary.c_str(), L"wb") != 0) return false;
+        if (_wfopen_s(&f, temporary.c_str(), L"wbx") != 0) return false;
 #else
-        f = std::fopen(temporary.c_str(), "wb");
+        f = std::fopen(temporary.c_str(), "wbx");
 #endif
         if (!f) return false;
         const bool wrote = std::fwrite(contents.data(), 1, contents.size(), f) == contents.size();
@@ -99,61 +166,106 @@ bool atomic_write_file(const fs::path& path, std::string_view contents) {
         fs::remove(temporary, ec);
         return false;
     }
-    return true;
+    return sync_directory(path.parent_path());
 }
 
 bool save_tree_copy(const fs::path& from, const fs::path& to, bool flush) {
     std::error_code ec;
     fs::remove_all(to, ec);
-    fs::create_directories(to, ec);
-    if (ec) return false;
-    fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-    if (ec) return false;
-    if (flush)
-        for (const auto& entry : fs::recursive_directory_iterator(to, ec))
-            if (entry.is_regular_file(ec) && !flush_file(entry.path())) return false;
-    return !ec;
+    return !ec && copy_contents(from, to, flush);
 }
 
-bool save_tree_commit(const SaveTreePaths& p) {
+bool save_path_is_plain(const fs::path& path) {
     std::error_code ec;
-    fs::remove_all(p.next, ec);
-    fs::remove(p.marker(), ec);
-    fs::remove_all(p.previous, ec);
-    if (!fs::is_directory(p.work, ec) || !save_tree_copy(p.work, p.next, true) || !write_marker(p.marker())) {
-        fs::remove_all(p.next, ec);
-        fs::remove(p.marker(), ec);
-        return false;
+    return !linked(path, ec) && !ec;
+}
+
+#ifdef _WIN32
+std::shared_ptr<void> hold_save_directory(const fs::path& path) {
+    HANDLE dir = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (dir == INVALID_HANDLE_VALUE) return {};
+    std::shared_ptr<void> held(dir, CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(dir, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+    return held;
+}
+#endif
+
+bool save_import_disjoint(const fs::path& from, const SaveTreePaths& p) {
+    std::error_code ec;
+    const auto source = fs::canonical(from, ec);
+    if (ec || !fs::is_directory(source, ec)) return false;
+    for (const auto& path : {p.committed, p.previous, p.next, p.work, p.marker()}) {
+        auto target = fs::weakly_canonical(fs::absolute(path), ec);
+        if (ec) return false;
+        // equivalent also handles case-insensitive host filesystems.
+        for (auto a = source; ; a = a.parent_path()) {
+            if (fs::equivalent(a, target, ec)) return false;
+            if (a == a.root_path()) break;
+        }
+        for (auto a = target; ; a = a.parent_path()) {
+            if (fs::equivalent(a, source, ec)) return false;
+            if (a == a.root_path()) break;
+        }
     }
-    fs::rename(p.committed, p.previous, ec);  // the swap: the old tree steps aside, the new one takes its name
-    if (ec) {
-        fs::remove_all(p.next, ec);
-        fs::remove(p.marker(), ec);
-        return false;
-    }
-    fs::rename(p.next, p.committed, ec);
-    if (ec) {
-        std::error_code undo;
-        fs::rename(p.previous, p.committed, undo);
-        fs::remove_all(p.next, undo);
-        fs::remove(p.marker(), undo);
-        return false;
-    }
-    fs::remove_all(p.previous, ec);
-    fs::remove(p.marker(), ec);
     return true;
 }
 
-void save_tree_recover(const SaveTreePaths& p) {
+bool save_tree_install(const SaveTreePaths& p, const fs::path& source) {
     std::error_code ec;
-    if (!fs::exists(p.committed, ec)) {
-        if (fs::exists(p.next, ec) && fs::exists(p.marker(), ec)) fs::rename(p.next, p.committed, ec);       // the new save was whole: it takes its name
-        else if (fs::exists(p.previous, ec)) fs::rename(p.previous, p.committed, ec);                         // it was not: the old one comes back
-    }
-    fs::remove_all(p.next, ec);
+    const auto parent = p.committed.parent_path();
+    const bool committed = fs::is_directory(p.committed, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return false;
+    // A previous failed promotion must be recovered before starting another transaction.
+    if (!committed && fs::exists(p.previous, ec)) return false;
     fs::remove(p.marker(), ec);
+    if (ec || !save_tree_copy(source, p.next, true) || !atomic_write_file(p.marker(), "complete\n")) return false;
     fs::remove_all(p.previous, ec);
-    fs::remove_all(p.work, ec);
+    if (ec) return false;
+    if (committed) {
+        fs::rename(p.committed, p.previous, ec);
+        if (ec || !sync_directory(parent)) return false;
+    }
+    fs::rename(p.next, p.committed, ec);
+    if (ec) {
+        if (committed) fs::rename(p.previous, p.committed, ec);
+        return false;
+    }
+    if (!sync_directory(parent)) return false;
+    fs::remove_all(p.previous, ec);
+    if (!ec) fs::remove(p.marker(), ec);
+    return !ec && sync_directory(parent);
+}
+
+bool save_tree_commit(const SaveTreePaths& p) { return save_tree_install(p, p.work); }
+
+bool save_tree_recover(const SaveTreePaths& p) {
+    std::error_code ec;
+    for (const auto& path : {p.committed, p.work, p.next, p.previous, p.marker()})
+        if (!save_path_is_plain(path)) return false;
+    const bool exists = fs::exists(p.committed, ec);
+    if (ec || (exists && !fs::is_directory(p.committed, ec))) return false;
+    if (exists && !sync_directory(p.committed.parent_path())) return false;
+    if (!exists) {
+        const bool next = fs::exists(p.next, ec);
+        if (ec) return false;
+        const bool complete = next && fs::exists(p.marker(), ec);
+        if (ec) return false;
+        const bool previous = fs::exists(p.previous, ec);
+        if (ec) return false;
+        if (complete || previous) {
+            const auto& candidate = complete ? p.next : p.previous;
+            if (!fs::is_directory(candidate, ec)) return false;
+            fs::rename(candidate, p.committed, ec);
+            if (ec || !sync_directory(p.committed.parent_path())) return false;
+        }
+    }
+    for (const auto& obsolete : {p.marker(), p.next, p.previous, p.work}) {
+        fs::remove_all(obsolete, ec);
+        if (ec) return false;
+    }
+    return true;
 }
 
 // ---- the self-test ----------------------------------------------------------------------------------------------------------------------------------------

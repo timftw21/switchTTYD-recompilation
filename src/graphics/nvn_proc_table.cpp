@@ -65,8 +65,14 @@ template <size_t I>
 void entry(Context& c) {
     Slot& slot = g_slots[I];
     slot.calls.fetch_add(1, std::memory_order_relaxed);
-    if (slot.native) return slot.native(c);
-    if (slot.driver) return slot.driver(c);
+    if (slot.native) {
+        FpScope fp(c, FpDomain::Host);
+        return slot.native(c);
+    }
+    if (slot.driver) {
+        FpScope fp(c, FpDomain::Guest);
+        return slot.driver(c);
+    }
     missing(c, static_cast<u32>(I));
 }
 
@@ -98,6 +104,7 @@ u64 nvn_sdk_base() { return g_sdk_base; }
 void nvn_call_driver(Context& c, u32 index) {
     const GuestFn fn = dispatch_find(nvn_driver_address(index));
     if (!fn) guest_stop(c, StopReason::DispatchMiss, c.x[30], nvn_driver_address(index), "an NVN driver function is not translated");
+    FpScope fp(c, FpDomain::Guest);
     fn(c);
 }
 
@@ -111,6 +118,7 @@ u64 nvn_driver_call(Context& c, u64 offset, std::initializer_list<u64> args) {
     unsigned i = 0;
     for (const u64 a : args) c.x[i++] = a;
     c.x[30] = runtime_entry_address(0);
+    FpScope fp(c, FpDomain::Guest);
     fn(c);
     c.x[30] = caller;
     return c.x[0];

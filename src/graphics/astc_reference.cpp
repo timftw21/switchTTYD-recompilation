@@ -449,6 +449,9 @@ bool astc_decode_block(const u8* block, u32 bw, u32 bh, bool srgb, u8* rgba, Ast
     if ((mode & 0x1FF) == 0x1FC) {
         in.void_extent = true;
         if (mode & 0x200) return fail("a high dynamic range void extent", true);
+        const u32 x0 = bits_at(block, 12, 13), x1 = bits_at(block, 25, 13);
+        const u32 y0 = bits_at(block, 38, 13), y1 = bits_at(block, 51, 13);
+        if (bits_at(block, 10, 2) != 3 || ((x0 & x1 & y0 & y1) != 8191 && (x0 >= x1 || y0 >= y1))) return fail("invalid void extent");
         u32 c16[4];
         for (u32 i = 0; i < 4; ++i) c16[i] = bits_at(block, 64 + 16 * i, 16);
         u8 c8[4];
@@ -612,6 +615,9 @@ AstcBlockInfo AstcSynthetic::next(u8* out) {
         fill();
         put_bits(out, 0, 9, 0x1FC);
         put_bits(out, 9, 1, random() % 8 == 0);
+        put_bits(out, 10, 54, ~u64{0});
+        if (index % 8 == 1) put_bits(out, 10, 1, 0);
+        if (index % 8 == 2) put_bits(out, 12, 26, 0);
         astc_decode_block(out, block_width_, block_height_, false, texels, &info);
         return info;
     }
@@ -763,6 +769,7 @@ void astc_selftest(const std::function<void(std::string_view, bool)>& check) {
     {
         Writer w;
         w.put(0, 9, 0x1FC);
+        w.put(10, 54, ~u64{0});
         w.put(64, 16, 0x1234), w.put(80, 16, 0xFFFF), w.put(96, 16, 0x0000), w.put(112, 16, 0x8000);
         u8 out[6 * 6 * 4];
         AstcBlockInfo info;
@@ -770,6 +777,14 @@ void astc_selftest(const std::function<void(std::string_view, bool)>& check) {
         bool same = true;
         for (u32 t = 0; t < 36; ++t) same &= out[t * 4] == (0x1234 + 128) / 257 && out[t * 4 + 1] == 255 && out[t * 4 + 2] == 0 && out[t * 4 + 3] == (0x8000 + 128) / 257;
         check("astc: a void extent is one colour, 16 bits rounded to 8", ok && info.void_extent && same);
+        w.put(10, 1, 0);
+        check("astc: reserved void-extent bits give the error colour", !astc_decode_block(w.bytes, 6, 6, false, out, &info) && out[0] == 255 && out[1] == 0 && out[2] == 255);
+        w.put(10, 1, 1);
+        w.put(12, 26, 0);
+        check("astc: equal horizontal void-extent bounds are invalid", !astc_decode_block(w.bytes, 6, 6, false, out, &info));
+        w.put(25, 13, 1);
+        w.put(38, 13, 0);
+        check("astc: ordered finite void-extent bounds are valid", astc_decode_block(w.bytes, 6, 6, false, out, &info));
     }
     // a one-partition RGB block with a 5x5 weight grid of one bit each: all weights 0 gives the first endpoint, all 1 the second
     {

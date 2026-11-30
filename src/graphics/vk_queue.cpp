@@ -29,6 +29,8 @@ namespace ttyd {
 namespace {
 
 std::mutex g_registry_lock;
+// Slot timelines outlive guest queues. A value saved by an image, fence or window remains meaningful after reuse.
+VkQueueData* g_slots[kMaxVkQueues] = {};
 VkQueueData* g_queues[kMaxVkQueues] = {};
 u32 g_queue_count = 0;
 
@@ -73,19 +75,21 @@ u64 timeline_value_checked(VkQueueData& q) {
 // operating system resets a GPU that is hung for 2 seconds, and the wait then returns VK_ERROR_DEVICE_LOST at once; this is for the driver that never answers.)
 constexpr u64 kWaitLimitNs = 30'000'000'000ull;
 
-void wait_timeline(VkQueueData& q, u64 value, u64 timeout_ns) {
+bool wait_timeline(VkQueueData& q, u64 value, u64 timeout_ns) {
     VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1;
     wait.pSemaphores = &q.timeline;
     wait.pValues = &value;
-    const bool unbounded = timeout_ns > kWaitLimitNs;
+    const bool unbounded = timeout_ns == ~u64{0};
     const VkResult r = vkWaitSemaphores(vk().device, &wait, unbounded ? kWaitLimitNs : timeout_ns);
     if (r == VK_TIMEOUT && unbounded) {
         const std::string report = vk_diag_note_device_lost("a GPU wait that hit its limit");  // the same first step as a loss
         vk_stop("wait", std::format("queue {} did not reach timeline value {} within {} s (it had reached {}): a hang; the commands around the last one it ran:{}", q.index, value, kWaitLimitNs / 1'000'000'000ull,
                                     timeline_value(q), report));
     }
-    if (r != VK_SUCCESS && r != VK_TIMEOUT) vk_check(r, "vkWaitSemaphores");
+    if (r == VK_TIMEOUT) return false;
+    vk_check(r, "vkWaitSemaphores");
+    return true;
 }
 
 // run --gpu-sync (vk_diag.h): the wait after a submit, with the short limit; a timeout is a stop that names the commands (before the operating system resets the GPU).
@@ -617,7 +621,7 @@ void clear_texture(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     const VkImageRec& probe = vk_texture_image(*tex);
     if (probe.info.depth || probe.info.stencil || probe.info.compressed) vk_stop("ClearTexture", "a depth, stencil or compressed texture (nvnCommandBufferClearTexture clears colour)");
     const Sub s = subresource_for(probe, view, region);
-    vk_texture_prepare(c, q, *tex, VkTexUse::Dest, s.whole_level);
+    vk_texture_prepare(c, q, *tex, VkTexUse::Dest, s.whole_level && probe.levels == 1);
     if (vk_framecap_recording()) vk_framecap_writes(q, *tex, view);
     VkImageRec& img = vk_texture_image(*tex);
     VkClearColorValue value{};
@@ -665,7 +669,7 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     const u32* view_at = to_texture ? at + 5 : at + 3;
     const u64 address = to_texture ? u64_at(at + 1) : u64_at(at + 14);
     const Region region = *reinterpret_cast<const Region*>(to_texture ? at + 10 : at + 8);
-    const u32 flags = to_texture ? at[16] : at[16];
+    const u32 flags = at[16];
     const u64 row_stride = at[17], image_stride = at[18];
     if (!tex) vk_stop("copy", "a buffer copy without a texture");
     if (flags != 0) vk_stop("copy", std::format("a buffer/texture copy with flags 0x{:x}: none are implemented", flags));
@@ -673,25 +677,33 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     end_rendering(q);
     VkCommandBuffer cb = vk_queue_cb(q);
     const VkImageRec& probe = vk_texture_image(*tex);
+    if (view.format && view.format != tex->format) {
+        VkFormatInfo copy_format;
+        std::string why;
+        if (!vk_format_info(view.format, copy_format, why)) vk_stop("copy view", why);
+        if (copy_format.bytes != probe.info.bytes || copy_format.block_width != probe.info.block_width || copy_format.block_height != probe.info.block_height)
+            vk_stop("copy view", "the texture and view have different texel block sizes");
+    }
     const Sub s = subresource_for(probe, view, region);
     const BufferLayout layout = buffer_layout(probe, s, row_stride, image_stride);
     const VkBufferRange range = vk_resolve(address, layout.required, to_texture ? "CopyBufferToTexture" : "CopyTextureToBuffer");
     // Vulkan: a buffer offset is a multiple of the texel block's size (and of 4 for depth and stencil formats; the 4 for every format is only for transfer-only queues).
     if (range.offset % probe.info.bytes != 0 || ((probe.info.depth || probe.info.stencil) && range.offset % 4 != 0))
         vk_stop("copy", std::format("a buffer address (pool offset 0x{:x}) that is not a multiple of the {}-byte texel block of NVN format {}", range.offset, probe.info.bytes, tex->format));
-    vk_texture_prepare(c, q, *tex, to_texture ? VkTexUse::Dest : VkTexUse::Source, to_texture && s.whole_level);
+    vk_texture_prepare(c, q, *tex, to_texture ? VkTexUse::Dest : VkTexUse::Source, to_texture && s.whole_level && probe.levels == 1);
     if (to_texture && vk_framecap_recording()) vk_framecap_writes(q, *tex, view);
     VkImageRec& img = vk_texture_image(*tex);
     note_range(q, range);
     barrier_all(cb);
-    if (to_texture) {
-        VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
-        copy.bufferOffset = range.offset;
-        copy.bufferRowLength = layout.row_length;
-        copy.bufferImageHeight = layout.image_height;
-        copy.imageSubresource = s.layers;
-        copy.imageOffset = s.offset;
-        copy.imageExtent = s.extent;
+    VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+    copy.bufferOffset = range.offset;
+    copy.bufferRowLength = layout.row_length;
+    copy.bufferImageHeight = layout.image_height;
+    copy.imageSubresource = s.layers;
+    copy.imageOffset = s.offset;
+    copy.imageExtent = s.extent;
+    if (img.info.depth && img.info.stencil) vk_copy_depth_stencil(q, img, range.pool->address + range.offset, copy, to_texture);
+    else if (to_texture) {
         VkCopyBufferToImageInfo2 info{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
         info.srcBuffer = range.buffer;
         info.dstImage = img.image;
@@ -699,15 +711,7 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
         info.regionCount = 1;
         info.pRegions = &copy;
         vkCmdCopyBufferToImage2(cb, &info);
-        vk_count(kVcCopiesBufferTexture);
     } else {
-        VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
-        copy.bufferOffset = range.offset;
-        copy.bufferRowLength = layout.row_length;
-        copy.bufferImageHeight = layout.image_height;
-        copy.imageSubresource = s.layers;
-        copy.imageOffset = s.offset;
-        copy.imageExtent = s.extent;
         VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
         info.srcImage = img.image;
         info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -715,9 +719,9 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
         info.regionCount = 1;
         info.pRegions = &copy;
         vkCmdCopyImageToBuffer2(cb, &info);
-        range.pool->gpu_writes.fetch_add(1, std::memory_order_relaxed);
-        vk_count(kVcCopiesTextureBuffer);
     }
+    if (!to_texture) vk_pool_gpu_write(range, layout.required);
+    vk_count(to_texture ? kVcCopiesBufferTexture : kVcCopiesTextureBuffer);
     barrier_all(cb);
     if (to_texture && vk_dump_recording()) vk_dump_image(q, *tex, view, "copy-buffer-to-texture");
 }
@@ -755,14 +759,25 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
     } else {
         if (sp.info.compressed || dp.info.compressed || sp.info.depth || sp.info.stencil || dp.info.depth || dp.info.stencil)
             vk_stop("CopyTextureToTexture", std::format("a flipped or scaled copy (flags 0x{:x}) of NVN format {} to {}: only colour formats that are not block-compressed are blitted", flags, src->format, dst->format));
+        for (const auto& [view_format, image] : {std::pair{src_view.format ? src_view.format : src->format, &sp}, std::pair{dst_view.format ? dst_view.format : dst->format, &dp}}) {
+            if (view_format == image->nvn_format) continue;
+            VkFormatInfo info;
+            std::string why;
+            if (!vk_format_info(view_format, info, why)) vk_stop("blit view", why);
+            if (info.format != image->format) vk_stop("blit view", "Vulkan blits use the image's storage format; the requested view reinterprets it");
+        }
         VkFormatProperties from, to;
         vkGetPhysicalDeviceFormatProperties(vk().physical, sp.format, &from);
         vkGetPhysicalDeviceFormatProperties(vk().physical, dp.format, &to);
+        if (vk_format_is_integer(sp.format) != vk_format_is_integer(dp.format) || vk_format_is_signed_integer(sp.format) != vk_format_is_signed_integer(dp.format))
+            vk_stop("CopyTextureToTexture", "the blit formats have different numeric types");
+        if ((flags & kLinear) && !(from.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+            vk_stop("CopyTextureToTexture", "the source format does not support linear filtering");
         if (!(from.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(to.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
             vk_stop("CopyTextureToTexture", std::format("the device cannot blit from NVN format {} to {}", src->format, dst->format));
     }
     vk_texture_prepare(c, q, *src, VkTexUse::Source, false);
-    vk_texture_prepare(c, q, *dst, VkTexUse::Dest, ds.whole_level);
+    vk_texture_prepare(c, q, *dst, VkTexUse::Dest, ds.whole_level && dp.levels == 1);
     if (vk_framecap_recording()) vk_framecap_writes(q, *dst, dst_view);
     const VkImageRec& si = vk_texture_image(*src);
     const VkImageRec& di = vk_texture_image(*dst);
@@ -802,7 +817,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         info.regionCount = 1;
         info.pRegions = &region;
-        info.filter = (flags & kLinear) && !same_size ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        info.filter = (flags & kLinear) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         vkCmdBlitImage2(cb, &info);
     }
     barrier_all(cb);
@@ -927,16 +942,20 @@ u32 vk_queue_count() {
 void vk_queue_create(NvnQueue& nq) {
     VkContext& v = vk();
     std::lock_guard lock(g_registry_lock);
-    if (g_queue_count >= kMaxVkQueues) vk_stop("queue", std::format("more than {} NVN queues", kMaxVkQueues));
-    auto* q = new VkQueueData();
-    q->index = g_queue_count;
+    u32 index = 0;
+    while (index < kMaxVkQueues && g_queues[index]) ++index;
+    if (index == kMaxVkQueues) vk_stop("queue", std::format("more than {} NVN queues", kMaxVkQueues));
+    if (!g_slots[index]) g_slots[index] = new VkQueueData();
+    VkQueueData* q = g_slots[index];
+    q->stop.store(false);
+    q->index = index;
     q->nvn = &nq;
     VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     type.initialValue = 0;
     VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     info.pNext = &type;
-    vk_check(vkCreateSemaphore(v.device, &info, nullptr, &q->timeline), "vkCreateSemaphore (timeline)");
+    if (!q->timeline) vk_check(vkCreateSemaphore(v.device, &info, nullptr, &q->timeline), "vkCreateSemaphore (timeline)");
     VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool_info.queueFamilyIndex = v.queue_family;
@@ -954,7 +973,8 @@ void vk_queue_create(NvnQueue& nq) {
     queries.queryType = VK_QUERY_TYPE_OCCLUSION;
     queries.queryCount = kOcclusionSlots;
     vk_check(vkCreateQueryPool(v.device, &queries, nullptr, &q->occlusion->pool), "vkCreateQueryPool (occlusion)");
-    g_queues[g_queue_count++] = q;
+    g_queues[index] = q;
+    g_queue_count = std::max(g_queue_count, index + 1);
     nq.vk = q;
     q->completion = std::thread(completion_loop, q);
 }
@@ -967,18 +987,17 @@ void vk_queue_destroy(NvnQueue& nq) {
     q->stop.store(true);
     q->action_cv.notify_all();
     if (q->completion.joinable()) q->completion.join();
-    {
-        std::lock_guard lock(g_registry_lock);
-        g_queues[q->index] = nullptr;  // the index is not reused: resources still name it
-    }
+    std::lock_guard lock(g_registry_lock);
     VkContext& v = vk();
     vk_draw_queue_destroy(*q);
     vkDestroyCommandPool(v.device, q->pool, nullptr);
-    vkDestroySemaphore(v.device, q->timeline, nullptr);
     vkDestroyQueryPool(v.device, q->occlusion->pool, nullptr);
     delete q->occlusion;
     delete q->record;
-    delete q;
+    q->nvn = nullptr;
+    q->record = nullptr;
+    q->occlusion = nullptr;
+    g_queues[q->index] = nullptr;
     nq.vk = nullptr;
 }
 
@@ -992,8 +1011,20 @@ void vk_queue_after(VkQueueData& q, u64 value, std::function<void()> fn) {
             q.action_cv.notify_one();
             return;
         }
+        ++q.running;
     }
-    fn();  // already past: now
+    // A concurrent finish must also drain a callback running on its registering thread.
+    struct Completion {
+        VkQueueData& queue;
+        ~Completion() {
+            {
+                std::lock_guard lock(queue.action_lock);
+                --queue.running;
+            }
+            queue.done_cv.notify_all();
+        }
+    } completion{q};
+    fn();
 }
 
 VkCommandBuffer vk_queue_cb(VkQueueData& q) {
@@ -1058,10 +1089,16 @@ u64 vk_queue_flush(VkQueueData& q) {
 void vk_queue_wait(VkQueueData& q, u64 value) { wait_timeline(q, value, ~u64{0}); }
 
 void vk_queue_finish(VkQueueData& q, u64 timeout_ns) {
+    const auto start = std::chrono::steady_clock::now();
     const u64 target = q.submitted.load();
-    if (target) wait_timeline(q, target, timeout_ns);
+    if (target && !wait_timeline(q, target, timeout_ns)) vk_stop("queue finish", std::format("queue {} timed out waiting for timeline value {}", q.index, target));
     std::unique_lock lock(q.action_lock);
-    q.done_cv.wait_for(lock, std::chrono::nanoseconds(timeout_ns == ~u64{0} ? 60'000'000'000ull : timeout_ns), [&] { return q.running == 0 && (q.actions.empty() || q.actions.begin()->first > target); });
+    const auto finished = [&] { return q.running == 0 && (q.actions.empty() || q.actions.begin()->first > target); };
+    if (timeout_ns == ~u64{0}) q.done_cv.wait(lock, finished);
+    else if (!q.done_cv.wait_until(lock, start + std::chrono::nanoseconds(timeout_ns), finished)) {
+        lock.unlock();
+        vk_stop("queue finish", std::format("queue {} timed out completing callbacks for value {}", q.index, target));
+    }
 }
 
 // ---- called by the front end ----------------------------------------------------------------------------------------------------------------
@@ -1074,6 +1111,7 @@ void vk_submit_begin(Context&, NvnQueue& nq) {
     r.rendering = false;
     r.query_open = false;
     r.scissor_set = false;
+    vk_framecap_first_submit(q);
     vk_diag_guard_check("submit");
     vk_queue_cb(q);
 }
@@ -1155,7 +1193,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             note_range(q, range);
             barrier_all(cb);
             vkCmdFillBuffer(cb, range.buffer, range.offset, size, at[5]);
-            range.pool->gpu_writes.fetch_add(1, std::memory_order_relaxed);
+            vk_pool_gpu_write(range, size);
             barrier_all(cb);
             vk_count(kVcFills);
             break;
@@ -1178,7 +1216,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             info.pRegions = &region;
             barrier_all(cb);
             vkCmdCopyBuffer2(cb, &info);
-            to.pool->gpu_writes.fetch_add(1, std::memory_order_relaxed);
+            vk_pool_gpu_write(to, size);
             barrier_all(cb);
             vk_count(kVcCopiesBufferBuffer);
             break;
@@ -1198,7 +1236,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
                 const u64 n = std::min<u64>(65536, size - done);
                 vkCmdUpdateBuffer(cb, range.buffer, range.offset + done, n, reinterpret_cast<const u8*>(at + 9) + done);
             }
-            range.pool->gpu_writes.fetch_add(1, std::memory_order_relaxed);
+            vk_pool_gpu_write(range, size);
             barrier_all(cb);
             vk_count(kVcUniformUpdates);
             break;
@@ -1269,18 +1307,22 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
 
 void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value) {
     std::shared_ptr<NvnSyncState> state = sync.state;
-    const u64 epoch = state->epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
-    state->signaled.store(false, std::memory_order_release);
-    event_clear(*state->event);
-    state->fence_queue.store(queue, std::memory_order_release);
-    state->fence_value.store(value, std::memory_order_release);
+    u64 epoch;
+    {
+        std::lock_guard lock(state->fence_lock);
+        epoch = ++state->epoch;
+        state->signaled.store(false, std::memory_order_release);
+        event_clear(*state->event);
+        state->fence_queue.store(queue, std::memory_order_release);
+        state->fence_value.store(value, std::memory_order_release);
+    }
     vk_count(kVcFences);
     if (!queue) {
-        nvn_sync_signal(*state);
+        nvn_sync_signal(*state, epoch);
         return;
     }
     vk_queue_after(*queue, value, [state, epoch] {
-        if (state->epoch.load(std::memory_order_acquire) == epoch) nvn_sync_signal(*state);  // an older fence of a sync that was fenced again does not signal the new one
+        nvn_sync_signal(*state, epoch);
     });
 }
 
@@ -1293,10 +1335,12 @@ void vk_queue_fence_sync(NvnQueue& nq, NvnSync& sync) {
 void vk_queue_wait_sync(Context& c, NvnQueue& nq, NvnSync& sync) {
     VkQueueData& q = *nq.vk;
     NvnSyncState& state = *sync.state;
+    std::unique_lock fence_lock(state.fence_lock);
     VkQueueData* source = state.fence_queue.load(std::memory_order_acquire);
     if (!source && !state.signaled.load(std::memory_order_acquire)) nvn_unsupported(c, "nvnQueueWaitSync", "a wait on a sync that was never fenced: the queue would never go on");
     if (!source || source == &q || state.signaled.load(std::memory_order_acquire)) return;  // in order on the same queue, or done
     const u64 value = state.fence_value.load(std::memory_order_acquire);
+    fence_lock.unlock();
     if (vk_queue_completed(*source) >= value) return;
     end_rendering(q);
     vk_queue_flush(q);  // the work before the wait must not wait

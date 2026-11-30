@@ -423,7 +423,7 @@ void op_f2i(Tx& t, const MxInst& i) {
         t.note_unsupported(std::format("F2I from format {} to {} bits", src_fmt, 8u << dst_size));
         return;
     }
-    u32 x = fin(t, t.bits_to_f(t.src_b_u32()), mx_bits(i.word, 45, 1), mx_bits(i.word, 49, 1), mx_bits(i.word, 44, 1));
+    u32 x = fin(t, t.bits_to_f(operand_b(t, i, true)), mx_bits(i.word, 45, 1), mx_bits(i.word, 49, 1), mx_bits(i.word, 44, 1));
     x = round_to_integer(t, x, static_cast<u32>(mx_bits(i.word, 39, 2)));
     const u32 nan = t.m.op(spv::Op::OpIsNan, t.t_bool, {x});
     double lo, hi;
@@ -531,7 +531,7 @@ void op_f2f(Tx& t, const MxInst& i) {
         t.note_unsupported(std::format("F2F from format {} to format {}", src_fmt, dst_fmt));
         return;
     }
-    u32 x = fin(t, t.bits_to_f(t.src_b_u32()), mx_bits(i.word, 45, 1), mx_bits(i.word, 49, 1), mx_bits(i.word, 44, 1));
+    u32 x = fin(t, t.bits_to_f(operand_b(t, i, true)), mx_bits(i.word, 45, 1), mx_bits(i.word, 49, 1), mx_bits(i.word, 44, 1));
     const u32 mode = static_cast<u32>(mx_bits(i.word, 39, 2));
     if (mx_bits(i.word, 42, 1)) x = round_to_integer(t, x, mode);  // without the integer rounding a float to the same format is exact, whatever the mode
     write_f(t, i, x, mx_bits(i.word, 44, 1), mx_bits(i.word, 50, 1), mx_bits(i.word, 47, 1));
@@ -772,7 +772,7 @@ void op_lop(Tx& t, const MxInst& i) {
     const u32 r = lop_combine(t, static_cast<u32>(mx_bits(i.word, 41, 2)), a, b);
     t.st_reg(i.rd(), r);
     const u32 mode = static_cast<u32>(mx_bits(i.word, 44, 2)), pd = static_cast<u32>(mx_bits(i.word, 48, 3));
-    if (mode != 0 && pd != kMxPT) t.st_pred(pd, mode == 1 ? t.ieq(r, t.c0) : t.ine(r, t.c0));  // 1 zero, 2 and 3 non-zero (3 is a reading of the game's words)
+    if (mode != 0 && pd != kMxPT) t.st_pred(pd, mode == 1 ? t.c_true : mode == 2 ? t.ieq(r, t.c0) : t.ine(r, t.c0));
     if (mx_bits(i.word, 47, 1)) set_cc_logic(t, r);
 }
 
@@ -797,7 +797,7 @@ void op_lop3(Tx& t, const MxInst& i) {
         r = t.or_(r, term);
     }
     t.st_reg(i.rd(), r);
-    if (pred_dest != kMxPT) t.st_pred(pred_dest, result_mode == 1 ? t.ieq(r, t.c0) : t.ine(r, t.c0));
+    if (pred_dest != kMxPT) t.st_pred(pred_dest, result_mode == 1 ? t.c_true : result_mode == 2 ? t.ieq(r, t.c0) : t.ine(r, t.c0));
     if (mx_bits(i.word, 47, 1)) set_cc_logic(t, r);
 }
 
@@ -885,9 +885,8 @@ void op_shf(Tx& t, const MxInst& i) {
     // gives the HIGH word of the shifted value; .HI (48) on a left shift is an illegal encoding. SHF.R gives the low word, or the high word with .HI. Independent sources: Mesa
     // NAK's SM50 encoder (MIT: "if we're shifting left, the HW will throw an illegal instruction encoding error if we set .high and will give us the high part anyway") and
     // PTX's shf.l/shf.r (upper and lower 32 bits). All 1,357 SHF words of the game are SHF.L Rx, RZ, 7, Rx: Rx << 7 (before m4j.1 the translator gave the low word: 0).
-    // Bit 51 is read as signed for right shifts (the game's words have it clear).
-    if (!t.bits_ok(i, operand_mask(i.form) | span(39, 8) | bit(47) | bit(48) | bit(50) | bit(51))) return;
-    const bool left = i.op == MxOp::SHF_L, hi = mx_bits(i.word, 48, 1), wrap = mx_bits(i.word, 50, 1), is_signed = mx_bits(i.word, 51, 1);
+    if (!t.bits_ok(i, operand_mask(i.form) | span(39, 8) | bit(47) | bit(48) | bit(50))) return;
+    const bool left = i.op == MxOp::SHF_L, hi = mx_bits(i.word, 48, 1), wrap = mx_bits(i.word, 50, 1);
     if (left && hi) {
         t.note_unsupported("SHF.L with .HI (bit 48): an illegal encoding on Maxwell");
         return;
@@ -899,22 +898,7 @@ void op_shf(Tx& t, const MxInst& i) {
     n = wrap ? t.and_(n, t.cu(31)) : t.sel(t.ult(n, t.cu(32)), n, t.cu(32));
     const u32 wide = t.m.op(spv::Op::OpBitwiseOr, t.t_u64,
                             {t.m.op(spv::Op::OpShiftLeftLogical, t.t_u64, {t.m.op(spv::Op::OpUConvert, t.t_u64, {hi_word}), t.cu(32)}), t.m.op(spv::Op::OpUConvert, t.t_u64, {lo})});
-    u32 shifted;
-    // shifts by 64 give zero (or the sign fill); a 64-bit shift by 64 is undefined in SPIR-V, so it is made of two
-    const u32 n_low = t.and_(n, t.cu(63)), is_64 = t.ieq(n, t.cu(64));
-    if (left) {
-        shifted = t.m.op(spv::Op::OpShiftLeftLogical, t.t_u64, {wide, n_low});
-        shifted = t.m.op(spv::Op::OpSelect, t.t_u64, {is_64, t.m.constant_null(t.t_u64), shifted});
-    } else if (is_signed) {
-        const u32 s64 = t.m.type_int(64, true);
-        const u32 as_signed = t.m.op(spv::Op::OpBitcast, s64, {wide});
-        const u32 arith = t.m.op(spv::Op::OpShiftRightArithmetic, s64, {as_signed, n_low});
-        const u32 fill = t.m.op(spv::Op::OpShiftRightArithmetic, s64, {as_signed, t.cu(63)});
-        shifted = t.m.op(spv::Op::OpBitcast, t.t_u64, {t.m.op(spv::Op::OpSelect, s64, {is_64, fill, arith})});
-    } else {
-        shifted = t.m.op(spv::Op::OpShiftRightLogical, t.t_u64, {wide, n_low});
-        shifted = t.m.op(spv::Op::OpSelect, t.t_u64, {is_64, t.m.constant_null(t.t_u64), shifted});
-    }
+    const u32 shifted = t.m.op(left ? spv::Op::OpShiftLeftLogical : spv::Op::OpShiftRightLogical, t.t_u64, {wide, n});
     const u32 word = (left || hi) ? t.m.op(spv::Op::OpShiftRightLogical, t.t_u64, {shifted, t.cu(32)}) : shifted;
     t.st_reg(i.rd(), t.m.op(spv::Op::OpUConvert, t.t_u32, {word}));
 }
@@ -1054,11 +1038,11 @@ u32 make_pair(Tx& t, u32 x, u32 y) { return t.m.op(spv::Op::OpCompositeConstruct
 // Swizzle of an operand register: 0 the register holds an f32 (converted to f16, in both lanes), 1 the halves as they are, 2 the low half in both lanes, 3 the high half in both.
 u32 half_source(Tx& t, u32 value, u32 swizzle) {
     switch (swizzle & 3) {
-        case 0: {
+        case 1: {
             const u32 f = t.bits_to_f(value);
             return unpack_half2(t, pack_half2(t, make_pair(t, f, f)));
         }
-        case 1: return unpack_half2(t, value);
+        case 0: return unpack_half2(t, value);
         case 2: {
             const u32 x = lane_of(t, unpack_half2(t, value), 0);
             return make_pair(t, x, x);
@@ -1090,7 +1074,7 @@ u32 modify_half_pair(Tx& t, u32 pair, bool neg, bool abs, bool ftz) {
 
 void op_hadd2(Tx& t, const MxInst& i) {
     // HADD2.<merge> Rd, Ra, B: lane-wise a + b on two halves. Register form: swizzle b 28..29, abs b 30, neg b 31, saturate 32, ftz 39, neg a 43, abs a 44, swizzle a 47..48
-    // (0 f32, 1 halves, 2 low in both, 3 high in both), merge 49..50 (0 both lanes, 1 f32 of lane 0, 2 lane 0 into the low half keeping the high half of Rd, 3 lane 1 into the
+    // (0 halves, 1 f32, 2 low in both, 3 high in both), merge 49..50 (0 both lanes, 1 f32 of lane 0, 2 lane 0 into the low half keeping the high half of Rd, 3 lane 1 into the
     // high half). Immediate form: the lanes of B are f16 values with their low 6 bits zero: low lane = bits 20..28 << 6 | bit 29 << 15, high lane = bits 30..38 << 6 |
     // bit 56 << 15; saturate is bit 52. The game's 372 words are -RZ + (1.0, 1.0) with merge 2: bit positions checked against them (the constant form, HMUL2, HFMA2, HSET2 and
     // the 32I forms are not built: no word of the game uses them).
@@ -1131,14 +1115,18 @@ void op_hadd2(Tx& t, const MxInst& i) {
 
 void op_hsetp2(Tx& t, const MxInst& i) {
     // HSETP2.<cmp>.<bop>[.H_AND] Pd, Pd2, Ra, Rb, Pc (register form): compares the two lanes. Pd2 0..2, Pd 3..5, swizzle b 28..29, abs b 30, neg b 31, comparison 35..38 (the
-    // FSETP codes), Pc 39..41 (negate 42), neg a 43, abs a 44, bop 45..46, swizzle a 47..48, H_AND 53. With H_AND both predicates come from the AND of the two lanes' results
-    // (Pd2 from its negation); without it Pd comes from lane 0 and Pd2 from lane 1. The game's 372 words are H_AND compares of a half against RZ for equality (the bit
+    // FSETP codes), Pc 39..41 (negate 42), neg a 43, abs a 44, bop 45..46, swizzle a 47..48, H_AND 49. With H_AND both predicates come from the AND of the two lanes' results
+    // (Pd2 from its negation); without it Pd comes from lane 0 and Pd2 from lane 1. The game's 372 words compare a half against RZ for equality (the bit
     // positions of those are checked against them); the flush flag (bit 6), the constant and immediate forms are not built.
     if (i.form != MxForm::Reg) {
         t.note_unsupported(shader_op_name(i));
         return;
     }
-    if (!t.bits_ok(i, span(0, 6) | span(20, 8) | span(28, 4) | span(35, 4) | span(39, 4) | bit(43) | bit(44) | span(45, 2) | span(47, 2) | bit(53))) return;
+    if (!t.bits_ok(i, span(0, 6) | span(20, 8) | span(28, 4) | span(35, 4) | span(39, 4) | bit(43) | bit(44) | span(45, 2) | span(47, 2) | bit(49))) return;
+    if (mx_bits(i.word, 6, 1)) {
+        t.note_unsupported("HSETP2 with half-subnormal flushing");
+        return;
+    }
     u32 a = half_source(t, t.ld_reg(i.ra()), static_cast<u32>(mx_bits(i.word, 47, 2)));
     a = modify_half_pair(t, a, mx_bits(i.word, 43, 1), mx_bits(i.word, 44, 1), false);
     u32 b = half_source(t, t.ld_reg(i.rb()), static_cast<u32>(mx_bits(i.word, 28, 2)));
@@ -1148,7 +1136,7 @@ void op_hsetp2(Tx& t, const MxInst& i) {
     const u32 pc = t.ld_pred(static_cast<u32>(mx_bits(i.word, 39, 3)), mx_bits(i.word, 42, 1));
     const u32 op = static_cast<u32>(mx_bits(i.word, 45, 2));
     u32 p_d, p_d2;
-    if (mx_bits(i.word, 53, 1)) {
+    if (mx_bits(i.word, 49, 1)) {
         const u32 both = t.band(first, second);
         p_d = bool_op(t, op, both, pc);
         p_d2 = bool_op(t, op, t.bnot(both), pc);

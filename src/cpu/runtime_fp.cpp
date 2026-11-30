@@ -300,7 +300,9 @@ u16 fp_f64_to_f16(Context& c, u64 bits) {
     const u32 sign = static_cast<u32>(bits >> 63) << 15;
     const u32 exp = static_cast<u32>((bits >> 52) & 0x7FF);
     const u64 frac = bits & ((1ull << 52) - 1);
+    const bool alternate = (c.fpcr & kFpcrAhp) != 0;
     if (exp == 0x7FF) {
+        if (alternate) { c.fpsr |= kFpsrIoc; return static_cast<u16>(sign | (frac ? 0 : 0x7fff)); }
         if (frac) return static_cast<u16>(fp_convert_nan(c, bits, 64, 16));
         return static_cast<u16>(sign | 0x7C00u);
     }
@@ -329,6 +331,10 @@ u16 fp_f64_to_f16(Context& c, u64 bits) {
         case 2: up = negative && rem != 0; break;
         default: up = false; break;
     }
+    if (alternate && (e > 16 || (e == 16 && keep + up >= 2048))) {
+        c.fpsr |= kFpsrIoc;
+        return static_cast<u16>(sign | 0x7fff);
+    }
     if (rem != 0) {
         if (shift >= 64 || e < -14) _mm_setcsr(_mm_getcsr() | 0x30u);  // underflow, inexact
         else _mm_setcsr(_mm_getcsr() | 0x20u);
@@ -337,7 +343,7 @@ u16 fp_f64_to_f16(Context& c, u64 bits) {
     if (e >= -14) {
         const u32 value = static_cast<u32>(((e + 15) << 10) + (static_cast<u32>(keep) - 1024u)) + (up ? 1u : 0u);
         result = value;
-        if (result >= 0x7C00u) {  // overflow
+        if (!alternate && result >= 0x7C00u) {  // overflow
             raise_overflow();
             const bool inf = overflow_to_inf(c, negative);
             result = inf ? 0x7C00u : 0x7BFFu;
@@ -347,6 +353,24 @@ u16 fp_f64_to_f16(Context& c, u64 bits) {
     }
     return static_cast<u16>(sign | result);
 }
+
+// Only rounding up to the smallest normal can hide an Arm underflow. Recompute
+// toward zero to locate the exact result relative to that boundary.
+template<class F>
+static void test_tininess(Context& c, F a, F b, F addend, FpProduct op) {
+#pragma STDC FENV_ACCESS ON
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(saved | 0x6000u);
+    volatile F truncated;
+    if (op == FpProduct::Multiply) truncated = a * b;
+    else if (op == FpProduct::Divide) truncated = a / b;
+    else truncated = std::fma(a, b, addend);
+    const F value = truncated;
+    _mm_setcsr(saved);
+    if (!minimum_normal(value)) c.fpsr |= 0x18u;
+}
+void check_tininess(Context& c, f32 a, f32 b, f32 d, FpProduct op) { test_tininess(c, a, b, d, op); }
+void check_tininess(Context& c, f64 a, f64 b, f64 d, FpProduct op) { test_tininess(c, a, b, d, op); }
 
 // ---- FPCR and FPSR ---------------------------------------------------------------------------------
 
@@ -401,6 +425,34 @@ void guest_fpsr_write(Context& c, u64 value) {
     m |= ((v >> 3) & 1u) << 4;       // UFC -> UE
     m |= ((v >> 4) & 1u) << 5;       // IXC -> PE
     _mm_setcsr(m);
+}
+
+namespace {
+thread_local FpDomain current_domain = FpDomain::Guest;
+}
+FpScope::FpScope(Context& context, FpDomain domain) : c(context), target(domain), changed(current_domain != domain) {
+    if (!changed) return;
+    current_domain = target;
+    if (target == FpDomain::Host) {
+        c.fpsr = guest_fpsr_read(c);
+        _mm_setcsr(0x1f80);
+    } else {
+        saved = _mm_getcsr();
+        cpu_thread_init(c);
+        guest_fpsr_write(c, c.fpsr);
+    }
+}
+FpScope::~FpScope() {
+    if (!changed) return;
+    if (target == FpDomain::Guest) {
+        c.fpsr = guest_fpsr_read(c);
+        _mm_setcsr(saved);
+        current_domain = FpDomain::Host;
+    } else {
+        cpu_thread_init(c);
+        guest_fpsr_write(c, c.fpsr);
+        current_domain = FpDomain::Guest;
+    }
 }
 
 }  // namespace ttyd

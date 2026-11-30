@@ -7,6 +7,28 @@
 
 namespace ttyd {
 
+ReservationSlot reservation_slots[kReservationSlots];
+
+void guest_store_crossing(u64 a, const void* value, u32 size) {
+    auto& first = reservation_slot(a);
+    auto& last = reservation_slot(a + size - 1);
+    auto& low = *std::min(&first, &last);
+    auto& high = *std::max(&first, &last);
+    low.lock();
+    high.lock();
+    std::memcpy(reinterpret_cast<void*>(a), value, size);
+    ++low.generation;
+    ++high.generation;
+    high.unlock();
+    low.unlock();
+}
+
+void guest_alignment_fault(u64 address) {
+    static Context empty{};
+    auto* c = stop_current_context();
+    guest_stop(c ? *c : empty, StopReason::MemoryFault, address, 0, "misaligned atomic access");
+}
+
 // CNTPCT_EL0 at CNTFRQ_EL0 = 19.2 MHz, derived from the host's monotonic clock.
 u64 guest_cntpct() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();

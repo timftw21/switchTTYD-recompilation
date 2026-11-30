@@ -1,4 +1,5 @@
 #include "cpu/cpu_cases.h"
+#include "cpu/stop.h"
 
 namespace ttyd {
 
@@ -286,57 +287,13 @@ std::vector<std::string> flag_difference_names(const StateDiff& diff) {
     return names;
 }
 
-namespace {
-
-constexpr FlagRule kFlagRules[] = {
-    {"IDC missing", "FPCR.FZ = 1",
-     "The host flushes denormal inputs with DAZ and then does not raise its own denormal flag, where Arm raises IDC."},
-    {"IXC extra", "FPCR.FZ = 1", "The host raises inexact together with underflow for a result it flushes (FTZ); Arm raises only UFC."},
-    {"UFC missing", "a multiply, divide or fused multiply-add",
-     "A result just below the smallest normal number that rounds up to it: Arm judges tininess before rounding and raises UFC (and flushes the result under FZ), the host judges it after rounding."},
-    {"IOC extra", "vector FDIV on a 64-bit arrangement, or vector FSQRT",
-     "FDIV on 2S also divides the zeroed upper lanes (0/0 is invalid); for FSQRT the optimizer turns the NaN test of the result into a signalling compare of the input, which raises invalid for a quiet NaN."},
-    {"IOC, DZC, OFC, UFC or IXC missing", "function level: an operation on constants",
-     "The optimizer folds an operation whose operands are known at compile time (a division by a constant zero, a multiplication of two constants), rounding to nearest, and the host raises no flag for it."},
-};
-
-bool multiply_family(a64::Op op) {
-    switch (op) {
-        case a64::Op::Fmul: case a64::Op::Fnmul: case a64::Op::Fdiv: case a64::Op::Fmulx: case a64::Op::Fmla: case a64::Op::Fmls: case a64::Op::Fmadd:
-        case a64::Op::Fmsub: case a64::Op::Fnmadd: case a64::Op::Fnmsub:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool vector_divide_or_root(const a64::Insn& insn) {
-    if (insn.rd.kind != a64::RegKind::V) return false;
-    return insn.op == a64::Op::Fsqrt || (insn.op == a64::Op::Fdiv && a64::arr_bits(insn.rd.arr) == 64);
-}
-
-}  // namespace
-
-std::span<const FlagRule> flag_rules() { return kFlagRules; }
-
-bool flag_differences_known(const a64::Insn* insn, const Context& input, const StateDiff& diff, std::vector<u64>& hits) {
-    hits.resize(std::size(kFlagRules));
-    const bool fz = (input.fpcr & kFpcrFz) != 0;
-    std::vector<size_t> used;
-    for (const std::string& name : flag_difference_names(diff)) {
-        size_t rule = std::size(kFlagRules);
-        for (size_t k = 0; k + 1 < std::size(kFlagRules); ++k)
-            if (name == kFlagRules[k].difference) rule = k;
-        // A flag the translated code did not raise, other than IDC: the last rule, at function level only.
-        if (rule == std::size(kFlagRules) && !insn && name.ends_with(" missing") && !name.starts_with("IDC")) rule = std::size(kFlagRules) - 1;
-        if (rule == std::size(kFlagRules)) return false;
-        // At function level (no instruction) the rules that depend on the instruction apply to any function.
-        const bool applies = rule <= 1 ? fz : rule == 2 ? (!insn || multiply_family(insn->op)) : rule == 3 ? (!insn || vector_divide_or_root(*insn)) : true;
-        if (!applies) return false;
-        used.push_back(rule);
-    }
-    for (const size_t rule : used) ++hits[rule];
-    return true;
+void run_with_context(GuestFn fn, Context& c) {
+    struct Registration {
+        Context* previous = stop_current_context();
+        ~Registration() { stop_set_current_context(previous); }
+    } registration;
+    stop_set_current_context(&c);
+    fn(c);
 }
 
 std::string describe_input(const CaseProfile& p, const Context& c) {

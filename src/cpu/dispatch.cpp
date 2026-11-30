@@ -1,6 +1,8 @@
 #include "cpu/dispatch.h"
 
 #include <algorithm>
+#include <array>
+#include <utility>
 
 #include "cpu/service_entries.h"
 #include "cpu/stop.h"
@@ -16,6 +18,14 @@ struct RuntimeEntry {
     const char* name = nullptr;
 };
 RuntimeEntry g_runtime[kRuntimeEntryCount];
+template<size_t I> void call_runtime(Context& c) {
+    FpScope fp(c, FpDomain::Host);
+    g_runtime[I].fn(c);
+}
+template<size_t... I> constexpr auto runtime_wrappers(std::index_sequence<I...>) {
+    return std::array<GuestFn, sizeof...(I)>{&call_runtime<I>...};
+}
+constexpr auto kRuntimeWrappers = runtime_wrappers(std::make_index_sequence<kRuntimeEntryCount>{});
 u64 g_runtime_lo = ~u64{0}, g_runtime_hi = 0;  // the address range of the runtime entries once any is set
 
 // The service entries: set once before the guest starts, read by every guest thread afterwards.
@@ -63,7 +73,7 @@ GuestFn dispatch_find(u64 address) {
     if (address - g_service_lo < g_service_size) return (address - g_service_lo) % 16 == 0 ? g_service_fns[(address - g_service_lo) / 16] : nullptr;
     if (address >= g_runtime_lo && address < g_runtime_hi) {
         const u64 slot = (address - g_runtime_lo) / 16;
-        return (address - g_runtime_lo) % 16 == 0 ? g_runtime[slot].fn : nullptr;
+        return (address - g_runtime_lo) % 16 == 0 && g_runtime[slot].fn ? kRuntimeWrappers[slot] : nullptr;
     }
     const DispatchEntry* e = floor_entry(address);
     return e && e->address == address ? e->fn : nullptr;
@@ -117,11 +127,11 @@ const char* symbol_at(u64 address, u64* offset) {
     const GuestTables* t = g_tables;
     if (!t) return nullptr;
     if (address - g_service_lo < g_service_size) {
-        if (offset) *offset = 0;
+        if (offset) *offset = (address - g_service_lo) % 16;
         return g_service_names[(address - g_service_lo) / 16];
     }
     if (address >= g_runtime_lo && address < g_runtime_hi) {
-        if (offset) *offset = 0;
+        if (offset) *offset = (address - g_runtime_lo) % 16;
         return g_runtime[(address - g_runtime_lo) / 16].name;
     }
     for (size_t i = 0; i < t->binding_count; ++i)

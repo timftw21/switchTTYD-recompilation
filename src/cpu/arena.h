@@ -39,23 +39,25 @@ void arena_map_images(const GuestTables& tables, const fs::path& image_dir);
 u64 arena_carve(u64 size, u64 alignment = 0x1000);
 
 // Turns host access violations into MemoryFault stops (see stop.h). Uses the Context registered with
-// stop_set_current_context on the faulting thread. A fault inside a demand range (below) commits the 64 KiB granule
-// around the address and resumes instead.
+// stop_set_current_context on the faulting thread. A fault inside a demand range (below) commits mapped pages in the same 64 KiB granule
+// and resumes if the access is permitted.
 void arena_install_fault_handler();
 
 // Demand-committed memory: the guest's heap and its physically mapped pages. The range stays reserved (no access, no private
-// memory) until a thread first touches a page the guest has mapped, and then the fault handler commits the 64 KiB granule
-// around the address as zeroed read/write memory, so the process's private memory is what the game uses and not what it asked for.
+// memory) until a thread first touches a page the guest has mapped, and then the fault handler commits the newly mapped pages
+// in that granule as zeroed read/write memory, so the process's private memory is what the game uses and not what it asked for.
 inline constexpr u64 kDemandGranule = 0x1'0000;
 // A demand range of `capacity` bytes (a multiple of kDemandGranule; reserved and otherwise unused), with no page mapped yet.
 void arena_demand_create(u64 address, u64 capacity);
 // Maps or unmaps pages of a range (4 KiB aligned). Unmapping gives the memory back and clears it.
 void arena_demand_set_valid(u64 address, u64 size, bool valid);
-// Commits every granule that holds a mapped page of the range now (for a permission change, which needs committed pages).
+// Commits mapped pages in the affected granules now (for a permission change, which needs committed pages).
 void arena_demand_touch(u64 address, u64 size);
 u64 arena_demand_committed();  // bytes committed by faults and still committed
 // Gives the memory of a range back to the reserved state (no access, zero on the next commit).
 void arena_decommit(u64 address, u64 size);
+bool arena_map_shared(u64 source, u64 destination, u64 size);
+void arena_unmap_shared(u64 destination, u64 size);
 
 inline constexpr u64 kPageSize = 0x1000;
 

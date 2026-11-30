@@ -413,12 +413,16 @@ struct MovieExtractor::Impl {
     std::vector<bool> selected;
     PacketPtr current{av_packet_alloc()};
     bool have_current = false, at_end = false;
+    int read_error = 0;
     u64 packets = 0;
 
     // Makes `current` the next packet of a selected track, or notes the end of the data.
     void ensure() {
         while (!have_current && !at_end) {
-            if (av_read_frame(format.get(), current.get()) < 0) {
+            const int result = av_read_frame(format.get(), current.get());
+            if (result < 0) {
+                read_error = result == AVERROR_EOF ? 0 : result;
+                if (format->pb && format->pb->error < 0 && format->pb->error != AVERROR_EOF) read_error = format->pb->error;
                 at_end = true;
                 break;
             }
@@ -434,7 +438,8 @@ MovieExtractor::MovieExtractor() : impl_(new Impl) {}
 MovieExtractor::~MovieExtractor() = default;
 
 bool MovieExtractor::open(const u8* data, u64 size, std::string& error) {
-    Impl& m = *impl_;
+    auto next = std::make_unique<Impl>();
+    Impl& m = *next;
     m.source = std::make_unique<SpanSource>(data, size);
     m.io = {};
     m.io.source = m.source.get();
@@ -465,6 +470,7 @@ bool MovieExtractor::open(const u8* data, u64 size, std::string& error) {
         m.tracks.push_back(std::move(t));
     }
     m.selected.assign(m.tracks.size(), false);
+    impl_ = std::move(next);
     return true;
 }
 
@@ -473,6 +479,7 @@ const MovieTrack& MovieExtractor::track(int index) const { return impl_->tracks.
 
 bool MovieExtractor::select_track(int index, bool selected) {
     if (index < 0 || static_cast<size_t>(index) >= impl_->selected.size()) return false;
+    if (!selected && impl_->have_current && impl_->current->stream_index == index) advance();
     impl_->selected[static_cast<size_t>(index)] = selected;
     return true;
 }
@@ -510,8 +517,11 @@ void MovieExtractor::advance() {
 bool MovieExtractor::seek_us(s64 us) {
     advance();
     impl_->at_end = false;
+    impl_->read_error = 0;
     return avformat_seek_file(impl_->format.get(), -1, INT64_MIN, us, INT64_MAX, 0) >= 0;
 }
+
+int MovieExtractor::read_error() const { return impl_->read_error; }
 
 u64 MovieExtractor::packets_read() const { return impl_->packets; }
 
@@ -887,6 +897,7 @@ bool MovieExtractor::sample_time_us(s64&) { return false; }
 bool MovieExtractor::read_sample(u8*, u64, u64&) { return false; }
 void MovieExtractor::advance() {}
 bool MovieExtractor::seek_us(s64) { return false; }
+int MovieExtractor::read_error() const { return 0; }
 u64 MovieExtractor::packets_read() const { return 0; }
 
 struct MovieDecoder::Impl {};

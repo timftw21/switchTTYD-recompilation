@@ -1,4 +1,7 @@
 #pragma once
+
+#include <array>
+#include <map>
 // Vulkan memory for NVN memory pools (DESIGN.txt section 4, step 4 M2): zero-copy where the CPU may see the pool, device-local where it may not.
 //
 // A pool the CPU may access is the guest's own memory, imported into Vulkan with VK_EXT_external_memory_host as ONE VkBuffer over the whole
@@ -48,9 +51,13 @@ struct VkPoolData {
     bool host_visible = false;              // imported guest memory (CPU-visible pools)
     bool contents_pending = false;          // a shader-code pool's device-local buffer that has not been given the guest's bytes (nothing has used the pool as data)
     GpuUse use;
-    // Write watch (CPU-visible pools): the version of each 4 KiB page's last write the watch reported.
+    // Most recent observed CPU or recorded GPU buffer write to each 4 KiB page.
     std::vector<u64> page_version;
-    std::atomic<u64> gpu_writes{0};         // incremented by every GPU write into the pool's memory through a buffer (copies, fills, updates)
+#ifdef _WIN32
+    bool write_watch = false;
+    std::vector<u64> initial_page_hashes;  // device-local copy diagnostics when shared pages lack write-watch
+#endif
+    std::map<u64, std::array<u8, 4096>> observed_pages;  // sampled pages in mappings without OS write watch
 };
 
 // The pool's Vulkan data, created now for a pool that has none yet (shader-code pools); stops the run for a virtual or physical pool.
@@ -67,8 +74,9 @@ struct VkBufferRange {
 // The VkBuffer and offset of `size` bytes at a GPU address of the game's; stops the run (naming `what`) when the range is in no pool or crosses one's end.
 VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what);
 
-// Reads the write watch of a CPU-visible pool (resetting it) into the page versions; returns the global version afterwards.
-u64 vk_pool_sync_writes(VkPoolData& data);
+// Updates page versions from Windows write-watch or the observed Linux range and returns the current version.
+u64 vk_pool_sync_writes(VkPoolData& data, u64 offset = 0, u64 size = ~u64{0});
+void vk_pool_gpu_write(const VkBufferRange& range, u64 size);
 // True when any page of [offset, offset + size) of the pool was written after `version`.
 bool vk_pool_written_since(const VkPoolData& data, u64 offset, u64 size, u64 version);
 u64 vk_write_version();

@@ -6,8 +6,8 @@
 // with its name. Three layers, each of which needs nothing the one before it needed:
 //
 //  1. The reporting code reads guest memory only through checked reads (host_readable), and copies the text of a stop with a bound (stop.cpp).
-//  2. A fault inside the report comes back to guest_stop on the same thread (the arena's handler turns every fault in this executable into a stop), which cannot report again: it ends
-//     the process through report_fail_exit with what is known.
+//  2. On Windows, a fault inside the report ends the process through report_fail_exit. On Linux a fatal signal sends a fixed record to an already running
+//     reporter thread. The interrupted thread enforces the deadline even if the reporter needs a lock that thread holds.
 //  3. A watchdog thread, started when a report begins, ends the process through report_fail_exit when the report has not finished after the limit (a lock that is never released,
 //     a driver that never returns), naming the phase the report was in.
 //
@@ -31,6 +31,13 @@ void report_watchdog_start(const char* reason, const char* detail);
 void report_watchdog_phase(const char* phase);
 // Writes the minimal report and ends the process with `code`. Never returns, never blocks on a lock, never allocates.
 [[noreturn]] void report_fail_exit(const char* what, int code);
+
+#ifndef _WIN32
+struct Context;
+// Prepare before installing the signal handlers. The faulting thread remains parked while the reporter reads its context.
+void prepare_signal_reporter();
+[[noreturn]] void report_signal_fault(Context* context, u64 address, u64 ip, const char* access);
+#endif
 
 // The tests (`ttyd-tool selftest`): children of this executable that stop in ways that break a report, and the parent that checks that each one still ends with a report.
 [[noreturn]] void stop_test_child(std::string_view mode, const fs::path& directory);

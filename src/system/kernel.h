@@ -77,13 +77,13 @@ struct KWritableEvent : KObject {
 };
 
 // A range of the process's memory lent to a service (svcCreateTransferMemory). While the object lives the range is locked: the
-// owner cannot touch it (memory.cpp). Closing the last handle gives it back.
+// owner retains the requested access. Releasing the last reference restores ordinary heap permissions.
 struct KTransferMemory : KObject {
     KTransferMemory(u64 address_, u64 size_, u32 permission_) : KObject(Type::TransferMemory), address(address_), size(size_), permission(permission_) {}
     ~KTransferMemory() override;
     bool signaled() const override { return false; }
     u64 address, size;
-    u32 permission;  // what the other side may map it as: None, Read or ReadWrite
+    u32 permission;  // owner access while lent: None, Read or ReadWrite
     bool locked = false;  // the range is locked (set once the handle exists); only a locked one is given back
     u64 mapped_at = 0;    // where svcMapTransferMemory put it (0: not mapped); the object stays alive while it is
 };
@@ -92,6 +92,7 @@ enum class WaitKind : u8 { None, Lock, ConditionVariable, Address, Synchronizati
 enum class ThreadState : u8 { Created, Running, Blocked, Exited };
 
 struct KThread : KObject, std::enable_shared_from_this<KThread> {
+    ~KThread() override;
     KThread() : KObject(Type::Thread) {}
     bool signaled() const override { return state.load(std::memory_order_acquire) == ThreadState::Exited; }
 
@@ -99,7 +100,11 @@ struct KThread : KObject, std::enable_shared_from_this<KThread> {
     Context ctx{};
     HostThread host;
     u64 entry = 0, arg = 0, stack_top = 0, tls = 0;
+    s32 base_priority = 0;
     std::atomic<s32> priority{0};
+    std::shared_ptr<KThread> lock_owner;  // protected by the kernel lock
+    std::shared_ptr<KThread> execution;
+    std::atomic<u64> report_epoch{0}, report_lr{0};
     std::atomic<u64> core_mask{0};
     std::atomic<s32> ideal_core{0};
     std::atomic<ThreadState> state{ThreadState::Created};
@@ -191,7 +196,9 @@ struct AddressSpace {
 };
 void memory_init(const GuestTables& tables);
 const AddressSpace& address_space();
-u64 memory_alloc_tls();                     // a zeroed 0x200-byte Horizon TLS block, 0 when the region is exhausted
+u64 memory_alloc_tls();
+void memory_free_tls(u64 block);
+void sync_set_priority(KThread& thread, s32 priority);                     // a zeroed 0x200-byte Horizon TLS block, 0 when the region is exhausted
 u64 memory_alloc_main_stack(u64 size);      // the main thread's stack: committed, guard page below; returns the base
 void memory_svc(Context& c, u32 number, u64 site);    // SetHeapSize, SetMemoryPermission, SetMemoryAttribute, MapMemory, UnmapMemory, QueryMemory, MapPhysicalMemory, CreateTransferMemory ...
 void memory_unlock_transfer(u64 address, u64 size);   // a transfer memory's range goes back to its owner

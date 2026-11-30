@@ -60,6 +60,7 @@ public:
     bool read_sample(u8* out, u64 capacity, u64& size);
     void advance();
     bool seek_us(s64 us);
+    int read_error() const;
     u64 packets_read() const;
 
 private:

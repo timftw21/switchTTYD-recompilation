@@ -46,7 +46,7 @@ void bc4_block(const u8* b, float out[16]) {
     for (int i = 0; i < 16; ++i) out[i] = palette[(bits >> (3 * i)) & 7];
 }
 
-void bc1_block(const u8* b, float out[16][3], bool* transparent) {
+void bc1_block(const u8* b, float out[16][3], bool* transparent, bool four_colors) {
     const u16 c0 = static_cast<u16>(b[0] | (b[1] << 8)), c1 = static_cast<u16>(b[2] | (b[3] << 8));
     auto unpack = [](u16 c, float rgb[3]) {
         rgb[0] = ((c >> 11) & 31) / 31.0f;
@@ -57,7 +57,7 @@ void bc1_block(const u8* b, float out[16][3], bool* transparent) {
     unpack(c0, palette[0]);
     unpack(c1, palette[1]);
     for (int k = 0; k < 3; ++k) {
-        if (c0 > c1) {
+        if (four_colors || c0 > c1) {
             palette[2][k] = (2 * palette[0][k] + palette[1][k]) / 3.0f;
             palette[3][k] = (palette[0][k] + 2 * palette[1][k]) / 3.0f;
         } else {
@@ -236,7 +236,7 @@ void decode_bc(VkFormat f, u32 block_bytes, const u8* data, u32 width, u32 heigh
                 bc4_block(block + 8, g);
             } else {
                 if (bc3) bc4_block(block, a);
-                bc1_block(block + (bc3 ? 8 : 0), rgb, clear);
+                bc1_block(block + (bc3 ? 8 : 0), rgb, clear, bc3);
             }
             for (u32 i = 0; i < 16; ++i) {
                 const u32 x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
@@ -250,7 +250,7 @@ void decode_bc(VkFormat f, u32 block_bytes, const u8* data, u32 width, u32 heigh
                     px[0] = rgb[i][0];
                     px[1] = rgb[i][1];
                     px[2] = rgb[i][2];
-                    px[3] = bc3 ? a[i] : (clear[i] ? 0.0f : 1.0f);
+                    px[3] = bc3 ? a[i] : (clear[i] && (f == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || f == VK_FORMAT_BC1_RGBA_SRGB_BLOCK) ? 0.0f : 1.0f);
                 }
             }
         }

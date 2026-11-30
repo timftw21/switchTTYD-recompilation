@@ -31,7 +31,8 @@ inline constexpr int kErrWriteProt = 12, kErrReadProt = 13, kErrFetchProt = 14, 
 inline constexpr int kCtlWriteCpuModel = 7 | (1 << 26) | (1 << 30);
 
 // Hook types.
-inline constexpr int kHookMemWrite = 1 << 11;
+inline constexpr int kMemWrite = 17;
+inline constexpr int kHookMemRead = 1 << 10, kHookMemWrite = 1 << 11;
 
 // Register ids (uc_arm64_reg). X0..X28, Q0..Q31 and V0..V31 are consecutive; X29, X30 are listed separately.
 inline constexpr int kRegX29 = 1, kRegX30 = 2, kRegNzcv = 3, kRegSp = 4;
@@ -46,6 +47,7 @@ using MemHook = void (*)(void* engine, int type, uint64_t address, int size, int
 // The exported functions the harness calls, resolved by name from the library (see unicorn_oracle.cpp). All of them
 // are plain C functions returning a uc_err (an int) except version.
 struct Api {
+    unsigned release{};
     unsigned (*version)(unsigned* major, unsigned* minor);
     int (*open)(int arch, int mode, void** engine);
     int (*close)(void* engine);
@@ -55,6 +57,8 @@ struct Api {
     int (*reg_read_batch)(void* engine, const int* regs, void** values, int count);
     int (*mem_map)(void* engine, uint64_t address, uint64_t size, uint32_t perms);
     int (*mem_map_ptr)(void* engine, uint64_t address, uint64_t size, uint32_t perms, void* host);
+    int (*mem_read)(void* engine, uint64_t address, void* bytes, size_t size);
+    int (*emu_stop)(void* engine);
     int (*mem_write)(void* engine, uint64_t address, const void* bytes, uint64_t size);
     int (*emu_start)(void* engine, uint64_t begin, uint64_t until, uint64_t timeout, size_t count);
     int (*hook_add)(void* engine, size_t* handle, int type, void* callback, void* user, uint64_t begin, uint64_t end, ...);
@@ -62,7 +66,7 @@ struct Api {
 };
 
 // Loads the library at `path` (LoadLibraryW on Windows, dlopen elsewhere) and resolves every function. Fails with a
-// message that says to run third_party/unicorn/build.cmd when the file is missing or is not Unicorn 2.1.x.
+// message that says to run third_party/unicorn/build.cmd when the file is missing or is not Unicorn 2.1.4 final.
 const Api& load_api(const fs::path& path);
 
 // Where the build script leaves the library.

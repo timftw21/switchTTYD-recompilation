@@ -417,6 +417,9 @@ void parse_block() {
     s_constant = kError;
     if ((mode & 0x1FFu) == 0x1FCu) {
         if ((mode & 0x200u) != 0u) return;  // high dynamic range
+        uint x0 = bits_at(12u, 13u), x1 = bits_at(25u, 13u);
+        uint y0 = bits_at(38u, 13u), y1 = bits_at(51u, 13u);
+        if (bits_at(10u, 2u) != 3u || ((x0 & x1 & y0 & y1) != 8191u && (x0 >= x1 || y0 >= y1))) return;
         uint c[4];
         for (uint i = 0u; i < 4u; ++i) {
             uint c16 = bits_at(64u + 16u * i, 16u);

@@ -291,7 +291,7 @@ Registered registered_entry(const NvnDescriptorPool::Entry& entry, NvnTexture* t
     }
     if (v.has_format) r.view.format = v.format;
     if (v.has_target) r.view.target = v.target;
-    if (v.has_ds) r.view.ds_mode = v.ds_mode;
+    r.view.ds_mode = v.has_ds ? v.ds_mode : texture->depth_stencil_mode;
     for (u32 i = 0; i < 4; ++i) r.view.swizzle[i] = v.has_swizzle ? v.swizzle[i] : r.texture->swizzle[i];
     // The key names the texture by its creation id, never by the address of our structure: a texture the game finalizes and initializes again (a scene change does it by the
     // hundred) can get a structure at the same heap address, and a key made from the address then matched the old slot, which kept a descriptor of the old texture's image after
@@ -313,6 +313,15 @@ Registered registered_texture(DrawState& d, u32 id, const char* what) {
     return registered_entry(entry, texture);
 }
 
+// Stencil samples have unsigned integer type even when the image also contains depth.
+VkFormat sampled_format(const Registered& r) {
+    VkFormatInfo info;
+    std::string why;
+    if (!vk_format_info(r.view.format ? r.view.format : r.texture->format, info, why)) return VK_FORMAT_UNDEFINED;
+    if (info.stencil && (!info.depth || r.view.ds_mode == 1)) return VK_FORMAT_S8_UINT;
+    return info.format;
+}
+
 // The bound texture slots of a stage whose texture has an integer format (bit i: the handle at bank 2 byte 0x20 + 8 i), unsigned and signed. The stage runs as the variant that
 // reads those slots as integers (TranslateOptions::unsigned_textures): the sampled arrays are float arrays, and Vulkan wants the sampled type to match the format. Only
 // handles the stage reads at a constant offset of bank 2 count; an integer texture reached any other way still stops the run in bind_handles (the game sampled an R32_UINT
@@ -324,10 +333,9 @@ void integer_textures(DrawState& d, const StageBinding& binding, const ShaderRow
         const u32 slot = (offset - 0x20) / 8;
         if (!(binding.texture_bound & (u64{1} << slot))) continue;
         const Registered r = registered_texture(d, binding.texture[slot] & 0xFFFFF, "a texture handle");
-        VkFormatInfo info;
-        std::string why;
-        if (!vk_format_info(r.view.format ? r.view.format : r.texture->format, info, why) || !vk_format_is_integer(info.format)) continue;
-        (vk_format_is_signed_integer(info.format) ? signed_mask : unsigned_mask) |= 1u << slot;
+        const VkFormat format = sampled_format(r);
+        if (!vk_format_is_integer(format)) continue;
+        (vk_format_is_signed_integer(format) ? signed_mask : unsigned_mask) |= 1u << slot;
     }
 }
 
@@ -555,11 +563,8 @@ StageUse handles_used(const StageBinding& binding, const ShaderRow& row) {
 bool samplable(const Registered& r) {
     const u32 target = r.view.target != ~0u ? r.view.target : r.texture->target;
     if (target != 0 && target != 1 && target != 2 && target != 4 && target != 8 && target != 9) return false;
-    VkFormatInfo info;
-    std::string why;
-    if (!vk_format_info(r.texture->format, info, why)) return false;
-    if (r.view.format && r.view.format != r.texture->format && !vk_format_info(r.view.format, info, why)) return false;
-    return !vk_format_is_integer(info.format);
+    const VkFormat format = sampled_format(r);
+    return format != VK_FORMAT_UNDEFINED && !vk_format_is_integer(format);
 }
 
 // Stamps the pools' slots, and the images of their textures, with the open command buffer. The caller holds nvn_texture_hold(); the textures are touched only while
@@ -710,9 +715,8 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto& [r, image] = textures[i];
         if (image) continue;
-        VkFormatInfo format_info;
-        std::string why;
-        if (!vk_format_info(r.view.format ? r.view.format : r.texture->format, format_info, why) || !vk_format_is_integer(format_info.format)) continue;
+        const VkFormat format = sampled_format(r);
+        if (!vk_format_is_integer(format)) continue;
         const ShaderRow& row = *items[i].row;
         const u32 covered = row.variant_unsigned_textures | row.variant_signed_textures;
         bool read_as_integer = false;
@@ -720,7 +724,7 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, const std::vector<co
             if (((covered >> slot) & 1) && (stages[items[i].stage]->texture[slot] & 0xFFFFF) == items[i].id) read_as_integer = true;
         if (!read_as_integer)
             vk_stop("texture", std::format("stage {} samples integer texture {} (handle id {}, NVN format {}, Vulkan {}) through a handle that is not a bound slot it reads at a constant offset: the translator reads it as float", row.hash.substr(0, 12), r.texture->id,
-                                           items[i].id, r.view.format ? r.view.format : r.texture->format, vk_integer_format_name(format_info.format)));
+                                           items[i].id, r.view.format ? r.view.format : r.texture->format, vk_integer_format_name(format)));
     }
     bool needs = false;
     for (auto& [r, image] : textures) needs |= vk_texture_needs_prepare(*r.texture, image ? VkTexUse::Dest : VkTexUse::Source);
@@ -1191,7 +1195,7 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
     std::array<VkViewport, 16> viewports{};
     std::array<VkRect2D, 16> scissors{};
     for (u32 i = 0; i < count && i < 16; ++i) {
-        const float near_depth = d.depth_range_set ? d.depth_range[i][0] : 0.0f, far_depth = d.depth_range_set ? d.depth_range[i][1] : 1.0f;
+        const float near_depth = d.depth_range[i][0], far_depth = d.depth_range[i][1];
         viewports[i] = {d.viewport[i][0], d.viewport[i][1], d.viewport[i][2], d.viewport[i][3], near_depth, far_depth};
         const s32 x = std::max(d.scissor[i][0], 0), y = std::max(d.scissor[i][1], 0);
         scissors[i] = {{x, y}, {static_cast<u32>(std::max(d.scissor[i][2] - (x - d.scissor[i][0]), 0)), static_cast<u32>(std::max(d.scissor[i][3] - (y - d.scissor[i][1]), 0))}};
@@ -1274,8 +1278,10 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
         }
         vkCmdBindVertexBuffers2(cb, s, 1, &buffer, &offset, &size, nullptr);
     }
-    if (d.primitive_restart && d.primitive_restart_index != 0xFFFFFFFFu && d.primitive_restart_index != 0xFFFF && draw.indexed) vk_stop("draw", std::format("primitive restart with the index 0x{:x}: Vulkan's is the all-ones index", d.primitive_restart_index));
-    vkCmdSetPrimitiveRestartEnable(cb, d.primitive_restart ? VK_TRUE : VK_FALSE);
+    const bool restart = d.primitive_restart && draw.indexed;
+    if (restart && d.primitive_restart_index != UINT32_MAX && !(draw.index_type == 1 && d.primitive_restart_index == UINT16_MAX))
+        vk_stop("draw", std::format("primitive restart marker 0x{:x} is unsupported for NVN index type {}", d.primitive_restart_index, draw.index_type));
+    vkCmdSetPrimitiveRestartEnable(cb, restart);
     (void)pixel;
 }
 
@@ -1453,14 +1459,12 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
         case S::SetDepthRange:
             d.depth_range[0][0] = float_of(at[1]);
             d.depth_range[0][1] = float_of(at[2]);
-            d.depth_range_set = true;
             break;
         case S::SetDepthRanges:
             for (u32 i = 0; i < at[2] && at[1] + i < 16; ++i) {
                 d.depth_range[at[1] + i][0] = float_of(at[3 + 2 * i]);
                 d.depth_range[at[1] + i][1] = float_of(at[4 + 2 * i]);
             }
-            d.depth_range_set = true;
             break;
         case S::SetBlendColor: for (u32 k = 0; k < 4; ++k) d.blend_color[k] = float_of(at[1 + k]); break;
         case S::SetAlphaRef: d.alpha_ref = float_of(at[1]); break;
@@ -1818,7 +1822,7 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
         }
         j.key("viewport").begin_array();
         for (u32 i = 0; i < 4; ++i) j.value(static_cast<double>(d.viewport[0][i]));
-        j.value(static_cast<double>(d.depth_range_set ? d.depth_range[0][0] : 0.0f)).value(static_cast<double>(d.depth_range_set ? d.depth_range[0][1] : 1.0f)).end_array();
+        j.value(static_cast<double>(d.depth_range[0][0])).value(static_cast<double>(d.depth_range[0][1])).end_array();
         if (d.viewport_count > 1) j.field("viewport_count", d.viewport_count);
         j.key("scissor").begin_array().value(d.scissor[0][0]).value(d.scissor[0][1]).value(d.scissor[0][2]).value(d.scissor[0][3]).end_array();
         j.field("viewport_and_scissor_space", "render target memory: row 0 is the bottom of the picture when the origin is the lower left");

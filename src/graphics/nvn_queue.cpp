@@ -33,7 +33,9 @@ std::mutex g_submit_lock;  // one submit at a time: the walk fills the frame's c
 
 }  // namespace
 
-void nvn_sync_signal(NvnSyncState& state) {
+void nvn_sync_signal(NvnSyncState& state, u64 epoch) {
+    std::lock_guard lock(state.fence_lock);
+    if (epoch && epoch != state.epoch) return;
     if (state.signaled.exchange(true, std::memory_order_acq_rel)) return;
     state.signal_order = ++g_signal_order;
     event_signal(*state.event);  // wakes every thread waiting in nvnSyncWait

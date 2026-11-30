@@ -245,8 +245,8 @@ void evaluate_half(u64 w, bool is_add, int form, State& s) {
     const u32 rd = static_cast<u32>(field(w, 0, 8));
     auto source = [&](u32 value, u32 mode, double out[2]) {
         switch (mode & 3) {
-            case 0: out[0] = out[1] = half_to_double(double_to_half(static_cast<double>(as_f(value)))); break;
-            case 1: out[0] = half_to_double(value & 0xFFFF); out[1] = half_to_double(value >> 16); break;
+            case 1: out[0] = out[1] = half_to_double(double_to_half(static_cast<double>(as_f(value)))); break;
+            case 0: out[0] = half_to_double(value & 0xFFFF); out[1] = half_to_double(value >> 16); break;
             case 2: out[0] = out[1] = half_to_double(value & 0xFFFF); break;
             default: out[0] = out[1] = half_to_double(value >> 16); break;
         }
@@ -272,7 +272,7 @@ void evaluate_half(u64 w, bool is_add, int form, State& s) {
         u32 h[2];
         for (int i = 0; i < 2; ++i) {
             double sum = a[i] + b[i];
-            if (fl(form == 2 ? 52 : 32)) sum = std::isnan(sum) ? 0.0 : std::min(std::max(sum, 0.0), 1.0);
+            if (fl(form == 2 ? 52 : 32)) sum = sum > 0.0 ? std::min(sum, 1.0) : 0.0;
             h[i] = double_to_half(sum);
             if (ftz_flag) h[i] = half_flush(h[i]);
         }
@@ -290,7 +290,7 @@ void evaluate_half(u64 w, bool is_add, int form, State& s) {
     const bool first = fcompare(code, static_cast<float>(a[0]), static_cast<float>(b[0])), second = fcompare(code, static_cast<float>(a[1]), static_cast<float>(b[1]));
     const bool pc = pred(s, static_cast<u32>(field(w, 39, 3)), fl(42));
     const u32 op = static_cast<u32>(field(w, 45, 2));
-    if (fl(53)) {
+    if (fl(49)) {
         const bool both = first && second;
         set_pred(s, static_cast<u32>(field(w, 3, 3)), bop(op, both, pc));
         set_pred(s, static_cast<u32>(field(w, 0, 3)), bop(op, !both, pc));
@@ -464,7 +464,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
     if (name == "F2I") {
         const u32 dst = static_cast<u32>(field(w, 8, 2));
         const bool sg = fl(12);
-        float x = fmod(as_f(operand_b(s, w, form)), fl(45), fl(49), fl(44));
+        float x = fmod(as_f(operand_b_float(s, w, form)), fl(45), fl(49), fl(44));
         x = round_to_integer(x, static_cast<u32>(field(w, 39, 2)));
         double lo = sg ? (dst == 0 ? -128.0 : dst == 1 ? -32768.0 : -2147483648.0) : 0.0;
         double hi = sg ? (dst == 0 ? 127.0 : dst == 1 ? 32767.0 : 2147483647.0) : (dst == 0 ? 255.0 : dst == 1 ? 65535.0 : 4294967295.0);
@@ -517,7 +517,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         return;
     }
     if (name == "F2F") {
-        float x = fmod(as_f(operand_b(s, w, form)), fl(45), fl(49), fl(44));
+        float x = fmod(as_f(operand_b_float(s, w, form)), fl(45), fl(49), fl(44));
         if (fl(42)) x = round_to_integer(x, static_cast<u32>(field(w, 39, 2)));
         if (flush(fl(44))) x = ftz(x);
         if (fl(50)) x = sat(x);
@@ -634,7 +634,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         set_reg(s, rd, v);
         if (!wide) {
             const u32 mode = static_cast<u32>(field(w, 44, 2)), pd = static_cast<u32>(field(w, 48, 3));
-            if (mode != 0 && pd != 7) set_pred(s, pd, mode == 1 ? v == 0 : v != 0);
+            if (mode != 0 && pd != 7) set_pred(s, pd, mode == 1 || (mode == 2 ? v == 0 : v != 0));
         }
         if (fl(wide ? 52 : 47)) write_cc_int(s, v, false, false);
         return;
@@ -649,7 +649,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         }
         set_reg(s, rd, v);
         const u32 mode = static_cast<u32>(field(w, 36, 2)), pd = static_cast<u32>(field(w, 48, 3));
-        if (mode != 0 && pd != 7) set_pred(s, pd, mode == 1 ? v == 0 : v != 0);
+        if (mode != 0 && pd != 7) set_pred(s, pd, mode == 1 || (mode == 2 ? v == 0 : v != 0));
         if (fl(47)) write_cc_int(s, v, false, false);
         return;
     }
@@ -673,10 +673,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         const u64 wide = (u64{reg(s, static_cast<u32>(field(w, 39, 8)))} << 32) | a;
         u32 n = operand_b(s, w, form);
         n = fl(50) ? (n & 31) : std::min<u32>(n, 32);  // the 32-bit funnel: clamp at 32, or modulo 32 with .W (Mesa NAK SM50, PTX shf.b32)
-        u64 shifted;
-        if (name == "SHF_L") shifted = n == 64 ? 0 : (wide << n);
-        else if (fl(51)) shifted = n == 64 ? static_cast<u64>(static_cast<s64>(wide) >> 63) : static_cast<u64>(static_cast<s64>(wide) >> n);
-        else shifted = n == 64 ? 0 : (wide >> n);
+        const u64 shifted = name == "SHF_L" ? (wide << n) : (wide >> n);
         set_reg(s, rd, static_cast<u32>((name == "SHF_L" || fl(48)) ? (shifted >> 32) : shifted));  // SHF.L gives the high word; SHF.R the low one, or the high one with .HI
         return;
     }
@@ -994,7 +991,7 @@ std::vector<Spec> make_specs() {
     add("ICMP", MxOp::ICMP, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return flag(r, 48) | (r.bits(3) << 49); });
     add("ICMP", MxOp::ICMP, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return flag(r, 48) | (r.bits(3) << 49); });
     add("ICMP", MxOp::ICMP, MxForm::CbufReg, 4, Judge::Exact, false, [](Rng& r) { return flag(r, 48) | (r.bits(3) << 49); });
-    add("SHF_R", MxOp::SHF_R, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50) | flag(r, 51); });
+    add("SHF_R", MxOp::SHF_R, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50); });
     add("FCMP", MxOp::FCMP, MxForm::Reg, 0, Judge::Exact, true, [](Rng& r) { return flag(r, 47) | (r.bits(4) << 48); });
     add("FCMP", MxOp::FCMP, MxForm::CbufReg, 4, Judge::Exact, true, [](Rng& r) { return flag(r, 47) | (r.bits(4) << 48); });
     add("MOV32I", MxOp::MOV32I, MxForm::Imm32, 3, Judge::Exact, false, [](Rng&) { return u64{0xF} << 12; });
@@ -1009,12 +1006,12 @@ std::vector<Spec> make_specs() {
     add("HADD2", MxOp::HADD2, MxForm::Imm, 2, Judge::Half, false, [](Rng& r) { return flag(r, 39) | flag(r, 43) | flag(r, 44) | (r.bits(2) << 47) | (r.bits(2) << 49) | flag(r, 52); });
     add("HSETP2", MxOp::HSETP2, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) {
         return (r.bits(3) << 0) | (r.bits(3) << 3) | (r.bits(2) << 28) | flag(r, 30) | flag(r, 31) | (r.bits(4) << 35) | (r.bits(3) << 39) | flag(r, 42) | flag(r, 43) | flag(r, 44) | (u64{r.below(3)} << 45) |
-               (r.bits(2) << 47) | flag(r, 53, 60);
+               (r.bits(2) << 47) | flag(r, 49, 60);
     });
     s[s.size() - 3].half_inputs = s[s.size() - 2].half_inputs = s[s.size() - 1].half_inputs = true;
     for (int k : {0, 2}) add("IADD3", MxOp::IADD3, k == 0 ? MxForm::Reg : MxForm::Imm, k, Judge::Exact, false, [](Rng& r) { return flag(r, 49, 50) | flag(r, 50, 50) | flag(r, 51, 50); });
     add("SHF_L", MxOp::SHF_L, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 50); });  // no .HI: an illegal encoding on a left shift
-    add("SHF_R", MxOp::SHF_R, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50) | flag(r, 51); });
+    add("SHF_R", MxOp::SHF_R, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 48) | flag(r, 50); });
     add("SHF_L", MxOp::SHF_L, MxForm::Imm, 2, Judge::Exact, false, [](Rng& r) { return (r.bits(8) << 39) | flag(r, 50); });
     add("XMAD", MxOp::XMAD, MxForm::Reg, 0, Judge::Exact, false, [](Rng& r) {
         return flag(r, 35) | flag(r, 36) | flag(r, 37) | flag(r, 38, 15) | flag(r, 47, 20) | flag(r, 48) | flag(r, 49) | (u64{pick(r, {0, 1, 2, 4})} << 50) | flag(r, 53);
@@ -1133,6 +1130,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
             // the conversions have no Ra: bits 8 to 13 hold their formats; XMAD's immediate form has a 16-bit immediate and no bit 56
             if (spec.op == MxOp::F2F || spec.op == MxOp::F2I || spec.op == MxOp::I2F || spec.op == MxOp::I2I) word &= ~(u64{0xFF} << 8);
             if (spec.op == MxOp::XMAD && spec.form == MxForm::Imm) word &= ~(u64{1} << 56) & ~(u64{7} << 36);
+            if (spec.op == MxOp::HSETP2) word &= ~u64{0xFF};  // predicate destinations are encoded by modifiers
             if (spec.op == MxOp::CSETP) word &= ~(u64{0xFF} << 8);  // the condition code is at 8..12, not a register
             word |= spec.modifiers(rng);
             if (spec.op == MxOp::SHF_L || spec.op == MxOp::SHF_R) {

@@ -301,12 +301,33 @@ void test_sync(Context& c) {
         const u32 handle = handle_create(event);
         u32 list[1] = {handle};
         check("an unsignalled event times out", svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 5'000'000) == result::kTimedOut);
-        check("SignalEvent signals it", svc(c, 0x11, handle) == 0 && svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 0) == 0 && c.x[1] == 0);
+        check("a readable event cannot signal itself", svc(c, 0x11, handle) == result::kInvalidHandle);
+        event_signal(*event);
+        check("a signalled event satisfies a wait", svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 0) == 0 && c.x[1] == 0);
         check("ResetSignal clears a signalled event", svc(c, 0x17, handle) == 0 && svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 0) == result::kTimedOut);
         check("ResetSignal on a clear event is InvalidState", svc(c, 0x17, handle) == result::kInvalidState);
         check("WaitSynchronization on a bad handle is InvalidHandle", svc(c, 0x18, 0, reinterpret_cast<u64>(std::array<u32, 1>{0x1234}.data()), 1, 0) == result::kInvalidHandle);
+        check("an immediately ready event takes precedence over cancellation", svc(c, 0x19, kPseudoCurrentThread) == 0 &&
+              (event_signal(*event), svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 0)) == 0 && svc(c, 0x17, handle) == 0);
+        check("zero timeout preserves cancellation for the next blocking wait", svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 0) == result::kTimedOut &&
+              svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, -1) == result::kCancelled);
         check("CancelSynchronization makes the next wait return Cancelled", svc(c, 0x19, kPseudoCurrentThread) == 0 && svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 1'000'000) == result::kCancelled);
         check("the cancellation is used up", svc(c, 0x18, 0, reinterpret_cast<u64>(list), 1, 1'000'000) == result::kTimedOut);
+        KThread* waiting = current_thread();
+        std::atomic<bool> done{false};
+        std::thread wakeups([&] {
+            for (unsigned i = 0; i < 40 && !done.load(); ++i) {
+                host_sleep_ns(5'000'000);
+                std::lock_guard lock(kernel_lock());
+                if (waiting->wait_kind == WaitKind::Synchronization && !waiting->wake.load()) thread_wake(*waiting, result::kSuccess);
+            }
+        });
+        const double started = now_ms();
+        const u32 timed = event_wait(*event, 30'000'000, true);
+        const double elapsed = now_ms() - started;
+        done = true;
+        wakeups.join();
+        check("repeated wakeups preserve an event wait's original deadline", timed == result::kTimedOut && elapsed < 150, std::format("{:.1f} ms", elapsed));
         check("CloseHandle closes it", svc(c, 0x16, handle) == 0 && svc(c, 0x16, handle) == result::kInvalidHandle);
     }
     // 5. priority order: the lock goes to the waiting thread of highest priority (lowest number), oldest first among equals.
@@ -323,10 +344,12 @@ void test_sync(Context& c) {
             while (__atomic_load_n(&shared->ready, __ATOMIC_ACQUIRE) < i + 1) host_sleep_ns(200'000);
             host_sleep_ns(15'000'000);  // thread i is waiting in the kernel before thread i + 1 starts
         }
+        check("the owner inherits the highest waiter's priority", svc(c, 0x0C, 0, self) == 0 && c.x[1] == 30);
+        check("a blocked waiter's new priority propagates to its owner", svc(c, 0x0D, handles[2], 28) == 0 && svc(c, 0x0C, 0, self) == 0 && c.x[1] == 28);
         mutex_unlock(c, &shared->order_mutex, self);
         check("the four waiters finish", wait_all(c, handles, 10'000));
-        // Priorities 30 (threads 1 and 3), 44 (2), 50 (0): handed over in that order, the older of the two 30s first.
-        const bool order_ok = shared->order[0] == 1 && shared->order[1] == 3 && shared->order[2] == 2 && shared->order[3] == 0;
+        // The newly promoted waiter wins, followed by the two equal-priority waiters in arrival order.
+        const bool order_ok = shared->order[0] == 2 && shared->order[1] == 1 && shared->order[2] == 3 && shared->order[3] == 0;
         check("the lock goes by priority, then arrival", order_ok, std::format("{} {} {} {}", shared->order[0], shared->order[1], shared->order[2], shared->order[3]));
     }
     // 6. thread bookkeeping.
@@ -335,6 +358,40 @@ void test_sync(Context& c) {
         check("SetThreadPriority rejects a priority the NPDM does not allow", svc(c, 0x0D, kPseudoCurrentThread, 10) == result::kInvalidPriority);
         check("GetThreadId of the current thread is 1", svc(c, 0x25, 0, kPseudoCurrentThread) == 0 && c.x[1] == 1);
         check("SetThreadCoreMask rejects a mask outside cores 0-2", svc(c, 0x0F, kPseudoCurrentThread, 0, 0x8) == result::kInvalidCoreId);
+        check("an unrestricted ideal core still uses the selected affinity", svc(c, 0x0F, kPseudoCurrentThread, static_cast<u64>(-1), 4) == 0 &&
+              svc(c, 0x10) == 2 && svc(c, 0x0E, 0, 0, kPseudoCurrentThread) == 0 && c.x[2] == 4);
+        svc(c, 0x0F, kPseudoCurrentThread, static_cast<u64>(-2), 0);
+        const u64 stack = heap + threads.next + 0x4000;
+        auto create = [&] { return svc(c, 0x08, 0, runtime_entry_address(kEntryPriority), reinterpret_cast<u64>(&args[0]), stack, 44, 0); };
+        bool reused = true;
+        u64 previous_tls = 0;
+        for (unsigned i = 0; i < 80 && reused; ++i) {
+            reused = create() == 0;
+            if (!reused) break;
+            const u32 handle = static_cast<u32>(c.x[1]);
+            const auto thread = handle_get_thread(handle);
+            reused = (!previous_tls || previous_tls == thread->tls) && svc(c, 0x16, handle) == 0;
+            previous_tls = thread->tls;
+        }
+        check("closing unstarted threads reclaims their slots and TLS", reused);
+        if (create() == 0) {
+            const u32 handle = static_cast<u32>(c.x[1]);
+            std::atomic<bool> start{false};
+            u32 other_result = 0;
+            std::thread other([&] {
+                Context caller{};
+                while (!start.load()) std::this_thread::yield();
+                caller.x[0] = handle;
+                thread_svc(caller, 0x09, 0);
+                other_result = static_cast<u32>(caller.x[0]);
+            });
+            start = true;
+            const u32 this_result = svc(c, 0x09, handle);
+            other.join();
+            check("two simultaneous starts execute one worker", ((this_result == 0 && other_result == result::kInvalidState) ||
+                  (other_result == 0 && this_result == result::kInvalidState)) && wait_all(c, {handle}, 1000) && shared->order_index == 5);
+            svc(c, 0x16, handle);
+        } else check("a worker for competing starts can be created", false);
         check("GetSystemTick runs at 19.2 MHz", [&] {
             svc(c, 0x1E);
             const u64 t0 = c.x[0];
@@ -584,8 +641,13 @@ void test_platform(Context& c) {
             if (now_ms() - t0 > 100) break;
         }
         const s64 base = sample();
+        hid_set_npad_values({.buttons = 1});
+        const s64 after_update = sample();
+        check("hid: an update cannot change buttons in a sample already returned", after_update != base || *reinterpret_cast<u64*>(state + 8) == 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         const s64 later = sample();
+        check("hid: the next sample includes the updated buttons", *reinterpret_cast<u64*>(state + 8) == 1);
+        hid_set_npad_values({});
         check("hid: the sampling number advances with the clock, one per 5 ms (not once per read)", base > first && later - base >= 4 && later - base <= 9, std::format("{} -> {} after 25 ms", base, later));
     }
     *reinterpret_cast<u32*>(heap + kOut + 128) = 0x10001;  // the right device's handle

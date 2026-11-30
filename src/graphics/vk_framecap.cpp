@@ -121,7 +121,6 @@ struct Recording {
     VkQueryPool stats_pool = VK_NULL_HANDLE, time_pool = VK_NULL_HANDLE;
     u32 stats_used = 0, time_used = 0;
     bool flip = true;
-    u32 crop[4] = {};
     ImageKey window_key;
     bool window_known = false;
     u64 readback_bytes = 0, diffed_bytes = 0;
@@ -146,6 +145,7 @@ FrameCaptureRequest g_request;
 std::string g_status;
 Clock::time_point g_status_until{};
 std::vector<std::string> g_bundles;
+std::atomic<u64> g_completed_present{0};
 std::shared_ptr<Recording> g_rec;  // the recording thread's while recording
 
 // ---- the writer thread ----------------------------------------------------------------------------------------------------------------------
@@ -560,7 +560,8 @@ void host_barrier(VkCommandBuffer cb) {
     VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    // Readback also reads the source image. Order subsequent GPU writes after that transfer.
+    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.memoryBarrierCount = 1;
@@ -717,7 +718,7 @@ void note_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, const Reg
         GpuImage& g = rec.gpu[info.key];
         g.info = info;
         const u64 texels = u64{info.width} * info.rows();
-        g.shadow = vk_create_buffer(texels * info.bpt, VkBufferKind::DeviceScratch);
+        g.shadow = vk_create_buffer((texels * info.bpt + 3) & ~u64{3}, VkBufferKind::DeviceScratch);
         g.owner = vk_create_buffer(texels * 4, VkBufferKind::DeviceScratch);
         if (info.slices == 1) {
             const double u = rec.request.probe_u >= 0 ? std::clamp(rec.request.probe_u, 0.0, 0.999999) : 0.5, v = rec.request.probe_v >= 0 ? std::clamp(rec.request.probe_v, 0.0, 0.999999) : 0.5;
@@ -759,7 +760,7 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
             VkOwnedBuffer old = rec.scratch;
             vk_queue_after(q, q.open_value, [old]() mutable { vk_destroy_buffer(old); });
         }
-        rec.scratch = vk_create_buffer(std::max<u64>(bytes, 16u << 20), VkBufferKind::DeviceScratch);
+        rec.scratch = vk_create_buffer(std::max<u64>((bytes + 3) & ~u64{3}, 16u << 20), VkBufferKind::DeviceScratch);
     }
     vk_barrier_all(cb);
     copy_image_to_buffer(cb, img.image, info, w.region, rec.scratch.buffer, 0, 0);
@@ -779,8 +780,8 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
         push.bpt = info.bpt;
         push.command = command;
         switch (info.format) {
-            case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_D32_SFLOAT: push.nan_mode = 1; break;
-            case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT: push.nan_mode = 2; break;
+            case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_D32_SFLOAT: push.nan_mode = 1; break;
+            case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT: push.nan_mode = 2; break;
             case VK_FORMAT_B10G11R11_UFLOAT_PACK32: push.nan_mode = 3; break;
             default: push.nan_mode = 0;
         }
@@ -927,7 +928,7 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
     vk_queue_after(q, q.open_value, [job]() mutable { push_job(std::move(job)); });
 }
 
-void start_recording(VkQueueData& q, NvnWindow& window, u64 frame) {
+void start_recording(VkQueueData& q, u64 frame) {
     auto rec = std::make_shared<Recording>();
     {
         std::lock_guard lock(g_lock);
@@ -937,7 +938,6 @@ void start_recording(VkQueueData& q, NvnWindow& window, u64 frame) {
     rec->started = Clock::now();
     rec->dir = rec->request.root / capture_folder_name("frame", rec->frame);
     rec->flip = vk_origin_lower_left();
-    for (u32 i = 0; i < 4; ++i) rec->crop[i] = window.crop[i];
     rec->started_at = local_time_text();
     std::error_code ignored;
     fs::create_directories(rec->dir / "images", ignored);
@@ -1542,6 +1542,7 @@ void write_finish(Recording& rec) {
     {
         std::lock_guard lock(g_lock);
         g_bundles.push_back(display(g_w.dir));
+        g_completed_present.store(rec.frame, std::memory_order_release);
     }
     set_status(std::format("saved {}", display(g_w.dir)), 8);
     std::println(stderr, "frame capture: present {} written to {} ({} commands, {} images, {} problems)", rec.frame, display(g_w.dir), rec.commands.size(), g_w.images.size(), anomalies.size());
@@ -1558,14 +1559,15 @@ bool vk_framecap_request(const FrameCaptureRequest& request, std::string& why) {
         why = "the GPU is not running yet";
         return false;
     }
-    Phase expected = Phase::Idle;
-    if (!g_phase.compare_exchange_strong(expected, Phase::Armed)) {
-        why = expected == Phase::Writing ? "the last capture is still being written" : "a capture is already under way";
-        return false;
-    }
     {
         std::lock_guard lock(g_lock);
+        const Phase phase = g_phase.load();
+        if (phase != Phase::Idle) {
+            why = phase == Phase::Writing ? "the last capture is still being written" : "a capture is already under way";
+            return false;
+        }
         g_request = request;
+        g_phase.store(Phase::Armed, std::memory_order_release);
     }
     set_status("waiting for the frame");
     return true;
@@ -1580,6 +1582,17 @@ std::string vk_framecap_status() {
 bool vk_framecap_busy() { return g_phase.load(std::memory_order_acquire) != Phase::Idle; }
 bool vk_framecap_recording() { return g_phase.load(std::memory_order_relaxed) == Phase::Recording; }
 
+u64 vk_framecap_completed_present() { return g_completed_present.load(std::memory_order_acquire); }
+
+void vk_framecap_first_submit(VkQueueData& q) {
+    if (g_phase.load(std::memory_order_acquire) != Phase::Armed) return;
+    {
+        std::lock_guard lock(g_lock);
+        if (g_request.present != 1) return;
+    }
+    start_recording(q, 0);
+}
+
 void vk_framecap_present(Context& c, VkQueueData& q, NvnWindow& window, u32 index, u64 frame) {
     const Phase phase = g_phase.load(std::memory_order_acquire);
     if (phase == Phase::Recording && g_rec && frame >= g_rec->frame) {
@@ -1592,7 +1605,7 @@ void vk_framecap_present(Context& c, VkQueueData& q, NvnWindow& window, u32 inde
         std::lock_guard lock(g_lock);
         wanted = g_request.present;
     }
-    if (wanted == 0 || frame + 1 >= wanted) start_recording(q, window, frame);
+    if (wanted == 0 || frame + 1 >= wanted) start_recording(q, frame);
 }
 
 void vk_framecap_command_begin(VkQueueData& q, FcCommand kind, const char* name, u32 color_index) {

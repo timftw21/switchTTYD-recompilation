@@ -2,7 +2,7 @@
 // The frame capture's diff (src/graphics/vk_framecap.cpp): after a command, the region it can have written of one image, copied to `current` (rows of the region, tightly packed),
 // against the image as it was (`shadow`: the whole level, rows of the image's width). Each texel whose bytes differ gets the command's number in `owner` (one 32-bit word per texel of
 // the image), and the command's slot in `stats` counts them, their bounding box, the NaNs they bring in, and the probed texel's new bytes. The caller then copies the region into
-// `shadow`, so the next command is compared with this one's result. Format-blind: texels are compared as bytes (1, 2, 4, 8 or 16 per texel); only the NaN check knows the format.
+// `shadow`, so the next command is compared with this one's result. Format-blind: texels are compared as bytes (up to 16 per texel); only the NaN check knows the format.
 //
 // stats (16 words): 0 texels changed, 1 lowest x, 2 lowest y, 3 highest x, 4 highest y (memory coordinates), 5 texels that became NaN, 6 the probe changed, 7..10 its new words.
 
@@ -31,10 +31,12 @@ layout(push_constant) uniform Parameters {
 } p;
 
 uint texel_word(Words b, uint byte_offset, uint k) {
-    if (p.bpt >= 4u) return b.w[byte_offset / 4u + k];
-    const uint word = b.w[byte_offset / 4u];
-    const uint shift = (byte_offset & 3u) * 8u;
-    return p.bpt == 2u ? (word >> shift) & 0xFFFFu : (word >> shift) & 0xFFu;
+    uint at = byte_offset + 4u * k;
+    uint count = min(p.bpt - 4u * k, 4u);
+    uint shift = (at & 3u) * 8u;
+    uint value = b.w[at / 4u] >> shift;
+    if (shift + count * 8u > 32u) value |= b.w[at / 4u + 1u] << (32u - shift);
+    return count == 4u ? value : bitfieldExtract(value, 0, int(count * 8u));
 }
 
 bool half_nan(uint h) { return (h & 0x7C00u) == 0x7C00u && (h & 0x3FFu) != 0u; }
@@ -57,7 +59,7 @@ void main() {
     const uint x = p.rx + id.x, y = p.ry + id.y;
     bool changed = false, nan_in = false;
     uint now[4] = uint[4](0u, 0u, 0u, 0u), before[4] = uint[4](0u, 0u, 0u, 0u);
-    const uint n = max(p.bpt / 4u, 1u);
+    const uint n = (p.bpt + 3u) / 4u;
     if (inside) {
         const uint cur = (id.y * p.rw + id.x) * p.bpt, old = (y * p.width + x) * p.bpt;
         for (uint k = 0u; k < n; ++k) {

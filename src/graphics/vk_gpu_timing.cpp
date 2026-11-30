@@ -81,7 +81,6 @@ void settle(Batch& batch) {
         const VkResult result = vkGetQueryPoolResults(v.device, g_pool, r.slot, 2, sizeof ts, ts, sizeof(u64), VK_QUERY_RESULT_64_BIT);
         vkResetQueryPool(v.device, g_pool, r.slot, 2);
         g_busy[r.slot / 2].store(0, std::memory_order_release);
-        g_pending.fetch_sub(1, std::memory_order_acq_rel);
         if (result != VK_SUCCESS) {
             g_unavailable.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -112,6 +111,7 @@ void settle(Batch& batch) {
             if (g_slowest.size() > 32) g_slowest.pop_back();
         }
     }
+    g_pending.fetch_sub(recs.size(), std::memory_order_release);
 }
 
 double ms_of(u64 ticks) { return static_cast<double>(ticks) * vk().timestamp_period / 1e6; }

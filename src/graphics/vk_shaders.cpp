@@ -29,13 +29,9 @@ struct Shaders {
     fs::path directory, cache_directory;
     bool loaded = false;
     std::vector<std::unique_ptr<ShaderRow>> rows;
-    std::unordered_map<u64, std::vector<ShaderRow*>> by_head;
+    // Prefer the longest full match if one blob is a prefix of another.
+    std::unordered_map<u64, std::map<u64, std::unordered_map<std::string, ShaderRow*>, std::greater<>>> by_head;
     std::mutex identify_lock;
-    struct Resolved {
-        u64 head;
-        const ShaderRow* row;
-    };
-    std::unordered_map<u64, Resolved> by_address;
     std::map<std::tuple<const ShaderRow*, u32, u32, u32, u32, u32>, std::unique_ptr<ShaderRow>> variants;  // stages with integer vertex inputs or integer textures (under `lock`)
     u64 variant_count = 0;
     // the workers
@@ -127,19 +123,14 @@ fs::path binary_path(const Shaders& s, const ShaderRow& row) {
     return s.cache_directory / (name + ".bin");
 }
 
-// A vertex stage with integer inputs: translated again from the blob the game set (still in its GPU memory), with the options of the run's module set (the guard's budget and tag when
-// `run --shader-guard` is on). Runs on a worker thread, like the driver's compile after it.
+// Variants and probes use the immutable code retained at registration.
 bool translate_variant(const ShaderRow& row, std::vector<u32>& spirv, std::string& error, bool probe = false) {
-    const void* code = nvn_gpu_memory(row.code_address, row.blob_bytes);
-    if (!code || row.blob_bytes == 0) {
-        error = "the stage's code is no longer in the game's memory";
+    if (!row.source) {
+        error = "the shader has no registered code";
         return false;
     }
-    ShaderBlob blob;
-    const std::string& base_hash = row.base_hash.empty() ? row.hash : row.base_hash;
-    blob.hash = base_hash;
-    blob.slot = static_cast<u32>(row.kind);
-    blob.bytes.assign(static_cast<const u8*>(code), static_cast<const u8*>(code) + row.blob_bytes);
+    const ShaderBlob& blob = *row.source;
+    const std::string& base_hash = blob.hash;
     ShaderStage stage;
     std::string problem;
     if (!shader_blob_to_stage(blob, stage, problem)) {
@@ -343,7 +334,7 @@ bool vk_shaders_load(const fs::path& directory, std::string& why) {
         row->color_targets = static_cast<u32>(std::strtoull(std::string(f[c_targets]).c_str(), nullptr, 16));
         row->c0 = offsets_of(f[c_c0], row->c0_indirect);
         row->c2 = offsets_of(f[c_c2], row->c2_indirect);
-        s.by_head[row->head].push_back(row.get());
+        s.by_head[row->head][row->blob_bytes].emplace(row->hash, row.get());
         s.rows.push_back(std::move(row));
     }
     s.loaded = !s.rows.empty();
@@ -356,48 +347,33 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash) {
     if (!s.loaded) return nullptr;
     std::lock_guard guard(s.identify_lock);
     ++s.identify_calls;
-    if (const auto it = s.by_address.find(code_address); it != s.by_address.end() && it->second.head == head_hash) return it->second.row;
     const auto candidates = s.by_head.find(head_hash);
-    if (candidates == s.by_head.end()) {
-        ++s.not_found;
-        return nullptr;
-    }
-    const ShaderRow* found = nullptr;
-    if (candidates->second.size() == 1) {
-        found = candidates->second[0];
-    } else {
-        for (const ShaderRow* row : candidates->second) {  // the same head, other code behind it: the blob's own hash says which
-            const void* code = nvn_gpu_memory(code_address, row->blob_bytes);
+    ShaderRow* found = nullptr;
+    if (candidates != s.by_head.end()) {
+        for (const auto& [size, hashes] : candidates->second) {
+            const auto* code = static_cast<const u8*>(nvn_gpu_memory(code_address, size));
             if (!code) continue;
-            if (hex(Sha256::of({static_cast<const u8*>(code), row->blob_bytes})) == row->hash) {
-                found = row;
-                ++s.identified_by_blob_hash;
-                break;
+            const auto match = hashes.find(hex(Sha256::of({code, size})));
+            if (match == hashes.end()) continue;
+            found = match->second;
+            if (!found->source) {
+                auto blob = std::make_shared<ShaderBlob>();
+                blob->hash = found->hash;
+                blob->slot = static_cast<u32>(found->kind);
+                blob->bytes.assign(code, code + size);
+                ShaderStage stage;
+                std::string problem;
+                if (shader_blob_to_stage(*blob, stage, problem))
+                    found->bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
+                found->source = std::move(blob);
+                if (found->bindless) ++s.bindless_stages;
             }
+            ++s.identified;
+            ++s.identified_by_blob_hash;
+            break;
         }
     }
-    if (!found) {
-        ++s.not_found;
-        return nullptr;
-    }
-    ++s.identified;
-    s.by_address[code_address] = {head_hash, found};
-    ShaderRow& row = *const_cast<ShaderRow*>(found);
-    row.code_address = code_address;  // where a variant of the stage is translated from
-    if (!row.bindless_checked) {  // ShaderRow::bindless: a texture instruction in a bindless form (the handle in a register)
-        row.bindless_checked = true;
-        if (const void* code = nvn_gpu_memory(code_address, row.blob_bytes); code && row.blob_bytes) {
-            ShaderBlob blob;
-            blob.hash = row.hash;
-            blob.slot = static_cast<u32>(row.kind);
-            blob.bytes.assign(static_cast<const u8*>(code), static_cast<const u8*>(code) + row.blob_bytes);
-            ShaderStage stage;
-            std::string problem;
-            if (shader_blob_to_stage(blob, stage, problem))
-                row.bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
-            if (row.bindless) ++s.bindless_stages;
-        }
-    }
+    if (!found) ++s.not_found;
     return found;
 }
 
@@ -466,11 +442,10 @@ const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_ma
     row->c0_indirect = base.c0_indirect;
     row->c2_indirect = base.c2_indirect;
     row->bindless = base.bindless;
-    row->bindless_checked = true;
     row->input_locations = base.input_locations;
     row->output_locations = base.output_locations;
     row->color_targets = base.color_targets;
-    row->code_address = base.code_address;
+    row->source = base.source;
     row->variant_unsigned = unsigned_mask;
     row->variant_signed = signed_mask;
     row->variant_zero_outputs = zero_outputs;

@@ -38,7 +38,9 @@ std::atomic<u64> g_dropped{0}, g_written{0};
 std::mutex g_read;
 std::FILE* g_file = nullptr;
 std::deque<std::string> g_lines;  // the last lines, for reports
+constexpr size_t kLineBytes = 4096;
 std::string g_partial;
+bool g_truncated = false;
 std::atomic<bool> g_started{false};
 
 void drain_locked() {
@@ -49,10 +51,13 @@ void drain_locked() {
         g_written.fetch_add(slot.size, std::memory_order_relaxed);
         for (u32 i = 0; i < slot.size; ++i) {
             if (slot.text[i] == '\n') {
+                if (g_truncated) g_partial = "[truncated] " + g_partial;
                 g_lines.push_back(std::move(g_partial));
+                g_truncated = false;
                 g_partial.clear();
                 if (g_lines.size() > 256) g_lines.pop_front();
             } else if (slot.text[i] != '\r') {
+                if (g_partial.size() == 2 * kLineBytes) { g_partial.erase(0, kLineBytes); g_truncated = true; }
                 g_partial += slot.text[i];
             }
         }
@@ -121,7 +126,7 @@ std::vector<std::string> log_last_lines(size_t count) {
     std::vector<std::string> out;
     const size_t n = std::min(count, g_lines.size());
     for (size_t i = g_lines.size() - n; i < g_lines.size(); ++i) out.push_back(g_lines[i]);
-    if (!g_partial.empty()) out.push_back(g_partial);
+    if (!g_partial.empty()) out.push_back(g_truncated ? "[truncated] " + g_partial : g_partial);
     return out;
 }
 

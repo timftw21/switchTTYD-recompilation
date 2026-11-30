@@ -40,6 +40,7 @@ ZoneInfo zone_at(s64 posix) {
     ZoneInfo zone;
     if (config.clock_fixed) {
         zone.offset = config.clock_utc_offset_seconds;
+        if (zone.offset) std::snprintf(zone.name, sizeof zone.name, "%c%02d:%02d", zone.offset < 0 ? '-' : '+', std::abs(zone.offset) / 3600, std::abs(zone.offset) / 60 % 60);
         return zone;
     }
     try {

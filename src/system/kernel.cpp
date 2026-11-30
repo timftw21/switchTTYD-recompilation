@@ -215,9 +215,12 @@ void kernel_svc(Context& c, u32 number, u64 site) {
 namespace {
 void svc_dispatch(Context& c, u32 number, u64 site) {
     if (KThread* t = current_thread()) {
+        t->report_epoch.fetch_add(1);
+        t->report_lr.store(c.x[30]);
         t->svc_count.fetch_add(1, std::memory_order_relaxed);
         t->last_svc.store(number, std::memory_order_relaxed);
         t->last_svc_site.store(site, std::memory_order_relaxed);
+        t->report_epoch.fetch_add(1);
     }
     g_svc_counts[number & 0xFF].fetch_add(1, std::memory_order_relaxed);
     if (!svc_allowed(number)) {

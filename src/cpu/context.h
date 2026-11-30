@@ -34,6 +34,7 @@ using V128 = unsigned long long __attribute__((vector_size(16)));
 inline constexpr u32 kFpsrQc = 1u << 27;
 inline constexpr u32 kFpsrIoc = 1u << 0, kFpsrIxc = 1u << 4;
 inline constexpr u32 kFpsrFlags = 0x9F;  // IOC DZC OFC UFC IXC IDC
+inline constexpr u32 kFpcrAhp = 1u << 26;
 inline constexpr u32 kFpcrFz = 1u << 24;  // FPCR.FZ: flush denormal inputs and results to zero
 inline constexpr u32 kFpcrRMode = 3u << 22;  // FPCR.RMode: 0 to nearest, 1 towards +inf, 2 towards -inf, 3 towards zero
 
@@ -52,6 +53,7 @@ struct alignas(16) Context {
     // value succeeds.
     u64 excl_addr;
     u64 excl_lo, excl_hi;
+    u64 excl_generation;
     u32 excl_size;
     u32 excl_valid;
 
@@ -67,6 +69,21 @@ struct alignas(16) Context {
 
 static_assert(sizeof(Context) % 16 == 0);
 static_assert(alignof(Context) == 16);
+
+enum class FpDomain { Guest, Host };
+// Native bindings may call translated code again. Save the architectural flags at each
+// transition so host arithmetic and nested callbacks keep independent environments.
+class FpScope {
+public:
+    FpScope(Context& context, FpDomain domain);
+    ~FpScope();
+    FpScope(const FpScope&) = delete;
+private:
+    Context& c;
+    FpDomain target;
+    bool changed;
+    u32 saved{};
+};
 
 // A translated function, a binding stub or any other guest-callable entry.
 using GuestFn = void (*)(Context&);

@@ -173,6 +173,7 @@ void guest_stop(Context& c, StopReason reason, u64 address, u64 arg, const char*
 }
 
 void guest_svc(Context& c, u32 number, u64 address) {
+    FpScope fp(c, FpDomain::Host);
     if (g_svc_handler) g_svc_handler(c, number, address);
     else guest_stop(c, StopReason::Svc, address, number);
 }

@@ -2,12 +2,26 @@
 
 Facts about the supported build (Paper Mario: The Thousand-Year Door 1.0.1),
 read from the verified NSPs. `ttyd-tool extract` and `ttyd-tool census`
-regenerate every file here except this README, `hints/` and
+regenerate the data files here except `hints/` and
 `platform-bindings.tsv`; do not edit them by hand. The output is deterministic,
 so a diff shows exactly what changed. Two files are written by hand, each row
 with its evidence: `hints/recompiler_hints.tsv` (facts the recompiler cannot
 derive, such as trap words and data inside `.text`) and
 `platform-bindings.tsv` (native bindings that do nothing on purpose).
+
+The [graphics correctness audit](graphics-correctness-audit.md) covers all 92 graphics
+source files as of November 29, 2026. It includes the game-package checks, the
+frame-capture synchronization error and the rendering issues found with small,
+isolated inputs.
+
+The [CPU correctness audit](cpu-correctness-audit.md) covers all 28 CPU source
+files as of November 29, 2026. It records all 23 repairs, their individual checks
+and the release comparison against the game instructions and functions.
+
+The [system and audio correctness audit](system-audio-correctness-audit.md) covers
+all 48 files in those directories. All 39 findings have been repaired. The report
+records the checks for each fix, including save recovery, transfer-memory sharing,
+audio shutdown, movie playback and thread scheduling.
 
 | File | Contents |
 |---|---|
@@ -572,9 +586,9 @@ Addresses are sdk offsets unless they name main.
       compare held), L2 on `FSETP.GE`, and R38 = min(R29, 0.9 x min(w, h))
       with FMNMX's NMin (the predicate field decodes to PT: min). At most
       about 76 steps each.
-    - It is translated as a dispatcher (index.tsv: "a loop with two exits"),
-      without lockstep (no SHFL or VOTE), so lanes of one quad can be in
-      different blocks at its implicit-LOD TEXS.
+    - Before m4n.1 it used the dispatcher because the second loop had two
+      exits. The TEXS instructions inside the two loops sample level zero.
+      The stage also uses implicit-LOD samples later.
     - Its `TEX.B` at 0x2f68 takes the handle from bank 2 (slot 13 or 28) or
       from a storage buffer: `LDG.64` at 0x1288 from c0[0x540] (pixel storage
       slot 3) at offset 0x770 or 0x7f0 (record 14 or 15 of 128 bytes, by
@@ -589,6 +603,35 @@ Addresses are sdk offsets unless they name main.
       every non-null entry of the global texture and image arrays with
       whether its texture is still alive: a bindless read of an entry whose
       texture is gone reaches a destroyed view, which faults the GPU.
+- **Item shop GPU fault (2026-11-29, m4n.1).** After taking the pipe from
+  Rogueport Sublevel One to the surface and entering the shop, draw #646572
+  at present 995 stalled. The driver reported an invalid read. The shader's
+  two possible storage-buffer records fit inside the captured binding, and
+  both contained a zero texture handle.
+  - An isolated draw on the RTX 5060 Ti reproduced the invalid read with
+    the original pixel shader, the captured pixel uniforms and storage
+    contents, a fresh storage-buffer address and a synthetic 84×106 texture.
+    Changing only the pixel shader to the structured translation completed
+    the draw. A repeat under Vulkan core validation completed 16 draws with
+    no validation errors.
+  - The translator now follows branches through loops when finding where
+    paths rejoin. Instructions specific to one break path stay inside the
+    loop. Shared instructions run after the paths rejoin. The shop shader now
+    has two SPIR-V loops, down from 33 in the dispatcher translation.
+    All 10,675 stages validated. The two translations agreed in the GPU
+    control-flow check for the shop shader and all 733 structured branch shapes.
+- **Reflection GPU fault (2026-11-29, m4n.2).** At present 14,658 the GPU
+  reported an invalid read during draw #9576384 (`reflection.bfsha`, pixel
+  stage `fec1404f7c4e`). At 0x2298 the shader puts texture handle 260 in
+  R21 only when P0 is true. The fetch at 0x22a8 has the same predicate.
+  The old translation always fetched, using the previous contents of R21
+  for pixels where P0 was false. The descriptor table still contained 1,523
+  entries for retired textures. The report did not identify which entry faulted.
+  - A GPU check isolated those two instructions with alternating predicates
+    and valid test textures in both slots. Before the fix, all 64 disabled
+    invocations fetched. After the fix, zero fetched and all 64 enabled
+    invocations returned the expected texel. Inverting the predicate gave
+    the same counts.
 - **Crash forensics:** when the user-mode driver crashes before the device
   is reported lost, the crash file also asks for the checkpoints and the
   `VK_EXT_device_fault` report from a helper thread (3 s limit). At present

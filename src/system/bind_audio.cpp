@@ -47,6 +47,9 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <condition_variable>
+#include <thread>
+#include "common/time_scale.h"
 #include <format>
 #include <map>
 #include <mutex>
@@ -55,6 +58,7 @@
 #include <vector>
 
 #include "cpu/dispatch.h"
+#include "cpu/guest.h"
 #include "cpu/stop.h"
 #include "system/bindings.h"
 #include "system/kernel.h"
@@ -81,8 +85,9 @@ u64 ticks_to_ns(u64 ticks) { return ticks * 625 / 12; }  // 1e9 / 19.2e6
 
 // Where the mixed output of every quantum goes in a played game (audio_set_output); null in a headless run, which never opens a device.
 struct OutputSinkSlot {
-    std::atomic<AudioOutputFunction> function{nullptr};
-    std::atomic<void*> user{nullptr};
+    std::mutex lock;
+    AudioOutputFunction function = nullptr;
+    void* user = nullptr;
 } g_output_sink;
 
 // ---- the SDK functions the bindings call -------------------------------------------------------------------------------------------------
@@ -99,7 +104,7 @@ struct Sdk {
     u64 dsp_start = 0;             // dsp::Start, sdk 0x220470 (the native below runs when it is called)
     u64 create_thread = 0, set_thread_name = 0, set_thread_core_mask = 0, start_thread = 0;  // nn::os, sdk 0x129150, 0x129410, 0x1295a0, 0x1291a0
     u64 setup = 0, process = 0, set_process_time_max = 0;  // dsp::CommandListProcessor, sdk 0x21cf34, 0x21cf78, 0x21cf70
-    u64 signal_system_event = 0, create_system_event = 0;  // nn::os, sdk 0x125650, 0x125440
+    u64 event_handle = 0, create_system_event = 0;  // nn::os, sdk 0x125650, 0x125440
     u64 sample_byte_size = 0;      // nn::audio::GetSampleByteSize, sdk 0x1d2820
     u64 wait_site = 0;             // dsp::Wait: the "instruction" its sleep call reports
 } g_sdk;
@@ -155,7 +160,7 @@ struct State {
         u64 played = 0;       // frames of it already played
     };
     struct Out {
-        u64 event = 0;        // the guest's SystemEvent, or 0
+        std::shared_ptr<KEvent> event;
         u32 rate = 48000, channels = 2;
         bool started = false;
         float volume = 1.0f;
@@ -164,7 +169,6 @@ struct State {
         u64 last_tick = 0;             // CNTPCT when the front last advanced
         u64 carry = 0;                 // CNTPCT ticks that did not make a whole frame yet, times the rate
         u64 played_frames = 0;
-        u32 pending_signals = 0;       // releases whose event has not been signalled yet
         // The frames the clock played and the next quantum of the renderer has not mixed yet (take_device_output): a ring sized when the output opens, so that the renderer
         // thread, which advances and mixes, never allocates.
         std::vector<s16> fifo;
@@ -172,7 +176,10 @@ struct State {
     };
     std::map<u64, Out> outs;           // by the guest's AudioOut address
     u64 out_opened = 0, out_appended = 0, out_frames_mixed = 0, out_frames_dropped = 0, out_rate_mismatches = 0;
-    std::map<std::string, float> device_volume;
+    std::map<std::string, float, std::less<>> device_volume;
+    std::mutex output_lock;
+    std::condition_variable_any changed;
+    std::jthread playback;  // destroyed before the state it uses
 } g;
 
 u64 fnv1a(u64 hash, const void* data, size_t size) {
@@ -213,11 +220,12 @@ constexpr u32 kCommandUpsample = 0x11, kCommandDeviceSink = 0x13;           // s
 // renderer: up to `frames` of each output's ring, at the output's volume, its channels onto the quantum's first ones (a mono output onto both of a stereo pair), clamped
 // to 16 bits. Before this, AudioOut only kept time: its buffers were released on schedule and never heard, and every movie was silent (2026-11-28). An output at another
 // rate than the quantum's is not mixed (counted). Nothing here allocates. (Callers hold g.lock.)
-void mix_audio_out_locked(std::vector<s16>& out, u32 frames, u32 channels, u32 rate) {
+void mix_audio_out_locked(std::vector<s16>& out, u32 frames, u32 channels, u32 rate, bool standalone = false) {
     for (auto& [address, o] : g.outs) {
         if (o.fifo_frames == 0 || o.channels == 0) continue;
         const size_t capacity = o.fifo.size() / o.channels;
         if (o.rate != rate) {
+            if (standalone) continue;
             ++g.out_rate_mismatches;
             o.fifo_head = 0;
             o.fifo_frames = 0;
@@ -248,7 +256,37 @@ void mix_audio_out_locked(std::vector<s16>& out, u32 frames, u32 channels, u32 r
 // through buffers (State::scratch_output, State::last_output) that audio_start sizes for the largest sink once and every quantum reuses.
 // Only one thread runs the DSP, so the scratch buffer needs no lock. What does grow is kept for measuring and never runs in a played game: the
 // self-test's collection of every frame and the WAV of --capture full (both appended to below, under the lock).
+const char* active_device() { return platform_config().docked ? "AudioTvOutput" : "AudioBuiltInSpeakerOutput"; }
+
+void capture_pcm(std::vector<s16>& out, u32 frames, u32 channels, u32 rate) {  // g.lock held
+    const auto it = g.device_volume.find(active_device());
+    if (it != g.device_volume.end() && it->second != 1.0f)
+        for (s16& sample : out) sample = static_cast<s16>(std::lround(static_cast<float>(sample) * std::clamp(it->second, 0.0f, 1.0f)));
+    g.stats.output_hash = fnv1a(g.stats.output_hash, out.data(), out.size() * sizeof(s16));
+    for (s16 sample : out) g.stats.peak_sample = std::max(g.stats.peak_sample, static_cast<u32>(std::abs(static_cast<int>(sample))));
+    g.stats.output_frames += frames;
+    g.stats.channels = channels;
+    g.stats.rate = rate;
+    g.last_output.assign(out.begin(), out.end());
+    if (g.collect) g.collected.insert(g.collected.end(), out.begin(), out.end());
+    if (g.options.capture_full && !g.wav_truncated) {
+        if (!g.wav_channels) { g.wav_channels = channels; g.wav_rate = rate; }
+        if (channels != g.wav_channels || rate != g.wav_rate) g.wav_truncated = true;
+        else {
+            const size_t take = std::min(out.size(), kWavLimitFrames * channels - g.wav.size());
+            g.wav.insert(g.wav.end(), out.begin(), out.begin() + take);
+            g.wav_truncated = take < out.size();
+        }
+    }
+}
+
+void send_pcm(const std::vector<s16>& out, u32 frames, u32 channels, u32 rate) {
+    std::lock_guard lock(g_output_sink.lock);
+    if (g_output_sink.function) g_output_sink.function(g_output_sink.user, out.data(), frames, channels, rate);
+}
+
 void take_device_output(const u8* list) {
+    std::lock_guard output(g.output_lock);
     const u32 command_count = *reinterpret_cast<const u32*>(list + 4);
     const s32* mix = *reinterpret_cast<const s32* const*>(list + 8);
     const u32 buffer_count = *reinterpret_cast<const u32*>(list + 16);
@@ -258,13 +296,6 @@ void take_device_output(const u8* list) {
     u32 voice_count = 0;
     bool first_sink = true, upsample = false;
     std::vector<s16>& out = g.scratch_output;
-    u64 hash;
-    u32 peak;
-    {
-        std::lock_guard lock(g.lock);
-        hash = g.stats.output_hash;
-        peak = g.stats.peak_sample;
-    }
     const u8* command = list + 32;
     u32 channels_seen = 0;
     for (u32 i = 0; i < command_count; ++i, command += *reinterpret_cast<const s16*>(command + 6)) {
@@ -290,8 +321,6 @@ void take_device_output(const u8* list) {
                 for (u32 frame = 0; frame < frames; ++frame) {
                     const s32 sample = std::clamp(samples[frame], -32768, 32767);
                     const s16 value = static_cast<s16>(sample);
-                    peak = std::max<u32>(peak, static_cast<u32>(sample < 0 ? -sample : sample));
-                    hash = fnv1a(hash, &value, sizeof value);
                     if (first_sink) out[static_cast<size_t>(frame) * inputs + channel] = value;
                 }
             }
@@ -305,8 +334,6 @@ void take_device_output(const u8* list) {
     u32 push_channels = channels_seen, push_rate = rate;
     {
         std::lock_guard lock(g.lock);
-        g.stats.output_hash = hash;
-        g.stats.peak_sample = peak;
         g.stats.peak_voices = std::max<u32>(g.stats.peak_voices, voice_count);
         g.upsample_lists += upsample;
         // AudioOut, the movies' sound: what its clock played since the last quantum is mixed into this one. A list without a device sink still carries it, in the format the
@@ -321,26 +348,9 @@ void take_device_output(const u8* list) {
             }
             mix_audio_out_locked(out, frames, push_channels, push_rate);
         }
-        if (channels_seen != 0) {
-            g.stats.output_frames += frames;
-            g.stats.channels = channels_seen;
-            g.stats.rate = rate;
-            g.last_output.assign(out.begin(), out.end());  // no allocation while the buffer holds a quantum (audio_start reserved the largest)
-            if (g.collect) g.collected.insert(g.collected.end(), out.begin(), out.end());
-            if (g.options.capture_full) {
-                if (g.wav_channels == 0) {
-                    g.wav_channels = channels_seen;
-                    g.wav_rate = rate;
-                }
-                if (channels_seen == g.wav_channels && g.wav.size() / g.wav_channels < kWavLimitFrames) g.wav.insert(g.wav.end(), out.begin(), out.end());
-                else if (channels_seen == g.wav_channels) g.wav_truncated = true;
-            }
-        }
+        if (push_channels) capture_pcm(out, frames, push_channels, push_rate);
     }
-    // The play path: the quantum goes to the output sink (a lock-free ring, src/audio/audio_ring.h), outside the lock. No sink in a headless run: nothing is played.
-    if (push_channels != 0) {
-        if (const AudioOutputFunction sink = g_output_sink.function.load(std::memory_order_acquire)) sink(g_output_sink.user.load(std::memory_order_relaxed), out.data(), frames, push_channels, push_rate);
-    }
+    if (push_channels) send_pcm(out, frames, push_channels, push_rate);
 }
 
 // ---- AudioOut ---------------------------------------------------------------------------------------------------------------------------
@@ -380,40 +390,62 @@ void advance_locked(State::Out& out, u64 now) {
         if (front.played >= front.frames) {
             out.released.push_back(front.buffer);
             out.queue.pop_front();
-            ++out.pending_signals;
+            if (out.event) event_signal(*out.event);
         }
     }
     if (out.queue.empty()) out.carry = 0;  // nothing was playing: the leftover is not a frame of anything
 }
 
-}  // namespace
+bool has_queued_audio() {
+    return std::any_of(g.outs.begin(), g.outs.end(), [](const auto& entry) {
+        const auto& out = entry.second;
+        return (out.started && !out.queue.empty()) || out.fifo_frames;
+    });
+}
 
-void audio_out_pump(Context& c) {
-    // The renderer thread runs this every quantum: nothing here allocates. The outputs that have releases to signal are taken one at a time.
-    {
-        std::lock_guard lock(g.lock);
-        const u64 now = guest_cntpct();
-        for (auto& [address, out] : g.outs) advance_locked(out, now);
-    }
-    for (;;) {
-        u64 event = 0;
-        u32 count = 0;
+void play_audio_out(std::stop_token stop) {
+    std::vector<s16> pcm;
+    pcm.reserve(48000 / 5 * 6);  // largest supported AudioOut FIFO
+    while (!stop.stop_requested()) {
         {
-            std::lock_guard lock(g.lock);
-            for (auto& [address, out] : g.outs)
-                if (out.pending_signals != 0 && out.event != 0) {
-                    event = out.event;
-                    count = out.pending_signals;
-                    out.pending_signals = 0;
-                    break;
-                }
+            std::unique_lock lock(g.lock);
+            if (!g.changed.wait(lock, stop, [] { return has_queued_audio(); })) return;
+            g.changed.wait_for(lock, stop, std::chrono::nanoseconds(guest_to_real_ns(5'000'000)), [] { return false; });
         }
-        if (event == 0) break;
-        for (u32 i = 0; i < count; ++i) guest_call(c, g_sdk.signal_system_event, {event});  // one signal per released buffer
+        if (stop.stop_requested()) break;
+        std::lock_guard output(g.output_lock);
+        bool advanced = false;
+        for (;;) {
+            u32 frames = 0, channels = 0, rate = 0;
+            {
+                std::lock_guard lock(g.lock);
+                if (!advanced) {
+                    const u64 now = guest_cntpct();
+                    for (auto& [address, out] : g.outs) advance_locked(out, now);
+                    advanced = true;
+                }
+                if (!g.systems.empty()) break;
+                for (const auto& [address, out] : g.outs) {
+                    if (!out.fifo_frames || (rate && rate != out.rate)) continue;
+                    rate = out.rate;
+                    channels = std::max(channels, out.channels);
+                    frames = std::max(frames, static_cast<u32>(out.fifo_frames));
+                }
+                if (!frames) break;
+                pcm.assign(static_cast<size_t>(frames) * channels, 0);
+                mix_audio_out_locked(pcm, frames, channels, rate, true);
+                capture_pcm(pcm, frames, channels, rate);
+            }
+            send_pcm(pcm, frames, channels, rate);
+        }
     }
 }
 
-namespace {
+void audio_out_pump() {
+    std::lock_guard lock(g.lock);
+    const u64 now = guest_cntpct();
+    for (auto& [address, out] : g.outs) advance_locked(out, now);
+}
 
 // ---- the manager and the driver -----------------------------------------------------------------------------------------------------
 
@@ -502,7 +534,7 @@ TTYD_NATIVE(_ZN2nn5audio6server24AudioRenderSystemManager16InitializeUnsafeEv) {
     u8* running = reinterpret_cast<u8*>(manager + 456);
     if (__atomic_load_n(running, __ATOMIC_ACQUIRE)) return;
     guest_call(c, g_sdk.add_observer, {g_sdk.base + 0x207790, 0});
-    __atomic_store_n(running, 1, __ATOMIC_RELEASE);
+    st_rel<u8>(reinterpret_cast<u64>(running), 1);
     if (static_cast<u32>(guest_call(c, g_sdk.dsp_start)) != 0) audio_stop(c, "dsp::Start failed for the audio renderer");
     const u64 thread = manager + 8;
     const u64 created = static_cast<u32>(guest_call(c, g_sdk.create_thread, {thread, runtime_entry_address(kEntryAudioThread), manager, g_sdk.base + 0xd55000, 12288, 0}));
@@ -560,7 +592,7 @@ TTYD_NATIVE(_ZN2nn5audio3dsp4WaitEv) {
         }
         deadline = g.next_deadline;
     }
-    audio_out_pump(c);  // AudioOut ticks on the same clock
+    audio_out_pump();  // AudioOut ticks on the same clock
     now = guest_cntpct();
     if (deadline > now) sleep_ticks(c, deadline - now);
     {
@@ -591,7 +623,7 @@ namespace {
 // The console has one active output: the TV when docked, the built-in speaker in handheld mode. ASSUMPTION: headphones and USB audio
 // are not attached, so no other device is listed (the game compares the listed names with AudioBuiltInSpeakerOutput, AudioStereoJackOutput,
 // AudioTvOutput and AudioUsbDeviceOutput, main 0x68780 to 0x687f8, strings main 0xc5b95a, 0xc7a8d0 and others).
-const char* active_device() { return platform_config().docked ? "AudioTvOutput" : "AudioBuiltInSpeakerOutput"; }
+
 
 constexpr size_t kDeviceNameSize = 256;  // sizeof(AudioDeviceName): the sf buffer element size (AudioDeviceImpl::ListAudioDeviceName divides by 256, sdk 0x21a354)
 
@@ -689,10 +721,17 @@ u32 open_audio_out(Context& c, u64 audio_out, u64 event, u64 parameter) {
     *reinterpret_cast<u32*>(object + 8) = kSampleFormatPcm16;
     *reinterpret_cast<u32*>(object + 12) = kStateStopped;
     object[16] = 0;  // the default device's name is the empty string (OpenDefaultAudioOut passes the string at sdk 0xab0757, which is empty)
-    if (event != 0) guest_call(c, g_sdk.create_system_event, {event, 1 /* EventClearMode_AutoClear */, 0});
-    std::lock_guard lock(g.lock);
     State::Out out;
-    out.event = event;
+    if (event) {
+        const u32 result = static_cast<u32>(guest_call(c, g_sdk.create_system_event, {event, 1 /* AutoClear */, 1 /* interprocess */}));
+        if (result) return result;
+        const auto handle = static_cast<u32>(guest_call(c, g_sdk.event_handle, {event}));
+        const auto object = handle_get(handle);
+        if (!object || object->type != KObject::Type::Event) return result::kInvalidHandle;
+        out.event = std::static_pointer_cast<KEvent>(object);
+    }
+    std::lock_guard lock(g.lock);
+    if (!g.playback.joinable()) g.playback = std::jthread(play_audio_out);
     out.rate = rate;
     out.channels = channels;
     out.fifo.assign(static_cast<size_t>(rate / 5) * channels, 0);  // 200 ms: forty quanta of the renderer
@@ -717,15 +756,20 @@ TTYD_NATIVE(_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutPar
 
 TTYD_NATIVE(_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE) {
     std::lock_guard lock(g.lock);
-    g.outs.erase(arg(c, 0));
+    const auto it = g.outs.find(arg(c, 0));
+    if (it != g.outs.end()) {
+        g.stats.audio_out_frames += it->second.played_frames;
+        g.outs.erase(it);
+    }
 }
 
 TTYD_NATIVE(_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE) {
     const u64 audio_out = arg(c, 0);
-    audio_out_pump(c);
+    audio_out_pump();
     std::lock_guard lock(g.lock);
     if (State::Out* out = out_of(audio_out)) {
         out->started = true;
+        g.changed.notify_all();
         out->last_tick = guest_cntpct();
         *reinterpret_cast<u32*>(audio_out + 12) = kStateStarted;
     }
@@ -736,8 +780,8 @@ TTYD_NATIVE(_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE) {
 // the output stops, as the SDK describes).
 TTYD_NATIVE(_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE) {
     const u64 audio_out = arg(c, 0);
-    audio_out_pump(c);
-    u64 event = 0;
+    audio_out_pump();
+    std::shared_ptr<KEvent> event;
     u32 releases = 0;
     {
         std::lock_guard lock(g.lock);
@@ -752,14 +796,13 @@ TTYD_NATIVE(_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE) {
             *reinterpret_cast<u32*>(audio_out + 12) = kStateStopped;
         }
     }
-    if (event != 0)
-        for (u32 i = 0; i < releases; ++i) guest_call(c, g_sdk.signal_system_event, {event});
+    if (event && releases) event_signal(*event);
     set_result(c, 0);
 }
 
 TTYD_NATIVE(_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE) {
     const u64 audio_out = arg(c, 0), buffer = arg(c, 1);
-    audio_out_pump(c);
+    audio_out_pump();
     std::lock_guard lock(g.lock);
     State::Out* out = out_of(audio_out);
     if (!out || buffer == 0) return;
@@ -772,10 +815,11 @@ TTYD_NATIVE(_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuf
     if (out->queue.empty()) out->last_tick = guest_cntpct();  // a buffer appended to an idle output starts playing now
     out->queue.push_back(entry);
     ++g.out_appended;
+    g.changed.notify_all();
 }
 
 TTYD_NATIVE(_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE) {
-    audio_out_pump(c);
+    audio_out_pump();
     std::lock_guard lock(g.lock);
     State::Out* out = out_of(arg(c, 0));
     if (!out || out->released.empty()) return set_result(c, 0);
@@ -794,14 +838,14 @@ TTYD_NATIVE(_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE) {
 // The buffers the AudioOut still holds for the application: appended, played or not, until GetReleasedAudioOutBuffer returns them.
 // ASSUMPTION: the console's count includes released buffers that were not fetched yet.
 TTYD_NATIVE(_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE) {
-    audio_out_pump(c);
+    audio_out_pump();
     std::lock_guard lock(g.lock);
     const State::Out* out = out_of(arg(c, 0));
     set_result(c, out ? out->queue.size() + out->released.size() : 0);
 }
 
 TTYD_NATIVE(_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE) {
-    audio_out_pump(c);
+    audio_out_pump();
     std::lock_guard lock(g.lock);
     const State::Out* out = out_of(arg(c, 0));
     set_result(c, out ? out->played_frames : 0);
@@ -827,7 +871,7 @@ void audio_start(const AudioOptions& options) {
     g.options = options;
     g.busy_us.reserve(kQuantumSamples);
     g.scratch_output.reserve(kMaxOutputSamples);
-    g.last_output.reserve(kMaxOutputSamples);
+    g.last_output.reserve(std::max<size_t>(kMaxOutputSamples, 48000 / 5 * 6));
     g.stats = AudioStats{};
     g.stats.output_hash = 0xcbf29ce484222325ull;
     const GuestTables* tables = tables_installed();
@@ -850,7 +894,7 @@ void audio_start(const AudioOptions& options) {
     g_sdk.setup = required("_ZN2nn5audio3dsp20CommandListProcessor5SetupEPKvm");
     g_sdk.process = required("_ZN2nn5audio3dsp20CommandListProcessor7ProcessEv");
     g_sdk.set_process_time_max = required("_ZN2nn5audio3dsp20CommandListProcessor17SetProcessTimeMaxEj");
-    g_sdk.signal_system_event = required("_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE");
+    g_sdk.event_handle = required("_ZN2nn2os30GetReadableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
     g_sdk.create_system_event = required("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
     g_sdk.sample_byte_size = required("_ZN2nn5audio17GetSampleByteSizeENS0_12SampleFormatE");
     g_sdk.wait_site = required("_ZN2nn5audio3dsp4WaitEv");
@@ -858,8 +902,9 @@ void audio_start(const AudioOptions& options) {
 }
 
 void audio_set_output(AudioOutputFunction function, void* user) {
-    g_output_sink.user.store(user, std::memory_order_relaxed);
-    g_output_sink.function.store(function, std::memory_order_release);
+    std::lock_guard lock(g_output_sink.lock);
+    g_output_sink.user = user;
+    g_output_sink.function = function;
 }
 
 AudioStats audio_stats() {

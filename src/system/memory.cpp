@@ -28,9 +28,9 @@ namespace ttyd {
 namespace {
 
 // Horizon's MemoryState values for the states this layer produces.
-enum MemoryState : u32 { kFree = 0, kCodeStatic = 3, kCodeMutable = 4, kNormal = 5, kAlias = 8, kStack = 12, kThreadLocal = 13 };
+enum MemoryState : u32 { kFree = 0, kCodeStatic = 3, kCodeMutable = 4, kNormal = 5, kAlias = 8, kStack = 11, kThreadLocal = 12, kTransfer = 13, kSharedTransfer = 14, kInaccessible = 16 };
 enum MemoryPermission : u32 { kPermNone = 0, kPermRead = 1, kPermReadWrite = 3, kPermReadExecute = 5 };
-constexpr u32 kAttrUncached = 8;
+constexpr u32 kAttrUncached = 8, kAttrLocked = 1;
 
 struct Block {
     u64 size = 0;
@@ -43,6 +43,8 @@ constexpr u64 kMiB2 = 0x20'0000;
 AddressSpace g_space;
 std::map<u64, Block> g_blocks;  // begin -> block; gaps are Free. Guarded by the kernel lock.
 u64 g_heap_size = 0;
+std::mutex g_free_tls_lock;
+std::vector<u64> g_free_tls;
 u64 g_tls_next = 0, g_tls_end = 0;
 u64 g_module_bytes = 0, g_stack_bytes = 0, g_physical_bytes = 0;
 struct AliasMapping {
@@ -144,18 +146,44 @@ void memory_init(const GuestTables& tables) {
     // The page behind svcGetInfo(UserExceptionContextAddress), and the TLS blocks' pages.
     arena_commit(g_space.tls_base, kKiB4);
     g_space.exception_context = g_space.tls_base;
-    assign(g_space.tls_base, g_space.tls_size, {0, kThreadLocal, kPermReadWrite, 0});
+    assign(g_space.tls_base, kKiB4, {0, kThreadLocal, kPermReadWrite, 0});
     arena_demand_create(g_space.heap_base, g_space.heap_size_max);
     arena_demand_create(g_space.alias_base, g_space.alias_size);
 }
 
 u64 memory_alloc_tls() {
     std::lock_guard lock(kernel_lock());
-    if (g_tls_next + 0x200 > g_tls_end) return 0;
+    {
+        std::lock_guard free_lock(g_free_tls_lock);
+        if (!g_free_tls.empty()) {
+            const u64 block = g_free_tls.back();
+            g_free_tls.pop_back();
+            std::memset(reinterpret_cast<void*>(block), 0, 0x200);
+            return block;
+        }
+    }
+    if (g_tls_next % kKiB4 == 0 && (g_tls_next >= g_tls_end || block_at(g_tls_next) != g_blocks.end())) {
+        // A transfer mapping may occupy an otherwise unused TLS page. Pick a free page without disturbing it.
+        g_tls_next = g_space.tls_base + kKiB4;
+        while (g_tls_next < g_tls_end) {
+            const auto it = block_at(g_tls_next);
+            if (it == g_blocks.end()) break;
+            g_tls_next = it->first + it->second.size;
+        }
+    }
+    if (g_tls_next >= g_tls_end) return 0;
     const u64 block = g_tls_next;
     g_tls_next += 0x200;
-    if (block % kKiB4 == 0) arena_commit(block, kKiB4);  // a page at a time; committed memory is zeroed
-    return block;  // blocks are never reused: a thread's TLS can outlive it while a handle to the thread exists
+    if (block % kKiB4 == 0) {
+        arena_commit(block, kKiB4);
+        assign(block, kKiB4, {0, kThreadLocal, kPermReadWrite, 0});
+    }
+    return block;
+}
+
+void memory_free_tls(u64 block) {
+    std::lock_guard lock(g_free_tls_lock);
+    g_free_tls.push_back(block);
 }
 
 u64 memory_alloc_main_stack(u64 size) {
@@ -205,14 +233,19 @@ u32 set_heap_size(u64 size, u64& out_address) {
     if (size > g_space.heap_size_max || size > g_space.total_memory) return result::kOutOfMemory;
     std::lock_guard lock(kernel_lock());
     // Total memory bounds code, stacks and heap together, as on the console.
-    if (g_module_bytes + g_stack_bytes + size > g_space.total_memory) return result::kOutOfMemory;
-    if (size != g_heap_size) {
-        if (size > g_heap_size) arena_demand_set_valid(g_space.heap_base + g_heap_size, size - g_heap_size, true);
-        else arena_demand_set_valid(g_space.heap_base + size, g_heap_size - size, false);
-        assign(g_space.heap_base, g_heap_size < size ? size : g_heap_size, {0, kFree, kPermNone, 0});
-        if (size > 0) assign(g_space.heap_base, size, {0, kNormal, kPermReadWrite, 0});
-        g_heap_size = size;
+    if (g_module_bytes + g_stack_bytes + g_physical_bytes + size > g_space.total_memory) return result::kOutOfMemory;
+    const u64 at = g_space.heap_base + std::min(size, g_heap_size);
+    if (size < g_heap_size) {
+        const u64 removed = g_heap_size - size;
+        if (!range_all(at, removed, [](const Block& b) { return b.state == kNormal && !b.attr && b.perm == kPermReadWrite; }))
+            return result::kInvalidCurrentMemory;
+        arena_demand_set_valid(at, removed, false);
+        assign(at, removed, {0, kFree, kPermNone, 0});
+    } else if (size > g_heap_size) {
+        arena_demand_set_valid(at, size - g_heap_size, true);
+        assign(at, size - g_heap_size, {0, kNormal, kPermReadWrite, 0});
     }
+    g_heap_size = size;
     out_address = g_space.heap_base;
     return result::kSuccess;
 }
@@ -222,7 +255,9 @@ u32 query_memory(u64 info_address, u64 address, u32& page_info) {
     std::lock_guard lock(kernel_lock());
     MemoryInfo info{};
     const auto it = block_at(address);
-    if (it != g_blocks.end()) {
+    if (address >= layout::kAddressSpaceEnd) {
+        info = {layout::kAddressSpaceEnd, 0 - layout::kAddressSpaceEnd, kInaccessible, 0, kPermNone, 0, 0, 0};
+    } else if (it != g_blocks.end()) {
         info = {it->first, it->second.size, it->second.state, it->second.attr, it->second.perm, 0, 0, 0};
     } else {
         // A free span: from the end of the block before to the start of the block after (to the end of the address space).
@@ -244,7 +279,7 @@ u32 set_memory_permission(u64 address, u64 size, u32 perm) {
     if (perm != kPermNone && perm != kPermRead && perm != kPermReadWrite) return result::kInvalidNewMemoryPermission;
     std::lock_guard lock(kernel_lock());
     // Only plain heap memory changes permission (the console allows no other state to).
-    if (!range_all(address, size, [](const Block& b) { return b.state == kNormal; })) return result::kInvalidCurrentMemory;
+    if (!range_all(address, size, [](const Block& b) { return b.state == kNormal && !(b.attr & kAttrLocked); })) return result::kInvalidCurrentMemory;
     const auto host = perm == kPermNone ? ArenaAccess::None : perm == kPermRead ? ArenaAccess::ReadOnly : ArenaAccess::ReadWrite;
     arena_demand_touch(address, size);  // commits what the range covers, so the protection can apply to it
     arena_protect(address, size, host);
@@ -263,7 +298,7 @@ u32 set_memory_attribute(u64 address, u64 size, u32 mask, u32 value) {
     if (!aligned4k(address) || !aligned4k(size) || size == 0) return result::kInvalidAddress;
     if ((mask | value) & ~kAttrUncached) return result::kInvalidCombination;  // only the uncached bit is the guest's to change
     std::lock_guard lock(kernel_lock());
-    if (!range_all(address, size, [](const Block& b) { return b.state == kNormal || b.state == kAlias; })) return result::kInvalidCurrentMemory;
+    if (!range_all(address, size, [](const Block& b) { return (b.state == kNormal || b.state == kAlias) && !(b.attr & kAttrLocked); })) return result::kInvalidCurrentMemory;
     for (u64 at = address; at < address + size;) {
         const auto it = block_at(at);
         const u64 stop = std::min(address + size, it->first + it->second.size);
@@ -284,7 +319,7 @@ u32 map_memory(u64 dst, u64 src, u64 size) {
     const auto first = block_at(src);
     if (first == g_blocks.end()) return result::kInvalidCurrentMemory;
     const u32 src_state = first->second.state;
-    if ((src_state != kNormal && src_state != kCodeMutable) || !range_all(src, size, [&](const Block& b) { return b.state == src_state && b.perm == kPermReadWrite; })) return result::kInvalidCurrentMemory;
+    if ((src_state != kNormal && src_state != kCodeMutable) || !range_all(src, size, [&](const Block& b) { return b.state == src_state && b.perm == kPermReadWrite && b.attr == 0; })) return result::kInvalidCurrentMemory;
     // The destination must be free.
     for (u64 at = dst; at < dst + size;) {
         const auto it = block_at(at);
@@ -296,9 +331,8 @@ u32 map_memory(u64 dst, u64 src, u64 size) {
     std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), size);  // first touch of src commits it (zero)
     arena_protect(src, size, ArenaAccess::None);
     assign(dst, size, {0, kStack, kPermReadWrite, 0});
-    assign(src, size, {0, src_state, kPermNone, 0});
+    assign(src, size, {0, src_state, kPermNone, kAttrLocked});
     g_aliases.push_back({dst, src, size, src_state});
-    g_stack_bytes += size;
     return result::kSuccess;
 }
 
@@ -314,7 +348,6 @@ u32 unmap_memory(u64 dst, u64 src, u64 size) {
     assign(dst, size, {0, kFree, kPermNone, 0});
     assign(src, size, {0, it->src_state, kPermReadWrite, 0});
     g_aliases.erase(it);
-    g_stack_bytes -= size;
     return result::kSuccess;
 }
 
@@ -326,16 +359,19 @@ u32 map_physical_memory(u64 address, u64 size) {
     if (size == 0 || !aligned4k(size)) return result::kInvalidSize;
     if (!inside(address, size, g_space.alias_base, g_space.alias_size)) return result::kInvalidMemoryRegion;
     std::lock_guard lock(kernel_lock());
+    u64 needed = size;
     for (u64 at = address; at < address + size;) {  // only free space or earlier physical mappings may be in the way
         const auto it = block_at(at);
         if (it != g_blocks.end()) {
             if (it->second.state != kNormal) return result::kInvalidCurrentMemory;
+            needed -= std::min(address + size, it->first + it->second.size) - at;
             at = it->first + it->second.size;
             continue;
         }
         const auto next = g_blocks.upper_bound(at);
         at = next == g_blocks.end() ? address + size : next->first;
     }
+    if (g_module_bytes + g_stack_bytes + g_heap_size + g_physical_bytes + needed > g_space.total_memory) return result::kOutOfMemory;
     for (u64 at = address; at < address + size;) {
         const auto it = block_at(at);
         if (it != g_blocks.end()) {
@@ -345,18 +381,14 @@ u32 map_physical_memory(u64 address, u64 size) {
         const auto next = g_blocks.upper_bound(at);
         const u64 stop = std::min(address + size, next == g_blocks.end() ? address + size : next->first);
         arena_demand_set_valid(at, stop - at, true);  // committed as it is touched
+        assign(at, stop - at, {0, kNormal, kPermReadWrite, 0});
         g_physical_bytes += stop - at;
         at = stop;
     }
-    assign(address, size, {0, kNormal, kPermReadWrite, 0});
     return result::kSuccess;
 }
 
-// CreateTransferMemory: the range must be plain, readable and writable memory with no attribute set (heap or physical memory the
-// process mapped). It becomes inaccessible to its owner and carries the Locked attribute until the transfer memory is closed
-// (Mesosphere's LockForTransferMemory: the pages are NotMapped and Locked whatever permission the other side gets).
-constexpr u32 kAttrLocked = 1;
-
+// Transfer memory keeps its owner's requested access and locks the source pages until the object is released.
 u32 create_transfer_memory(u64 address, u64 size, u32 perm, u32& handle_out) {
     if (!aligned4k(address)) return result::kInvalidAddress;
     if (size == 0 || !aligned4k(size)) return result::kInvalidSize;
@@ -369,12 +401,12 @@ u32 create_transfer_memory(u64 address, u64 size, u32 perm, u32& handle_out) {
     if (handle_out == 0) return result::kOutOfHandles;
     object->locked = true;
     arena_demand_touch(address, size);
-    arena_protect(address, size, ArenaAccess::None);
+    arena_protect(address, size, perm == kPermNone ? ArenaAccess::None : perm == kPermRead ? ArenaAccess::ReadOnly : ArenaAccess::ReadWrite);
     for (u64 at = address; at < address + size;) {
         const auto it = block_at(at);
         const u64 stop = std::min(address + size, it->first + it->second.size);
         Block b = it->second;
-        b.perm = kPermNone;
+        b.perm = perm;
         b.attr |= kAttrLocked;
         assign(at, stop - at, b);
         at = stop;
@@ -387,20 +419,28 @@ u32 unmap_physical_memory(u64 address, u64 size) {
     if (size == 0 || !aligned4k(size)) return result::kInvalidSize;
     if (!inside(address, size, g_space.alias_base, g_space.alias_size)) return result::kInvalidMemoryRegion;
     std::lock_guard lock(kernel_lock());
-    if (!range_all(address, size, [](const Block& b) { return b.state == kNormal; })) return result::kInvalidCurrentMemory;
-    arena_demand_set_valid(address, size, false);
-    assign(address, size, {0, kFree, kPermNone, 0});
-    g_physical_bytes -= size;
+    std::vector<std::pair<u64,u64>> mapped;
+    for (u64 at = address; at < address + size;) {
+        const auto it = block_at(at);
+        if (it == g_blocks.end()) {
+            const auto next = g_blocks.upper_bound(at);
+            at = next == g_blocks.end() ? address + size : next->first;
+        } else {
+            if (it->second.state != kNormal || it->second.attr) return result::kInvalidCurrentMemory;
+            const u64 stop = std::min(address + size, it->first + it->second.size);
+            mapped.emplace_back(at, stop - at);
+            at = stop;
+        }
+    }
+    for (const auto& [at, bytes] : mapped) {
+        arena_demand_set_valid(at, bytes, false);
+        assign(at, bytes, {0, kFree, kPermNone, 0});
+        g_physical_bytes -= bytes;
+    }
     return result::kSuccess;
 }
 
-// MapTransferMemory and UnmapTransferMemory (0x51 and 0x52, beyond the NPDM's list: the in-process audio server maps the client's work
-// buffer as the system service would, kernel.h). Mesosphere's checks: aligned, the permission equal to the one the transfer memory was
-// created with, the size the whole range, one mapping at a time, and the address in the address space the ASLR info describes but not in the
-// heap region nor the alias region (CanContain for the Transfered state; the SDK's nn::os picks random addresses in the ASLR region and
-// tries again on this answer, trace of the audio self-test: GetInfo 0xC and 0xD, then MapTransferMemory until one is accepted). The mapping always gets read and write
-// access; the permission only says what the owner keeps (None here: the SDK passes 0 both ways), and the owner's pages stay locked
-// until the handle is closed. The model is MapMemory's: the range appears at `address` as a copy and unmapping copies it back.
+// The audio server maps the same backing read/write. The original mapping retains the owner's permission.
 std::map<u64, std::shared_ptr<KTransferMemory>> g_mapped_transfers;  // address -> the memory (alive while mapped, even if its handle closes)
 
 u32 map_transfer_memory(u32 handle, u64 address, u64 size, u32 perm) {
@@ -422,11 +462,8 @@ u32 map_transfer_memory(u32 handle, u64 address, u64 size, u32 perm) {
         const auto next = g_blocks.upper_bound(at);
         at = next == g_blocks.end() ? address + size : next->first;
     }
-    arena_commit(address, size);  // zeroed read/write memory: the ASLR region has no demand range (only the heap and the alias region do)
-    arena_protect(memory->address, size, ArenaAccess::ReadWrite);  // the owner's pages are locked: open them for the copy only
-    std::memcpy(reinterpret_cast<void*>(address), reinterpret_cast<const void*>(memory->address), size);
-    arena_protect(memory->address, size, ArenaAccess::None);
-    assign(address, size, {0, kAlias, kPermReadWrite, 0});
+    if (!arena_map_shared(memory->address, address, size)) return result::kInvalidCurrentMemory;
+    assign(address, size, {0, perm == kPermNone ? kTransfer : kSharedTransfer, kPermReadWrite, 0});
     memory->mapped_at = address;
     g_mapped_transfers[address] = memory;
     return result::kSuccess;
@@ -443,10 +480,7 @@ u32 unmap_transfer_memory(u32 handle, u64 address, u64 size) {
     if (size != memory->size) return result::kInvalidSize;
     if (memory->mapped_at == 0) return result::kInvalidState;
     if (memory->mapped_at != address) return result::kInvalidCurrentMemory;
-    arena_protect(memory->address, size, ArenaAccess::ReadWrite);
-    std::memcpy(reinterpret_cast<void*>(memory->address), reinterpret_cast<const void*>(address), size);
-    arena_protect(memory->address, size, ArenaAccess::None);
-    arena_decommit(address, size);  // back to reserved: zero on the next commit
+    arena_unmap_shared(address, size);
     assign(address, size, {0, kFree, kPermNone, 0});
     memory->mapped_at = 0;
     g_mapped_transfers.erase(address);

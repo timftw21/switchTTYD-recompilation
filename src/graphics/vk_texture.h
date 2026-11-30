@@ -11,12 +11,12 @@
 //  - The contents come from the pool's memory on first use and whenever the memory changed since: a deswizzle compute shader reads the block-linear
 //    storage through the pool's buffer address into a device-local linear buffer, and vkCmdCopyBufferToImage moves that into the image, every
 //    level, layer and 3D slice. Linear textures copy straight from the pool's buffer. CPU writes to a CPU-visible pool are found with the OS's write
-//    watch (vk_resources.h); GPU writes into a pool through buffers bump a counter that makes the pool's textures upload again. A texture that was
+//    watch (vk_resources.h); GPU buffer writes mark the pages they change. A texture that was
 //    rendered into or copied into takes no upload from memory unless the CPU wrote that memory.
 //  - ASTC (a block that is not 4x4 BC, ids above the BC range in the driver's format table) is decoded: the GPU has no ASTC, so the image is RGBA8 (sRGB or
 //    UNORM) and the upload runs a second compute pass (src/graphics/shaders/astc.comp) from the deswizzled blocks to texels, exact to the specification (the CPU
 //    reference is astc.h). The image holds texels, so a copy to or from an ASTC texture's blocks stops the run by name.
-//  - Render targets (the compressible flag, depth and stencil formats) take no upload from memory. A new image that nothing uploaded is cleared to
+//  - Render targets with the compressible flag and depth-only or stencil-only textures take no upload from memory. A new image that nothing uploaded is cleared to
 //    zero once, so what a first read shows is defined.
 //
 // The NVN format to VkFormat table is built from the NVN enum as the driver's format table orders it, and every entry is checked against the driver's
@@ -92,6 +92,7 @@ struct VkImageRec {
     VmaAllocation allocation = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkFormatInfo info;
+    VkImageUsageFlags usage = 0;
     u32 nvn_format = 0;
     VkImageType type = VK_IMAGE_TYPE_2D;
     u32 width = 1, height = 1, depth = 1, levels = 1, layers = 1;
@@ -100,7 +101,6 @@ struct VkImageRec {
     bool initialized = false;       // layout set and contents defined (cleared or uploaded)
     bool uploaded = false, rendered = false;
     u64 uploaded_version = 0;       // the write version the last upload was taken at
-    u64 seen_gpu_writes = 0;        // the pool's GPU-write counter at the last upload
     VkTextureLayout layout;
     GpuUse use;
     std::mutex view_lock;
@@ -114,7 +114,8 @@ struct VkTexData {
     VkImageRec* image = nullptr;  // made on first use
 };
 
-void vk_texture_init();  // the deswizzle pipeline
+void vk_texture_init();
+void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& image, VkDeviceAddress packed_address, const VkBufferImageCopy2& region, bool to_image);
 VkTexData* vk_texture_attach(NvnTexture& texture);
 void vk_texture_detach(NvnTexture& texture);
 

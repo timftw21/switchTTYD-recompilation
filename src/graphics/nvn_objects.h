@@ -88,7 +88,8 @@ struct NvnSyncState {
     std::atomic<VkQueueData*> fence_queue{nullptr};
     std::atomic<u64> fence_value{0};
     // A sync can be fenced again once it has signalled (the game reuses them): each fence takes a new epoch, and a signal that belongs to an older one is dropped.
-    std::atomic<u64> epoch{0};
+    std::mutex fence_lock;
+    u64 epoch = 0;  // protected by fence_lock
 };
 
 struct NvnSync : NvnHeader {

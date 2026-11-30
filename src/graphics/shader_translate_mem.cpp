@@ -443,10 +443,10 @@ void op_atoms(Tx& t, const MxInst& i) {
 // ---- barrier, system registers ----------------------------------------------------------------------------------------------------------------------
 
 void op_bar(Tx& t, const MxInst& i) {
-    // BAR.SYNC id: the barrier number is an immediate (bits 20..31, selected by 43) or a register (8..15, selected by 44); bits 32 to 36 select the mode and the reduction,
+    // BAR.SYNC id: the id occupies bits 8..15 and the thread count occupies bits 20..31; bits 43 and 44 select immediate operands; bits 32 to 36 select the mode and the reduction,
     // 39..42 the predicate. The game's 2,074 words are all BAR.SYNC 0 with the predicate PT.
     if (!t.bits_ok(i, span(20, 12) | span(32, 5) | span(39, 6))) return;
-    if (field(i, 32, 5) != 0 || field(i, 43, 2) != 3 || field(i, 39, 4) != kMxPT || field(i, 20, 12) != 0) {
+    if (field(i, 32, 5) != 0 || field(i, 43, 2) != 3 || field(i, 39, 4) != kMxPT || field(i, 8, 8) != 0 || field(i, 20, 12) != 0) {
         t.note_unsupported("BAR other than BAR.SYNC 0 with an immediate id and no predicate");
         return;
     }
@@ -598,14 +598,14 @@ void op_fswzadd(Tx& t, const MxInst& i) {
 // ---- surfaces: SUST --------------------------------------------------------------------------------------------------------------------------------
 
 void op_sust(Tx& t, const MxInst& i) {
-    // SUST.P.<dim> [coordinates at Ra], Rd..Rd+3: dim 33..35 (1 1D, 3 2D, 4 2D array, 5 3D); the component mask 20..23 (all four built), cache op 24..25, clamp mode 49..50,
+    // SUST.P.<dim> [coordinates at Ra], Rd..Rd+3: dim 33..35 (0 1D, 1 buffer, 3 2D, 4 2D array, 5 3D); the component mask 20..23 (all four built), cache op 24..25, clamp mode 49..50,
     // bit 52 selects the raw (unformatted) form (not built). The image handle (envytools gm107.c, the surface instructions' last operand): bit 51 set, the handle in bank 2 at
     // (13-bit index at 36) * 4; bit 51 clear, the handle in register Rc (39..46). All 1,665 SUST words of the game are the register form (Rc R0 to R11, loaded from the image
     // handles of bank 2 at 0x120 + 8 i); before m4h.1 the translator read bank 2 at the register number's offset. The image is a float storage image of unknown format: an image
     // of an integer format cannot be written through it (M4 refuses to bind one: shader_translate.h).
     if (!t.bits_ok(i, span(20, 6) | span(33, 19) | bit(52))) return;
     const u32 dim_code = field(i, 33, 3);
-    if (field(i, 20, 4) != 0xF || flag(i, 52) || field(i, 49, 2) != 0 || (dim_code != 1 && dim_code != 3 && dim_code != 4 && dim_code != 5)) {
+    if (field(i, 20, 4) != 0xF || flag(i, 52) || field(i, 49, 2) != 0 || (dim_code != 0 && dim_code != 3 && dim_code != 4 && dim_code != 5)) {
         t.note_unsupported(std::format("SUST of mask {:x}, dimension {}, clamp {}, bit 52 {}", field(i, 20, 4), dim_code, field(i, 49, 2), flag(i, 52)));
         return;
     }
@@ -613,7 +613,7 @@ void op_sust(Tx& t, const MxInst& i) {
         t.note_unsupported("SUST outside a pixel or compute stage");
         return;
     }
-    const u32 dim = dim_code == 1 ? D1 : dim_code == 3 ? D2 : dim_code == 4 ? D2A : D3;
+    const u32 dim = dim_code == 0 ? D1 : dim_code == 3 ? D2 : dim_code == 4 ? D2A : D3;
     const u32 count = dim == D1 ? 1 : (dim == D2 ? 2 : 3);
     u32 handle;
     if (flag(i, 51)) {

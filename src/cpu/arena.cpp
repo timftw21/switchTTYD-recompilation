@@ -1,6 +1,7 @@
 #include "cpu/arena.h"
 
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,13 +9,19 @@
 #include <vector>
 
 #include "common/sha256.h"
+#include "cpu/report_watchdog.h"
 #include "cpu/service_entries.h"
 #include "cpu/stop.h"
 
 #ifdef _WIN32
 #include <windows.h>
+#include <memoryapi.h>
+#pragma comment(lib, "onecore.lib")
 #else
+#include <fcntl.h>
+#include <linux/falloc.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #endif
@@ -22,6 +29,8 @@
 namespace ttyd {
 
 namespace {
+
+bool protect_demand(u64 begin, u64 end, ArenaAccess access);
 
 bool g_reserved = false;
 u64 g_carve_next = 0;
@@ -35,6 +44,22 @@ void check_inside(u64 address, u64 size, const char* what) {
         fail("{}: range 0x{:x}+0x{:x} is outside the guest arena", what, address, size);
 }
 
+#ifdef _WIN32
+// Splitting a placeholder leaves both neighbours reserved. A returned view can later be
+// replaced independently at guest page granularity, including unaligned transfer offsets.
+SRWLOCK g_reservation_lock = SRWLOCK_INIT;
+struct ReservationGuard {
+    ReservationGuard() { AcquireSRWLockExclusive(&g_reservation_lock); }
+    ~ReservationGuard() { ReleaseSRWLockExclusive(&g_reservation_lock); }
+};
+bool isolate_placeholder(u64 at, u64 bytes) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info) || info.State != MEM_RESERVE || info.AllocationProtect != PAGE_NOACCESS) return false;
+    if (reinterpret_cast<u64>(info.AllocationBase) == at && info.RegionSize == bytes) return true;
+    return VirtualFree(reinterpret_cast<void*>(at), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE;
+}
+#endif
+
 }  // namespace
 
 bool arena_reserved() { return g_reserved; }
@@ -42,8 +67,8 @@ bool arena_reserved() { return g_reserved; }
 void arena_reserve() {
     if (g_reserved) return;
 #ifdef _WIN32
-    // MEM_WRITE_WATCH: the OS records which pages the CPU writes, which is how the Vulkan back end finds texture memory that changed (vk_resources.cpp).
-    void* p = VirtualAlloc(reinterpret_cast<void*>(layout::kArenaBase), layout::kArenaSize, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
+    // Placeholders allow private write-watch allocations and views of shared guest pages at fixed addresses.
+    void* p = VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(layout::kArenaBase), layout::kArenaSize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
     if (p != reinterpret_cast<void*>(layout::kArenaBase)) {
         const DWORD error = GetLastError();
         if (p) VirtualFree(p, 0, MEM_RELEASE);
@@ -135,27 +160,50 @@ void arena_commit(u64 address, u64 size) {
     if (!g_reserved) fail("arena_commit: the guest arena is not reserved");
     const u64 begin = page_down(address), end = page_up(address + size);
 #ifdef _WIN32
-    if (!VirtualAlloc(reinterpret_cast<void*>(begin), end - begin, MEM_COMMIT, PAGE_READWRITE))
-        fail("cannot commit guest memory 0x{:x}+0x{:x} (Windows error {})", begin, end - begin, GetLastError());
+    ReservationGuard guard;
+    for (u64 at = begin; at < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) fail("cannot query guest memory");
+        const u64 bytes = std::min(end, reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize) - at;
+        void* ptr = reinterpret_cast<void*>(at);
+        if (info.State == MEM_RESERVE && info.AllocationProtect == PAGE_NOACCESS) {
+            if (!isolate_placeholder(at, bytes) ||
+                !VirtualAlloc2(GetCurrentProcess(), ptr, bytes, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_READWRITE, nullptr, 0))
+                fail("cannot reserve guest storage at 0x{:x} (Windows error {})", at, GetLastError());
+        }
+        if (!VirtualAlloc(ptr, bytes, MEM_COMMIT, PAGE_READWRITE)) fail("cannot commit guest storage at 0x{:x} (Windows error {})", at, GetLastError());
+        at += bytes;
+    }
 #else
     if (mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_READ | PROT_WRITE) != 0)
         fail("cannot commit guest memory 0x{:x}+0x{:x}", begin, end - begin);
 #endif
 }
 
-void arena_protect(u64 address, u64 size, ArenaAccess access) {
-    check_inside(address, size, "arena_protect");
-    const u64 begin = page_down(address), end = page_up(address + size);
+namespace {
+void protect_host(u64 begin, u64 end, ArenaAccess access) {
 #ifdef _WIN32
     const DWORD protection = access == ArenaAccess::None ? PAGE_NOACCESS : access == ArenaAccess::ReadOnly ? PAGE_READONLY : PAGE_READWRITE;
     DWORD old = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(begin), end - begin, protection, &old))
-        fail("cannot change the access of guest memory 0x{:x}+0x{:x} (Windows error {})", begin, end - begin, GetLastError());
+    while (begin < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(begin), &info, sizeof info)) fail("cannot query guest protection");
+        const u64 stop = std::min(end, reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize);
+        if (!VirtualProtect(reinterpret_cast<void*>(begin), stop - begin, protection, &old)) fail("cannot protect guest memory (Windows error {})", GetLastError());
+        begin = stop;
+    }
 #else
     const int protection = access == ArenaAccess::None ? PROT_NONE : access == ArenaAccess::ReadOnly ? PROT_READ : PROT_READ | PROT_WRITE;
     if (mprotect(reinterpret_cast<void*>(begin), end - begin, protection) != 0)
         fail("cannot change the access of guest memory 0x{:x}+0x{:x}", begin, end - begin);
 #endif
+}
+}  // namespace
+
+void arena_protect(u64 address, u64 size, ArenaAccess access) {
+    check_inside(address, size, "arena_protect");
+    const u64 begin = page_down(address), end = page_up(address + size);
+    if (!protect_demand(begin, end, access)) protect_host(begin, end, access);
 }
 
 void arena_map_images(const GuestTables& tables, const fs::path& image_dir) {
@@ -191,73 +239,132 @@ static_assert(layout::kServiceEntrySlots == kServiceEntryCapacity, "layout.h and
 
 namespace {
 
-// Demand ranges. The fault handler reads this table on any thread at any time, so a range is published with
-// atomics: its bitmaps first, then `capacity`. Two bitmaps per range: which 4 KiB pages the guest has mapped (`valid`,
-// set and cleared by the kernel layer under its lock) and which 64 KiB granules are committed (`committed`, set by the
-// handler). A fault commits the granule around a valid page and resumes; a fault on a page that is not valid is a real one.
-struct DemandRange {
-    std::atomic<u64> begin{0}, capacity{0};
-    std::atomic<std::atomic<u64>*> valid{nullptr};
-    std::atomic<std::atomic<u64>*> committed{nullptr};
+// Commit nearby mapped pages together. The guest can map and protect individual 4 KiB pages.
+struct DemandGranule {
+    std::atomic_flag busy{};
+    u16 valid{}, committed{}, readable{}, writable{};
+#ifdef _WIN32
+    HANDLE backing{};
+#endif
+
+    struct Guard {
+        DemandGranule& g;
+        explicit Guard(DemandGranule& granule) : g(granule) {
+            while (g.busy.test_and_set(std::memory_order_acquire)) __builtin_ia32_pause();
+        }
+        ~Guard() { g.busy.clear(std::memory_order_release); }
+    };
 };
-constexpr int kDemandRanges = 8;
-DemandRange g_demand[kDemandRanges];
-std::atomic<u64> g_demand_bytes{0};
-constexpr u64 kPagesPerGranule = kDemandGranule / kPageSize;
+struct DemandRange {
+    std::atomic<u64> capacity{};
+    u64 begin{};
+    DemandGranule* granules{};
+#ifndef _WIN32
+    int backing = -1;
+#endif
+};
+DemandRange g_demand[8];
+std::atomic<u64> g_demand_bytes{};
+static_assert(kDemandGranule == 16 * kPageSize);
 
 DemandRange* demand_range(u64 address) {
-    for (DemandRange& r : g_demand)
-        if (r.capacity.load(std::memory_order_acquire) != 0 && address >= r.begin.load(std::memory_order_relaxed) && address < r.begin.load(std::memory_order_relaxed) + r.capacity.load(std::memory_order_relaxed)) return &r;
+    for (auto& r : g_demand) {
+        const u64 size = r.capacity.load(std::memory_order_acquire);
+        if (size && address - r.begin < size) return &r;
+    }
     return nullptr;
 }
 
-bool page_valid(const DemandRange& r, u64 page) {
-    return r.valid.load(std::memory_order_acquire)[page / 64].load(std::memory_order_acquire) & (u64{1} << (page % 64));
+template<class F>
+void demand_visit(DemandRange& r, u64 begin, u64 end, F visit) {
+    end = std::min(end, r.begin + r.capacity.load(std::memory_order_relaxed));
+    while (begin < end) {
+        const u64 base = begin & ~(kDemandGranule - 1);
+        const u64 next = std::min(base + kDemandGranule, end);
+        const unsigned first = static_cast<unsigned>((begin - base) / kPageSize);
+        const unsigned count = static_cast<unsigned>((next - begin) / kPageSize);
+        const auto mask = static_cast<u16>(((1u << count) - 1) << first);
+        auto& g = r.granules[(base - r.begin) / kDemandGranule];
+        DemandGranule::Guard guard(g);
+        visit(g, base, mask);
+        begin = next;
+    }
 }
 
-// Commits granule `granule` of `r`. True when it is committed afterwards (by this call or another thread's).
-bool commit_granule(DemandRange& r, u64 granule) {
-    std::atomic<u64>& word = r.committed.load(std::memory_order_acquire)[granule / 64];
-    const u64 bit = u64{1} << (granule % 64);
-    if (word.load(std::memory_order_acquire) & bit) return true;
-    const u64 start = r.begin.load(std::memory_order_relaxed) + granule * kDemandGranule;
-#ifdef _WIN32
-    if (!VirtualAlloc(reinterpret_cast<void*>(start), kDemandGranule, MEM_COMMIT, PAGE_READWRITE)) return false;
-#else
-    if (mprotect(reinterpret_cast<void*>(start), kDemandGranule, PROT_READ | PROT_WRITE) != 0) return false;
-#endif
-    if (!(word.fetch_or(bit, std::memory_order_acq_rel) & bit)) g_demand_bytes.fetch_add(kDemandGranule, std::memory_order_relaxed);
+template<class F>
+bool demand_spans(u16 pages, u64 base, F operation) {
+    while (pages) {
+        const unsigned first = std::countr_zero(pages);
+        const unsigned count = std::countr_one(static_cast<u16>(pages >> first));
+        const auto mask = static_cast<u16>(((1u << count) - 1) << first);
+        if (!operation(base + first * kPageSize, count * kPageSize, mask)) return false;
+        pages &= ~mask;
+    }
     return true;
 }
 
-// Commits the granule holding `address` when the page is one the guest has mapped. True when the access can be retried: the
-// granule is committed now, or another thread just committed it.
-bool demand_fault(u64 address) {
-    DemandRange* r = demand_range(address);
+bool protect_demand(u64 begin, u64 end, ArenaAccess access) {
+    auto* r = demand_range(begin);
     if (!r) return false;
-    const u64 offset = address - r->begin.load(std::memory_order_relaxed);
-    if (!page_valid(*r, offset / kPageSize)) return false;
-    const u64 granule = offset / kDemandGranule;
-    const bool was_committed = r->committed.load(std::memory_order_acquire)[granule / 64].load(std::memory_order_acquire) & (u64{1} << (granule % 64));
-    if (was_committed) {
-        // Committed already: another thread got there first, and a retry succeeds. A fault that keeps coming back at the same
-        // address has another cause (the guest removed access to the page), so it is a real fault.
-        thread_local u64 last_address = 0;
-        thread_local u32 repeats = 0;
-        repeats = address == last_address ? repeats + 1 : 0;
-        last_address = address;
-        return repeats < 1000;
-    }
-    return commit_granule(*r, granule);
+    if (end - r->begin > r->capacity.load()) fail("protection range crosses the end of demand memory");
+    demand_visit(*r, begin, end, [&](DemandGranule& g, u64 base, u16 mask) {
+        if ((g.committed & mask) != mask) fail("cannot protect uncommitted demand pages at 0x{:x}", base);
+        demand_spans(mask, base, [&](u64 at, u64 size, u16) {
+            protect_host(at, at + size, access);
+            return true;
+        });
+        g.readable = (g.readable & ~mask) | (access == ArenaAccess::None ? 0 : mask);
+        g.writable = (g.writable & ~mask) | (access == ArenaAccess::ReadWrite ? mask : 0);
+    });
+    return true;
 }
 
-[[noreturn]] void fault_stop(u64 fault_address, u64 host_ip, bool write) {
-    static Context fallback{};
-    Context* c = stop_current_context();
-    guest_stop(c ? *c : fallback, StopReason::MemoryFault, fault_address, host_ip, write ? "write" : "read");
+// Called with the granule locked. Commit only fresh pages, leaving existing page protections intact.
+bool commit_valid(DemandGranule& g, u64 base) {
+#ifdef _WIN32
+    if (!g.backing) {
+        ReservationGuard guard;
+        if (!isolate_placeholder(base, kDemandGranule)) return false;
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, kDemandGranule, nullptr);
+        if (!section) return false;
+        if (!MapViewOfFile3(section, GetCurrentProcess(), reinterpret_cast<void*>(base), 0, kDemandGranule, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
+            CloseHandle(section);
+            return false;
+        }
+        g.backing = section;
+    }
+#endif
+    return demand_spans(g.valid & ~g.committed, base, [&](u64 at, u64 size, u16 mask) {
+#ifdef _WIN32
+        if (!VirtualAlloc(reinterpret_cast<void*>(at), size, MEM_COMMIT, PAGE_READWRITE)) return false;
+        DWORD old;
+        if (!VirtualProtect(reinterpret_cast<void*>(at), size, PAGE_READWRITE, &old)) return false;
+#else
+        if (mprotect(reinterpret_cast<void*>(at), size, PROT_READ | PROT_WRITE) != 0) return false;
+#endif
+        g.committed |= mask;
+        g_demand_bytes.fetch_add(size, std::memory_order_relaxed);
+        return true;
+    });
+}
+
+bool demand_fault(u64 address, bool write, bool execute) {
+    auto* r = demand_range(address);
+    if (!r || execute) return false;
+    const u64 base = address & ~(kDemandGranule - 1);
+    const u16 bit = 1u << ((address - base) / kPageSize);
+    auto& g = r->granules[(base - r->begin) / kDemandGranule];
+    DemandGranule::Guard guard(g);
+    return ((write ? g.writable : g.readable) & g.valid & bit) && ((g.committed & bit) || commit_valid(g, base));
 }
 
 #ifdef _WIN32
+[[noreturn]] void fault_stop(u64 fault_address, u64 host_ip, const char* access) {
+    static Context fallback{};
+    Context* c = stop_current_context();
+    guest_stop(c ? *c : fallback, StopReason::MemoryFault, fault_address, host_ip, access);
+}
+
 // Whether `ip` lies in this executable's own image, where the generated code and the runtime are linked.
 bool in_own_image(u64 ip) {
     static const u64 begin = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
@@ -268,18 +375,22 @@ bool in_own_image(u64 ip) {
 LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     // First touch of demand memory: from generated code, or from the runtime and the C library copying into guest memory.
-    if (demand_fault(info->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
+    if (demand_fault(info->ExceptionRecord->ExceptionInformation[1], info->ExceptionRecord->ExceptionInformation[0] == 1, info->ExceptionRecord->ExceptionInformation[0] == 8)) return EXCEPTION_CONTINUE_EXECUTION;
     // A fault raised by another module is not a guest fault: a library that commits memory on demand through its own
     // handler (Unicorn does that for its translated-code buffer) must reach it.
     if (!in_own_image(reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress))) return EXCEPTION_CONTINUE_SEARCH;
     fault_stop(info->ExceptionRecord->ExceptionInformation[1], reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress),
-               info->ExceptionRecord->ExceptionInformation[0] == 1);
+               info->ExceptionRecord->ExceptionInformation[0] == 8 ? "execute" : info->ExceptionRecord->ExceptionInformation[0] == 1 ? "write" : "read");
 }
 #else
 void signal_handler(int, siginfo_t* info, void* context) {
-    (void)context;
-    if (demand_fault(reinterpret_cast<u64>(info->si_addr))) return;
-    fault_stop(reinterpret_cast<u64>(info->si_addr), 0, false);
+    const auto& regs = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
+    const bool page_fault = info->si_code > 0 && regs[REG_TRAPNO] == 14;
+    const bool write = (regs[REG_ERR] & 2) != 0, execute = (regs[REG_ERR] & 16) != 0;
+    const u64 address = reinterpret_cast<u64>(info->si_addr);
+    if (page_fault && demand_fault(address, write, execute)) return;
+    const char* access = !page_fault ? "unknown" : execute ? "execute" : write ? "write" : "read";
+    report_signal_fault(stop_current_context(), address, regs[REG_RIP], access);
 }
 #endif
 
@@ -289,10 +400,24 @@ void arena_decommit(u64 address, u64 size) {
     check_inside(address, size, "arena_decommit");
     const u64 begin = page_down(address), end = page_up(address + size);
 #ifdef _WIN32
-    VirtualFree(reinterpret_cast<void*>(begin), end - begin, MEM_DECOMMIT);  // pages that were never committed are fine
+    ReservationGuard guard;
+    for (u64 at = begin; at < end;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) fail("cannot query guest storage at 0x{:x}", at);
+        const u64 stop = std::min(end, reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize);
+        if (info.State == MEM_COMMIT) {
+            if (!VirtualFree(reinterpret_cast<void*>(at), stop - at, MEM_DECOMMIT)) fail("cannot decommit guest pages at 0x{:x}", at);
+            MEMORY_BASIC_INFORMATION first{}, next{};
+            const auto base = static_cast<u8*>(info.AllocationBase);
+            if (VirtualQuery(base, &first, sizeof first) && first.State == MEM_RESERVE &&
+                VirtualQuery(base + first.RegionSize, &next, sizeof next) && next.AllocationBase != base &&
+                !VirtualFree(base, first.RegionSize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("cannot restore guest placeholder at 0x{:x}", reinterpret_cast<u64>(base));
+        }
+        at = stop;
+    }
 #else
-    mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_NONE);
-    madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+    if (mprotect(reinterpret_cast<void*>(begin), end - begin, PROT_NONE) != 0 || madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED) != 0)
+        fail("cannot decommit guest pages at 0x{:x}", begin);
 #endif
 }
 
@@ -301,10 +426,14 @@ void arena_demand_create(u64 address, u64 capacity) {
     if (address % kDemandGranule != 0 || capacity % kDemandGranule != 0) fail("a demand range must be aligned to 64 KiB");
     for (DemandRange& r : g_demand) {
         if (r.capacity.load() != 0) continue;
-        const u64 pages = capacity / kPageSize, granules = capacity / kDemandGranule;
-        r.valid.store(new std::atomic<u64>[(pages + 63) / 64](), std::memory_order_release);  // zero-initialised
-        r.committed.store(new std::atomic<u64>[(granules + 63) / 64](), std::memory_order_release);
-        r.begin.store(address, std::memory_order_release);
+        r.granules = new DemandGranule[capacity / kDemandGranule]{};
+#ifndef _WIN32
+        r.backing = memfd_create("ttyd guest memory", MFD_CLOEXEC);
+        if (r.backing < 0 || ftruncate(r.backing, capacity) != 0 ||
+            mmap(reinterpret_cast<void*>(address), capacity, PROT_NONE, MAP_SHARED | MAP_FIXED | MAP_NORESERVE, r.backing, 0) == MAP_FAILED)
+            fail("cannot reserve shared guest memory");
+#endif
+        r.begin = address;
         r.capacity.store(capacity, std::memory_order_release);
         return;
     }
@@ -313,39 +442,93 @@ void arena_demand_create(u64 address, u64 capacity) {
 
 void arena_demand_set_valid(u64 address, u64 size, bool valid) {
     DemandRange* r = demand_range(address);
-    if (!r || address % kPageSize != 0 || size % kPageSize != 0 || address + size > r->begin.load() + r->capacity.load()) fail("arena_demand_set_valid: bad range 0x{:x}+0x{:x}", address, size);
-    const u64 begin = r->begin.load();
-    std::atomic<u64>* bits = r->valid.load();
-    for (u64 page = (address - begin) / kPageSize, end = page + size / kPageSize; page < end; ++page) {
-        if (valid) bits[page / 64].fetch_or(u64{1} << (page % 64), std::memory_order_release);
-        else bits[page / 64].fetch_and(~(u64{1} << (page % 64)), std::memory_order_release);
-    }
-    if (valid) return;
-    // Pages the guest unmapped give their memory back: whole granules with no valid page left are decommitted; in a granule that
-    // stays, the unmapped pages are cleared, so mapping them again later reads zero.
-    std::atomic<u64>* committed = r->committed.load();
-    for (u64 granule = (address - begin) / kDemandGranule, last = (address + size - 1 - begin) / kDemandGranule; granule <= last; ++granule) {
-        const u64 bit = u64{1} << (granule % 64);
-        if (!(committed[granule / 64].load() & bit)) continue;
-        bool any = false;
-        for (u64 p = granule * kPagesPerGranule; p < (granule + 1) * kPagesPerGranule && !any; ++p) any = bits[p / 64].load() & (u64{1} << (p % 64));
-        const u64 start = begin + granule * kDemandGranule;
-        if (!any) {
-            arena_decommit(start, kDemandGranule);
-            committed[granule / 64].fetch_and(~bit);
-            g_demand_bytes.fetch_sub(kDemandGranule);
-            continue;
+    if (!r || address % kPageSize || size % kPageSize || size > r->capacity.load() - (address - r->begin))
+        fail("arena_demand_set_valid: bad range 0x{:x}+0x{:x}", address, size);
+    demand_visit(*r, address, address + size, [&](DemandGranule& g, u64 base, u16 mask) {
+        if (valid) {
+            const u16 fresh = mask & ~g.valid;
+            g.valid |= fresh;
+            g.readable |= fresh;
+            g.writable |= fresh;
+            return;
         }
-        for (u64 p = std::max(address, start); p < std::min(address + size, start + kDemandGranule); p += kPageSize) std::memset(reinterpret_cast<void*>(p), 0, kPageSize);
-    }
+        demand_spans(g.committed & mask, base, [&](u64 at, u64 bytes, u16 removed) {
+#ifdef _WIN32
+            protect_host(at, at + bytes, ArenaAccess::ReadWrite);
+            std::memset(reinterpret_cast<void*>(at), 0, bytes);
+            protect_host(at, at + bytes, ArenaAccess::None);
+#else
+            protect_host(at, at + bytes, ArenaAccess::None);
+            if (fallocate(r->backing, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, at - r->begin, bytes) != 0) fail("cannot release shared guest pages");
+#endif
+            g.committed &= ~removed;
+            g_demand_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+            return true;
+        });
+#ifdef _WIN32
+        if (!g.committed && g.backing) {
+            ReservationGuard reservation;
+            if (!UnmapViewOfFile2(GetCurrentProcess(), reinterpret_cast<void*>(base), MEM_PRESERVE_PLACEHOLDER)) fail("cannot release guest backing");
+            CloseHandle(g.backing);
+            g.backing = nullptr;
+        }
+#endif
+        g.valid &= ~mask;
+        g.readable &= ~mask;
+        g.writable &= ~mask;
+    });
 }
 
 void arena_demand_touch(u64 address, u64 size) {
-    DemandRange* r = demand_range(address);
-    if (!r) return;
-    const u64 begin = r->begin.load();
-    for (u64 at = address & ~(kPageSize - 1); at < address + size; at += kPageSize)
-        if (page_valid(*r, (at - begin) / kPageSize)) commit_granule(*r, (at - begin) / kDemandGranule);
+    auto* r = demand_range(address);
+    if (!r || !size) return;
+    const u64 bytes = std::min(size, r->capacity.load() - (address - r->begin));
+    demand_visit(*r, page_down(address), page_up(address + bytes), [](DemandGranule& g, u64 base, u16 mask) {
+        if ((mask & g.valid & ~g.committed) && !commit_valid(g, base)) fail("cannot commit demand pages at 0x{:x}", base);
+    });
+}
+
+void arena_unmap_shared(u64 dst, u64 size) {
+#ifdef _WIN32
+    ReservationGuard guard;
+    while (size) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(dst), &info, sizeof info) || info.RegionSize > size || info.AllocationBase != reinterpret_cast<void*>(dst) ||
+            !UnmapViewOfFile2(GetCurrentProcess(), info.AllocationBase, MEM_PRESERVE_PLACEHOLDER)) fail("cannot unmap guest transfer memory");
+        dst += info.RegionSize;
+        size -= info.RegionSize;
+    }
+#else
+    if (mmap(reinterpret_cast<void*>(dst), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
+        fail("cannot release guest transfer mapping");
+#endif
+}
+
+bool arena_map_shared(u64 src, u64 dst, u64 size) {
+    auto* r = demand_range(src);
+    if (!r || size > r->capacity.load() - (src - r->begin)) return false;
+#ifdef _WIN32
+    u64 mapped = 0;
+    {
+        ReservationGuard guard;
+        while (mapped < size) {
+            const u64 source = src + mapped, at = dst + mapped;
+            const u64 offset = source % kDemandGranule;
+            MEMORY_BASIC_INFORMATION info{};
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info)) break;
+            const u64 bytes = std::min({size - mapped, kDemandGranule - offset, reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize - at});
+            HANDLE section = r->granules[(source - r->begin) / kDemandGranule].backing;
+            if (!section || !isolate_placeholder(at, bytes) ||
+                !MapViewOfFile3(section, GetCurrentProcess(), reinterpret_cast<void*>(at), offset, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) break;
+            mapped += bytes;
+        }
+    }
+    if (mapped == size) return true;
+    arena_unmap_shared(dst, mapped);
+    return false;
+#else
+    return mmap(reinterpret_cast<void*>(dst), size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, r->backing, src - r->begin) != MAP_FAILED;
+#endif
 }
 
 u64 arena_demand_committed() { return g_demand_bytes.load(std::memory_order_relaxed); }
@@ -356,12 +539,12 @@ void arena_install_fault_handler() {
 #ifdef _WIN32
     AddVectoredExceptionHandler(1, vectored_handler);
 #else
+    prepare_signal_reporter();
     struct sigaction action {};
     action.sa_sigaction = signal_handler;
     action.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV, &action, nullptr);
-    sigaction(SIGBUS, &action, nullptr);
+    if (sigaction(SIGSEGV, &action, nullptr) != 0 || sigaction(SIGBUS, &action, nullptr) != 0) fail("cannot install the guest memory fault handlers");
 #endif
 }
 

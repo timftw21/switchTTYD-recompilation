@@ -316,7 +316,12 @@ void audio_selftest(Context& c, u64 main_handle, u64 heap_base, u64 heap_size, c
         constexpr u64 kBufferFrames = 4800;  // 100 ms
         const u64 bytes = kBufferFrames * 2 * 2;
         const u64 buffers[3] = {heap.take(0x100, 16), heap.take(0x100, 16), heap.take(0x100, 16)};
-        for (const u64 buffer : buffers) call(c, "_ZN2nn5audio21SetAudioOutBufferInfoEPNS0_14AudioOutBufferEPvmm", {buffer, heap.take(bytes), bytes, bytes});
+        for (const u64 buffer : buffers) {
+            const u64 data = heap.take(bytes);
+            std::fill_n(reinterpret_cast<s16*>(data), bytes / sizeof(s16), s16{1024});
+            call(c, "_ZN2nn5audio21SetAudioOutBufferInfoEPNS0_14AudioOutBufferEPvmm", {buffer, data, bytes, bytes});
+        }
+        audio_collect_output(true);
         for (u32 i = 0; i < 3; ++i) call(c, "_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", {out, buffers[i]});
         check("three appended buffers are held by the output", call(c, "_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", {out}) == 3);
         call(c, "_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE", {out});
@@ -324,22 +329,24 @@ void audio_selftest(Context& c, u64 main_handle, u64 heap_base, u64 heap_size, c
         double released_at[3] = {-1, -1, -1};
         u64 released[3] = {};
         u32 got = 0, signals = 0;
-        while (got < 3 && now_ms() - start < 1500) {
+        while (got < 3) {
+            if (!(call(c, "_ZN2nn2os20TimedWaitSystemEventEPNS0_15SystemEventTypeENS_8TimeSpanE", {out_event, 500'000'000}) & 1)) break;
+            ++signals;
             const u64 buffer = call(c, "_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", {out});
-            while (call(c, "_ZN2nn2os18TryWaitSystemEventEPNS0_15SystemEventTypeE", {out_event}) & 1) ++signals;
-            if (buffer != 0 && got < 3) {
-                released[got] = buffer;
-                released_at[got++] = now_ms() - start;
-            }
-            host_sleep_ns(1'000'000);
+            if (!buffer) break;
+            released[got] = buffer;
+            released_at[got++] = now_ms() - start;
         }
-        while (call(c, "_ZN2nn2os18TryWaitSystemEventEPNS0_15SystemEventTypeE", {out_event}) & 1) ++signals;
         check("the buffers came back in the order they were appended", got == 3 && released[0] == buffers[0] && released[1] == buffers[1] && released[2] == buffers[2]);
         check("the first buffer is released after its 100 ms, not before (95 to 150 ms)", released_at[0] >= 95 && released_at[0] < 150, std::format("{:.1f} ms", released_at[0]));
         check("the second after 200 ms and the third after 300 ms", released_at[1] >= 195 && released_at[1] < 250 && released_at[2] >= 295 && released_at[2] < 350,
               std::format("{:.1f} ms, {:.1f} ms", released_at[1], released_at[2]));
         check("each release signalled the event once", signals == 3, std::format("{} signals", signals));
         check("the played sample count is the three buffers' frames", call(c, "_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", {out}) == 3 * kBufferFrames);
+        const auto standalone = audio_collected_output();
+        check("standalone AudioOut delivered the three PCM buffers", standalone.size() == 3 * kBufferFrames * 2 &&
+              std::all_of(standalone.begin(), standalone.end(), [](s16 sample) { return sample == 1024; }));
+        audio_collect_output(false);
         // Stop releases what is still queued, in order.
         call(c, "_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", {out, buffers[0]});
         call(c, "_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", {out, buffers[1]});
@@ -347,7 +354,9 @@ void audio_selftest(Context& c, u64 main_handle, u64 heap_base, u64 heap_size, c
         check("Stop releases the buffers that had not played, in order",
               call(c, "_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", {out}) == buffers[0] && call(c, "_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", {out}) == buffers[1] &&
                   call(c, "_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", {out}) == 0);
+        const u64 played = audio_stats().audio_out_frames;
         call(c, "_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE", {out});
+        check("the run retains the output's played frames after close", played >= 3 * kBufferFrames && audio_stats().audio_out_frames == played);
     }
 }
 

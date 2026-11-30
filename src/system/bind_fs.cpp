@@ -80,14 +80,20 @@ constexpr u64 kFileTag = 0xF11E0001ull << 32, kDirTag = 0xF11E0002ull << 32, kTa
 class HostFile {
 public:
     ~HostFile() { close(); }
-    bool open(const fs::path& path, bool write) {
+    bool open(const fs::path& path, bool write, bool create = false) {
         close();
 #ifdef _WIN32
         handle_ = CreateFileW(path.c_str(), GENERIC_READ | (write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        return handle_ != INVALID_HANDLE_VALUE;
+                              create ? CREATE_NEW : OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle_, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || GetFileType(handle_) != FILE_TYPE_DISK) {
+            close();
+            return false;
+        }
+        return true;
 #else
-        fd_ = ::open(path.c_str(), write ? O_RDWR : O_RDONLY);
+        fd_ = ::open(path.c_str(), (write ? O_RDWR : O_RDONLY) | O_NOFOLLOW | (create ? O_CREAT | O_EXCL : 0), 0600);
         return fd_ >= 0;
 #endif
     }
@@ -129,7 +135,7 @@ public:
         return true;
 #endif
     }
-    bool write(u64 offset, const u8* data, u64 count) const {
+    bool write(u64 offset, const u8* data, u64 count, u64& written) const {
 #ifdef _WIN32
         while (count) {
             OVERLAPPED ov{};
@@ -137,6 +143,7 @@ public:
             ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
             DWORD put = 0;
             if (!WriteFile(handle_, data, static_cast<DWORD>(std::min<u64>(count, 1u << 30)), &put, &ov) || put == 0) return false;
+            written += put;
             data += put, offset += put, count -= put;
         }
         return true;
@@ -144,6 +151,7 @@ public:
         while (count) {
             const ssize_t put = pwrite(fd_, data, count, static_cast<off_t>(offset));
             if (put <= 0) return false;
+            written += put;
             data += put, offset += static_cast<u64>(put), count -= static_cast<u64>(put);
         }
         return true;
@@ -261,11 +269,16 @@ enum class Kind : u8 { Rom, Save };
 struct Mount {
     std::string name;
     Kind kind;
+    bool active = true;  // protected by g_fs.lock
 };
 
 struct Path {
     std::shared_ptr<Mount> mount;
-    std::string rel;  // below the mount's root, no leading or trailing '/', "" is the root
+    std::string rel;
+#ifdef _WIN32
+    std::vector<std::shared_ptr<void>> directories;  // keep checked directories in place through the operation
+#endif
+
 };
 
 struct File {
@@ -284,6 +297,7 @@ struct DirEntry {
 };
 
 struct Directory {
+    std::shared_ptr<Mount> mount;
     std::vector<DirEntry> entries;
     u64 next = 0;
 };
@@ -319,6 +333,40 @@ std::shared_ptr<Mount> find_mount(std::string_view name) {
     return it == g_fs.mounts.end() ? nullptr : it->second;
 }
 
+bool valid_save_component(std::string_view name) {
+    if (name.find_first_of("\\:") != name.npos) return false;
+#ifdef _WIN32
+    if (name.ends_with('.') || name.ends_with(' ') || name.find_first_of("<>\"|?*") != name.npos) return false;
+    const auto path = utf8_path(name);
+    const auto& native = path.native();
+    using DeviceName = ULONG (WINAPI*)(PCWSTR);
+    static const auto device = reinterpret_cast<DeviceName>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlIsDosDeviceName_U"));
+    return device && !device(native.c_str());
+#else
+    return true;
+#endif
+}
+
+// Hold directory handles without write/delete sharing so checked ancestors cannot be redirected during use.
+bool guard_save_path(Path& path) {
+    fs::path host = g_fs.save.work;
+    const fs::path relative = utf8_path(path.rel);
+    auto part = relative.begin();
+    for (;;) {
+        if (!save_path_is_plain(host)) return false;
+#ifdef _WIN32
+        const DWORD attr = GetFileAttributesW(host.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            auto dir = hold_save_directory(host);
+            if (!dir) return false;
+            path.directories.push_back(std::move(dir));
+        } else if (part != relative.end()) return false;
+#endif
+        if (part == relative.end()) return true;
+        host /= *part++;
+    }
+}
+
 // "name:/dir/file" -> the mount (null when the name is not a native mount: the SDK's own mounts serve it) and the normalised path.
 // Returns a result: success, or what the SDK's FindFileSystem would say about a malformed path.
 u32 parse_path(const char* text, Path& out) {
@@ -339,12 +387,14 @@ u32 parse_path(const char* text, Path& out) {
             if (parts.empty()) return kDirectoryUnobtainable;
             parts.pop_back();
         } else if (!part.empty() && part != ".") {
+            if (out.mount && out.mount->kind == Kind::Save && !valid_save_component(part)) return kInvalidPathFormat;
             parts.emplace_back(part);
         }
         p = q;
     }
     out.rel.clear();
     for (const std::string& part : parts) out.rel += (out.rel.empty() ? "" : "/") + part;
+    if (out.mount && out.mount->kind == Kind::Save && !guard_save_path(out)) return kPathNotFound;
     return result::kSuccess;
 }
 
@@ -363,8 +413,7 @@ std::shared_ptr<Directory> dir_of(u64 handle) {
 }
 
 template <class T>
-u64 add_handle(std::vector<std::shared_ptr<T>>& table, std::shared_ptr<T> object, u64 tag) {
-    std::lock_guard lock(g_fs.lock);
+u64 add_handle(std::vector<std::shared_ptr<T>>& table, std::shared_ptr<T> object, u64 tag) {  // g_fs.lock held
     for (size_t i = 0; i < table.size(); ++i)
         if (!table[i]) {
             table[i] = std::move(object);
@@ -380,29 +429,25 @@ fs::path save_path(const std::string& rel) { return rel.empty() ? g_fs.save.work
 u64 save_used_blocks() {
     u64 blocks = 0;
     std::error_code ec;
-    for (const auto& entry : fs::recursive_directory_iterator(g_fs.save.work, ec))
-        if (entry.is_regular_file(ec)) blocks += (entry.file_size(ec) + kSaveBlock - 1) / kSaveBlock;
+    for (fs::recursive_directory_iterator it(g_fs.save.work, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!save_path_is_plain(it->path())) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file(ec)) blocks += (it->file_size(ec) + kSaveBlock - 1) / kSaveBlock;
+    }
     return blocks;
 }
 
 // A write of `count` bytes at `offset` touches these blocks of the file; they must fit in the journal until the next commit.
-bool journal_blocks(const std::string& rel, u64 offset, u64 count) {
+using DirtyBlocks = decltype(Save::dirty);
+bool journal_blocks(DirtyBlocks& next, const std::string& rel, u64 offset, u64 count) {
+    next = g_fs.save.dirty;
     if (count == 0) return true;
-    std::set<std::pair<std::string, u64>> next = g_fs.save.dirty;
+    if ((count - 1) / kSaveBlock >= g_fs.save.journal / kSaveBlock) return false;
     for (u64 block = offset / kSaveBlock; block <= (offset + count - 1) / kSaveBlock; ++block) next.emplace(rel, block);
     if (next.size() * kSaveBlock > g_fs.save.journal) return false;
-    g_fs.save.dirty = std::move(next);
     return true;
-}
-
-// Replaces `to` with a copy of `from`. Never throws: it runs on guest threads, whose frames have no unwinding.
-bool copy_tree(const fs::path& from, const fs::path& to) {
-    std::error_code ec;
-    fs::remove_all(to, ec);
-    fs::create_directories(to, ec);
-    if (ec) return false;
-    fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-    return !ec;
 }
 
 std::vector<DirEntry> list_directory(const Path& path, s32 mode) {
@@ -418,7 +463,9 @@ std::vector<DirEntry> list_directory(const Path& path, s32 mode) {
     }
     std::vector<DirEntry> dirs, files;
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(save_path(path.rel), ec)) {
+    for (fs::directory_iterator it(save_path(path.rel), ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
+        if (!save_path_is_plain(entry.path())) continue;
         const std::string name = display(entry.path().filename());
         if (entry.is_directory(ec)) dirs.push_back({name, true, 0});
         else files.push_back({name, false, entry.file_size(ec)});
@@ -433,6 +480,7 @@ std::vector<DirEntry> list_directory(const Path& path, s32 mode) {
 
 // What the path is: 0 nothing, 1 directory, 2 file; and for a file its size.
 int entry_kind(const Path& path, u64* size = nullptr) {
+    if (!path.mount->active) return 0;
     if (path.mount->kind == Kind::Rom) {
         if (g_rom.dirs.contains(path.rel)) return 1;
         const auto it = g_rom.files.find(path.rel);
@@ -450,7 +498,9 @@ int entry_kind(const Path& path, u64* size = nullptr) {
 
 bool parent_is_directory(const Path& path) {
     const size_t slash = path.rel.rfind('/');
-    Path parent{path.mount, slash == std::string::npos ? std::string() : path.rel.substr(0, slash)};
+    Path parent;
+    parent.mount = path.mount;
+    parent.rel = slash == std::string::npos ? std::string() : path.rel.substr(0, slash);
     return entry_kind(parent) == 1;
 }
 
@@ -467,11 +517,12 @@ void fs_start(const PlatformConfig& config) {
     save.previous = tree.previous;
     save.size = config.control.user_save_size;
     save.journal = config.control.user_save_journal_size;
-    std::error_code ec;
-    save_tree_recover(tree);  // a commit that stopped between its renames: the whole new tree takes its name, or the old one comes back (save_tree.h); the leftovers go
-    if (!config.save_import.empty() && !copy_tree(config.save_import, save.committed))  // a copy: the original is never touched
+    if (!config.save_import.empty() && !save_import_disjoint(config.save_import, tree))
+        fail("save import is unavailable or overlaps the destination");
+    if (!save_tree_recover(tree)) fail("cannot recover the committed save in {}", display(save.committed));
+    if (!config.save_import.empty() && !save_tree_install(tree, config.save_import))
         fail("cannot import the save data from {}", display(config.save_import));
-    fs::create_directories(save.committed, ec);
+    if (!save_tree_prepare(save.committed)) fail("cannot prepare the committed save directory: {}", display(save.committed));
 }
 
 void fs_report(JsonWriter& json) {
@@ -540,7 +591,7 @@ TTYD_NATIVE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
     if (g_fs.mounts.contains(name)) return set_result(c, kMountNameAlreadyExists);
     Save& save = g_fs.save;
     if (!save.mounted) {  // the working tree starts as the committed one
-        if (!copy_tree(save.committed, save.work)) return set_result(c, kTargetNotFound);
+        if (!save_tree_copy(save.committed, save.work, false)) return set_result(c, kTargetNotFound);
         save.mounted = true;
         save.dirty.clear();
     }
@@ -553,7 +604,22 @@ TTYD_NATIVE(_ZN2nn2fs7UnmountEPKc) {
     const char* name = arg_ptr<const char>(c, 0);
     if (name) {
         std::lock_guard lock(g_fs.lock);
-        if (g_fs.mounts.erase(name)) return;
+        const auto it = g_fs.mounts.find(name);
+        if (it != g_fs.mounts.end()) {
+            const auto mount = it->second;
+            g_fs.mounts.erase(it);
+            mount->active = false;
+            for (auto& file : g_fs.files)
+                if (file && file->mount == mount) file.reset();
+            for (auto& dir : g_fs.dirs)
+                if (dir && dir->mount == mount) dir.reset();
+            if (mount->kind == Kind::Save && std::none_of(g_fs.mounts.begin(), g_fs.mounts.end(), [](const auto& row) { return row.second->kind == Kind::Save; })) {
+
+                g_fs.save.mounted = false;
+                g_fs.save.dirty.clear();
+            }
+            return;
+        }
     }
     ++g_fs.forwarded;
     TTYD_CALL_ORIGINAL(c, _ZN2nn2fs7UnmountEPKc);
@@ -569,9 +635,10 @@ TTYD_NATIVE(_ZN2nn2fs6CommitEPKc) {
     }
     if (mount->kind == Kind::Rom) return set_result(c, 0);  // nothing to commit
     std::lock_guard lock(g_fs.lock);
+    if (!mount->active) return set_result(c, kTargetNotFound);
     Save& save = g_fs.save;
     for (const auto& file : g_fs.files)
-        if (file && file->mount == mount && !file->rom && (file->mode & kOpenWrite)) file->host.flush();
+        if (file && file->mount->kind == Kind::Save && (file->mode & kOpenWrite) && !file->host.flush()) return set_result(c, kTargetNotFound);
     // The working tree is copied and flushed, marked whole, and swapped in by two renames (save_tree.h): a stop at any point leaves the old save or the new one.
     if (!save_tree_commit({save.committed, save.work, save.next, save.previous})) return set_result(c, kUsableSpaceNotEnough);
     save.dirty.clear();
@@ -588,6 +655,7 @@ TTYD_NATIVE(_ZN2nn2fs16GetFreeSpaceSizeEPlPKc) {
         FORWARD(_ZN2nn2fs16GetFreeSpaceSizeEPlPKc);
     }
     std::lock_guard lock(g_fs.lock);
+    if (!mount->active) return set_result(c, kTargetNotFound);
     s64 free_bytes = 0;
     if (mount->kind == Kind::Save) {
         const u64 used = save_used_blocks() * kSaveBlock;
@@ -628,14 +696,18 @@ TTYD_NATIVE(_ZN2nn2fs10CreateFileEPKcl) {
     std::lock_guard lock(g_fs.lock);
     if (path.rel.empty() || entry_kind(path) != 0) return set_result(c, kPathAlreadyExists);
     if (!parent_is_directory(path)) return set_result(c, kPathNotFound);
+    DirtyBlocks next;
     const u64 blocks = (static_cast<u64>(size) + kSaveBlock - 1) / kSaveBlock;
-    if ((save_used_blocks() + blocks) * kSaveBlock > g_fs.save.size || !journal_blocks(path.rel, 0, static_cast<u64>(size))) return set_result(c, kUsableSpaceNotEnough);
-    {
-        std::ofstream created(save_path(path.rel), std::ios::binary);  // a new, empty file; HostFile does the sizing
-        if (!created) return set_result(c, kPathNotFound);
-    }
+    if ((save_used_blocks() + blocks) * kSaveBlock > g_fs.save.size || !journal_blocks(next, path.rel, 0, static_cast<u64>(size))) return set_result(c, kUsableSpaceNotEnough);
     HostFile file;
-    if (!file.open(save_path(path.rel), true) || !file.resize(static_cast<u64>(size))) return set_result(c, kUsableSpaceNotEnough);
+    if (!file.open(save_path(path.rel), true, true)) return set_result(c, kPathNotFound);
+    if (!file.resize(static_cast<u64>(size))) {
+        file.close();
+        std::error_code ignored;
+        fs::remove(save_path(path.rel), ignored);
+        return set_result(c, kUsableSpaceNotEnough);
+    }
+    g_fs.save.dirty.swap(next);
     set_result(c, 0);
 }
 
@@ -705,9 +777,9 @@ TTYD_NATIVE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
         } else if (!file->host.open(save_path(path.rel), (mode & kOpenWrite) != 0)) {
             return set_result(c, kPathNotFound);
         }
+        ++g_fs.opens;
+        *arg_ptr<u64>(c, 0) = add_handle(g_fs.files, std::move(file), kFileTag);
     }
-    ++g_fs.opens;
-    *arg_ptr<u64>(c, 0) = add_handle(g_fs.files, std::move(file), kFileTag);
     set_result(c, 0);
 }
 
@@ -754,6 +826,7 @@ u32 read_native(const File& file, s64 offset, u8* out, u64 size, bool exact, u64
 TTYD_NATIVE(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm) {
     const std::shared_ptr<File> file = file_of(arg(c, 0));
     if (!file) {
+        if ((arg(c, 0) & kTagMask) == kFileTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm);
     }
@@ -766,6 +839,7 @@ TTYD_NATIVE(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm) {
 TTYD_NATIVE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm) {
     const std::shared_ptr<File> file = file_of(arg(c, 1));
     if (!file) {
+        if ((arg(c, 1) & kTagMask) == kFileTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm);
     }
@@ -781,6 +855,7 @@ TTYD_NATIVE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm) {
 TTYD_NATIVE(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE) {
     const std::shared_ptr<File> file = file_of(arg(c, 0));
     if (!file) {
+        if ((arg(c, 0) & kTagMask) == kFileTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE);
     }
@@ -793,17 +868,27 @@ TTYD_NATIVE(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE) {
     if (!data && size) return set_result(c, kNullptrArgument);
     std::lock_guard lock(file->lock);
     std::lock_guard fs_lock(g_fs.lock);
+    if (!file->mount->active) return set_result(c, kTargetNotFound);
     const u64 length = file->host.size(), end = static_cast<u64>(offset) + size;
+    if (end < static_cast<u64>(offset) || end > INT64_MAX) return set_result(c, kInvalidSize);
     if (end > length) {
         if (!(file->mode & kOpenAppend)) return set_result(c, kFileExtensionWithoutOpenModeAllowAppend);
         const u64 grown = (end + kSaveBlock - 1) / kSaveBlock - (length + kSaveBlock - 1) / kSaveBlock;
         if ((save_used_blocks() + grown) * kSaveBlock > g_fs.save.size) return set_result(c, kUsableSpaceNotEnough);
     }
-    if (!journal_blocks(file->rel, static_cast<u64>(offset), size)) return set_result(c, kUsableSpaceNotEnough);
+    DirtyBlocks next;
+    if (!journal_blocks(next, file->rel, static_cast<u64>(offset), size)) return set_result(c, kUsableSpaceNotEnough);
     if (end > length && !file->host.resize(end)) return set_result(c, kUsableSpaceNotEnough);
-    if (size && !file->host.write(static_cast<u64>(offset), data, size)) return set_result(c, kUsableSpaceNotEnough);
+    u64 written = 0;
+    if (size && !file->host.write(static_cast<u64>(offset), data, size, written)) {
+        const bool restored = end <= length || file->host.resize(length);
+        if (restored) journal_blocks(next, file->rel, static_cast<u64>(offset), std::min(written, length > static_cast<u64>(offset) ? length - offset : 0));
+        g_fs.save.dirty.swap(next);
+        return set_result(c, kUsableSpaceNotEnough);
+    }
+    g_fs.save.dirty.swap(next);
     g_fs.save.bytes_written += size;
-    if (option & 1) file->host.flush();
+    if ((option & 1) && !file->host.flush()) return set_result(c, kTargetNotFound);
     set_result(c, 0);
 }
 
@@ -811,11 +896,12 @@ TTYD_NATIVE(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE) {
 TTYD_NATIVE(_ZN2nn2fs9FlushFileENS0_10FileHandleE) {
     const std::shared_ptr<File> file = file_of(arg(c, 0));
     if (!file) {
+        if ((arg(c, 0) & kTagMask) == kFileTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs9FlushFileENS0_10FileHandleE);
     }
     std::lock_guard lock(file->lock);
-    if (!file->rom && (file->mode & kOpenWrite)) file->host.flush();
+    if (!file->rom && (file->mode & kOpenWrite) && !file->host.flush()) return set_result(c, kTargetNotFound);
     set_result(c, 0);
 }
 
@@ -823,6 +909,7 @@ TTYD_NATIVE(_ZN2nn2fs9FlushFileENS0_10FileHandleE) {
 TTYD_NATIVE(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE) {
     const std::shared_ptr<File> file = file_of(arg(c, 1));
     if (!file) {
+        if ((arg(c, 1) & kTagMask) == kFileTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE);
     }
@@ -835,6 +922,7 @@ TTYD_NATIVE(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE) {
 TTYD_NATIVE(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl) {
     const std::shared_ptr<File> file = file_of(arg(c, 0));
     if (!file) {
+        if ((arg(c, 0) & kTagMask) == kFileTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl);
     }
@@ -843,12 +931,16 @@ TTYD_NATIVE(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl) {
     if (size < 0) return set_result(c, kInvalidSize);
     std::lock_guard lock(file->lock);
     std::lock_guard fs_lock(g_fs.lock);
+    if (!file->mount->active) return set_result(c, kTargetNotFound);
     const u64 length = file->host.size();
+    DirtyBlocks next;
     if (static_cast<u64>(size) > length) {
         const u64 grown = (static_cast<u64>(size) + kSaveBlock - 1) / kSaveBlock - (length + kSaveBlock - 1) / kSaveBlock;
-        if ((save_used_blocks() + grown) * kSaveBlock > g_fs.save.size || !journal_blocks(file->rel, length, static_cast<u64>(size) - length)) return set_result(c, kUsableSpaceNotEnough);
+        if ((save_used_blocks() + grown) * kSaveBlock > g_fs.save.size || !journal_blocks(next, file->rel, length, static_cast<u64>(size) - length)) return set_result(c, kUsableSpaceNotEnough);
     }
-    set_result(c, file->host.resize(static_cast<u64>(size)) ? 0 : kUsableSpaceNotEnough);
+    if (!file->host.resize(static_cast<u64>(size))) return set_result(c, kUsableSpaceNotEnough);
+    if (static_cast<u64>(size) > length) g_fs.save.dirty.swap(next);
+    set_result(c, 0);
 }
 
 // void CloseFile(FileHandle)
@@ -881,9 +973,10 @@ TTYD_NATIVE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
     {
         std::lock_guard lock(g_fs.lock);
         if (entry_kind(path) != 1) return set_result(c, kPathNotFound);
+        directory->mount = path.mount;
         directory->entries = list_directory(path, mode);
+        *arg_ptr<u64>(c, 0) = add_handle(g_fs.dirs, std::move(directory), kDirTag);
     }
-    *arg_ptr<u64>(c, 0) = add_handle(g_fs.dirs, std::move(directory), kDirTag);
     set_result(c, 0);
 }
 
@@ -891,6 +984,7 @@ TTYD_NATIVE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
 TTYD_NATIVE(_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl) {
     const std::shared_ptr<Directory> directory = dir_of(arg(c, 2));
     if (!directory) {
+        if ((arg(c, 2) & kTagMask) == kDirTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl);
     }
@@ -916,6 +1010,7 @@ TTYD_NATIVE(_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHand
 TTYD_NATIVE(_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE) {
     const std::shared_ptr<Directory> directory = dir_of(arg(c, 1));
     if (!directory) {
+        if ((arg(c, 1) & kTagMask) == kDirTag) return set_result(c, kTargetNotFound);
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE);
     }

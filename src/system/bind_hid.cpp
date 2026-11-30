@@ -54,7 +54,8 @@ struct Hid {
     u32 supported_ids[16] = {};
     u32 supported_id_count = 0;
     u32 joy_hold_type = 0;
-    NpadValues values;
+    NpadValues pending, sample;
+    u64 sample_number = 0;
     u64 start_tick = 0;  // CNTPCT when InitializeNpad ran
     std::atomic<u64> state_reads{0}, vibration_devices_initialized{0}, vibration_sends{0}, vibration_values{0};
     float last_vibration[4] = {};
@@ -79,16 +80,24 @@ u32 visible_style(u32 id) {
 }
 
 // Fills one state structure (all three styles share the layout) for the style the caller asked for.
+void latch_sample() {
+    const u64 number = (guest_cntpct() - g_hid.start_tick) / kSamplePeriodTicks + 1;
+    if (number != g_hid.sample_number) {
+        g_hid.sample = g_hid.pending;
+        g_hid.sample_number = number;
+    }
+}
+
 void fill_state(u8* out, u32 id, u32 style) {
     std::memset(out, 0, 40);
     std::lock_guard lock(g_hid.lock);
     if (!(visible_style(id) & style)) return;
-    const s64 sampling = static_cast<s64>((guest_cntpct() - g_hid.start_tick) / kSamplePeriodTicks + 1);
+    latch_sample();
     const u32 attributes = style == kStyleHandheld ? kAttrHandheld : kAttrConnected;
-    std::memcpy(out + 0, &sampling, 8);
-    std::memcpy(out + 8, &g_hid.values.buttons, 8);
-    std::memcpy(out + 16, g_hid.values.stick_l, 8);
-    std::memcpy(out + 24, g_hid.values.stick_r, 8);
+    std::memcpy(out + 0, &g_hid.sample_number, 8);
+    std::memcpy(out + 8, &g_hid.sample.buttons, 8);
+    std::memcpy(out + 16, g_hid.sample.stick_l, 8);
+    std::memcpy(out + 24, g_hid.sample.stick_r, 8);
     std::memcpy(out + 32, &attributes, 4);
     ++g_hid.state_reads;
 }
@@ -97,7 +106,8 @@ void fill_state(u8* out, u32 id, u32 style) {
 
 void hid_set_npad_values(const NpadValues& values) {
     std::lock_guard lock(g_hid.lock);
-    g_hid.values = values;
+    if (g_hid.npad_initialized) latch_sample();
+    g_hid.pending = values;
 }
 
 void hid_report(JsonWriter& json) {

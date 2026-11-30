@@ -1,0 +1,68 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant, std430) uniform Copy {
+    Words guest, depth, stencil;
+    uint width, height, count, rowLength, imageHeight;
+    uint guest24, host24, toImage;
+} p;
+
+// A D24 fraction repeats its 24 bits after the binary point. Once normalized, the
+// repeated tail contributes more than half a binary32 ULP, so round the significand up.
+uint d24ToFloatBits(uint z) {
+    if (z == 0) return 0;
+    uint top = uint(findMSB(z));
+    uint significand = z << (23u - top);
+    return ((top + 103u) << 23) + (significand & 0x7fffffu) + 1u;
+}
+
+// Round the exact product with 0xffffff once, including values halfway between integers.
+uint floatBitsToD24(uint bits) {
+    float z = uintBitsToFloat(bits);
+    if (!(z > 0.0)) return 0;
+    if (z >= 1.0) return 0xffffffu;
+    uint exponent = bits >> 23;
+    if (exponent < 102u) return 0;
+    uint shift = 150u - exponent;
+    uint64_t product = uint64_t((bits & 0x7fffffu) | 0x800000u) * 0xffffffu;
+    uint64_t whole = product >> shift;
+    uint64_t halfStep = uint64_t(1) << (shift - 1u);
+    return uint((product + halfStep - 1u + (whole & 1u)) >> shift);
+}
+
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (group >= (p.count - 1) / 256 + 1) return;
+    uint quartet = group * 64 + gl_LocalInvocationID.x;
+    uint first = quartet * 4;
+    if (first >= p.count) return;
+    uint stencils = p.toImage != 0 ? 0 : p.stencil.w[quartet];
+    for (uint lane = 0; lane < min(4u, p.count - first); ++lane) {
+        uint i = first + lane;
+        uint y = i / p.width;
+        uint64_t row = uint64_t(y / p.height) * p.imageHeight + y % p.height;
+        uint64_t pixel = row * p.rowLength + i % p.width;
+        Words packedPixel = Words(uint64_t(p.guest) + pixel * (p.guest24 != 0 ? 4u : 8u));
+        if (p.toImage != 0) {
+            uint packed = packedPixel.w[0];
+            uint z = p.guest24 != 0 ? packed >> 8 : packed;
+            if (p.guest24 != 0 && p.host24 == 0) z = d24ToFloatBits(z);
+            p.depth.w[i] = z;
+            uint s = p.guest24 != 0 ? packed : packedPixel.w[1];
+            stencils |= (s & 255) << (lane * 8);
+        } else {
+            uint z = p.depth.w[i], s = (stencils >> (lane * 8)) & 255;
+            if (p.guest24 != 0) {
+                if (p.host24 == 0) z = floatBitsToD24(z);
+                packedPixel.w[0] = (z << 8) | s;
+            } else {
+                packedPixel.w[0] = z;
+                packedPixel.w[1] = s;
+            }
+        }
+    }
+    if (p.toImage != 0) p.stencil.w[quartet] = stencils;
+}

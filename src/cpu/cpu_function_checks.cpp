@@ -158,18 +158,17 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
 
     // The writable memory of every module: Unicorn records the stores into it, and a snapshot catches any other write.
     std::vector<Writable> writable;
-    u64 watch_begin = ~u64{0}, watch_end = 0;
+
     for (size_t i = 0; i < tables.module_count; ++i) {
         const GuestModuleInfo& m = tables.modules[i];
         Writable w;
         w.begin = m.base + m.data_offset;
         w.size = page_up(m.data_size + m.bss_size);
+        if (!w.size) continue;
         w.pristine.assign(host(w.begin), host(w.begin) + w.size);
-        watch_begin = std::min(watch_begin, w.begin);
-        watch_end = std::max(watch_end, w.begin + w.size - 1);
+        oracle.watch_stores(w.begin, w.begin + w.size - 1);
         writable.push_back(std::move(w));
     }
-    oracle.watch_stores(watch_begin, watch_end);
 
     const std::vector<u64> chosen = choose_functions(tables, tests, filter);
     const u32 cases_per_function = filter.cases != 0 ? filter.cases : kCasesPerFunction;
@@ -178,8 +177,7 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
     std::vector<FailingFunction> failing;
     std::map<std::string, u64> skipped_by;
     std::vector<u64> limit_functions;
-    u64 functions_run = 0, cases = 0, result_mismatches = 0, flag_mismatches = 0, known_flag_cases = 0, stray_writes = 0, rejected = 0, skipped = 0, limit_hits = 0, stores_checked = 0;
-    std::vector<u64> rule_hits(flag_rules().size(), 0);
+    u64 functions_run = 0, cases = 0, result_mismatches = 0, flag_mismatches = 0, stray_writes = 0, rejected = 0, skipped = 0, limit_hits = 0, stores_checked = 0;
     CaseProfile report_profile;  // for describe_input: the argument registers and the first vector registers
     report_profile.x_used = 0xFF;
     report_profile.v_used = 0x3;
@@ -272,8 +270,7 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
             Context translated = in;
             cpu_thread_init(translated);
             guest_fpsr_write(translated, in.fpsr);
-            stop_set_current_context(&translated);
-            fn(translated);
+            run_with_context(fn, translated);
             translated.fpsr = guest_fpsr_read(translated);
             _mm_setcsr(0x1F80);
             translated.jump_target = reference.jump_target;  // the pc is the sentinel on both sides; a translated function leaves other data there
@@ -302,32 +299,31 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
             }
             undo_globals();
             restore_buffers();
+            // Anything that changed outside the stores Unicorn saw is a write the translated code made on its own.
+            u64 stray_pages = 0, first_stray = 0;
+            for (Writable& w : writable) {
+                if (std::memcmp(host(w.begin), w.pristine.data(), w.size) == 0) continue;
+                for (u64 page = 0; page < w.size; page += 0x1000) {
+                    if (std::memcmp(host(w.begin + page), w.pristine.data() + page, 0x1000) == 0) continue;
+                    if (stray_pages++ == 0) first_stray = w.begin + page;
+                    std::memcpy(host(w.begin + page), w.pristine.data() + page, 0x1000);
+                }
+            }
+            if (stray_pages) {
+                stray_writes += stray_pages;
+                diff.results.push_back(std::format("translated-only writes in {} module pages, first at {}", stray_pages, hex64(first_stray)));
+            }
             if (!diff.results.empty()) {
                 ++result_mismatches, ++record.result_mismatches;
                 if (record.examples.size() < kExamplesPerFunction) record.examples.push_back({n, "result", describe_input(report_profile, in), diff.results});
             }
             if (!diff.flags.empty()) {
-                if (flag_differences_known(nullptr, in, diff, rule_hits)) {
-                    ++known_flag_cases;
-                } else {
-                    ++flag_mismatches, ++record.flag_mismatches;
-                    if (record.examples.size() < kExamplesPerFunction) record.examples.push_back({n, "flags", describe_input(report_profile, in), diff.flags});
-                }
+                ++flag_mismatches, ++record.flag_mismatches;
+                if (record.examples.size() < kExamplesPerFunction) record.examples.push_back({n, "flags", describe_input(report_profile, in), diff.flags});
             }
         }
         record.cases = compared;
         functions_run += compared != 0;
-        // Anything that changed outside the stores Unicorn saw is a write the translated code made on its own.
-        for (Writable& w : writable) {
-            if (std::memcmp(host(w.begin), w.pristine.data(), w.size) == 0) continue;
-            for (u64 page = 0; page < w.size; page += 0x1000) {
-                if (std::memcmp(host(w.begin + page), w.pristine.data() + page, 0x1000) == 0) continue;
-                ++stray_writes;
-                ++record.result_mismatches;
-                if (record.examples.size() < kExamplesPerFunction) record.examples.push_back({0, "result", "", {std::format("a write to module memory at {} (page) that Unicorn did not make", hex64(w.begin + page))}});
-                std::memcpy(host(w.begin + page), w.pristine.data() + page, 0x1000);
-            }
-        }
         if (record.result_mismatches != 0 || record.flag_mismatches != 0 || !record.examples.empty()) failing.push_back(std::move(record));
     }
 
@@ -338,13 +334,8 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
     result.field("cases_per_function", cases_per_function).field("instruction_limit", kInstructionLimit);
     result.field("result_mismatches", result_mismatches).field("flag_mismatches", flag_mismatches).field("stray_writes", stray_writes);
     result.field("oracle_rejected", rejected).field("skipped", skipped).field("instruction_limit_hits", limit_hits).field("global_stores_compared", stores_checked);
-    result.field("flag_cases_accepted", known_flag_cases).field("functions_replaced_by_native_code", native_skipped);
-    result.key("accepted_flag_differences").begin_array();
-    for (size_t k = 0; k < flag_rules().size(); ++k) {
-        const FlagRule& rule = flag_rules()[k];
-        result.begin_object().field("difference", rule.difference).field("when", rule.when).field("cases", rule_hits[k]).end_object();
-    }
-    result.end_array();
+    result.field("flag_cases_accepted", u64{0}).field("functions_replaced_by_native_code", native_skipped);
+    result.key("accepted_flag_differences").begin_array().end_array();
     result.key("skipped_by").begin_object();
     for (const auto& [why, n] : skipped_by) result.field(why, n);
     result.end_object();

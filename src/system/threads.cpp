@@ -9,6 +9,7 @@
 // commits it only as it is touched, so the reservation costs address space and no private memory.
 
 #include <algorithm>
+#include <bit>
 
 #include "common/time_scale.h"
 #include "cpu/arena.h"
@@ -28,8 +29,9 @@ constexpr u32 kCoreMaskAll = 0x7;  // the NPDM allows cores 0 to 2
 constexpr s32 kLowestPriority = 59, kHighestPriority = 28;
 constexpr u32 kEntryReturned = 0;  // runtime entry 0: x30 of a thread's entry function
 
-std::vector<std::shared_ptr<KThread>> g_threads;  // by id - 1; under the kernel lock
-u64 g_live_threads = 0;
+std::vector<std::weak_ptr<KThread>> g_threads;  // diagnostics never own a thread
+u64 g_created = 0;
+std::atomic<u64> g_live_threads{0};
 thread_local KThread* t_current = nullptr;
 
 void entry_returned(Context& c) { guest_stop(c, StopReason::NoReturnReturned, c.x[30], 0, "a guest thread's entry function returned"); }
@@ -52,31 +54,26 @@ bool priority_allowed(s32 priority) { return priority >= kHighestPriority && pri
 // The thread object, its handle and its host thread (not started).
 std::shared_ptr<KThread> make_thread(u64 entry, u64 arg, u64 stack_top, s32 priority, s32 ideal_core, u32* handle_out, Context& caller, u32* error) {
     auto thread = std::make_shared<KThread>();
-    bool over_limit = false;
-    {
-        std::lock_guard lock(kernel_lock());
-        over_limit = g_live_threads >= kMaxGuestThreads;
-        if (!over_limit) {
-            const u32 handle = handle_create(thread);
-            if (handle == 0) {
-                *error = result::kOutOfHandles;
-                return nullptr;
-            }
-            thread->id = g_threads.size() + 1;
-            g_threads.push_back(thread);
-            ++g_live_threads;
-            *handle_out = handle;
-        }
+    thread->tls = memory_alloc_tls();
+    if (!thread->tls) { *error = result::kOutOfResource; return nullptr; }
+    std::unique_lock lock(kernel_lock());
+    if (g_live_threads.load() >= kMaxGuestThreads) {
+        lock.unlock();
+        guest_stop(caller, StopReason::ThreadLimit, caller.x[30], kMaxGuestThreads, "more than 64 guest threads");
     }
-    // (Stopping runs the report, which takes the kernel lock: never from inside it.)
-    if (over_limit) guest_stop(caller, StopReason::ThreadLimit, caller.x[30], kMaxGuestThreads, "more than 64 guest threads");
+    *handle_out = handle_create(thread);
+    if (!*handle_out) { *error = result::kOutOfHandles; return nullptr; }
+    thread->id = ++g_created;
+    ++g_live_threads;
+    std::erase_if(g_threads, [](const auto& weak) { return weak.expired(); });
+    g_threads.emplace_back(thread);
     thread->entry = entry;
     thread->arg = arg;
     thread->stack_top = stack_top;
+    thread->base_priority = priority;
     thread->priority.store(priority);
     thread->ideal_core.store(ideal_core);
-    thread->core_mask.store(kCoreMaskAll);
-    thread->tls = memory_alloc_tls();
+    thread->core_mask.store(u64{1} << ideal_core);
     thread->ctx = {};
     thread->ctx.sp = stack_top;
     thread->ctx.tpidrro_el0 = thread->tls;
@@ -87,9 +84,11 @@ std::shared_ptr<KThread> make_thread(u64 entry, u64 arg, u64 stack_top, s32 prio
     return thread;
 }
 
-bool start_host_thread(KThread& thread) {
-    thread.state.store(ThreadState::Created, std::memory_order_release);
-    return host_thread_start(host_main, &thread, kHostStackBytes, thread.host);
+bool start_host_thread(KThread& thread) {  // kernel lock held until the native handle is published
+    thread.execution = thread.shared_from_this();
+    if (host_thread_start(host_main, &thread, kHostStackBytes, thread.host)) return true;
+    thread.execution.reset();
+    return false;
 }
 
 u32 create_thread(Context& c) {
@@ -110,10 +109,8 @@ u32 create_thread(Context& c) {
 u32 start_thread(u32 handle) {
     const auto thread = handle_get_thread(handle);
     if (!thread) return result::kInvalidHandle;
-    {
-        std::lock_guard lock(kernel_lock());
-        if (thread->state.load() != ThreadState::Created || thread->host.handle) return result::kInvalidState;
-    }
+    std::lock_guard lock(kernel_lock());
+    if (thread->state.load() != ThreadState::Created || thread->execution || thread->host.handle) return result::kInvalidState;
     if (!start_host_thread(*thread)) return result::kOutOfResource;
     ++g_progress;
     return result::kSuccess;
@@ -128,7 +125,11 @@ u32 start_thread(u32 handle) {
     // Whoever waits on this thread (WaitSynchronization) is woken by the check every waiter makes.
     sync_objects_changed();
     ++g_progress;
+    auto execution = std::move(t->execution);
     lock.unlock();
+    stop_set_current_context(nullptr);
+    t_current = nullptr;
+    execution.reset();
     host_thread_exit();
 }
 
@@ -143,9 +144,10 @@ u32 sleep_thread(s64 nanoseconds) {
 u32 set_core_mask(u32 handle, s32 ideal, u64 mask) {
     const auto thread = handle_get_thread(handle);
     if (!thread) return result::kInvalidHandle;
+    std::lock_guard lock(kernel_lock());
     if (ideal == -2) {
         ideal = kernel_config().main_core;
-        mask = kCoreMaskAll;
+        mask = u64{1} << ideal;
     } else if (ideal == -3) {
         ideal = thread->ideal_core.load();
     } else if (ideal != -1 && (ideal < 0 || ideal > 2)) {
@@ -160,23 +162,30 @@ u32 set_core_mask(u32 handle, s32 ideal, u64 mask) {
 
 }  // namespace
 
+KThread::~KThread() {
+    if (id && state.load() == ThreadState::Created) --g_live_threads;
+    if (tls) memory_free_tls(tls);
+    host_thread_close(host);
+}
+
 KThread* current_thread() { return t_current; }
 
 std::shared_ptr<KThread> thread_by_id(u64 id) {
     std::lock_guard lock(kernel_lock());
-    return id >= 1 && id <= g_threads.size() ? g_threads[id - 1] : nullptr;
+    for (const auto& weak : g_threads) if (auto thread = weak.lock(); thread && thread->id == id) return thread;
+    return {};
 }
 
 u64 thread_count() {
     std::lock_guard lock(kernel_lock());
-    return g_threads.size();
+    return g_created;
 }
 
 void threads_for_each(const std::function<void(KThread&)>& visit) {
     std::vector<std::shared_ptr<KThread>> copy;
     {
         std::lock_guard lock(kernel_lock());
-        copy = g_threads;
+        for (const auto& weak : g_threads) if (auto t = weak.lock()) copy.push_back(std::move(t));
     }
     for (const auto& t : copy) visit(*t);
 }
@@ -192,6 +201,7 @@ std::shared_ptr<KThread> thread_create_main(u64 entry_address, u64 stack_top) {
     if (!thread) fail("cannot create the main thread (result 0x{:x})", error);
     thread->ctx.x[0] = 0;
     thread->ctx.x[1] = handle;
+    std::lock_guard lock(kernel_lock());
     if (!start_host_thread(*thread)) fail("cannot start the main thread");
     return thread;
 }
@@ -214,7 +224,7 @@ void thread_svc(Context& c, u32 number, u64 site) {
             if (!thread) c.x[0] = result::kInvalidHandle;
             else if (priority < 0 || priority > 63 || !priority_allowed(priority)) c.x[0] = result::kInvalidPriority;
             else {
-                thread->priority.store(priority);
+                sync_set_priority(*thread, priority);
                 c.x[0] = result::kSuccess;
             }
             break;
@@ -222,17 +232,25 @@ void thread_svc(Context& c, u32 number, u64 site) {
         case 0x0E: {  // GetThreadCoreMask(_, _, handle) -> result, ideal core, affinity mask
             const auto thread = handle_get_thread(static_cast<u32>(c.x[2]));
             c.x[0] = thread ? result::kSuccess : result::kInvalidHandle;
+            std::lock_guard lock(kernel_lock());
             c.x[1] = thread ? static_cast<u64>(static_cast<s64>(thread->ideal_core.load())) : 0;
             c.x[2] = thread ? thread->core_mask.load() : 0;
             break;
         }
         case 0x0F: c.x[0] = set_core_mask(static_cast<u32>(c.x[0]), static_cast<s32>(c.x[1]), c.x[2]); break;
-        case 0x10: {  // GetCurrentProcessorNumber: the ideal core when there is one, else core 0 (the host decides where threads run)
+        case 0x10: {  // GetCurrentProcessorNumber chooses one of the thread's allowed guest cores.
+            std::lock_guard lock(kernel_lock());
             const s32 ideal = current_thread() ? current_thread()->ideal_core.load() : 0;
-            c.x[0] = ideal >= 0 ? static_cast<u64>(ideal) : 0;
+            c.x[0] = ideal >= 0 ? static_cast<u64>(ideal) : std::countr_zero(current_thread()->core_mask.load());
             break;
         }
-        case 0x24: c.x[1] = 0x57; c.x[0] = result::kSuccess; break;  // GetProcessId(_, handle): the one process's id
+        case 0x24: {
+            const auto object = handle_get(static_cast<u32>(c.x[1]));
+            const bool valid = object && (object->type == KObject::Type::Thread || object->type == KObject::Type::Process);
+            c.x[0] = valid ? result::kSuccess : result::kInvalidHandle;
+            c.x[1] = valid ? 0x57 : 0;
+            break;
+        }
         case 0x25: {  // GetThreadId(_, handle) -> result, id
             const auto thread = handle_get_thread(static_cast<u32>(c.x[1]));
             c.x[0] = thread ? result::kSuccess : result::kInvalidHandle;

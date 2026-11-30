@@ -220,7 +220,7 @@ bool parse_u64(std::string_view text, u64& out) {
 
 bool parse_double(std::string_view text, double& out) {
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
-    return ec == std::errc() && end == text.data() + text.size();
+    return ec == std::errc() && end == text.data() + text.size() && std::isfinite(out);
 }
 
 // One stick value: a fraction from -1 to 1 (a '.', or magnitude 1 or less), or an integer from -32767 to 32767.

@@ -20,6 +20,7 @@
 #include "cpu/dispatch.h"
 #include "cpu/service_entries.h"
 #include "graphics/astc.h"
+#include "graphics/texel.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_checks.h"
@@ -238,7 +239,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         u64 offset = 0, size = 0;
     };
     u64 texture_next = 0, target_next = 0;
-    auto make_texture = [&](u64 pool, u64& next, u32 target, u32 format, u32 w, u32 h, u32 d, u32 levels, u32 flags) -> Made {
+    auto make_texture = [&](u64 pool, u64& next, u32 target, u32 format, u32 w, u32 h, u32 d, u32 levels, u32 flags, u32 stride = 0) -> Made {
         call(c, "TextureBuilderSetDefaults", {texture_builder});
         call(c, "TextureBuilderSetDevice", {texture_builder, device});
         call(c, "TextureBuilderSetTarget", {texture_builder, target});
@@ -246,6 +247,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         if (target == 2 || target == 4) call(c, "TextureBuilderSetSize3D", {texture_builder, w, h, d});
         else call(c, "TextureBuilderSetSize2D", {texture_builder, w, h});
         call(c, "TextureBuilderSetLevels", {texture_builder, levels});
+        if (stride) call(c, "TextureBuilderSetStride", {texture_builder, stride});
         call(c, "TextureBuilderSetFlags", {texture_builder, flags});
         const u64 size = call(c, "TextureBuilderGetStorageSize", {texture_builder}), alignment = std::max<u64>(call(c, "TextureBuilderGetStorageAlignment", {texture_builder}), 0x1000);
         const NvnPool* p = nvn_object_at<NvnPool>(pool);
@@ -284,6 +286,56 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         {"R8 3D 40x40x40, 4 levels", 2, 1, 40, 40, 40, 4},
     };
     constexpr u64 kOutput = 0x40000;  // where the read-back of a case begins in the second data pool
+    {
+        u64 offset = 0;
+        Made linear = make_texture(pool_texture, offset, 1, 37, 8, 8, 1, 1, 0x10, 64);
+        offset = 0;
+        Made srgb = make_texture(pool_texture, offset, 1, 56, 8, 8, 1, 1, 0x10, 64);
+        offset = 0;
+        Made padded = make_texture(pool_texture, offset, 1, 37, 8, 8, 1, 1, 0x10, 128);
+        bool formats = false, strides = false;
+        if (linear.texture && srgb.texture && padded.texture) {
+            VkViewInfo view{};
+            view.sampled = true;
+            auto& image = vk_texture_image(*linear.texture);
+            formats = &vk_texture_image(*srgb.texture) == &image && vk_texture_view(*linear.texture, view) != vk_texture_view(*srgb.texture, view);
+            strides = &vk_texture_image(*padded.texture) != &image;
+        }
+        check("UNORM and sRGB aliases share storage and use distinct default views", formats);
+        check("linear textures with different row pitches have separate images", strides);
+        for (const Made& m : {linear, srgb, padded}) if (m.texture) call(c, "TextureFinalize", {m.storage});
+    }
+    // The first destination write covers a whole mip, while another mip still needs its pool contents.
+    for (bool host_visible : {false, true}) {
+        u64 offset = 0;
+        Made m = make_texture(host_visible ? pool_texture : pool_none, offset, 1, 37, 8, 8, 1, 2, 0);
+        bool correct = m.texture != nullptr;
+        if (correct) {
+            u8* original = bytes_at((host_visible ? texture_memory : none_memory) + m.offset);
+            if (host_visible) fill_random(original, m.size, 17);
+            const float red[4]{1, 0, 0, 1};
+            std::memcpy(bytes_at(color_storage), red, sizeof red);
+            run([&] {
+                call(c, "CommandBufferSetCopyRowStride", {cmd, 0});
+                call(c, "CommandBufferSetCopyImageStride", {cmd, 0});
+                set_view_level(1);
+                set_region({0, 0, 0, 4, 4, 1});
+                call(c, "CommandBufferClearTexture", {cmd, m.storage, view_storage, region_storage, color_storage, 0xF});
+                call(c, "CommandBufferClearBuffer", {cmd, m.texture->pool->gpu_base + 0x18000, 4, 0x12345678});
+                call(c, "CommandBufferCopyTextureToBuffer", {cmd, m.storage, view_storage, region_storage, gpu_b + kOutput + 256, 0});
+                set_view_level(0);
+                set_region({0, 0, 0, 8, 8, 1});
+                call(c, "CommandBufferCopyTextureToBuffer", {cmd, m.storage, view_storage, region_storage, gpu_b + kOutput, 0});
+            });
+            const u8* out = bytes_at(data_b + kOutput);
+            for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 32; ++x)
+                correct &= out[y * 32 + x] == original[nvn_block_linear_offset(1, 37, 8, 8, 1, 0, x, y, 0)];
+            const auto* mip = reinterpret_cast<const u32*>(out + 256);
+            correct &= std::all_of(mip, mip + 16, [](u32 pixel) { return pixel == 0xFF0000FF; });
+            call(c, "TextureFinalize", {m.storage});
+        }
+        check(host_visible ? "first mip clear preserves both levels in a CPU-visible pool" : "first mip clear preserves both levels in a device-local pool", correct);
+    }
     for (const Case& cs : cases) {
         Made m = make_texture(pool_texture, texture_next, cs.target, cs.format, cs.w, cs.h, cs.d, cs.levels, 0);
         if (!m.texture) {
@@ -674,6 +726,44 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             } else {
                 check("ClearDepthStencil clears a D32F depth target to 0.5 on the GPU", false, "the depth texture did not initialize");
             }
+            // Use a GPU clear as an independent reference for the order of the two packed components.
+            for (u32 format : {53u, 54u}) {
+                Made ds = make_texture(pool_target, target_next, 1, format, 5, 3, 1, 1, 0x8);
+                bool correct = ds.texture != nullptr;
+                if (correct) {
+                    const u32 words = format == 53 ? 1 : 2;
+                    auto* input = reinterpret_cast<u32*>(bytes_at(data_a + 0x38000));
+                    auto* out = reinterpret_cast<u32*>(bytes_at(data_b + kOutput));
+                    for (u32 i = 0; i < 21; ++i) {
+                        input[i * words] = format == 53 ? (0x12340000 + i * 257) : std::bit_cast<u32>(float(i) / 32);
+                        if (words == 2) input[i * words + 1] = 13 + i;
+                    }
+                    std::fill_n(out, 21 * words, 0xCDCDCDCDu);
+                    auto transfer = [&](bool upload) {
+                        call(c, "CommandBufferSetCopyRowStride", {cmd, 7 * words * 4});
+                        call(c, "CommandBufferSetCopyImageStride", {cmd, 0});
+                        set_view_level(0);
+                        set_region({0, 0, 0, 5, 3, 1});
+                        if (upload) call(c, "CommandBufferCopyBufferToTexture", {cmd, gpu_a + 0x38000, ds.storage, view_storage, region_storage, 0});
+                        else call(c, "CommandBufferCopyTextureToBuffer", {cmd, ds.storage, view_storage, region_storage, gpu_b + kOutput, 0});
+                    };
+                    run([&] {
+                        call(c, "CommandBufferSetRenderTargets", {cmd, 0, 0, 0, ds.storage, 0});
+                        call(c, "CommandBufferClearDepthStencil", {cmd, 1, 0x59, 0xFF}, {1.0f});
+                        transfer(false);
+                    });
+                    for (u32 i = 0; i < 21; ++i) {
+                        bool padding = i % 7 >= 5;
+                        correct &= out[i * words] == (padding ? 0xCDCDCDCDu : format == 53 ? 0xFFFFFF59u : 0x3F800000u);
+                        if (words == 2) correct &= out[i * words + 1] == (padding ? 0xCDCDCDCDu : 0x59u);
+                    }
+                    run([&] { transfer(true); transfer(false); });
+                    for (u32 i = 0; i < 21; ++i) if (i % 7 < 5)
+                        correct &= std::equal(input + i * words, input + (i + 1) * words, out + i * words);
+                    call(c, "TextureFinalize", {ds.storage});
+                }
+                check(std::format("packed depth/stencil format {} preserves both components and row padding", format), correct);
+            }
             check("a texture that was rendered into is never uploaded from memory over what the GPU wrote", vk_texture_image(*rt.texture).rendered && vk_counter(kVcClears) > clears_before);
         }
         if (rt.texture) call(c, "TextureFinalize", {rt.storage});
@@ -730,6 +820,38 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         const u64 sync_ok = storage(128);
         call(c, "SyncInitialize", {sync_ok, device});
         check("nvnSyncWait on a sync nobody fenced times out (2) and nvnQueueFinish returns with nothing in flight", call(c, "SyncWait", {sync_ok, 10'000'000}) == 2 && (call(c, "QueueFinish", {queue}), true));
+
+        auto state = nvn_object_at<NvnSync>(sync3)->state;
+        u64 old;
+        {
+            std::lock_guard lock(state->fence_lock);
+            old = state->epoch++;
+            state->signaled.store(false);
+        }
+        nvn_sync_signal(*state, old);
+        bool correct = !state->signaled.load();
+        nvn_sync_signal(*state, old + 1);
+        check("only the current fence generation can signal a reused sync", correct && state->signaled.load());
+    }
+    {
+        const u64 spare = storage(256);
+        bool reused = true;
+        for (u32 i = 0; i < kMaxVkQueues + 2; ++i) {
+            if (!call(c, "QueueInitialize", {spare, queue_builder})) { reused = false; break; }
+            call(c, "QueueFinish", {spare});
+            call(c, "QueueFinalize", {spare});
+        }
+        check("queues can be created and retired beyond the simultaneous queue limit", reused);
+    }
+
+    {
+        const u8 bc3[]{255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255};
+        std::vector<float> rgba;
+        u32 channels;
+        texel::decode_bc(VK_FORMAT_BC3_UNORM_BLOCK, 16, bc3, 1, 1, rgba, channels);
+        check("BC3 uses four colours with either endpoint order", std::abs(rgba[0] - 2.0f / 3) < 0.005f && rgba[3] == 1);
+        texel::decode_bc(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 8, bc3 + 8, 1, 1, rgba, channels);
+        check("BC1 RGB selector three gives opaque black", rgba[0] == 0 && rgba[3] == 1);
     }
 
     // ---- the PNG writer -------------------------------------------------------------------------------------------------------------------------

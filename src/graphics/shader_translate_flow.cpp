@@ -806,45 +806,14 @@ bool Structurizer::analyse() {
             for (int p : nodes_[static_cast<size_t>(v)].preds) work.push_back(p);
         }
     }
-    // the innermost loop of each node (the smallest set containing it)
-    innermost_.assign(n, -1);
-    for (size_t v = 0; v < n; ++v)
-        for (size_t h = 0; h < n; ++h)
-            if (is_header_[h] && loop_nodes_[h].count(static_cast<int>(v)) && (innermost_[v] < 0 || loop_nodes_[h].size() < loop_nodes_[static_cast<size_t>(innermost_[v])].size())) innermost_[v] = static_cast<int>(h);
-    // the exit of each loop: the one target outside it (return stubs with one predecessor stay inside as arms)
-    loop_exit_.assign(n, -1);
-    for (size_t h = 0; h < n; ++h) {
-        if (!is_header_[h]) continue;
-        std::set<int> exits;
-        for (int v : loop_nodes_[h])
-            for (int s : nodes_[static_cast<size_t>(v)].succs()) {
-                if (loop_nodes_[h].count(s)) continue;
-                const SNode& target = nodes_[static_cast<size_t>(s)];
-                if (target.is_return && target.preds.size() == 1) continue;
-                exits.insert(s);
-            }
-        if (exits.size() > 1) return fail("a loop with two exits");
-        if (!exits.empty()) loop_exit_[h] = *exits.begin();
-    }
-    // forward predecessors (back edges removed)
-    preds_fwd_.assign(n, {});
-    for (size_t v = 0; v < n; ++v)
-        for (int s : nodes_[v].succs())
-            if (!is_back_edge(static_cast<int>(v), s)) preds_fwd_[static_cast<size_t>(s)].push_back(static_cast<int>(v));
-    // post-dominators of the graph in which break and continue edges lead to a virtual exit
+    // Post-dominators follow the whole control-flow graph. Treating a break
+    // or continue as a return loses joins after a loop, including the join
+    // of a branch that skips the loop entirely.
     const int virtual_exit = static_cast<int>(n);
     std::vector<std::vector<int>> succ_g(n + 1), pred_g(n + 1);
     for (size_t v = 0; v < n; ++v) {
-        const std::vector<int> successors = nodes_[v].succs();
-        if (successors.empty()) {
-            succ_g[v].push_back(virtual_exit);
-            continue;
-        }
-        for (int s : successors) {
-            bool leaves = is_back_edge(static_cast<int>(v), s);
-            if (!leaves && innermost_[v] >= 0 && !loop_nodes_[static_cast<size_t>(innermost_[v])].count(s)) leaves = true;
-            succ_g[v].push_back(leaves ? virtual_exit : s);
-        }
+        succ_g[v] = nodes_[v].succs();
+        if (succ_g[v].empty()) succ_g[v].push_back(virtual_exit);
     }
     for (size_t v = 0; v <= n; ++v)
         for (int s : succ_g[v])
@@ -885,6 +854,50 @@ bool Structurizer::analyse() {
             }
         }
     }
+    // Find the merge of each loop. A return with one predecessor can stay inside as an arm.
+    loop_exit_.assign(n, -1);
+    for (size_t h = 0; h < n; ++h) {
+        if (!is_header_[h]) continue;
+        std::set<int> exits;
+        for (int v : loop_nodes_[h])
+            for (int s : nodes_[static_cast<size_t>(v)].succs()) {
+                if (loop_nodes_[h].count(s)) continue;
+                const SNode& target = nodes_[static_cast<size_t>(s)];
+                if (target.is_return && target.preds.size() == 1) continue;
+                exits.insert(s);
+            }
+        // A break can do more work on its way to the common merge. The natural loop
+        // contains only blocks that can return to its header, so these arms appear
+        // to be separate exits. Keep their private arms inside the SPIR-V loop,
+        // then reconverge at the first block all the arms must reach.
+        if (exits.size() > 1) {
+            int merge = *exits.begin();
+            for (int v : exits) {
+                if (ipdom_[static_cast<size_t>(v)] < 0) return fail("a loop exit has no path to a return");
+                merge = rintersect(merge, v);
+            }
+            if (loop_nodes_[h].contains(merge)) return fail("a loop's exits re-enter its body");
+            std::vector<int> work(exits.begin(), exits.end());
+            while (!work.empty()) {
+                const int v = work.back();
+                work.pop_back();
+                if (v == merge || !loop_nodes_[h].insert(v).second) continue;
+                if (!dominates(static_cast<int>(h), v)) return fail("a loop exit arm has another entry");
+                for (int s : nodes_[static_cast<size_t>(v)].succs()) work.push_back(s);
+            }
+            if (merge != virtual_exit) loop_exit_[h] = merge;
+        } else if (!exits.empty()) loop_exit_[h] = *exits.begin();
+    }
+    // The innermost loop includes its break arms.
+    innermost_.assign(n, -1);
+    for (size_t v = 0; v < n; ++v)
+        for (size_t h = 0; h < n; ++h)
+            if (is_header_[h] && loop_nodes_[h].count(static_cast<int>(v)) && (innermost_[v] < 0 || loop_nodes_[h].size() < loop_nodes_[static_cast<size_t>(innermost_[v])].size())) innermost_[v] = static_cast<int>(h);
+    // forward predecessors (back edges removed)
+    preds_fwd_.assign(n, {});
+    for (size_t v = 0; v < n; ++v)
+        for (int s : nodes_[v].succs())
+            if (!is_back_edge(static_cast<int>(v), s)) preds_fwd_[static_cast<size_t>(s)].push_back(static_cast<int>(v));
     // labels
     label_.resize(n);
     header_label_.assign(n, 0);

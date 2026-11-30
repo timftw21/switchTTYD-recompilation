@@ -16,6 +16,7 @@
 
 #include <immintrin.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -32,6 +33,28 @@ namespace ttyd {
 // Memory
 // ---------------------------------------------------------------------------------------------
 
+// Each reservation granule has a generation. A colliding granule may cause a spurious
+// exclusive-store failure, as Arm permits. Writers spanning two granules lock them in order.
+struct alignas(64) ReservationSlot {
+    std::atomic_flag busy{};
+    u64 generation{};
+    void lock() { while (busy.test_and_set(std::memory_order_acquire)) _mm_pause(); }
+    void unlock() { busy.clear(std::memory_order_release); }
+};
+constexpr u64 kReservationSlots = 4096;
+extern ReservationSlot reservation_slots[kReservationSlots];
+G_INLINE ReservationSlot& reservation_slot(u64 a) { return reservation_slots[(a >> 6) % kReservationSlots]; }
+struct ReservationGuard {
+    ReservationSlot& slot;
+    explicit ReservationGuard(u64 a) : slot(reservation_slot(a)) { slot.lock(); }
+    ~ReservationGuard() { slot.unlock(); }
+};
+void guest_store_crossing(u64 address, const void* value, u32 size);
+void guest_alignment_fault(u64 address);
+template<class T> G_INLINE void check_atomic_alignment(u64 address) {
+    if (__builtin_expect((address & (sizeof(T) - 1)) != 0, 0)) guest_alignment_fault(address);
+}
+
 template <class T>
 G_INLINE T ld(u64 a) {
     T v;
@@ -41,7 +64,11 @@ G_INLINE T ld(u64 a) {
 
 template <class T>
 G_INLINE void st(u64 a, T v) {
+    static_assert(sizeof(T) <= 16);
+    if (__builtin_expect((a & 63) + sizeof(T) > 64, 0)) return guest_store_crossing(a, &v, sizeof(T));
+    ReservationGuard guard(a);
     __builtin_memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
+    ++guard.slot.generation;
 }
 
 // Loop back-edges carry this, so that polling loops keep their loads.
@@ -109,16 +136,23 @@ G_INLINE void fence_release() { __atomic_thread_fence(__ATOMIC_RELEASE); }
 
 template <class T>
 G_INLINE T ld_acq(u64 a) {
+    check_atomic_alignment<T>(a);
     return __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
 }
 template <class T>
 G_INLINE void st_rel(u64 a, T v) {
+    check_atomic_alignment<T>(a);
+    ReservationGuard guard(a);
     __atomic_store_n(reinterpret_cast<T*>(a), v, __ATOMIC_RELEASE);
+    ++guard.slot.generation;
 }
 
 // LDXR / LDAXR: loads, and records the address, size and value in the exclusive monitor.
 template <class T>
 G_INLINE T ldxr(Context& c, u64 a, int order) {
+    check_atomic_alignment<T>(a);
+    ReservationGuard guard(a);
+    c.excl_generation = guard.slot.generation;
     const T v = __atomic_load_n(reinterpret_cast<T*>(a), order);
     c.excl_addr = a;
     c.excl_size = sizeof(T);
@@ -130,11 +164,14 @@ G_INLINE T ldxr(Context& c, u64 a, int order) {
 // address and size and a compare-exchange from the recorded value succeeds. Always clears the monitor.
 template <class T>
 G_INLINE u32 stxr(Context& c, u64 a, T value, int order) {
+    check_atomic_alignment<T>(a);
+    ReservationGuard guard(a);
     bool ok = false;
-    if (c.excl_valid && c.excl_addr == a && c.excl_size == sizeof(T)) {
+    if (guard.slot.generation == c.excl_generation && c.excl_valid && c.excl_addr == a && c.excl_size == sizeof(T)) {
         T expected = static_cast<T>(c.excl_lo);
         ok = __atomic_compare_exchange_n(reinterpret_cast<T*>(a), &expected, value, false, order, __ATOMIC_RELAXED);
     }
+    if (ok) ++guard.slot.generation;
     c.excl_valid = 0;
     return ok ? 0 : 1;
 }
@@ -142,6 +179,9 @@ G_INLINE u32 stxr(Context& c, u64 a, T value, int order) {
 template <class T>
 G_INLINE void ldxp(Context& c, u64 a, int order, u64& lo, u64& hi) {
     using P = std::conditional_t<sizeof(T) == 4, u64, unsigned __int128>;
+    check_atomic_alignment<P>(a);
+    ReservationGuard guard(a);
+    c.excl_generation = guard.slot.generation;
     const P v = __atomic_load_n(reinterpret_cast<P*>(a), order);
     c.excl_addr = a;
     c.excl_size = 2 * sizeof(T);
@@ -160,14 +200,17 @@ G_INLINE void ldxp(Context& c, u64 a, int order, u64& lo, u64& hi) {
 template <class T>
 G_INLINE u32 stxp(Context& c, u64 a, u64 lo, u64 hi, int order) {
     using P = std::conditional_t<sizeof(T) == 4, u64, unsigned __int128>;
+    check_atomic_alignment<P>(a);
+    ReservationGuard guard(a);
     bool ok = false;
-    if (c.excl_valid && c.excl_addr == a && c.excl_size == 2 * sizeof(T)) {
+    if (guard.slot.generation == c.excl_generation && c.excl_valid && c.excl_addr == a && c.excl_size == 2 * sizeof(T)) {
         constexpr int kBits = sizeof(T) * 8;
         P expected = static_cast<P>(c.excl_lo);
         P value = static_cast<P>(static_cast<T>(lo)) | (static_cast<P>(static_cast<T>(hi)) << kBits);
         if constexpr (sizeof(T) == 8) expected |= static_cast<P>(c.excl_hi) << kBits;
         ok = __atomic_compare_exchange_n(reinterpret_cast<P*>(a), &expected, value, false, order, __ATOMIC_RELAXED);
     }
+    if (ok) ++guard.slot.generation;
     c.excl_valid = 0;
     return ok ? 0 : 1;
 }
@@ -177,6 +220,9 @@ G_INLINE void clrex(Context& c) { c.excl_valid = 0; }
 enum class Rmw { Add, Clr, Eor, Set, Smax, Smin, Umax, Umin, Swp };
 template <class T, Rmw Op>
 G_INLINE T atomic_rmw(u64 a, T v, int order) {
+    check_atomic_alignment<T>(a);
+    ReservationGuard guard(a);
+    ++guard.slot.generation;
     T* p = reinterpret_cast<T*>(a);
     if constexpr (Op == Rmw::Add) return __atomic_fetch_add(p, v, order);
     else if constexpr (Op == Rmw::Clr) return __atomic_fetch_and(p, static_cast<T>(~v), order);
@@ -199,7 +245,9 @@ G_INLINE T atomic_rmw(u64 a, T v, int order) {
 // CAS: compares *a with `expected`, stores `desired` when equal; returns the value read.
 template <class T>
 G_INLINE T atomic_cas(u64 a, T expected, T desired, int order) {
-    __atomic_compare_exchange_n(reinterpret_cast<T*>(a), &expected, desired, false, order, __ATOMIC_RELAXED);
+    check_atomic_alignment<T>(a);
+    ReservationGuard guard(a);
+    if (__atomic_compare_exchange_n(reinterpret_cast<T*>(a), &expected, desired, false, order, __ATOMIC_RELAXED)) ++guard.slot.generation;
     return expected;
 }
 // CASP: the same for a pair of registers (32-bit pairs use 64-bit compare-exchange, 64-bit pairs 128-bit).
@@ -209,7 +257,9 @@ G_INLINE void atomic_casp(u64 a, u64 exp_lo, u64 exp_hi, u64 new_lo, u64 new_hi,
     constexpr int kBits = sizeof(T) * 8;
     P expected = static_cast<P>(exp_lo) | (static_cast<P>(exp_hi) << kBits);
     const P desired = static_cast<P>(new_lo) | (static_cast<P>(new_hi) << kBits);
-    __atomic_compare_exchange_n(reinterpret_cast<P*>(a), &expected, desired, false, order, __ATOMIC_RELAXED);
+    check_atomic_alignment<P>(a);
+    ReservationGuard guard(a);
+    if (__atomic_compare_exchange_n(reinterpret_cast<P*>(a), &expected, desired, false, order, __ATOMIC_RELAXED)) ++guard.slot.generation;
     old_lo = static_cast<T>(expected);
     old_hi = static_cast<T>(expected >> kBits);
 }

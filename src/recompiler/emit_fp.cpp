@@ -577,7 +577,9 @@ void FunctionEmitter::emit_simd_float(const Inst& in) {
     switch (i.op) {
         case Op::Fadd: case Op::Fsub: case Op::Fdiv: {
             const char* fn = i.op == Op::Fadd ? "vfadd" : i.op == Op::Fsub ? "vfsub" : "vfdiv";
-            wv(std::format("{}<{}>(c, {}, {})", fn, Fp, vn(), vm()));
+            const auto operand = i.op == Op::Fdiv && bits == 32 && lanes == 2
+                ? std::format("({} | V128{{0, 0x3f8000003f800000ull}})", vm()) : vm();
+            wv(std::format("{}<{}>(c, {}, {})", fn, Fp, vn(), operand));
             return;
         }
         case Op::Fmax: case Op::Fmin: case Op::Fmaxnm: case Op::Fminnm: {

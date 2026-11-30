@@ -88,7 +88,6 @@ void import_pool(VkPoolData& d) {
     vk_check(vkAllocateMemory(v.device, &allocate, nullptr, &d.imported), "vkAllocateMemory (host import)");
     vk_check(vkBindBufferMemory(v.device, d.buffer, d.imported, 0), "vkBindBufferMemory (host import)");
     d.host_visible = true;
-    d.page_version.assign(pool.size / kPage, 0);
     vk_count(kVcPoolsImported);
     vk_count(kVcPoolBytesImported, pool.size);
 }
@@ -124,6 +123,16 @@ std::vector<std::pair<u64, u64>> nonzero_blocks(const NvnPool& pool) {
     return runs;
 }
 
+#ifdef _WIN32
+u64 pool_page_hash(const u8* page, size_t bytes) {
+    // Normalize a zero page to zero, including pages which were uncommitted when the pool was copied.
+    static const std::array<char, kPage> zeros{};
+    static const auto full_zero = std::hash<std::string_view>{}({zeros.data(), zeros.size()});
+    const auto zero = bytes == zeros.size() ? full_zero : std::hash<std::string_view>{}({zeros.data(), bytes});
+    return std::hash<std::string_view>{}({reinterpret_cast<const char*>(page), bytes}) ^ zero;
+}
+#endif
+
 // From here on, a CPU write to the pool's guest memory is one the device-local copy does not have: the watch is reset, and the report counts the pages written
 // since (vk_pools_write_report). Called when the pool's contents have been taken.
 void watch_device_pool(const NvnPool& pool) {
@@ -138,6 +147,9 @@ void watch_device_pool(const NvnPool& pool) {
 void fill_device_pool(VkPoolData& d) {
     NvnPool& pool = *d.pool;
     const std::vector<std::pair<u64, u64>> runs = nonzero_blocks(pool);
+#ifdef _WIN32
+    if (!d.write_watch) d.initial_page_hashes.assign((pool.size + kPage - 1) / kPage, 0);
+#endif
     // The fill and the copies below are kernels the driver may run itself, over buffers of up to hundreds of MB: noted and checkpointed as commands (vk_diag.h).
     auto note_pool_job = [&](VkCommandBuffer cb, const char* kind, u64 bytes) {
         VkDiagCommand note;
@@ -166,6 +178,12 @@ void fill_device_pool(VkPoolData& d) {
         while (next < runs.size() && filled < staging.size) {
             const u64 offset = runs[next].first + done_in_run, size = std::min(runs[next].second - done_in_run, staging.size - filled);
             std::memcpy(static_cast<u8*>(staging.mapped) + filled, reinterpret_cast<const void*>(pool.memory + offset), size);
+#ifdef _WIN32
+            if (!d.write_watch) {
+                for (u64 i = 0; i < size; i += kPage)
+                    d.initial_page_hashes[(offset + i) / kPage] = pool_page_hash(static_cast<const u8*>(staging.mapped) + filled + i, std::min(kPage, size - i));
+            }
+#endif
             copies.push_back({filled, offset, size});
             filled += size;
             done_in_run += size;
@@ -207,6 +225,11 @@ VkPoolData* make_pool_data(NvnPool& pool) {
     auto* d = new VkPoolData();
     d->pool = &pool;
     d->size = pool.size;
+    d->page_version.assign((pool.size + kPage - 1) / kPage, 0);
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION region{};
+    d->write_watch = VirtualQuery(reinterpret_cast<void*>(pool.memory), &region, sizeof region) && region.Type == MEM_PRIVATE;
+#endif
     if (pool.cpu_visible) import_pool(*d);
     else create_device_pool(*d, (pool.flags & kPoolShaderCode) == 0);
     VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -293,9 +316,12 @@ u64 vk_write_watch_ns() { return g_write_watch_ns.load(std::memory_order_relaxed
 
 // The CPU writes into the guest memory behind device-local pools since each pool's contents were taken: pages the device-local copies do not have.
 void vk_pools_write_report(JsonWriter& json) {
-    u64 pools = 0, bytes = 0, written_pools = 0, written_pages = 0;
+    u64 pools = 0, bytes = 0, written_pools = 0, written_pages = 0, untracked_pools = 0;
     std::vector<std::string> samples;
     nvn_pools_for_each([&](const NvnPool& pool) {
+        // A stop report can run on a thread already creating a pool.
+        std::unique_lock lock(g_pool_lock, std::try_to_lock);
+        if (!lock.owns_lock()) { ++untracked_pools; return; }
         const VkPoolData* d = pool.vk;
         if (!d || d->host_visible) return;
         ++pools;
@@ -303,7 +329,19 @@ void vk_pools_write_report(JsonWriter& json) {
 #ifdef _WIN32
         u64 pages = 0, start = pool.memory;
         const u64 end = pool.memory + pool.size;
-        for (;;) {
+        if (!d->write_watch) {
+            if (d->initial_page_hashes.empty()) { ++untracked_pools; return; }
+            while (start < end) {
+                MEMORY_BASIC_INFORMATION info{};
+                if (!VirtualQuery(reinterpret_cast<void*>(start), &info, sizeof info)) break;
+                const u64 stop = std::min(end, reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize);
+                const bool readable = info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+                for (; start < stop; start += kPage) {
+                    const u64 hash = readable ? pool_page_hash(reinterpret_cast<const u8*>(start), std::min(kPage, end - start)) : 0;
+                    pages += hash != d->initial_page_hashes[(start - pool.memory) / kPage];
+                }
+            }
+        } else for (;;) {
             PVOID addresses[1024];
             ULONG_PTR count = 1024;
             DWORD granularity = 0;
@@ -321,14 +359,13 @@ void vk_pools_write_report(JsonWriter& json) {
 #endif
     });
     json.key("device_local_pools_written_after_creation").begin_object().field("device_local_pools", pools).field("bytes", bytes).field("pools_with_cpu_writes", written_pools);
-    json.field("pages_written", written_pages).field("note", "CPU writes to the guest memory behind a CPU_NO_ACCESS pool after its contents were copied to the device-local buffer: the copy does not have them");
+    json.field("pools_without_write_tracking", untracked_pools).field("pages_written", written_pages).field("note", "CPU writes to the guest memory behind a CPU_NO_ACCESS pool after its contents were copied to the device-local buffer: the copy does not have them");
     json.key("first_pools").begin_array();
     for (const std::string& s : samples) json.value(s);
     json.end_array().end_object();
 }
 
-u64 vk_pool_sync_writes(VkPoolData& d) {
-#ifdef _WIN32
+u64 vk_pool_sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unused]] u64 size) {
     if (!d.host_visible) return vk_write_version();
     std::lock_guard lock(g_pool_lock);
     const auto started = std::chrono::steady_clock::now();
@@ -337,31 +374,54 @@ u64 vk_pool_sync_writes(VkPoolData& d) {
         ~Timer() { g_write_watch_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed); }
     } timer{started};
     vk_count(kVcWriteWatchChecks);
-    const u64 base = d.pool->memory, end = base + d.size;
     const u64 version = g_write_version.fetch_add(1, std::memory_order_acq_rel) + 1;
+#ifdef _WIN32
+    const u64 base = d.pool->memory, end = base + d.size;
     u64 start = base;
-    for (;;) {
+    while (d.write_watch) {
         PVOID addresses[1024];
         ULONG_PTR count = 1024;
         DWORD granularity = 0;
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<PVOID>(start), end - start, addresses, &count, &granularity) != 0)
-            vk_stop("write watch", std::format("GetWriteWatch failed for the pool at 0x{:x} (error {}): is the guest arena reserved with MEM_WRITE_WATCH?", base, GetLastError()));
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<PVOID>(start), end - start, addresses, &count, &granularity) != 0) {
+            d.write_watch = false;
+            break;
+        }
         for (ULONG_PTR i = 0; i < count; ++i) d.page_version[(reinterpret_cast<u64>(addresses[i]) - base) / kPage] = version;
         vk_count(kVcWriteWatchDirtyPages, count);
-        if (count < 1024) break;
+        if (count < 1024) return version;
         start = reinterpret_cast<u64>(addresses[count - 1]) + kPage;
-        if (start >= end) break;
+        if (start >= end) return version;
+    }
+#endif
+    if (offset < d.size) {
+        const u64 end = offset + std::min(size, d.size - offset);
+        for (u64 page = offset / kPage; page * kPage < end; ++page) {
+            const auto* data = reinterpret_cast<const u8*>(d.pool->memory + page * kPage);
+            auto [it, first] = d.observed_pages.try_emplace(page);
+            const u64 bytes = std::min(kPage, d.size - page * kPage);
+            if (!first && std::memcmp(it->second.data(), data, bytes) == 0) continue;
+            std::memcpy(it->second.data(), data, bytes);
+            d.page_version[page] = version;
+            vk_count(kVcWriteWatchDirtyPages);
+        }
     }
     return version;
-#else
-    (void)d;
-    return vk_write_version();
-#endif
+}
+
+void vk_pool_gpu_write(const VkBufferRange& range, u64 size) {
+    if (!size) return;
+    auto& d = *range.pool;
+    std::lock_guard lock(g_pool_lock);
+    const u64 version = g_write_version.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const u64 last = (range.offset + size - 1) / kPage;  // vk_resolve checked the entire range
+    std::fill(d.page_version.begin() + range.offset / kPage, d.page_version.begin() + last + 1, version);
 }
 
 bool vk_pool_written_since(const VkPoolData& d, u64 offset, u64 size, u64 version) {
-    if (!d.host_visible) return false;
-    for (u64 page = offset / kPage, last = (offset + size + kPage - 1) / kPage; page < last && page < d.page_version.size(); ++page)
+    if (!size || offset >= d.size) return false;
+    std::lock_guard lock(g_pool_lock);
+    const u64 last = (offset + std::min(size, d.size - offset) - 1) / kPage;
+    for (u64 page = offset / kPage; page <= last; ++page)
         if (d.page_version[page] > version) return true;
     return false;
 }

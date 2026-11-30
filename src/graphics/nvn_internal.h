@@ -52,7 +52,7 @@ std::string nvn_table_difference(const NvnFunctionName* table, u32 count);
 
 void nvn_install_entries();
 // Signals a sync (nvn_queue.cpp): its work is complete. The Vulkan back end calls it from a completion thread when the fence's timeline value is reached.
-void nvn_sync_signal(NvnSyncState& state);
+void nvn_sync_signal(NvnSyncState& state, u64 epoch = 0);
 // Writes the GPU description the driver's translated sizing code reads into the game's device storage (nvn_texture.cpp).
 void nvn_fill_gpu_record(u64 device_storage);
 void nvn_gpu_record_report(JsonWriter& json);  // each field of it with its value and whether the binary establishes it or it is assumed

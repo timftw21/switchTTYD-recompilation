@@ -1478,7 +1478,7 @@ Case gen_hadd2(Rng& r, u32 k, bool imm) {
             const double x = half_mod(a[lane], na, aa, ftz);
             const double y = imm ? half_mod(bb[lane], false, false, ftz) : half_mod(bb[lane], nb, ab, ftz);
             double sum = x + y;
-            if (sat) sum = std::isnan(sum) ? 0.0 : std::min(std::max(sum, 0.0), 1.0);
+            if (sat) sum = sum > 0.0 ? std::min(sum, 1.0) : 0.0;  // SAT maps negative zero and NaN to positive zero
             h[lane] = double_to_half(sum);
             if (ftz) h[lane] = half_flush(h[lane]);
         }

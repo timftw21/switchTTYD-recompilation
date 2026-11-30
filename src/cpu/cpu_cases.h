@@ -72,17 +72,7 @@ struct StateDiff {
 // "IOC missing", "IXC extra", ...: one name per differing flag bit and direction.
 std::vector<std::string> flag_difference_names(const StateDiff& diff);
 
-// The FPSR exception flag differences that are understood and accepted: where the host's SSE unit cannot raise what Arm
-// raises. Each has the condition under which it is accepted; a difference outside every rule is a finding.
-struct FlagRule {
-    const char* difference;  // as flag_difference_names writes it
-    const char* when;
-    const char* reason;
-};
-std::span<const FlagRule> flag_rules();
-// Whether every flag difference of `diff` is covered by a rule for this input (`insn` is null at function level, where
-// only the rules that depend on FPCR apply). Adds one to hits[rule index] for each rule used.
-bool flag_differences_known(const a64::Insn* insn, const Context& input, const StateDiff& diff, std::vector<u64>& hits);
+void run_with_context(GuestFn fn, Context& c);
 
 // Compares X0-X30, SP, NZCV, the pc (Context::jump_target), V0-V31, FPCR, FPSR, TPIDR_EL0 and TPIDRRO_EL0.
 void compare_states(const Context& reference, const Context& translated, StateDiff& diff);

@@ -592,15 +592,23 @@ void op_tmml(Tx& t, const MxInst& i) {
 }  // namespace
 
 bool translate_texture(Tx& t, const MxInst& i) {
+    // The handle register may hold unrelated data in lanes where the predicate is false.
+    // Guard the descriptor lookup and the texture operation along with the destination writes.
+    auto guarded = [&](auto emit_instruction) {
+        t.begin_guarded();
+        emit_instruction(t, i);
+        t.end_guarded();
+        return true;
+    };
     switch (i.op) {
-        case MxOp::TEXS: op_texs(t, i); return true;
-        case MxOp::TLDS: op_tlds(t, i); return true;
-        case MxOp::TEX: op_tex(t, i); return true;
-        case MxOp::TLD: op_tld(t, i); return true;
-        case MxOp::TLD4: op_tld4(t, i); return true;
-        case MxOp::TLD4S: op_tld4s(t, i); return true;
-        case MxOp::TXQ: op_txq(t, i); return true;
-        case MxOp::TMML: op_tmml(t, i); return true;
+        case MxOp::TEXS: return guarded(op_texs);
+        case MxOp::TLDS: return guarded(op_tlds);
+        case MxOp::TEX: return guarded(op_tex);
+        case MxOp::TLD: return guarded(op_tld);
+        case MxOp::TLD4: return guarded(op_tld4);
+        case MxOp::TLD4S: return guarded(op_tld4s);
+        case MxOp::TXQ: return guarded(op_txq);
+        case MxOp::TMML: return guarded(op_tmml);
         default: return false;
     }
 }

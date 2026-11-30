@@ -65,6 +65,7 @@ u64 binding_first_call_order(const NativeBinding& binding);  // 1 for the first 
 #define TTYD_NATIVE(symbol)                                                                                         \
     static void native_##symbol(::ttyd::Context& c);                                                               \
     void bind_##symbol(::ttyd::Context& c) {                                                                       \
+        ::ttyd::FpScope fp(c, ::ttyd::FpDomain::Host);                                                   \
         static ::std::atomic<::ttyd::u64>& calls = ::ttyd::binding_counter(#symbol);                               \
         if (calls.fetch_add(1, ::std::memory_order_relaxed) == 0) ::ttyd::binding_first_call(calls);               \
         native_##symbol(c);                                                                                        \

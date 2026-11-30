@@ -24,6 +24,10 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <cerrno>
+#include <time.h>
+#include <limits.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -38,12 +42,13 @@ namespace {
 constexpr unsigned kDefaultLimitMs = 45'000;
 
 // Plain arrays and atomics: written before the watchdog thread starts, read by it and by report_fail_exit with no lock.
-char g_path[1024] = "";
+fs::path g_path;
+const fs::path::value_type* g_native_path = nullptr;
 char g_reason[96] = "";
 char g_detail[512] = "";
 std::atomic<unsigned> g_limit_ms{kDefaultLimitMs};
 std::atomic<const char*> g_phase{"not started"};
-std::atomic<bool> g_started{false}, g_failing{false};
+std::atomic<bool> g_started{false}, g_published{false}, g_failing{false};
 
 // `from` copied into `to` (at most `size - 1` characters) with what would break a JSON string made printable.
 void copy_safe(char* to, size_t size, const char* from) {
@@ -65,10 +70,10 @@ void write_standard_error(const char* text, size_t length) {
 #endif
 }
 
-void write_report_file(const char* path, const char* text, size_t length) {
-    if (!path[0]) return;
+void write_report_file(const fs::path::value_type* path, const char* text, size_t length) {
+    if (!path || !path[0]) return;
 #ifdef _WIN32
-    const HANDLE file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
     DWORD written = 0;
     WriteFile(file, text, static_cast<DWORD>(length), &written, nullptr);
@@ -98,7 +103,10 @@ void watchdog_main() {
 }  // namespace
 
 void report_watchdog_configure(const char* path, unsigned limit_ms, bool unattended) {
-    std::snprintf(g_path, sizeof g_path, "%s", path ? path : "");  // a path is not JSON text: copied as it is
+    g_path = utf8_path(path ? path : "");
+    std::error_code ec;
+    if (g_path.has_parent_path()) fs::create_directories(g_path.parent_path(), ec);
+    g_native_path = g_path.c_str();
     g_limit_ms.store(limit_ms ? limit_ms : kDefaultLimitMs);
 #ifdef _WIN32
     if (unattended) SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -112,6 +120,7 @@ void report_watchdog_start(const char* reason, const char* detail) {
     copy_safe(g_reason, sizeof g_reason, reason);
     copy_safe(g_detail, sizeof g_detail, detail);
     g_phase.store("starting the report");
+    g_published.store(true, std::memory_order_release);
     std::thread(watchdog_main).detach();
 }
 
@@ -133,9 +142,93 @@ void report_fail_exit(const char* what, int code) {
                       "{\"command\": \"run\", \"ok\": false, \"end\": {\"reason\": \"%s\", \"message\": \"the end of the run could not be reported in full: %s\", \"expected\": false, \"degraded\": true}, "
                       "\"report_failure\": {\"what\": \"%s\", \"phase\": \"%s\", \"reason\": \"%s\", \"text\": \"%s\"}}\n",
                       g_reason[0] ? g_reason : "unknown", what_safe, what_safe, g_phase.load(), g_reason, g_detail);
-    if (n > 0) write_report_file(g_path, file, std::min<size_t>(static_cast<size_t>(n), sizeof file - 1));
+    if (n > 0) write_report_file(g_native_path, file, std::min<size_t>(static_cast<size_t>(n), sizeof file - 1));
     std::_Exit(code);
 }
+
+#ifndef _WIN32
+namespace {
+int g_signal_pipe[2];
+std::atomic_flag g_signal_received{};
+thread_local bool t_signal_reporter = false;
+static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
+              std::atomic<const char*>::is_always_lock_free);
+
+// All strings come from fixed literals or the bounded, sanitized fields published by the reporter.
+struct SignalLine {
+    char bytes[2048];
+    size_t size{};
+    void append(const char* p) {
+        while (*p && size < sizeof(bytes)) bytes[size++] = *p++;
+    }
+    void hex(u64 value) {
+        append("0x");
+        for (int shift = 60; shift >= 0 && size < sizeof(bytes); shift -= 4) bytes[size++] = "0123456789abcdef"[(value >> shift) & 15];
+    }
+};
+struct SignalFault {
+    Context* context;
+    u64 address, ip;
+    const char* access;
+    bool nested;
+    SignalLine line;
+};
+static_assert(sizeof(SignalFault) <= PIPE_BUF);
+}  // namespace
+
+void prepare_signal_reporter() {
+    if (pipe2(g_signal_pipe, O_CLOEXEC) != 0) fail("cannot prepare the signal report pipe");
+    std::thread([] {
+        t_signal_reporter = true;
+        SignalFault fault{};
+        ssize_t n;
+        do { n = read(g_signal_pipe[0], &fault, sizeof fault); } while (n < 0 && errno == EINTR);
+        if (n != sizeof fault) std::_Exit(kStopExitCode);
+        write_report_file(g_native_path, fault.line.bytes, fault.line.size);
+        write_standard_error(fault.line.bytes, fault.line.size);
+        if (fault.nested) _exit(kStopExitCode);
+        static Context fallback{};
+        stop_set_current_context(fault.context);
+        guest_stop(fault.context ? *fault.context : fallback, StopReason::MemoryFault, fault.address, fault.ip, fault.access);
+    }).detach();
+}
+
+[[noreturn]] void report_signal_fault(Context* context, u64 address, u64 ip, const char* access) {
+    const bool reporting = g_published.load(std::memory_order_acquire);
+    const bool first = !g_signal_received.test_and_set(std::memory_order_relaxed);
+    if (first || t_signal_reporter) {
+        SignalFault fault{context, address, ip, access, reporting, {}};
+        SignalLine& line = fault.line;
+        line.append("{\"command\": \"run\", \"ok\": false, \"end\": {\"reason\": \"");
+        line.append(reporting ? g_reason : "memory_fault");
+        line.append(reporting ? "\", \"degraded\": true}, \"guest_stop_report_failed\": {" : "\", \"degraded\": true}, \"signal_fault\": {");
+        line.append("\"phase\": \"");
+        line.append(g_phase.load(std::memory_order_relaxed));
+        line.append("\", \"address\": \"");
+        line.hex(address);
+        line.append("\", \"host_ip\": \"");
+        line.hex(ip);
+        line.append("\", \"access\": \"");
+        line.append(access);
+        line.append("\"}}\n");
+        if (t_signal_reporter) {
+            // The reporter itself faulted. The thread that sent the first packet still enforces the deadline.
+            write_report_file(g_native_path, line.bytes, line.size);
+            write_standard_error(line.bytes, line.size);
+            _exit(kStopExitCode);
+        }
+        // Only the winning signal writes this pre-created, empty pipe. The fixed packet fits in one atomic write.
+        ssize_t n;
+        do { n = write(g_signal_pipe[1], &fault, sizeof fault); } while (n < 0 && errno == EINTR);
+        if (n != sizeof fault) _exit(kStopExitCode);
+    }
+    // A fault can interrupt the thread that holds a lock the full reporter needs. Bound its wait independently.
+    const unsigned ms = g_limit_ms.load(std::memory_order_relaxed);
+    timespec left{ms / 1000, static_cast<long>(ms % 1000) * 1000000};
+    while (nanosleep(&left, &left) == -1 && errno == EINTR) {}
+    _exit(kStopExitCode);
+}
+#endif
 
 // ---- the tests -----------------------------------------------------------------------------------------------------------------------------
 
@@ -159,7 +252,7 @@ void hook_slow(const std::string&) { std::this_thread::sleep_for(std::chrono::mi
 #endif
     static Context context{};
     context.thread_id = 7;
-    const std::string file = (directory / std::format("stop-selftest-{}.json", mode)).string();
+    const std::string file = display(directory / std::format("stop-selftest-{}.json", mode));
     report_watchdog_configure(file.c_str(), 700);
     arena_install_fault_handler();  // as in a run: a fault in this executable's own code is a stop
     if (mode == "bad-text") {
@@ -205,14 +298,28 @@ void stop_recovery_selftest(const fs::path& directory, const std::function<void(
     auto run_child = [&](const char* mode) {
         const fs::path err = directory / std::format("stop-selftest-{}.err", mode), json = directory / std::format("stop-selftest-{}.json", mode);
         fs::remove(json, ec);
-#ifdef _WIN32
-        const std::string command = std::format("\"\"{}\" stop-test --child {} \"{}\" 2> \"{}\"\"", display(exe), mode, display(directory), display(err));
-#else
-        const std::string command = std::format("\"{}\" stop-test --child {} \"{}\" 2> \"{}\"", display(exe), mode, display(directory), display(err));
-#endif
         const auto started = std::chrono::steady_clock::now();
         Result r;
-        r.code = std::system(command.c_str());
+#ifdef _WIN32
+        const std::wstring command = std::format(L"\"\"{}\" stop-test --child {} \"{}\" 2> \"{}\"\"", exe.native(), utf8_path(mode).native(), directory.native(), err.native());
+        r.code = _wsystem(command.c_str());
+#else
+        const pid_t child = fork();
+        if (child == 0) {
+            const int fd = open(err.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0 || dup2(fd, STDERR_FILENO) < 0) _exit(127);
+            if (fd != STDERR_FILENO) close(fd);
+            execl(exe.c_str(), exe.c_str(), "stop-test", "--child", mode, directory.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        if (child > 0) {
+            int status;
+            pid_t waited;
+            do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+            if (waited == child && WIFEXITED(status)) r.code = WEXITSTATUS(status);
+            else if (waited == child && WIFSIGNALED(status)) r.code = 128 + WTERMSIG(status);
+        }
+#endif
         r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         auto slurp = [&](const fs::path& p) {
             try {
