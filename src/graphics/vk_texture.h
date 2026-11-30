@@ -41,8 +41,8 @@ struct VkFormatInfo {
 };
 // The Vulkan format of an NVN format. False with the reason when the format has no mapping (ASTC answers true with astc set and the RGBA8 format its decoded texels have).
 bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why);
-// The Vulkan format of a vertex attribute's NVN format, from the driver's table (its hardware attribute format word); `integer` for the SINT and UINT types.
-bool vk_vertex_format(u32 nvn_format, VkFormat& out, bool& integer, std::string& why);
+// The Vulkan format of a vertex attribute's NVN format, from the driver's table (its hardware attribute format word); the width of each component for sign extension, in four bytes (UINT uses 32, floating-point formats use zero).
+bool vk_vertex_format(u32 nvn_format, VkFormat& out, u32& widths, std::string& why);
 bool vk_format_is_integer(VkFormat format);  // an unsigned or signed integer colour format (UINT and SINT): a shader's float inputs and the float texture arrays cannot take it
 bool vk_format_is_signed_integer(VkFormat format);  // of those, the SINT ones
 const char* vk_integer_format_name(VkFormat format);  // its Vulkan name without the prefix (R8G8B8A8_UINT), for the message that stops a run that samples one

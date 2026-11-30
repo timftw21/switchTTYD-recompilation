@@ -610,6 +610,11 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.probe_register = options.probe_register;
         nvn.dump_dir = paths.local / "runs" / "latest" / "targets";
         nvn.crash_file = paths.local / "reports" / "crash-forensics.bin";
+        if (options.host) nvn.shader_progress = [host = options.host](u32 done, u32 total) { return host->shader_progress(done, total); };
+        nvn.host_memory_available = [] {
+            const u64 limit = private_memory_limit();
+            return limit - std::min(limit, host_memory_now());
+        };
         nvn_start(nvn);
         if (options.host) options.host->graphics_ready();
         // run --frame-capture and --perf-capture: the debug captures ttyd takes with F9 and F10, armed for a present (data/local/debug)

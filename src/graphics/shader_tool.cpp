@@ -567,6 +567,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         u64 blob_bytes = 0;
         std::string head{};
         std::string group = "-";
+        std::string module_hash{};
+        bool bindless = false;
     };
     std::vector<Row> rows;
     std::map<std::string, Queue> queue;
@@ -638,6 +640,21 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         }
     };
 
+    // Every producer can be paired with any downstream program set by the guest.
+    // Collect consumer locations once so missing varyings can be zeroed in the installed module.
+    u32 consumer_locations = 0;
+    shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
+        if (blob.slot != static_cast<u32>(ShaderKind::Pixel) && blob.slot != static_cast<u32>(ShaderKind::TessEval)) return;
+        ShaderStage stage;
+        std::string error;
+        if (!shader_blob_to_stage(blob, stage, error)) return;  // diagnosed by the translation pass
+        if (stage.kind == ShaderKind::Pixel) {
+            for (u32 loc = 0; loc < 32; ++loc)
+                if ((stage.sph.words[6 + loc / 4] >> ((loc % 4) * 8)) & 0xff) consumer_locations |= 1u << loc;
+        } else {
+            for (const ShaderAttribute& input : translate_shader(stage).iface.inputs) consumer_locations |= 1u << input.location;
+        }
+    });
     shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
         if (!options.only.empty() && !blob.hash.starts_with(options.only)) return;
         ++stages;
@@ -665,6 +682,9 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         }
         const auto t0 = Clock::now();
         TranslateOptions topt;
+        row.bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
+        topt.draw_formats = true;
+        topt.zero_outputs = consumer_locations;
         topt.cache_salt = options.salt;
         topt.hang_guard = options.hang_guard;
         topt.hang_guard_tag = static_cast<u32>(std::strtoul(blob.hash.substr(0, 8).c_str(), nullptr, 16));
@@ -692,7 +712,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         if (!r.iface.unsupported.empty()) ++blocked;
         if (r.ok) {
             // The record of validated modules: a module spirv-val accepted before (same SPIRV-Tools) is not validated again, except the fixed sample of one in 32.
-            const std::string module_hash = shader_module_hash(r.spirv);
+            const std::string module_hash = row.module_hash = shader_module_hash(r.spirv);
             const bool recorded_valid = validated.has(module_hash), sampled_valid = recorded_valid && ShaderRecord::sampled(module_hash);
             ++validation.total;
             std::string message;
@@ -748,13 +768,14 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                     }
                 }
                 if (!options.only.empty()) {
-                    // A targeted run also builds the integer-texture variants the runtime asks for (TranslateOptions::unsigned_textures): every texture slot the stage reads at
+                    // A targeted run also checks the translator with fixed integer texture types (TranslateOptions::unsigned_textures): every texture slot the stage reads at
                     // a constant offset of bank 2, read as unsigned and then as signed integers, validated like the module itself.
                     u32 slots = 0;
                     for (const u32 offset : r.iface.c2_offsets)
                         if (offset >= 0x20 && offset < 0x120 && (offset - 0x20) % 8 == 0) slots |= 1u << ((offset - 0x20) / 8);
                     for (int sign = 0; slots && sign < 2; ++sign) {
                         TranslateOptions variant = topt;
+                        variant.draw_formats = false;
                         (sign ? variant.signed_textures : variant.unsigned_textures) = slots;
                         TranslateResult v = translate_shader(stage, variant);
                         std::string vmessage;
@@ -806,12 +827,14 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     }
 
     // the index, and the files of stages that no longer translate
-    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\tblob_bytes\thead\tgroup\tc0\tc2\n";
+    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\tblob_bytes\thead\tgroup\tc0\tc2\tspirv_sha256\tshader_abi\n";
     for (const Row& r : rows) {
         std::string flags;
         auto flag = [&](bool on, const char* name) {
             if (on) flags += std::string(flags.empty() ? "" : ",") + name;
         };
+        if (r.iface.depth_compare_slots) flags = std::format("depth_compare={:x}", r.iface.depth_compare_slots);
+        flag(r.bindless, "bindless");
         flag(r.iface.writes_depth, "writes_depth");
         flag(r.iface.writes_sample_mask, "writes_sample_mask");
         flag(r.iface.kills, "kills");
@@ -835,10 +858,10 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             if (indirect) text += "*";
             return text.empty() ? std::string("-") : text;
         };
-        index += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.hash, shader_kind_name(r.kind), r.ok ? 1 : 0, flow_tier_name(r.tier), r.tier_reason.empty() ? "-" : r.tier_reason,
+        index += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.hash, shader_kind_name(r.kind), r.ok ? 1 : 0, flow_tier_name(r.tier), r.tier_reason.empty() ? "-" : r.tier_reason,
                              r.blocks, r.instructions, r.spirv_bytes, r.iface.banks_used, r.iface.reads_c1 ? 1 : 0, r.iface.indirect_c1 ? 1 : 0, interface_text(r.iface.inputs), interface_text(r.iface.outputs),
                              r.iface.color_targets, flags.empty() ? "-" : flags, unsupported.empty() ? "-" : unsupported, r.blob_bytes, r.head, r.group, bank_text(r.iface.c0_offsets, r.iface.c0_indirect),
-                             bank_text(r.iface.c2_offsets, r.iface.c2_indirect));
+                             bank_text(r.iface.c2_offsets, r.iface.c2_indirect), r.module_hash, options.hang_guard ? std::format("{}-guard-{}", kShaderTranslatorVersion, options.hang_guard) : kShaderTranslatorVersion);
     }
     if (options.only.empty() && options.salt == 0) {
         std::vector<u8> bytes(index.begin(), index.end());

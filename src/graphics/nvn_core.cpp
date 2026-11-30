@@ -12,6 +12,7 @@
 #include "graphics/vk_device.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_dump.h"
+#include "graphics/vk_framecap.h"
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
@@ -57,7 +58,6 @@ u64 nvn_gpu_time_ns() { return (guest_cntpct() - g_gpu_start_ticks) * 625 / 12; 
 
 void nvn_start(const NvnOptions& options) {
     g_options = options;
-    g_gpu_start_ticks = guest_cntpct();
     // Referencing each file's link function keeps its registrars in the static library.
     nvn_link_device();
     nvn_link_memory();
@@ -76,13 +76,15 @@ void nvn_start(const NvnOptions& options) {
     // The one back end: Vulkan 1.3 on the discrete GPU, headless. A machine that lacks anything it needs stops here, with one message that lists it all.
     vk_init(options);
     vk_texture_init();
+    vk_masked_clear_init();
+    vk_framecap_init();
     vk_diag_gpu_sync_start(options);  // run --gpu-sync (off by default)
     vk_lifetime_start(options);       // run --lifetime-check (off by default)
     if (!options.selftest && !options.shader_dir.empty()) {  // the game's translated stages: what `ttyd-tool shader --translate` wrote (a self-test has no game shaders)
         std::string why;
         // --shader-guard: the stages translated with the hang guard (`shader --translate --hang-guard <n>`), and the flag buffer their push constants point at
         vk_diag_guard_start(options.shader_guard);
-        if (!vk_shaders_load(options.shader_guard ? options.shader_guard_dir : options.shader_dir, why)) vk_stop("shaders", why);
+        if (!vk_shaders_load(options.shader_guard ? options.shader_guard_dir : options.shader_dir, options.shader_guard, why)) fail("shader preparation: {}", why);
     }
     if (!options.screenshots.empty() || options.screenshot_every) {
         std::error_code ignored;
@@ -90,6 +92,7 @@ void nvn_start(const NvnOptions& options) {
         vk_png_start(options.screenshot_dir);
     }
     if (options.dump_targets) vk_dump_start(options.dump_targets, options.dump_dir);
+    g_gpu_start_ticks = guest_cntpct();
 }
 
 

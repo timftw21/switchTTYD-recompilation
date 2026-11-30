@@ -367,6 +367,12 @@ void Display::hook(void* self, const PresentedFrame& frame) {
 }
 
 void Display::start() {
+    // Both backends are initialized before the guest starts; the display thread owns them from then on.
+    if (swapchain_ == VK_NULL_HANDLE) {
+        std::string error;
+        if (!create_swapchain(error)) vk_stop("display", error);
+    }
+    init_imgui();
     stop_ = false;
     running_ = true;
     fps_since_ = std::chrono::steady_clock::now();
@@ -455,11 +461,6 @@ void Display::shutdown_imgui() {
 
 void Display::run() {
     perf_thread_register("display");
-    if (swapchain_ == VK_NULL_HANDLE) {  // started minimised: the overlay waits for the first real swap chain
-        std::string error;
-        if (!create_swapchain(error)) vk_stop("display", error);
-    }
-    init_imgui();
     while (!stop_.load()) {
         std::optional<PresentedFrame> fresh;
         std::vector<SDL_Event> events;

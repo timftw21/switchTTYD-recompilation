@@ -3,50 +3,58 @@
 #include "graphics/vk_shaders.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <climits>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <format>
-#include <tuple>
+#include <fstream>
+#include <mutex>
+#include <print>
+#include <random>
+#include <set>
+#include <thread>
 #include <unordered_map>
+#include <stb_image.h>
+
+// The deflate encoder provided by the project's stb_image_write implementation in vk_png.cpp.
+extern "C" unsigned char* stbi_zlib_compress(unsigned char*, int, int*, int);
 
 #include "common/sha256.h"
 #include "diagnostics/perf.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/shader_census.h"
 #include "graphics/nvn_objects.h"
-#include "graphics/vk_diag.h"
 
 namespace ttyd {
 
 namespace {
 
-constexpr u32 kWorkers = 3;       // the limit the CompileQueue has: the driver's compile on at most three threads
 constexpr u32 kSharedWords = 8192;  // the shared memory of a compute stage, in words: Maxwell's limit for a block is 48 KiB, and no word of the game's files says what a stage needs
                                     // (the BNSH reflection has the workgroup size and no shared memory size), so a stage gets 32 KiB, which Vulkan guarantees and the game's
                                     // static offsets (at most 4 KiB) fit in
 
 struct Shaders {
-    fs::path directory, cache_directory;
+    fs::path directory;
     bool loaded = false;
     std::vector<std::unique_ptr<ShaderRow>> rows;
     // Prefer the longest full match if one blob is a prefix of another.
     std::unordered_map<u64, std::map<u64, std::unordered_map<std::string, ShaderRow*>, std::greater<>>> by_head;
     std::mutex identify_lock;
-    std::map<std::tuple<const ShaderRow*, u32, u32, u32, u32, u32>, std::unique_ptr<ShaderRow>> variants;  // stages with integer vertex inputs or integer textures (under `lock`)
-    u64 variant_count = 0;
-    // the workers
-    std::mutex lock;
-    std::condition_variable work_ready, result_ready;
-    std::deque<ShaderRow*> jobs;
-    std::vector<std::thread> workers;
-    bool stop = false;
-    std::unique_ptr<ShaderObjectCreator> creator;
-    // counters (under `lock`)
-    u64 requested = 0, from_binary = 0, from_spirv = 0, failed = 0, binaries_written = 0, binary_bytes_written = 0, binary_bytes_read = 0;
-    double spirv_seconds = 0, binary_seconds = 0;
-    u64 waits = 0;
-    double wait_seconds = 0;
-    u64 identify_calls = 0, identified = 0, identified_by_blob_hash = 0, not_found = 0, bindless_stages = 0;
+    std::map<std::pair<u32, u32>, ShaderRow*> controls;
+    fs::path pack;
+    std::mutex job_lock;
+    std::condition_variable job_ready, object_ready;
+    std::deque<const ShaderRow*> jobs;
+    std::atomic<u64> draw_loads{0}, draw_load_ns{0};
+    u64 compiled = 0, binary_bytes = 0, prewarmed = 0;
+    std::atomic<u64> binary_loads{0}, binary_ns{0}, diagnostic_compiles{0};
+    double prepare_seconds = 0;
+    u64 identify_calls = 0, identified = 0, not_found = 0;
 };
 
 Shaders& shaders() {
@@ -100,14 +108,19 @@ std::vector<u32> offsets_of(std::string_view text, bool& indirect) {  // "20,28,
     return out;
 }
 
-std::string cache_key(const Shaders& s) {
+std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget) {
     Sha256 sha;
     auto feed = [&](std::string_view text) { sha.update({reinterpret_cast<const u8*>(text.data()), text.size()}); };
     // The module set (shaders or shaders-guard) and the guard's budget: a guarded stage has the same hash as the plain one, and its binary must never stand in for it (a
     // guard that trips with no flag buffer would store to address 0).
+    feed("device-pack-deflate-1");
+    sha.update(index);
+    sha.update({reinterpret_cast<const u8*>(&kSharedWords), sizeof kSharedWords});
+    for (const auto& [key, row] : s.controls) feed(row->module_hash);
     feed(s.directory.filename().string());
-    const u32 budget = vk_diag_guard_budget();
     sha.update({reinterpret_cast<const u8*>(&budget), 4});
+    if (!vk().robust_images) feed("robust-images-off");
+    if (vk().nv_diagnostics) feed("nv-diagnostics-on");
     feed(vk_driver_key());
     feed(std::string_view(reinterpret_cast<const char*>(vk().shader_binary_uuid), VK_UUID_SIZE));
     const u32 version = vk().shader_binary_version;
@@ -117,151 +130,163 @@ std::string cache_key(const Shaders& s) {
     return hex(sha.finish()).substr(0, 16);
 }
 
-fs::path binary_path(const Shaders& s, const ShaderRow& row) {
-    std::string name = row.hash;
-    if (row.kind == ShaderKind::Compute) name += std::format("-{}x{}x{}-{}", row.group[0], row.group[1], row.group[2], kSharedWords);
-    return s.cache_directory / (name + ".bin");
+std::vector<u32> module_for(const Shaders& s, const ShaderRow& row) {
+    if (row.patch_size) return shader_passthrough_tess_control(row.patch_size, row.input_locations);
+    const auto bytes = read_file(s.directory / (row.hash + ".spv"));
+    if (bytes.empty() || bytes.size() % 4 || hex(Sha256::of(bytes)) != row.module_hash)
+        fail("installed SPIR-V for {} does not match the index; run ttyd-tool shader --translate", row.hash);
+    std::vector<u32> words(bytes.size() / 4);
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    return words;
 }
 
-// Variants and probes use the immutable code retained at registration.
-bool translate_variant(const ShaderRow& row, std::vector<u32>& spirv, std::string& error, bool probe = false) {
-    if (!row.source) {
-        error = "the shader has no registered code";
-        return false;
-    }
-    const ShaderBlob& blob = *row.source;
-    const std::string& base_hash = blob.hash;
-    ShaderStage stage;
-    std::string problem;
-    if (!shader_blob_to_stage(blob, stage, problem)) {
-        error = "the blob does not decode: " + problem;
-        return false;
-    }
-    TranslateOptions options;
-    options.hang_guard = vk_diag_guard_budget();
-    options.hang_guard_tag = static_cast<u32>(std::strtoul(base_hash.substr(0, 8).c_str(), nullptr, 16));
-    options.unsigned_inputs = row.variant_unsigned;
-    options.signed_inputs = row.variant_signed;
-    options.zero_outputs = row.variant_zero_outputs;
-    options.unsigned_textures = row.variant_unsigned_textures;
-    options.signed_textures = row.variant_signed_textures;
-    if (probe) {  // run --probe: the offset is the address the disassembly prints less the code's start
-        options.probe_offset = static_cast<s32>(nvn_options().probe_address) - static_cast<s32>(stage.code_start);
-        options.probe_register = nvn_options().probe_register;
-    }
-    TranslateResult result = translate_shader(stage, options);
-    if (!result.ok || result.spirv.empty() || !result.iface.unsupported.empty()) {
-        error = "the variant did not translate: " + (result.error.empty() ? std::string("an unsupported instruction") : result.error);
-        return false;
-    }
-    spirv = std::move(result.spirv);
-    return true;
+VkShaderEXT compile_module(const ShaderRow& row, const std::vector<u32>& words) {
+    ShaderSpecialization spec;
+    for (u32 i = 0; i < 3; ++i) spec.group[i] = std::max(1u, row.group[i]);
+    spec.shared_words = kSharedWords;
+    VkShaderEXT object{};
+    std::string why;
+    if (!vk_shader_creator().compile(row.kind, words, object, why, &spec)) fail("compiling {}: {}", row.hash, why);
+    return object;
 }
 
-// One stage's shader object, made on a worker thread.
-void make_object(Shaders& s, ShaderRow& row) {
-    const auto started = std::chrono::steady_clock::now();
-    VkShaderEXT object = VK_NULL_HANDLE;
+VkShaderEXT load_native_binary(const ShaderRow& row) {
+    std::vector<u8> native(row.native_bytes);
+    const int size = stbi_zlib_decode_buffer(reinterpret_cast<char*>(native.data()), static_cast<int>(native.size()),
+                                            reinterpret_cast<const char*>(row.binary.data()), static_cast<int>(row.binary.size()));
+    if (size != static_cast<int>(native.size())) fail("decompressing device binary for {}", row.hash);
+    std::string why;
+    VkShaderEXT object{};
+    if (!vk_shader_creator().compile_binary(row.kind, native.data(), native.size(), object, why)) fail("loading device binary {}: {}", row.hash, why);
+    return object;
+}
+
+// The pack is in index order. Hash each length and payload, so damaged records can never
+// silently attach one stage's otherwise valid machine code to a different stage.
+void read_pack(Shaders& s, std::string_view key) {
+    InputFile file(s.pack);
+    u64 pos = 0;
+    Sha256 checksum;
+    auto read = [&](std::span<u8> bytes) {
+        file.read(pos, bytes);
+        pos += bytes.size();
+        checksum.update(bytes);
+    };
+    std::array<u8, 16> header{};
+    read(header);
+    if (std::string_view(reinterpret_cast<const char*>(header.data()), header.size()) != key) fail("wrong device shader pack");
+    for (auto& row : s.rows) {
+        std::array<u8, 8> length;
+        read(length);
+        const u32 n = load<u32>(length.data());
+        row->native_bytes = load<u32>(length.data() + 4);
+        if (!n || n > INT_MAX || !row->native_bytes || row->native_bytes > INT_MAX || n > file.size() - pos) fail("invalid shader pack record for {}", row->hash);
+        row->binary.resize(n);
+        read(row->binary);
+    }
+    Sha256::Digest expected{};
+    file.read(pos, expected);
+    if (pos + expected.size() != file.size() || checksum.finish() != expected) fail("shader pack checksum mismatch");
+}
+
+void write_pack(const Shaders& s, std::string_view key) {
+    const auto temporary = fs::path(s.pack).concat(std::format(".{:x}.tmp", std::random_device{}()));
+    try {
+        OutputFile file(temporary);
+        Sha256 checksum;
+        auto write = [&](std::span<const u8> bytes) {
+            file.write(bytes);
+            checksum.update(bytes);
+        };
+        write({reinterpret_cast<const u8*>(key.data()), key.size()});
+        for (const auto& row : s.rows) {
+            const u64 n = row->binary.size() | (u64{row->native_bytes} << 32);
+            write({reinterpret_cast<const u8*>(&n), sizeof n});
+            write(row->binary);
+        }
+        file.write(checksum.finish());
+        file.close();
+        fs::rename(temporary, s.pack);
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        throw;
+    }
+}
+
+void prepare_pack(Shaders& s, std::string_view key) {
+    s.pack = s.directory.parent_path() / "shaderbin" / (std::string(key) + ".pack");
+    try {
+        read_pack(s, key);
+        return;
+    } catch (const Failure& e) {
+        std::println(stderr, "Preparing {} device shaders before play ({})", s.rows.size(), e.what());
+    }
+    std::atomic<size_t> next{0};
+    std::atomic<u32> completed{0}, running{3};
+    std::condition_variable finished;
+    std::mutex error_lock;
     std::string error;
-    bool ok = false, from_binary = false;
-    u64 binary_read = 0;
-    const fs::path bin = binary_path(s, row);
-    std::error_code ignored;
-    // run --probe: never from or into the cache. run --vk-validation gpu-av: GPU-assisted validation instruments the SPIR-V of a shader object and skips the ones made from a driver
-    // binary (and every shader made from SPIR-V once one binary is seen), so every object is made from SPIR-V; and the binary of an instrumented object must never be kept as the
-    // stage's cache file, so none is written either.
-    const bool probe = !nvn_options().probe_stage.empty() && row.base_hash.empty() && row.hash.starts_with(nvn_options().probe_stage);
-    const bool no_cache = probe || vk().validation_mode == "gpu-av";
-    if (!no_cache && fs::exists(bin, ignored)) {
+    auto worker = [&] {
         try {
-            const std::vector<u8> data = read_file(bin);
-            // The file is a 16-byte header and then the driver's binary: vkCreateShadersEXT wants a binary's pointer aligned to 16 bytes (VUID-VkShaderCreateInfoEXT-pCode-08492), and a
-            // vector's storage is (the allocator gives 16), so the binary is at 16. Files of the earlier format ("TTYDSBN1", an 8-byte header) are not read: the stage is made from its
-            // SPIR-V once more and the file is written again in this one.
-            if (data.size() > 16 && std::memcmp(data.data(), "TTYDSBN2", 8) == 0 && reinterpret_cast<std::uintptr_t>(data.data()) % 16 == 0) {
-                ok = s.creator->compile_binary(row.kind, data.data() + 16, data.size() - 16, object, error);
-                from_binary = ok;
-                binary_read = data.size();
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= s.rows.size()) break;
+                auto& row = *s.rows[i];
+                const auto object = compile_module(row, module_for(s, row));
+                std::vector<u8> native;
+                const bool saved = vk_shader_creator().binary_of(object, native);
+                vkDestroyShaderEXT(vk().device, object, nullptr);
+                if (!saved) fail("the driver did not export the binary for {}", row.hash);
+                if (native.size() > INT_MAX) fail("device binary {} exceeds the pack format", row.hash);
+                row.native_bytes = static_cast<u32>(native.size());
+                int size = 0;
+                std::unique_ptr<u8, decltype(&std::free)> compressed(stbi_zlib_compress(native.data(), static_cast<int>(native.size()), &size, 5), &std::free);
+                if (!compressed || size <= 0) fail("compressing device binary {}", row.hash);
+                row.binary.assign(compressed.get(), compressed.get() + size);
+                vkDestroyShaderEXT(vk().device, load_native_binary(row), nullptr);  // verify the exact payload that play will load
+                ++completed;
             }
-        } catch (...) {
+        } catch (const std::exception& e) {
+            next.store(s.rows.size());
+            std::lock_guard guard(error_lock);
+            if (error.empty()) error = e.what();
         }
-    }
-    if (!ok) {
-        std::vector<u32> spirv;
-        if (probe) {
-            translate_variant(row, spirv, error, true);
-        } else if (row.variant_unsigned || row.variant_signed || row.variant_zero_outputs || row.variant_unsigned_textures || row.variant_signed_textures) {
-            translate_variant(row, spirv, error);
-        } else {
-            try {
-                const std::vector<u8> data = read_file(s.directory / (row.hash + ".spv"));
-                spirv.resize(data.size() / 4);
-                std::memcpy(spirv.data(), data.data(), spirv.size() * 4);
-            } catch (const std::exception& e) {
-                error = std::format("the SPIR-V file of the stage is missing or unreadable: {}", e.what());
+        {
+            std::lock_guard guard(error_lock);
+            --running;
+        }
+        finished.notify_one();
+    };
+    {
+        const auto& progress = nvn_options().shader_progress;
+        std::jthread a(worker), b(worker), c(worker);
+        const u32 total = static_cast<u32>(s.rows.size());
+        u32 next_percent = 10;
+        std::unique_lock guard(error_lock);
+        while (running.load()) {
+            const u32 done = completed.load();
+            if (progress && error.empty() && !progress(done, total)) {
+                next.store(total);
+                error = "shader preparation cancelled";
             }
-        }
-        if (!spirv.empty()) {
-            ShaderSpecialization spec;
-            for (u32 i = 0; i < 3; ++i) spec.group[i] = std::max(row.group[i], 1u);
-            spec.shared_words = kSharedWords;
-            ok = s.creator->compile(row.kind, spirv, object, error, &spec);
-        }
-    }
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    u64 written = 0;
-    if (ok && !from_binary && !no_cache) {  // keep the driver's binary for the next run
-        std::vector<u8> binary;
-        if (s.creator->binary_of(object, binary)) {
-            try {
-                std::vector<u8> file(16 + binary.size(), 0);
-                std::memcpy(file.data(), "TTYDSBN2", 8);
-                std::memcpy(file.data() + 16, binary.data(), binary.size());
-                const fs::path temporary = bin.string() + ".tmp";
-                write_file(temporary, file);
-                fs::rename(temporary, bin, ignored);
-                written = file.size();
-            } catch (...) {
+            if (100ull * done >= u64{next_percent} * total) {
+                std::fprintf(stderr, "Prepared %u of %u device shaders\n", done, total);
+                next_percent += 10;
             }
+            finished.wait_for(guard, std::chrono::milliseconds(150), [&] { return !running.load(); });
         }
     }
-    std::lock_guard guard(s.lock);
-    row.object = ok ? object : VK_NULL_HANDLE;
-    row.error = ok ? "" : error;
-    row.state.store(ok ? 2 : 3, std::memory_order_release);
-    if (!ok) ++s.failed;
-    else if (from_binary) {
-        ++s.from_binary;
-        s.binary_seconds += seconds;
-        s.binary_bytes_read += binary_read;
-    } else {
-        ++s.from_spirv;
-        s.spirv_seconds += seconds;
-        if (written) {
-            ++s.binaries_written;
-            s.binary_bytes_written += written;
-        }
+    if (!error.empty()) fail("preparing shader pack: {}", error);
+    try {
+        write_pack(s, key);
+    } catch (const fs::filesystem_error&) {
+        read_pack(s, key);  // a concurrent installer may already have published the same complete pack
     }
-    s.result_ready.notify_all();
+    s.compiled = s.rows.size();
 }
 
-void worker_loop(Shaders* s) {
-    perf_thread_register("shader worker");
-    std::unique_lock guard(s->lock);
-    for (;;) {
-        s->work_ready.wait(guard, [&] { return s->stop || !s->jobs.empty(); });
-        if (s->jobs.empty()) return;
-        ShaderRow* row = s->jobs.front();
-        s->jobs.pop_front();
-        guard.unlock();
-        {
-            PerfScope zone(PerfZone::ShaderCompile);
-            make_object(*s, *row);
-        }
-        perf_count(PerfCounter::ShaderObjectsMade);
-        guard.lock();
-    }
-}
+void load_object(const ShaderRow& row);
 
 }  // namespace
 
@@ -275,20 +300,20 @@ const ShaderRow* vk_shader_with_tag(u32 tag) {
 }
 
 ShaderObjectCreator& vk_shader_creator() {
-    Shaders& s = shaders();
-    if (!s.creator) s.creator = std::make_unique<ShaderObjectCreator>();
-    return *s.creator;
+    static auto* creator = new ShaderObjectCreator();
+    return *creator;
 }
 
-bool vk_shaders_load(const fs::path& directory, std::string& why) {
+bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
     Shaders& s = shaders();
     if (s.loaded) return true;
     s.directory = directory;
+    const auto translate = budget ? std::format("ttyd-tool shader --translate --hang-guard {}", budget) : "ttyd-tool shader --translate";
     std::vector<u8> bytes;
     try {
         bytes = read_file(directory / "index.tsv");
     } catch (const std::exception& e) {
-        why = std::format("{}: {} (run `ttyd-tool shader --translate` first)", display(directory / "index.tsv"), e.what());
+        why = std::format("{}: {} (run {} first)", display(directory / "index.tsv"), e.what(), translate);
         return false;
     }
     const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -303,25 +328,32 @@ bool vk_shaders_load(const fs::path& directory, std::string& why) {
             if (header[i] == name) return static_cast<int>(i);
         return -1;
     };
-    const int c_hash = column("hash"), c_kind = column("kind"), c_translated = column("translated"), c_banks = column("banks"), c_inputs = column("inputs"), c_outputs = column("outputs"),
-              c_targets = column("color_targets"), c_unsupported = column("unsupported"), c_blob = column("blob_bytes"), c_head = column("head"), c_group = column("group"), c_c0 = column("c0"), c_c2 = column("c2");
-    if (c_hash < 0 || c_kind < 0 || c_blob < 0 || c_head < 0 || c_group < 0 || c_c0 < 0 || c_c2 < 0) {
-        why = "index.tsv has no blob_bytes, head, group, c0 and c2 columns (written by an older `ttyd-tool shader --translate`: run it again)";
+    const int c_hash = column("hash"), c_kind = column("kind"), c_translated = column("translated"), c_banks = column("banks"), c_inputs = column("inputs"),
+              c_blob = column("blob_bytes"), c_head = column("head"), c_group = column("group"), c_c0 = column("c0"), c_c2 = column("c2"),
+              c_module = column("spirv_sha256"), c_abi = column("shader_abi"), c_flags = column("flags");
+    if (std::min({c_hash, c_kind, c_blob, c_head, c_group, c_c0, c_c2, c_banks, c_translated, c_inputs, c_module, c_abi, c_flags}) < 0) {
+        why = std::format("the installed shader index is out of date; run {}", translate);
         return false;
     }
+    const std::string abi = budget ? std::format("{}-guard-{}", kShaderTranslatorVersion, budget) : kShaderTranslatorVersion;
     ++at;
     while (at < text.size()) {
         size_t end = text.find('\n', at);
         if (end == std::string_view::npos) end = text.size();
         const std::vector<std::string_view> f = split_tabs(text.substr(at, end - at));
         at = end + 1;
-        if (f.size() < header.size()) continue;
+        if (f.size() != header.size() || f[c_abi] != abi || f[c_hash].size() != 64 || f[c_module].size() != 64 || f[c_hash].find_first_not_of("0123456789abcdef") != std::string_view::npos || f[c_translated] != "1") {
+            why = std::format("incomplete or incompatible shader index; run {}", translate);
+            return false;
+        }
         auto row = std::make_unique<ShaderRow>();
         row->hash = std::string(f[c_hash]);
+        row->module_hash = f[c_module];
+        row->bindless = f[c_flags].find("bindless") != std::string_view::npos;
+        if (f[c_flags].starts_with("depth_compare="))
+            row->depth_compare_slots = static_cast<u32>(std::strtoul(std::string(f[c_flags].substr(14)).c_str(), nullptr, 16));
         const std::string_view kind = f[c_kind];
         row->kind = kind == "vertex" ? ShaderKind::Vertex : kind == "tess_control" ? ShaderKind::TessControl : kind == "tess_eval" ? ShaderKind::TessEval : kind == "geometry" ? ShaderKind::Geometry : kind == "pixel" ? ShaderKind::Pixel : ShaderKind::Compute;
-        row->translated = f[c_translated] == "1";
-        row->unsupported = c_unsupported >= 0 ? std::string(f[c_unsupported]) : "";
         row->blob_bytes = std::strtoull(std::string(f[c_blob]).c_str(), nullptr, 10);
         row->head = std::strtoull(std::string(f[c_head]).c_str(), nullptr, 16);
         if (f[c_group] != "-") {
@@ -330,15 +362,101 @@ bool vk_shaders_load(const fs::path& directory, std::string& why) {
         }
         row->banks = static_cast<u32>(std::strtoull(std::string(f[c_banks]).c_str(), nullptr, 16));
         row->input_locations = location_mask(f[c_inputs]);
-        row->output_locations = location_mask(f[c_outputs]);
-        row->color_targets = static_cast<u32>(std::strtoull(std::string(f[c_targets]).c_str(), nullptr, 16));
         row->c0 = offsets_of(f[c_c0], row->c0_indirect);
         row->c2 = offsets_of(f[c_c2], row->c2_indirect);
         s.by_head[row->head][row->blob_bytes].emplace(row->hash, row.get());
         s.rows.push_back(std::move(row));
     }
-    s.loaded = !s.rows.empty();
-    if (!s.loaded) why = "index.tsv has no rows";
+    if (s.rows.empty()) { why = "index.tsv has no rows"; return false; }
+    try {
+        const auto start = std::chrono::steady_clock::now();
+        vk_shader_creator();
+        std::set<u32> interfaces;
+        for (const auto& row : s.rows) {
+            if (row->kind == ShaderKind::Vertex && 2u * std::popcount(row->input_locations) > vk().properties.limits.maxVertexInputAttributes)
+                fail("stage {} requires more vertex input locations than the device supports", row->hash);
+            if (row->kind == ShaderKind::TessEval) interfaces.insert(row->input_locations);
+        }
+        for (u32 mask : interfaces) {
+            for (u32 patch = 1; patch <= 32; ++patch) {
+                auto row = std::make_unique<ShaderRow>();
+                row->kind = ShaderKind::TessControl;
+                row->hash = std::format("tcs-{}-{:x}", patch, mask);
+                row->patch_size = patch;
+                row->input_locations = mask;
+                const auto words = shader_passthrough_tess_control(patch, mask);
+                row->module_hash = hex(Sha256::of({reinterpret_cast<const u8*>(words.data()), words.size() * sizeof(u32)}));
+                s.controls[{patch, mask}] = row.get();
+                s.rows.push_back(std::move(row));
+            }
+        }
+        if (vk().validation_mode != "gpu-av") {
+            prepare_pack(s, cache_key(s, bytes, budget));
+            for (const auto& row : s.rows) s.binary_bytes += row->binary.size();
+        }
+        const auto& options = nvn_options();
+        if (!options.probe_stage.empty()) {
+            InstallPaths paths{.local = options.romfs_root.parent_path(), .knowledge = options.shader_files.parent_path()};
+            shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
+                if (!blob.hash.starts_with(options.probe_stage)) return;
+                const auto it = std::find_if(s.rows.begin(), s.rows.end(), [&](const auto& row) { return row->hash == blob.hash; });
+                if (it == s.rows.end()) fail("probe stage {} missing from index", blob.hash);
+                ShaderStage stage;
+                std::string error;
+                if (!shader_blob_to_stage(blob, stage, error)) fail("probe stage {}: {}", blob.hash, error);
+                TranslateOptions opt;
+                opt.draw_formats = true;
+                for (const auto& row : s.rows)
+                    if (row->kind == ShaderKind::Pixel || row->kind == ShaderKind::TessEval) opt.zero_outputs |= row->input_locations;
+                opt.hang_guard = options.shader_guard;
+                opt.hang_guard_tag = static_cast<u32>(std::strtoul(blob.hash.substr(0, 8).c_str(), nullptr, 16));
+                opt.probe_offset = static_cast<s32>(options.probe_address) - static_cast<s32>(stage.code_start);
+                opt.probe_register = options.probe_register;
+                auto result = translate_shader(stage, opt);
+                if (!result.ok) fail("translating probe stage {}: {}", blob.hash, result.error);
+                (*it)->object = compile_module(**it, result.spirv);
+            });
+        }
+        if (!options.shader_dir.empty() && vk().validation_mode != "gpu-av") {
+            // Only materialize the last session's working set; keeping every VkShaderEXT would exhaust the host budget.
+            std::ifstream recent(s.pack.string() + ".used");
+            std::set<std::string> used;
+            std::string line;
+            for (u32 i = 0; i < 512 && std::getline(recent, line); ++i)
+                if (line.size() <= 64) used.insert(line);
+            for (const auto& row : s.rows) {
+                if (!used.contains(row->hash)) continue;
+                load_object(*row);
+                row->ready.store(true);
+                ++s.prewarmed;
+            }
+        }
+        if (!options.shader_dir.empty()) {
+            std::thread([&s] {
+                perf_thread_register("shader loader");
+                for (;;) {
+                    std::unique_lock guard(s.job_lock);
+                    s.job_ready.wait(guard, [&] { return !s.jobs.empty(); });
+                    const auto* row = s.jobs.front();
+                    s.jobs.pop_front();
+                    guard.unlock();
+                    try {
+                        load_object(*row);
+                    } catch (const std::exception& e) {
+                        row->load_error = e.what();
+                    }
+                    {
+                        std::lock_guard done(s.job_lock);
+                        row->ready.store(true, std::memory_order_release);
+                    }
+                    perf_count(PerfCounter::ShaderObjectsMade);
+                    s.object_ready.notify_all();
+                }
+            }).detach();  // shaders and VkDevice have process lifetime
+        }
+        s.prepare_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        s.loaded = true;
+    } catch (const std::exception& e) { why = e.what(); }
     return s.loaded;
 }
 
@@ -356,20 +474,7 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash) {
             const auto match = hashes.find(hex(Sha256::of({code, size})));
             if (match == hashes.end()) continue;
             found = match->second;
-            if (!found->source) {
-                auto blob = std::make_shared<ShaderBlob>();
-                blob->hash = found->hash;
-                blob->slot = static_cast<u32>(found->kind);
-                blob->bytes.assign(code, code + size);
-                ShaderStage stage;
-                std::string problem;
-                if (shader_blob_to_stage(*blob, stage, problem))
-                    found->bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
-                found->source = std::move(blob);
-                if (found->bindless) ++s.bindless_stages;
-            }
             ++s.identified;
-            ++s.identified_by_blob_hash;
             break;
         }
     }
@@ -377,117 +482,87 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash) {
     return found;
 }
 
-VkShaderEXT vk_shader_object(const ShaderRow& const_row, bool wait) {
-    Shaders& s = shaders();
-    ShaderRow& row = const_cast<ShaderRow&>(const_row);
-    u32 state = row.state.load(std::memory_order_acquire);
-    if (state == 2) return row.object;
-    if (state == 3) vk_stop("shader", std::format("the shader object of stage {} ({}) could not be made: {}", row.hash.substr(0, 12), shader_kind_name(row.kind), row.error));
-    std::unique_lock guard(s.lock);
-    if (row.state.load() == 0) {
-        if (!row.translated) vk_stop("shader", std::format("stage {} ({}) is not translated: {}", row.hash.substr(0, 12), shader_kind_name(row.kind), row.unsupported));
-        if (s.workers.empty()) {
-            if (s.cache_directory.empty()) {
-                s.cache_directory = s.directory.parent_path() / "shaderbin" / cache_key(s);
-                std::error_code ignored;
-                fs::create_directories(s.cache_directory, ignored);
-            }
-            if (!s.creator) s.creator = std::make_unique<ShaderObjectCreator>();
-            for (u32 i = 0; i < kWorkers; ++i) s.workers.emplace_back(worker_loop, &s);
-        }
-        row.state.store(1);
-        perf_count(PerfCounter::ShaderObjectsQueued);
+void vk_shader_prefetch(const ShaderRow& row) {
+    if (row.ready.load(std::memory_order_acquire) || row.queued.exchange(true)) return;
+    auto& s = shaders();
+    {
+        std::lock_guard guard(s.job_lock);
         s.jobs.push_back(&row);
-        ++s.requested;
-        s.work_ready.notify_one();
     }
-    if (!wait) return VK_NULL_HANDLE;
-    if (row.state.load() < 2) {
-        PerfScope zone(PerfZone::VkShaderWait);
-        perf_count(PerfCounter::ShaderWaits);
-        const auto started = std::chrono::steady_clock::now();
-        const bool done = s.result_ready.wait_for(guard, std::chrono::seconds(180), [&] { return row.state.load() >= 2; });
-        ++s.waits;
-        s.wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        if (!done) {
-            const std::string text = std::format("waited 180 s for the shader object of stage {} ({}): {} jobs queued, {} workers, {} made so far", row.hash.substr(0, 12), shader_kind_name(row.kind), s.jobs.size(), s.workers.size(), s.from_binary + s.from_spirv);
+    perf_count(PerfCounter::ShaderObjectsQueued);
+    s.job_ready.notify_one();
+}
+
+namespace {
+void load_object(const ShaderRow& row) {
+    Shaders& s = shaders();
+    if (row.object) return;  // an explicit shader probe was prepared before starting the guest
+    if (vk().validation_mode == "gpu-av") {
+        row.object = compile_module(row, module_for(s, row));  // the validation layer can only instrument SPIR-V
+        ++s.diagnostic_compiles;
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    row.object = load_native_binary(row);
+    ++s.binary_loads;
+    s.binary_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+}  // namespace
+
+VkShaderEXT vk_shader_object(const ShaderRow& row) {
+    if (row.ready.load(std::memory_order_acquire) && row.object) return row.object;
+    PerfScope zone(PerfZone::VkShaderWait);
+    const auto start = std::chrono::steady_clock::now();
+    vk_shader_prefetch(row);
+    perf_count(PerfCounter::ShaderWaits);
+    auto& s = shaders();
+    {
+        std::unique_lock guard(s.job_lock);
+        if (!s.object_ready.wait_for(guard, std::chrono::seconds(180), [&] { return row.ready.load(std::memory_order_acquire); })) {
             guard.unlock();
-            vk_stop("shader", text);
+            vk_stop("shader", "timed out loading " + row.hash);
         }
     }
-    guard.unlock();
-    state = row.state.load(std::memory_order_acquire);
-    if (state == 3) vk_stop("shader", std::format("the shader object of stage {} ({}) could not be made: {}", row.hash.substr(0, 12), shader_kind_name(row.kind), row.error));
+    if (!row.object) vk_stop("shader", row.load_error);
+    ++shaders().draw_loads;
+    shaders().draw_load_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
     return row.object;
 }
 
-const ShaderRow& vk_shader_vertex_variant(const ShaderRow& base, u32 unsigned_mask, u32 signed_mask, u32 zero_outputs, u32 unsigned_textures, u32 signed_textures) {
-    if (unsigned_mask == 0 && signed_mask == 0 && zero_outputs == 0 && unsigned_textures == 0 && signed_textures == 0) return base;
-    Shaders& s = shaders();
-    std::lock_guard guard(s.lock);
-    const auto key = std::make_tuple(&base, unsigned_mask, signed_mask, zero_outputs, unsigned_textures, signed_textures);
-    if (const auto it = s.variants.find(key); it != s.variants.end()) return *it->second;
-    auto row = std::make_unique<ShaderRow>();
-    row->base_hash = base.hash;
-    // the name of the binary cache file: a vertex variant's as before; integer textures add their slots
-    row->hash = std::format("{}-u{:x}s{:x}z{:x}", base.hash, unsigned_mask, signed_mask, zero_outputs);
-    if (unsigned_textures || signed_textures) row->hash += std::format("-tu{:x}ts{:x}", unsigned_textures, signed_textures);
-    row->kind = base.kind;
-    row->translated = base.translated;
-    row->blob_bytes = base.blob_bytes;
-    row->head = base.head;
-    row->banks = base.banks;
-    row->c0 = base.c0;
-    row->c2 = base.c2;
-    row->c0_indirect = base.c0_indirect;
-    row->c2_indirect = base.c2_indirect;
-    row->bindless = base.bindless;
-    row->input_locations = base.input_locations;
-    row->output_locations = base.output_locations;
-    row->color_targets = base.color_targets;
-    row->source = base.source;
-    row->variant_unsigned = unsigned_mask;
-    row->variant_signed = signed_mask;
-    row->variant_zero_outputs = zero_outputs;
-    row->variant_unsigned_textures = unsigned_textures;
-    row->variant_signed_textures = signed_textures;
-    for (u32 i = 0; i < 3; ++i) row->group[i] = base.group[i];  // a compute stage's workgroup size (its specialization constants, and its binary's name)
-    ++s.variant_count;
-    return *s.variants.emplace(key, std::move(row)).first->second;
-}
-
-void vk_shaders_stop() {
-    Shaders& s = shaders();
-    {
-        std::lock_guard guard(s.lock);
-        s.stop = true;
-    }
-    s.work_ready.notify_all();
-    for (std::thread& t : s.workers) t.join();
-    s.workers.clear();
+VkShaderEXT vk_tess_control_object(u32 patch_size, u32 input_locations) {
+    const auto& row = *shaders().controls.at({patch_size, input_locations});
+    ++row.draws;
+    return vk_shader_object(row);
 }
 
 void vk_shaders_report(JsonWriter& json) {
     Shaders& s = shaders();
-    std::lock_guard guard(s.lock);
-    json.key("shaders").begin_object().field("index_rows", s.rows.size()).field("directory", display(s.directory)).field("binary_cache", display(s.cache_directory));
-    json.field("stages_identified", s.identified).field("identified_by_blob_hash", s.identified_by_blob_hash).field("stages_not_in_the_index", s.not_found).field("bindless_stages", s.bindless_stages);
-    u64 used = 0, draws = 0;
-    for (const auto& r : s.rows) {
-        used += r->state.load() != 0;
-        draws += r->draws;
+    std::lock_guard guard(s.identify_lock);
+    u64 draws = 0, used = 0;
+    for (const auto& row : s.rows) {
+        draws += row->draws.load();
+        used += row->draws.load() != 0;
     }
-    json.field("shader_objects_asked_for", s.requested).field("objects_in_use", used).field("draw_binds", draws);
-    json.field("made_from_the_driver_binary", s.from_binary).field("made_from_spirv", s.from_spirv).field("failed", s.failed);
-    json.field("seconds_in_spirv_compiles_summed", s.spirv_seconds).field("seconds_in_binary_loads_summed", s.binary_seconds);
-    json.field("binaries_written", s.binaries_written).field("binary_bytes_written", s.binary_bytes_written).field("binary_bytes_read", s.binary_bytes_read);
-    json.field("render_thread_waits", s.waits).field("render_thread_wait_seconds", s.wait_seconds);
-    json.key("integer_input_variants").begin_array();
-    for (const auto& [key, row] : s.variants)
-        json.begin_object().field("stage", row->base_hash.substr(0, 12)).field("unsigned_inputs", std::format("0x{:x}", row->variant_unsigned)).field("signed_inputs", std::format("0x{:x}", row->variant_signed)).field("zero_outputs", std::format("0x{:x}", row->variant_zero_outputs)).field("state", row->state.load()).field("draws", row->draws).end_object();
-    json.end_array();
-    json.field("worker_threads", s.workers.size());
-    json.end_object();
+    if (used && !s.pack.empty()) {
+        std::vector<std::pair<u64, std::string>> hot;
+        for (const auto& row : s.rows)
+            if (auto count = row->draws.load()) hot.emplace_back(count, row->hash);
+        std::sort(hot.begin(), hot.end(), std::greater<>());
+        const auto path = fs::path(s.pack).concat(".used");
+        const auto tmp = fs::path(path).concat(std::format(".{:x}.tmp", std::random_device{}()));
+        try {
+            std::string list;
+            for (size_t i = 0; i < std::min<size_t>(hot.size(), 512); ++i) list += hot[i].second + "\n";
+            write_text(tmp, list);
+            fs::rename(tmp, path);
+        } catch (const std::exception&) { std::error_code ignored; fs::remove(tmp, ignored); }
+    }
+    json.key("shaders").begin_object().field("index_rows", s.rows.size() - s.controls.size()).field("generated_control_stages", s.controls.size());
+    json.field("binary_pack", display(s.pack)).field("compressed_binary_bytes", s.binary_bytes).field("startup_compiles", s.compiled).field("preloaded_objects", s.prewarmed).field("startup_seconds", s.prepare_seconds);
+    json.field("stages_identified", s.identified).field("stages_not_in_the_index", s.not_found).field("objects_in_use", used).field("draw_binds", draws);
+    json.field("render_thread_waits", s.draw_loads.load()).field("render_thread_wait_seconds", s.draw_load_ns.load() / 1e9);
+    json.field("made_from_the_driver_binary", s.binary_loads.load()).field("binary_load_seconds", s.binary_ns.load() / 1e9).field("gameplay_spirv_compiles", s.diagnostic_compiles.load()).end_object();
 }
 
 }  // namespace ttyd

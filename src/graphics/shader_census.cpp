@@ -1,6 +1,7 @@
 // The shader census and shader inspection (shader_census.h).
 
 #include "graphics/shader_census.h"
+#include "graphics/vk_shaders.h"
 #include "graphics/shader_check_enc.h"
 
 #include <algorithm>
@@ -723,6 +724,20 @@ bool shader_blob_to_stage(const ShaderBlob& b, ShaderStage& out, std::string& pr
 }
 
 int command_shader(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result) {
+    if (options.prepare) {
+        if (options.translate) {
+            result.key("translation").begin_object();
+            const int code = command_shader_translate(paths, options, result);
+            result.end_object();
+            if (code) { result.field("ok", false); return code; }
+        }
+        std::string why;
+        const bool ok = vk_shaders_load(paths.local / (options.hang_guard ? "shaders-guard" : "shaders"), options.hang_guard, why);
+        result.field("mode", "prepare").field("ok", ok);
+        if (!ok) { result.field("error", why); std::println(stderr, "shader prepare: {}", why); }
+        vk_shaders_report(result);
+        return ok ? 0 : 1;
+    }
     if (options.translate) return command_shader_translate(paths, options, result);
     if (options.survey) return command_shader_survey(paths, options, result);
     if (options.check_alu) return command_shader_check_alu(paths, options, result);

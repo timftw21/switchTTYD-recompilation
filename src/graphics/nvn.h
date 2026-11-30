@@ -12,6 +12,7 @@
 // shader translator exists (step 4 M3, M4). Every present writes a frame summary (data/local/captures/<run>/frame-NNNNNN.json), which
 // only observes, and the window texture can be written as a PNG (--screenshots).
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,8 @@ struct NvnOptions {
     u32 frames = 1;                  // stop after this many presents (run --frames)
     CaptureMode capture = CaptureMode::Summary;
     fs::path capture_dir;            // data/local/captures/<run>
+    u64 (*host_memory_available)() = nullptr;  // remaining run budget for sizing capture readbacks
+    std::function<bool(u32, u32)> shader_progress;  // before boot, on the window thread; false cancels preparation
     fs::path shader_files;           // knowledge/shader_files.tsv (the BNSH files step 1 found)
     fs::path romfs_root;             // data/local/romfs
     bool paced = true;               // wait for the 60 Hz virtual vblank (the run's default)
@@ -65,7 +68,7 @@ struct NvnOptions {
     fs::path screenshot_dir;         // data/local/runs/latest/frames
     u32 dump_targets = 0;            // run --dump-targets <present>: every image a pass wrote in that present's work, as a PNG preview and statistics (vk_dump.h); 0: off
     fs::path dump_dir;               // data/local/runs/latest/targets
-    // run --probe <stage>:<address>:<register>: the pixel stage whose hash starts with `probe_stage` is translated again from the game's memory with the probe of shader_translate.h
+    // run --probe <stage>:<address>:<register>: the pixel stage whose hash starts with `probe_stage` is prepared from the installed game files before boot with the probe of shader_translate.h
     // after the instruction at the address the disassembly (ttyd-tool inspect --shader) prints; the stage's colour output 0 is then four registers from there. A diagnostic.
     std::string probe_stage;
     u32 probe_address = 0, probe_register = 0;

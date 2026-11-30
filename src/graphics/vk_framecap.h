@@ -43,6 +43,7 @@ struct FrameCaptureRequest {
     std::string context;              // what the player's side knows (window, display, settings), as text lines
 };
 // Asks for a capture (any thread). False with the reason when one is already under way or the GPU cannot be read back.
+void vk_framecap_init();
 bool vk_framecap_request(const FrameCaptureRequest& request, std::string& why);
 // "" when idle, else "waiting for the frame", "recording", "writing 12 of 40", "saved <dir>" (8 s), "failed: <why>".
 std::string vk_framecap_status();

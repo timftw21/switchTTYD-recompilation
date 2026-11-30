@@ -133,6 +133,24 @@ u64 pool_page_hash(const u8* page, size_t bytes) {
 }
 #endif
 
+void stage_pool_bytes(VkPoolData& d, u64 offset, u64 size, u8* upload) {
+    const auto* source = reinterpret_cast<const u8*>(d.pool->memory + offset);
+#ifdef _WIN32
+    if (!d.write_watch) {
+        // Hash exactly the bytes we upload. Reading back from write-combined upload memory stalls the CPU.
+        alignas(64) std::array<u8, kPage> page;
+        for (u64 i = 0; i < size; i += kPage) {
+            const auto bytes = std::min(kPage, size - i);
+            std::memcpy(page.data(), source + i, bytes);
+            d.initial_page_hashes[(offset + i) / kPage] = pool_page_hash(page.data(), bytes);
+            std::memcpy(upload + i, page.data(), bytes);
+        }
+        return;
+    }
+#endif
+    std::memcpy(upload, source, size);
+}
+
 // From here on, a CPU write to the pool's guest memory is one the device-local copy does not have: the watch is reset, and the report counts the pages written
 // since (vk_pools_write_report). Called when the pool's contents have been taken.
 void watch_device_pool(const NvnPool& pool) {
@@ -177,13 +195,7 @@ void fill_device_pool(VkPoolData& d) {
         u64 filled = 0;
         while (next < runs.size() && filled < staging.size) {
             const u64 offset = runs[next].first + done_in_run, size = std::min(runs[next].second - done_in_run, staging.size - filled);
-            std::memcpy(static_cast<u8*>(staging.mapped) + filled, reinterpret_cast<const void*>(pool.memory + offset), size);
-#ifdef _WIN32
-            if (!d.write_watch) {
-                for (u64 i = 0; i < size; i += kPage)
-                    d.initial_page_hashes[(offset + i) / kPage] = pool_page_hash(static_cast<const u8*>(staging.mapped) + filled + i, std::min(kPage, size - i));
-            }
-#endif
+            stage_pool_bytes(d, offset, size, static_cast<u8*>(staging.mapped) + filled);
             copies.push_back({filled, offset, size});
             filled += size;
             done_in_run += size;
@@ -192,6 +204,7 @@ void fill_device_pool(VkPoolData& d) {
                 done_in_run = 0;
             }
         }
+        vk_check(vmaFlushAllocation(vk().vma, staging.allocation, 0, filled), "vmaFlushAllocation (pool upload)");
         vk_immediate([&](VkCommandBuffer cb) {
             vkCmdCopyBuffer(cb, staging.buffer, d.buffer, static_cast<u32>(copies.size()), copies.data());
             note_pool_job(cb, "copy pool contents", filled);

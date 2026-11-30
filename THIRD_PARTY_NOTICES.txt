@@ -46,7 +46,7 @@ stb_image 2.34 and stb_image_write 1.19
   Location: third_party/stb (VERSION.txt: commit, sizes, SHA-256)
   Source:   https://github.com/nothings/stb, commit 6b5799bae8a1fe3792691ef4b72ae26434c3e799
   Licence:  MIT or public domain (notice at the end of each file), used under MIT
-  Used by:  ttyd-tool, to read reference screenshots and write frame images
+  Used by:  ttyd and ttyd-tool for screenshots and deflate-compressed device shader binaries
 
 SDL 3.4.14 (headers, import library and DLL for Windows x64)
   Location: third_party/sdl3 (VERSION.txt: provenance, sizes, SHA-256)

@@ -314,7 +314,7 @@ u32 Tx::io_var(std::map<u32, Io>& table, u32 location, bool input, bool flat, bo
     if (const auto it = table.find(location); it != table.end()) return it->second.var;
     const u32 pointer = m.type_pointer(input ? spv::StorageClass::Input : spv::StorageClass::Output, t_v4f32);
     const u32 var = m.global_variable(pointer, input ? spv::StorageClass::Input : spv::StorageClass::Output);
-    m.decorate(var, spv::Decoration::Location, {location});
+    if (!(options.draw_formats && stage.kind == ShaderKind::Vertex && input)) m.decorate(var, spv::Decoration::Location, {location});
     if (flat) m.decorate(var, spv::Decoration::Flat);
     if (noperspective) m.decorate(var, spv::Decoration::NoPerspective);
     if (centroid) m.decorate(var, spv::Decoration::Centroid);
@@ -356,7 +356,19 @@ u32 Tx::input_component(u32 address) {
             }
             const u32 var = io_var(generic_in, a.location, true, false, false, false);
             const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {var, cu(a.component)});
-            return f_to_bits(m.op(spv::Op::OpLoad, t_f32, {ptr}));
+            const u32 float_bits = f_to_bits(m.op(spv::Op::OpLoad, t_f32, {ptr}));
+            if (!options.draw_formats) return float_bits;
+            u32& integer = integer_inputs[a.location];
+            if (!integer) {
+                integer = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_v4u32), spv::StorageClass::Input);
+                interface_ids.push_back(integer);
+            }
+            const u32 ip = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_u32), {integer, cu(a.component)});
+            const u32 raw = m.op(spv::Op::OpLoad, t_u32, {ip});
+            const u32 format = bank_load(2, cu(kVertexFormatWords + 4 * a.location));
+            // Each byte is the sign-extension width. UINT uses 32, including missing channels supplied by Vulkan.
+            const u32 width = bit_extract(format, cu(a.component * 8), cu(8));
+            return sel(ine(width, c0), bit_extract_s(raw, c0, width), float_bits);
         }
         case Attr::VertexId:
         case Attr::InstanceId: {

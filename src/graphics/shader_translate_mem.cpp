@@ -79,6 +79,7 @@ u32 Tx::image_type(u32 dim, int kind) {
 }
 
 int Tx::texture_kind(u32 handle) {
+    if (options.draw_formats) return active_texture_kind;
     if (!options.unsigned_textures && !options.signed_textures) return 0;
     const auto it = c2_static_offsets.find(handle);
     if (it == c2_static_offsets.end() || it->second < 0x20 || it->second >= 0x120 || (it->second - 0x20) % 8 != 0) return 0;

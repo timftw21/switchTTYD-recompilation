@@ -22,6 +22,7 @@ struct PlayHost {
     virtual std::vector<std::string> instance_extensions() = 0;
     // After the Vulkan device exists: the surface, the swap chain, the display thread and the overlay.
     virtual void graphics_ready() = 0;
+    virtual bool shader_progress(u32, u32) { return true; }
     // Just before the game's main thread starts: the audio output (bind_audio.cpp's sink) and the controller.
     virtual void game_starting() = 0;
     // Every 5 ms from the coordinator: the window's events, the controller and the overlay's requests. False once the player has closed the window.

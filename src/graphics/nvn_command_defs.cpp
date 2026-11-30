@@ -14,6 +14,8 @@
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
+#include "graphics/vk_shaders.h"
+#include "graphics/vk_state.h"
 
 namespace ttyd {
 
@@ -35,7 +37,16 @@ NVN_COMMAND(BindImage, "iiq")        // stage, index, image handle (sdk 0x46d020
 NVN_COMMAND(BindImages, "iiia2")     // stage, first, count, handles (sdk 0x46d270)
 NVN_COMMAND(BindMultisampleState, "p6")
 NVN_COMMAND(BindPolygonState, "p1")
-NVN_COMMAND(BindProgram, "qi")
+static const u32 nvn_opcode_BindProgram = nvn_command_register("BindProgram", "qi");
+NVN_FN(CommandBufferBindProgram) {
+    record_command(c, nvn_opcode_BindProgram, "qi");
+    if (const u64 address = arg(c, 1); address && vk_shaders_loaded()) {
+        const auto* program = nvn_object_at<NvnProgram>(address);
+        if (!program) return;
+        for (const auto& stage : program->stages)
+            if (stage.row && (arg32(c, 2) & (1u << nvn_stage_of_kind(stage.row->kind)))) vk_shader_prefetch(*stage.row);
+    }
+}
 NVN_COMMAND(BindStorageBuffer, "iiqq")
 NVN_COMMAND(BindStorageBuffers, "iiia4")
 NVN_COMMAND(BindTexture, "iiq")

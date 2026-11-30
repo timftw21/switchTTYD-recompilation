@@ -1364,6 +1364,11 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
     m.end_function();
     (void)test_state;
     t.finish_pixel_inputs();
+    u32 location = 0;
+    for (const auto& [guest, integer] : t.integer_inputs) {
+        m.decorate(t.generic_in.at(guest).var, spv::Decoration::Location, {location++});
+        m.decorate(integer, spv::Decoration::Location, {location++});
+    }
     // entry point
     std::vector<u32> iface = t.interface_ids;
     // SPIR-V 1.4 and later: every global variable the entry point uses is part of its interface

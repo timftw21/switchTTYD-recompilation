@@ -48,6 +48,7 @@ public:
     // PlayHost
     std::vector<std::string> instance_extensions() override;
     void graphics_ready() override;
+    bool shader_progress(u32 done, u32 total) override;
     void game_starting() override;
     bool pump() override;
     void stopping(JsonWriter& report) override;

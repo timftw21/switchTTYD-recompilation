@@ -23,6 +23,7 @@
 #include "graphics/nvn.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/texel.h"
+#include "graphics/vk_diag.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_resources.h"
@@ -124,6 +125,7 @@ struct Recording {
     ImageKey window_key;
     bool window_known = false;
     u64 readback_bytes = 0, diffed_bytes = 0;
+    u64 readback_limit = 64ull << 20;
     double frame_ms = 0;  // the captured frame's recording, start to end (the game waits that long)
     u32 sampled_written = 0, sampled_skipped = 0;
     u32 uniform_reads = 0, uniform_unread = 0;  // uniform buffer heads read back, and those without a buffer
@@ -137,7 +139,6 @@ struct Recording {
 constexpr u32 kSlots = 65536, kSlotWords = 16;
 constexpr u32 kStatsQueries = 4096, kTimeQueries = 8192;
 constexpr u32 kStatValues = 7;
-constexpr u64 kInFlightLimit = 768ull << 20, kInFlightResume = 192ull << 20;
 
 std::atomic<Phase> g_phase{Phase::Idle};
 std::mutex g_lock;  // the request, the status
@@ -206,17 +207,23 @@ struct ProbeStep {
     u32 command = 0;
     std::array<float, 4> value{};
 };
+struct ImageOut {
+    std::string name, png, owner_png, raw_png, owner_raw_png, initial_png;
+    double min[4] = {}, max[4] = {}, mean[4] = {};
+    u64 nan = 0, inf = 0;
+    u32 distinct_writers = 0;
+};
 struct ImageState {
     ImageInfo info;
     texel::Desc desc;
     bool decodable = false;
-    std::vector<u8> data;
-    std::vector<u16> owner;
+    ImageOut output;
     bool initial_defined = false;
-    std::string initial_png;
     bool probe_in = false;
     u32 probe_x = 0, probe_y = 0;  // memory coordinates
     std::array<float, 4> probe_initial{};
+    std::array<float, 4> probe_final{};
+    u16 probe_owner = 0;
     std::vector<ProbeStep> probe;
     u64 changed_total = 0;
     u32 first_nan_command = 0, last_command = 0;
@@ -251,41 +258,40 @@ struct WriterCapture {
     std::map<u32, std::vector<UniformDump>> uniforms;
     std::vector<SampledOut> sampled;
     u32 presented_w = 0, presented_h = 0;
-    std::vector<u8> presented_rgb;
     std::string presented_png;
     u64 jobs = 0;
 };
 WriterCapture g_w;  // the writer thread's
 
-void prepare_state(ImageState& s, const ImageInfo& info) {
+ImageState& image_state(const ImageInfo& info) {
+    auto [it, inserted] = g_w.images.try_emplace(info.key);
+    ImageState& s = it->second;
+    if (!inserted) return s;
     s.info = info;
+    s.output.name = image_name(info);
     s.decodable = texel::describe(info.format, s.desc);
     if (info.aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
         s.desc = texel::Desc{1, 1, 8, texel::Kind::Uint, false};
         s.decodable = true;
     }
-    const u64 texels = u64{info.width} * info.rows();
-    s.data.assign(texels * info.bpt, 0);
-    s.owner.assign(texels, 0);
     // the probe: the same fraction of every image (for an image the picture's size or a scale of it, the same place on screen)
     s.probe_x = std::min<u32>(static_cast<u32>(g_w.probe_u * info.width), info.width - 1);
     const u32 picture_y = std::min<u32>(static_cast<u32>(g_w.probe_v * info.height), info.height - 1);
     s.probe_y = g_w.flip ? info.height - 1 - picture_y : picture_y;
     s.probe_in = info.slices == 1;
+    return s;
 }
 
-std::array<float, 4> texel_at(const ImageState& s, u32 x, u32 y) {
+std::array<float, 4> probe_value(const ImageState& s, const u8* bytes) {
     std::array<float, 4> v{};
     if (!s.decodable) return v;
-    texel::decode_one(s.info.format, s.desc, s.data.data() + (u64{y} * s.info.width + x) * s.info.bpt, v.data());
+    texel::decode_one(s.info.format, s.desc, bytes + (u64{s.probe_y} * s.info.width + s.probe_x) * s.info.bpt, v.data());
     return v;
 }
 
 // The preview of `bytes` (width x rows texels of the image's format) as RGB, top row first.
 bool preview_rgb(const ImageInfo& info, const texel::Desc& desc, const u8* bytes, std::vector<u8>& rgb, bool flip, double* mins = nullptr, double* maxs = nullptr, double* means = nullptr, u64* nan = nullptr, u64* inf = nullptr) {
     const u32 w = info.width, h = info.rows();
-    std::vector<float> values;
-    texel::decode(info.format, desc, bytes, u64{w} * h, values);
     const bool is_float = desc.kind == texel::Kind::Float;
     const u32 ch = std::max(desc.channels, 1u);
     rgb.assign(u64{w} * h * 3, 0);
@@ -298,7 +304,8 @@ bool preview_rgb(const ImageInfo& info, const texel::Desc& desc, const u8* bytes
     for (u32 y = 0; y < h; ++y)
         for (u32 x = 0; x < w; ++x) {
             const u64 from = u64{flip && info.slices == 1 ? h - 1 - y : y} * w + x, to = u64{y} * w + x;
-            const float* v = &values[from * 4];
+            float v[4];
+            texel::decode_one(info.format, desc, bytes + from * desc.bytes, v);
             bool has_nan = false;
             for (u32 c = 0; c < ch; ++c) {
                 if (std::isnan(v[c])) {
@@ -353,13 +360,13 @@ std::array<u8, 3> owner_colour(u32 command) {
     return {static_cast<u8>(64 + (x & 0xBF)), static_cast<u8>(64 + ((x >> 8) & 0xBF)), static_cast<u8>(64 + ((x >> 16) & 0xBF))};
 }
 
-void write_owner(const fs::path& preview, const fs::path& raw, const ImageState& s, bool flip) {
+void write_owner(const fs::path& preview, const fs::path& raw, const ImageState& s, const u32* words, bool flip) {
     const u32 w = s.info.width, h = s.info.rows();
     std::vector<u8> rgb(u64{w} * h * 3), lo(u64{w} * h * 2);
     for (u32 y = 0; y < h; ++y)
         for (u32 x = 0; x < w; ++x) {
             const u64 from = u64{flip && s.info.slices == 1 ? h - 1 - y : y} * w + x, to = u64{y} * w + x;
-            const u16 o = s.owner[from];
+            const u16 o = static_cast<u16>(std::min(words[from], 0xffffu));
             const auto c = owner_colour(o);
             rgb[3 * to] = c[0];
             rgb[3 * to + 1] = c[1];
@@ -372,35 +379,46 @@ void write_owner(const fs::path& preview, const fs::path& raw, const ImageState&
 }
 
 void writer_baseline(Job& job, bool defined) {
-    ImageState& s = g_w.images[job.info.key];
-    prepare_state(s, job.info);
-    if (defined) {
-        std::memcpy(s.data.data(), job.buffer.mapped, std::min<u64>(job.bytes, s.data.size()));
-        s.initial_defined = true;
-        if (s.decodable) {
-            std::vector<u8> rgb;
-            preview_rgb(s.info, s.desc, s.data.data(), rgb, g_w.flip);
-            const fs::path path = g_w.dir / "images" / (image_name(s.info) + "-initial.png");
-            if (vk_png_write_channels(path, s.info.width, s.info.rows(), 3, rgb.data(), 2)) s.initial_png = display(path);
-        }
+    ImageState& s = image_state(job.info);
+    if (!defined) return;
+    const auto* bytes = static_cast<const u8*>(job.buffer.mapped);
+    s.initial_defined = true;
+    if (s.decodable) {
+        std::vector<u8> rgb;
+        preview_rgb(s.info, s.desc, bytes, rgb, g_w.flip);
+        const fs::path path = g_w.dir / "images" / (s.output.name + "-initial.png");
+        if (vk_png_write_channels(path, s.info.width, s.info.rows(), 3, rgb.data(), 2)) s.output.initial_png = display(path);
     }
-    if (s.probe_in) s.probe_initial = texel_at(s, s.probe_x, s.probe_y);
+    if (s.probe_in) s.probe_initial = probe_value(s, bytes);
 }
 
 // The image as the frame left it (its shadow on the GPU, read back at the end).
 void writer_final(Job& job) {
-    ImageState& s = g_w.images[job.info.key];
-    if (s.data.empty()) prepare_state(s, job.info);
-    std::memcpy(s.data.data(), job.buffer.mapped, std::min<u64>(job.bytes, s.data.size()));
+    ImageState& s = image_state(job.info);
+    auto& o = s.output;
+    const auto* bytes = static_cast<const u8*>(job.buffer.mapped);
+    s.probe_final = probe_value(s, bytes);
+    const auto dir = g_w.dir / "images";
+    if (s.decodable) {
+        std::vector<u8> rgb;
+        preview_rgb(s.info, s.desc, bytes, rgb, g_w.flip, o.min, o.max, o.mean, &o.nan, &o.inf);
+        const auto png = dir / (o.name + ".png");
+        if (vk_png_write_channels(png, s.info.width, s.info.rows(), 3, rgb.data(), 2)) o.png = display(png);
+    }
+    const auto raw = dir / (o.name + ".raw.png");
+    if (write_raw(raw, s.info, bytes, g_w.flip)) o.raw_png = display(raw);
 }
 
 // The command that last changed each texel (32-bit words on the GPU, 16 bits here).
 void writer_owner(Job& job) {
-    ImageState& s = g_w.images[job.info.key];
-    if (s.owner.empty()) prepare_state(s, job.info);
+    ImageState& s = image_state(job.info);
     const u32* words = static_cast<const u32*>(job.buffer.mapped);
-    const u64 n = std::min<u64>(job.bytes / 4, s.owner.size());
-    for (u64 i = 0; i < n; ++i) s.owner[i] = static_cast<u16>(std::min<u32>(words[i], 0xFFFF));
+    s.probe_owner = static_cast<u16>(std::min(words[u64{s.probe_y} * s.info.width + s.probe_x], 0xffffu));
+    const auto dir = g_w.dir / "images";
+    const auto preview = dir / (s.output.name + "-owner.png"), raw = dir / (s.output.name + "-owner.raw.png");
+    write_owner(preview, raw, s, words, g_w.flip);
+    s.output.owner_png = display(preview);
+    s.output.owner_raw_png = display(raw);
 }
 
 // Shift+F9: the region a command changed, as it was right after it (the region read back, cropped to the box the GPU diff found).
@@ -442,14 +460,20 @@ void writer_sampled(Job& job) {
     if (texel::bc_format(format)) {
         u32 channels = 0;
         const u32 block = (format == VK_FORMAT_BC1_RGB_UNORM_BLOCK || format == VK_FORMAT_BC1_RGB_SRGB_BLOCK || format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || format == VK_FORMAT_BC1_RGBA_SRGB_BLOCK || format == VK_FORMAT_BC4_UNORM_BLOCK) ? 8 : 16;
-        texel::decode_bc(format, block, bytes, info.width, info.height, values, channels);
-        out.channels = channels;
         rgb.assign(u64{info.width} * info.height * 3, 0);
-        for (u32 y = 0; y < info.height; ++y)
-            for (u32 x = 0; x < info.width; ++x) {
-                const u64 from = u64{g_w.flip ? info.height - 1 - y : y} * info.width + x, to = u64{y} * info.width + x;
-                for (u32 c = 0; c < 3; ++c) rgb[3 * to + c] = texel::preview_byte(values[from * 4 + (channels == 1 ? 0 : c)], texel::Kind::Unorm, false);
+        const u64 block_row_bytes = u64{(info.width + 3) / 4} * block;
+        for (u32 y = 0; y < info.height; y += 4) {
+            const u32 rows = std::min(4u, info.height - y);
+            texel::decode_bc(format, block, bytes + (y / 4) * block_row_bytes, info.width, rows, values, channels);
+            for (u32 dy = 0; dy < rows; ++dy) {
+                const u32 to_y = g_w.flip ? info.height - 1 - (y + dy) : y + dy;
+                for (u32 x = 0; x < info.width; ++x) {
+                    const u64 from = u64{dy} * info.width + x, to = u64{to_y} * info.width + x;
+                    for (u32 c = 0; c < 3; ++c) rgb[3 * to + c] = texel::preview_byte(values[from * 4 + (channels == 1 ? 0 : c)], texel::Kind::Unorm, false);
+                }
             }
+        }
+        out.channels = channels;
         out.all_zero = std::all_of(bytes, bytes + job.bytes, [](u8 b) { return b == 0; });
     } else if (texel::describe(format, desc)) {
         info.bpt = desc.bytes;
@@ -477,16 +501,16 @@ void writer_sampled(Job& job) {
 void writer_presented(Job& job) {
     const u32 w = job.region.w, h = job.region.h;
     const u8* px = static_cast<const u8*>(job.buffer.mapped);
-    g_w.presented_rgb.assign(u64{w} * h * 3, 0);
+    std::vector<u8> rgb(u64{w} * h * 3);
     for (u32 y = 0; y < h; ++y)
         for (u32 x = 0; x < w; ++x) {
             const u64 from = u64{g_w.flip ? h - 1 - y : y} * w + x, to = u64{y} * w + x;
-            for (u32 c = 0; c < 3; ++c) g_w.presented_rgb[3 * to + c] = px[4 * from + c];
+            for (u32 c = 0; c < 3; ++c) rgb[3 * to + c] = px[4 * from + c];
         }
     g_w.presented_w = w;
     g_w.presented_h = h;
     const fs::path path = g_w.dir / "frame.png";
-    if (vk_png_write_channels(path, w, h, 3, g_w.presented_rgb.data(), 4)) g_w.presented_png = display(path);
+    if (vk_png_write_channels(path, w, h, 3, rgb.data(), 4)) g_w.presented_png = display(path);
 }
 
 void writer_uniform(Job& job) {
@@ -542,7 +566,10 @@ void writer_loop() {
         ++g_w.jobs;
         if (job.buffer.buffer) vk_destroy_buffer(job.buffer);
         if (job.temp_image) vmaDestroyImage(vk().vma, job.temp_image, job.temp_allocation);
-        g_in_flight.fetch_sub(job.bytes, std::memory_order_acq_rel);
+        if (job.bytes) {
+            g_in_flight.fetch_sub(job.bytes, std::memory_order_acq_rel);
+            g_in_flight.notify_one();
+        }
         if (g_phase.load() == Phase::Writing && job.type != JobType::Finish) set_status(std::format("writing ({} images, {} read-backs left)", g_w.images.size(), left));
     }
 }
@@ -790,6 +817,12 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
         push.mask = info.format == VK_FORMAT_D24_UNORM_S8_UINT || info.format == VK_FORMAT_X8_D24_UNORM_PACK32 ? 0x00FFFFFFu : ~0u;  // a depth copy's top byte is undefined
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_diff_pipeline);
         vkCmdPushConstants(cb, g_diff_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        VkDiagCommand note{};
+        note.kind = "capture diff";
+        note.queue = q.index;
+        note.a = command;
+        note.b = static_cast<u32>(w.key.texture);
+        vk_diag_mark(cb, note);
         vkCmdDispatch(cb, (w.region.w + 15) / 16, (rows + 15) / 16, 1);
         vk_barrier_all(cb);
     } else {
@@ -808,11 +841,12 @@ std::set<std::pair<const NvnTexture*, u64>> live_textures() {
 }
 
 void throttle(VkQueueData& q) {
-    if (g_in_flight.load(std::memory_order_acquire) < kInFlightLimit) return;
+    const u64 limit = g_rec->readback_limit;
+    if (g_in_flight.load(std::memory_order_acquire) < limit) return;
     vk_end_rendering(q);
     vk_queue_flush(q);
-    const auto start = Clock::now();
-    while (g_in_flight.load() > kInFlightResume && Clock::now() - start < std::chrono::seconds(60)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const u64 resume = limit * 3 / 4;
+    for (u64 bytes = g_in_flight.load(); bytes > resume; bytes = g_in_flight.load()) g_in_flight.wait(bytes);
 }
 
 // The texture at the end of the frame: level 0 (layer 0, slice 0) as a read-back; formats the CPU does not decode go through a blit into RGBA8 (or RGBA16F).
@@ -936,6 +970,10 @@ void start_recording(VkQueueData& q, u64 frame) {
     }
     rec->frame = frame + 1;
     rec->started = Clock::now();
+    // Readback payloads are only part of the cost. The driver allocates larger blocks and
+    // PNG encoding, command metadata and the running game all need headroom at the same time.
+    if (auto available = nvn_options().host_memory_available)
+        rec->readback_limit = std::clamp<u64>(available() / 4, 1ull << 20, 256ull << 20);
     rec->dir = rec->request.root / capture_folder_name("frame", rec->frame);
     rec->flip = vk_origin_lower_left();
     rec->started_at = local_time_text();
@@ -944,7 +982,6 @@ void start_recording(VkQueueData& q, u64 frame) {
     fs::create_directories(rec->dir / "sampled", ignored);
     if (rec->request.deep) fs::create_directories(rec->dir / "draws", ignored);
     // the GPU diff: its pipeline and the slots of its results (texels changed 0, box from ~0 down and from 0 up)
-    ensure_diff_pipeline();
     rec->stats = vk_create_buffer(u64{kSlots} * kSlotWords * 4, VkBufferKind::Shared);
     {
         u32* words = static_cast<u32*>(rec->stats.mapped);
@@ -995,7 +1032,6 @@ void start_recording(VkQueueData& q, u64 frame) {
 
 void end_recording(Context& c, VkQueueData& q, NvnWindow& window, u32 index) {
     Recording& rec = *g_rec;
-    rec.frame_ms = std::chrono::duration<double, std::milli>(Clock::now() - rec.started).count();
     vk_end_rendering(q);
     // the written images as the frame left them, and which command last changed each texel
     for (auto& [key, g] : rec.gpu) {
@@ -1064,10 +1100,11 @@ void end_recording(Context& c, VkQueueData& q, NvnWindow& window, u32 index) {
     Job finish;
     finish.type = JobType::Finish;
     finish.rec = g_rec;
-    vk_queue_after(q, value, [finish]() mutable { push_job(std::move(finish)); });
+    rec.frame_ms = std::chrono::duration<double, std::milli>(Clock::now() - rec.started).count();
     g_rec.reset();
     g_phase = Phase::Writing;
     set_status("writing");
+    vk_queue_after_ordered(q, value, [finish]() mutable { push_job(std::move(finish)); });
 }
 
 // ---- the end: capture.json, summary.txt -------------------------------------------------------------------------------------------------
@@ -1139,33 +1176,10 @@ void write_finish(Recording& rec) {
             }
         vk_destroy_buffer(rec.stats);
     }
-    // the images: previews, owners, raw bytes and statistics
-    struct ImageOut {
-        std::string name, png, owner_png, raw_png, owner_raw_png, initial_png;
-        double min[4] = {}, max[4] = {}, mean[4] = {};
-        u64 nan = 0, inf = 0;
-        u32 distinct_writers = 0;
-    };
-    std::map<ImageKey, ImageOut> outs;
-    u32 written_images = 0;
+    // Image files are already on disk. Only command metadata and probe values remain.
     for (auto& [key, s] : g_w.images) {
-        ImageOut& o = outs[key];
-        o.name = image_name(s.info);
-        o.initial_png = s.initial_png;
-        const fs::path base = g_w.dir / "images" / o.name;
-        if (s.decodable) {
-            std::vector<u8> rgb;
-            preview_rgb(s.info, s.desc, s.data.data(), rgb, g_w.flip, o.min, o.max, o.mean, &o.nan, &o.inf);
-            if (vk_png_write_channels(fs::path(base.string() + ".png"), s.info.width, s.info.rows(), 3, rgb.data(), 2)) o.png = display(fs::path(base.string() + ".png"));
-        }
-        if (write_raw(fs::path(base.string() + ".raw.png"), s.info, s.data.data(), g_w.flip)) o.raw_png = display(fs::path(base.string() + ".raw.png"));
-        write_owner(fs::path(base.string() + "-owner.png"), fs::path(base.string() + "-owner.raw.png"), s, g_w.flip);
-        o.owner_png = display(fs::path(base.string() + "-owner.png"));
-        o.owner_raw_png = display(fs::path(base.string() + "-owner.raw.png"));
         std::set<u32> distinct(s.writers.begin(), s.writers.end());
-        o.distinct_writers = static_cast<u32>(distinct.size());
-        ++written_images;
-        set_status(std::format("writing images ({} of {})", written_images, g_w.images.size()));
+        s.output.distinct_writers = static_cast<u32>(distinct.size());
     }
     // per command: what it changed
     std::map<u32, u64> changed_by;
@@ -1178,7 +1192,7 @@ void write_finish(Recording& rec) {
     // problems
     std::vector<Anomaly> anomalies;
     for (const auto& [key, s] : g_w.images) {
-        const ImageOut& o = outs[key];
+        const ImageOut& o = s.output;
         if (o.nan)
             anomalies.push_back({1, "nan", std::format("{} holds {} NaN channel values at the end of the frame; the first command that wrote a NaN was #{}", o.name, o.nan, s.first_nan_command), s.first_nan_command});
         if (o.inf) anomalies.push_back({2, "infinity", std::format("{} holds {} infinite channel values at the end of the frame", o.name, o.inf), s.last_command});
@@ -1239,15 +1253,14 @@ void write_finish(Recording& rec) {
     std::string chain_end;
     if (rec.window_known && g_w.images.count(rec.window_key)) {
         ImageKey key = rec.window_key;
-        const double u = g_w.probe_u, vv = g_w.probe_v;
         std::set<ImageKey> seen;
         for (int depth = 0; depth < 10; ++depth) {
             const auto it = g_w.images.find(key);
             if (it == g_w.images.end() || !seen.insert(key).second) break;
             const ImageState& s = it->second;
-            const u32 x = std::min<u32>(static_cast<u32>(u * s.info.width), s.info.width - 1), py = std::min<u32>(static_cast<u32>(vv * s.info.height), s.info.height - 1);
-            const u32 my = g_w.flip ? s.info.height - 1 - py : py;
-            ChainStep step{key, x, py, s.owner[u64{my} * s.info.width + x], texel_at(s, x, my)};
+            const u32 x = s.probe_x, my = s.probe_y;
+            const u32 py = g_w.flip ? s.info.height - 1 - my : my;
+            ChainStep step{key, x, py, s.probe_owner, s.probe_final};
             if (step.owner == 0 || step.owner > rec.commands.size()) {
                 // Unchanged in this frame. The last command whose region covers the texel and that shaded fragments may have written the value it already held (a static picture
                 // redrawn the same): the chain goes on through it, marked as assumed.
@@ -1280,7 +1293,7 @@ void write_finish(Recording& rec) {
                 }
             if (!next) {
                 const bool self = std::find(c.sampled.begin(), c.sampled.end(), key.texture) != c.sampled.end();
-                chain_end = self ? std::format("its owner samples the image it draws into ({}): the value it read is that image's own earlier contents (a feedback loop; see the problems)", outs[key].name)
+                chain_end = self ? std::format("its owner samples the image it draws into ({}): the value it read is that image's own earlier contents (a feedback loop; see the problems)", s.output.name)
                             : c.type == FcCommand::CopyToTexture ? std::format("its owner is a {}: the value is the copy's source (an upload from memory the CPU or a decoder wrote, or another texture)", c.kind)
                             : c.type == FcCommand::ClearTexture || c.type == FcCommand::ClearColor || c.type == FcCommand::ClearDepthStencil ? std::format("its owner is a {}: the value is the clear value", c.kind)
                             : c.sampled.empty() ? "its owner samples no texture: the value comes from the shaders, the vertices and the uniform buffers"
@@ -1296,6 +1309,7 @@ void write_finish(Recording& rec) {
     j.begin_object().field("format", "ttyd frame capture 1").field("present", rec.frame).field("started_at", rec.started_at).field("trigger", rec.request.trigger);
     j.field("recording_ms", std::chrono::duration<double, std::milli>(Clock::now() - rec.started).count()).field("readback_bytes", rec.readback_bytes);
     j.field("frame_recording_ms", rec.frame_ms).field("gpu_diffed_bytes", rec.diffed_bytes).field("diff_slots", rec.slots_used).field("diff_slots_dropped", rec.slots_dropped);
+    j.field("readback_budget_bytes", rec.readback_limit);
     {
         u64 dumps = 0;
         for (const auto& [command, list] : g_w.uniforms) dumps += list.size();
@@ -1324,7 +1338,7 @@ void write_finish(Recording& rec) {
     j.key("chain").begin_array();
     for (const ChainStep& s : chain) {
         const ImageState& st = g_w.images[s.key];
-        j.begin_object().field("image", outs[s.key].name).field("x", s.x).field("y", s.y).field("value", value_text(s.value, st.desc.channels)).field("owner", s.owner);
+        j.begin_object().field("image", st.output.name).field("x", s.x).field("y", s.y).field("value", value_text(s.value, st.desc.channels)).field("owner", s.owner);
         if (s.assumed) j.field("owner_assumed", true);
         if (s.owner && s.owner <= rec.commands.size()) j.field("owner_kind", rec.commands[s.owner - 1].kind);
         j.end_object();
@@ -1333,7 +1347,7 @@ void write_finish(Recording& rec) {
     j.key("histories").begin_array();
     for (const auto& [key, s] : g_w.images) {
         if (!s.probe_in || s.probe.empty()) continue;
-        j.begin_object().field("image", outs[key].name).field("x", s.probe_x).field("y", g_w.flip ? s.info.height - 1 - s.probe_y : s.probe_y);
+        j.begin_object().field("image", s.output.name).field("x", s.probe_x).field("y", g_w.flip ? s.info.height - 1 - s.probe_y : s.probe_y);
         j.field("initial", s.initial_defined ? value_text(s.probe_initial, s.desc.channels) : std::string("undefined"));
         j.key("steps").begin_array();
         for (const ProbeStep& p : s.probe) j.begin_object().field("command", p.command).field("value", value_text(p.value, s.desc.channels)).end_object();
@@ -1414,7 +1428,7 @@ void write_finish(Recording& rec) {
     j.end_array();
     j.key("images").begin_array();
     for (const auto& [key, s] : g_w.images) {
-        const ImageOut& o = outs[key];
+        const ImageOut& o = s.output;
         j.begin_object().field("name", o.name).field("texture", key.texture).field("level", key.level).field("layer", key.layer).field("nvn_format", s.info.nvn_format).field("format", texel::format_name(s.info.format));
         j.field("vk_format", static_cast<u32>(s.info.format));
         j.field("width", s.info.width).field("height", s.info.height).field("slices", s.info.slices).field("bytes_per_texel", s.info.bpt);
@@ -1477,7 +1491,7 @@ void write_finish(Recording& rec) {
                      rec.request.probe_u >= 0 ? "under the mouse" : "the centre");
     for (const ChainStep& s : chain) {
         const ImageState& st = g_w.images[s.key];
-        t += std::format("  {} at {},{} = {} <- ", outs[s.key].name, s.x, s.y, value_text(s.value, st.desc.channels));
+        t += std::format("  {} at {},{} = {} <- ", st.output.name, s.x, s.y, value_text(s.value, st.desc.channels));
         if (s.owner && s.owner <= rec.commands.size()) {
             const CommandRec& c = rec.commands[s.owner - 1];
             t += std::format("#{} {}{}", c.index, c.kind, s.assumed ? " (assumed: unchanged this frame, the last command covering it)" : "");
@@ -1493,7 +1507,7 @@ void write_finish(Recording& rec) {
     if (!chain_end.empty()) t += "  (" + chain_end + ")\n";
     for (const auto& [key, s] : g_w.images) {
         if (!s.probe_in || s.probe.empty() || s.probe.size() > 64) continue;
-        t += std::format("  history in {}: {}", outs[key].name, s.initial_defined ? value_text(s.probe_initial, s.desc.channels) : std::string("undefined"));
+        t += std::format("  history in {}: {}", s.output.name, s.initial_defined ? value_text(s.probe_initial, s.desc.channels) : std::string("undefined"));
         for (const ProbeStep& p : s.probe) t += std::format(" -#{}-> {}", p.command, value_text(p.value, s.desc.channels));
         t += "\n";
     }
@@ -1535,7 +1549,7 @@ void write_finish(Recording& rec) {
     }
     t += "\nIMAGES WRITTEN\n";
     for (const auto& [key, s] : g_w.images) {
-        const ImageOut& o = outs[key];
+        const ImageOut& o = s.output;
         t += std::format("  {:<44} {} texels changed by {} commands{}{}\n", o.name, s.changed_total, o.distinct_writers, o.nan ? std::format(", {} NaN", o.nan) : "", rec.window_known && key == rec.window_key ? "  (presented)" : "");
     }
     write_text(g_w.dir / "summary.txt", t);
@@ -1553,6 +1567,8 @@ void write_finish(Recording& rec) {
 }  // namespace
 
 // ---- the interface ------------------------------------------------------------------------------------------------------------------------
+
+void vk_framecap_init() { ensure_diff_pipeline(); }
 
 bool vk_framecap_request(const FrameCaptureRequest& request, std::string& why) {
     if (!vk_ready()) {

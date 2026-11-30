@@ -167,6 +167,8 @@ struct Tx {
         u32 type = 0;     // the pointee type
         u32 components = 4;
     };
+    std::map<u32, u32> integer_inputs;  // paired float/uint input variables, assigned locations after collecting the interface
+    int active_texture_kind = 0;
     std::map<u32, Io> generic_in, generic_out;  // location -> variable
     std::map<u32, u32> pixel_in_decoration;      // location -> interpolation (see ShaderAttribute)
     u32 position_out = 0, point_size_out = 0, clip_out = 0, layer_out = 0, viewport_out = 0, frag_coord_in = 0, front_facing_in = 0, point_coord_in = 0, vertex_index_in = 0, instance_index_in = 0;

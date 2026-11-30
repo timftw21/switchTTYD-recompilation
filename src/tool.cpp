@@ -135,6 +135,7 @@ commands:
   boot       --plan: what the boot path reaches, which nn:: functions lead to IPC and where to bind them (static; no game run)
   shader     --census: every Maxwell stage in the game's shader files, decoded (data/local/reports/shader.json): the instructions by opcode
              and form, stage types, control flow, constant banks and handle fields, undecodable words, and the structure checks
+             --prepare: build or verify the native shader pack for the current GPU and driver before play.
              --translate: every distinct stage to SPIR-V (data/local/shaders/<sha256>.spv and index.tsv), validated with the Vulkan SDK's
              SPIRV-Tools; the ranked list of what blocks the rest is in data/local/reports/shader.json. --create also makes a VkShaderEXT
              for each valid stage on the GPU. --only <hash prefix> limits the run to the stages it names. --salt <n> puts n in the header of
@@ -467,8 +468,9 @@ int main(int argc, char** argv) {
             shader_options.legacy_writes = true;
             continue;
         }
-        if (arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--check-enc" || arg == "--survey") {
-            (arg == "--translate"    ? shader_options.translate
+        if (arg == "--prepare" || arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--check-enc" || arg == "--survey") {
+            (arg == "--prepare"      ? shader_options.prepare
+             : arg == "--translate"  ? shader_options.translate
              : arg == "--create"     ? shader_options.create
              : arg == "--check-alu"  ? shader_options.check_alu
              : arg == "--check-flow" ? shader_options.check_flow
@@ -646,13 +648,17 @@ int main(int argc, char** argv) {
         std::print(stderr, "movie needs --probe <path inside the RomFS>, for example movie/opening.webm\n");
         return 2;
     }
-    if (command == "shader" && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex && !shader_options.check_enc &&
+    if (command == "shader" && !shader_options.prepare && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex && !shader_options.check_enc &&
         !shader_options.survey) {
-        std::print(stderr, "shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex, --check-enc or --survey\n{}", kUsage);
+        std::print(stderr, "shader needs a mode: --census, --prepare, --translate, --check-alu, --check-flow, --check-mem, --check-tex, --check-enc or --survey\n{}", kUsage);
         return 2;
     }
     if (command == "compare" && !compare_command.selftest && !compare_command.catalogue && (compare_command.reference.empty() || compare_command.candidate.empty())) {
         std::print(stderr, "compare needs --reference and --candidate, --catalogue or --selftest\n{}", kUsage);
+        return 2;
+    }
+    if (shader_options.prepare && (!shader_options.only.empty() || shader_options.salt)) {
+        std::print(stderr, "--prepare needs a complete, unsalted shader set\n");
         return 2;
     }
     if (shader_options.create && !shader_options.translate) {

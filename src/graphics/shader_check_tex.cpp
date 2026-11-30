@@ -86,11 +86,11 @@ void transition(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLa
     vkCmdPipelineBarrier2(cb, &dep);
 }
 
-Image make_image(VkImageType type, VkImageViewType view_type, VkExtent3D extent, u32 layers, u32 levels, VkImageUsageFlags usage) {
+Image make_image(VkImageType type, VkImageViewType view_type, VkExtent3D extent, u32 layers, u32 levels, VkImageUsageFlags usage, VkFormat format = VK_FORMAT_R32G32B32A32_SFLOAT) {
     Image out;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = type;
-    info.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    info.format = format;
     info.extent = extent;
     info.mipLevels = levels;
     info.arrayLayers = layers;
@@ -116,16 +116,18 @@ void destroy_image(Image& i) {
     i = Image{};
 }
 
-Image make_texture(CheckGpu& gpu, const Tex& t) {
+Image make_texture(CheckGpu& gpu, const Tex& t, VkFormat format = VK_FORMAT_R32G32B32A32_SFLOAT) {
+    const bool integer = format != VK_FORMAT_R32G32B32A32_SFLOAT;
+    const u32 texel_bytes = integer ? 4 : 16;
     static const VkImageType types[4] = {VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D};
     static const VkImageViewType views[4] = {VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_3D};
-    Image image = make_image(types[t.dim], views[t.dim], {t.w, t.h, t.d}, t.layers, t.levels, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    Image image = make_image(types[t.dim], views[t.dim], {t.w, t.h, t.d}, t.layers, t.levels, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, format);
     // the texels of every level and layer, level by level
     u64 total = 0;
-    for (u32 l = 0; l < t.levels; ++l) total += u64{level_size(t.w, l)} * level_size(t.h, l) * level_size(t.d, l) * t.layers * 16;
+    for (u32 l = 0; l < t.levels; ++l) total += u64{level_size(t.w, l)} * level_size(t.h, l) * level_size(t.d, l) * t.layers * texel_bytes;
     CheckGpu::Buffer staging = gpu.make_buffer(total);
     std::vector<VkBufferImageCopy> copies;
-    float* at = static_cast<float*>(staging.mapped);
+    u8* at = static_cast<u8*>(staging.mapped);
     u64 offset = 0;
     for (u32 l = 0; l < t.levels; ++l) {
         const u32 lw = level_size(t.w, l), lh = level_size(t.h, l), ld = level_size(t.d, l);
@@ -138,8 +140,12 @@ Image make_texture(CheckGpu& gpu, const Tex& t) {
             for (u32 z = 0; z < ld; ++z)
                 for (u32 y = 0; y < lh; ++y)
                     for (u32 x = 0; x < lw; ++x)
-                        for (u32 ch = 0; ch < 4; ++ch) *at++ = texel(x, y, z, layer, l, ch);
-        offset += u64{lw} * lh * ld * t.layers * 16;
+                        for (u32 ch = 0; ch < 4; ++ch) {
+                            const float value = texel(x, y, z, layer, l, ch);
+                            if (integer) *at++ = static_cast<u8>(static_cast<u32>(value) + 133);
+                            else { std::memcpy(at, &value, 4); at += 4; }
+                        }
+        offset += u64{lw} * lh * ld * t.layers * texel_bytes;
     }
     vmaFlushAllocation(vk().vma, staging.allocation, 0, VK_WHOLE_SIZE);
     gpu.immediate([&](VkCommandBuffer cb) {
@@ -182,10 +188,10 @@ struct Program {
     std::vector<std::pair<u32, u32>> sets;                  // registers the program's own MOV32I words leave constants in
 };
 
-// handle table in bank 2: word s * 2 + k = texture id (s + 1) with sampler k
-u32 handle_index(u32 slot, u32 sampler) { return slot * 2 + sampler; }
+// Lay out each synthetic handle at an NVN texture slot (0x20 + slot * 8).
+u32 handle_index(u32 slot, u32 sampler) { return 8 + 4 * slot + 2 * sampler; }
 u32 handle_value(u32 slot, u32 sampler) { return kTex[slot].id | (sampler << 20); }
-constexpr u32 kSustHandle = 20;  // bank 2 word 20: the storage image id
+constexpr u32 kSustHandle = 0x120 / 4 + 8;  // a storage-image slot
 
 u64 mov32i(u32 rd, u32 value) { return enc(MxOp::MOV32I, MxForm::Imm32) | rd | (u64{0xF} << 12) | (u64{value} << 20) | (u64{7} << 16); }
 
@@ -248,10 +254,10 @@ float centre(u32 i, u32 size) { return (static_cast<float>(i) + 0.5f) / static_c
 // ---- the families ------------------------------------------------------------------------------------------------------------------------------------------
 
 // TLDS Rd, Rd2, Ra, Rb: the compact fetch.
-Program make_tlds(Rng& r) {
+Program make_tlds(Rng& r, u32 kind) {
     Program p;
     static const u32 modes[] = {0, 1, 2, 4, 5, 7, 8, 12};
-    const u32 mode = modes[r.below(8)];
+    const u32 mode = kind ? 5 : modes[r.below(8)];
     const u32 slot = mode <= 1 ? 0 : (mode == 7 ? 3 : (mode == 8 ? 2 : 1));
     const Tex t = kTex[slot];
     const bool offsets = mode == 4 || mode == 12;
@@ -260,11 +266,13 @@ Program make_tlds(Rng& r) {
     u32 select, rd2, rd = 12;
     pick_channels(r, select, rd2);
     p.family = std::string("TLDS") + (pick_compact_destination(r, rd, rd2) ? kMoved : "");
+    if (kind) p.family += kind == 1 ? ".uint8" : ".sint8";
+    const u32 handle_word = kind ? 8 + 2 * (7 + kind) : handle_index(slot, 0);
     if (offsets) {
         p.words.push_back(mov32i(mode == 4 ? 8 : 9, packed));
         p.sets.push_back({mode == 4 ? 8 : 9, packed});
     }
-    p.words.push_back(enc(MxOp::TLDS) | rd | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_index(slot, 0)} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) | (u64{7} << 16));
+    p.words.push_back(enc(MxOp::TLDS) | rd | (u64{4} << 8) | (u64{8} << 20) | (u64{rd2} << 28) | (u64{handle_word} << 36) | (u64{select} << 50) | (u64{mode} << 53) | (u64{1} << 59) | (u64{7} << 16));
     p.init = [=](Rng& rr, u32, Lane& l) {
         const Pick k = pick_texel(rr, t, offsets, offsets ? 3 : 4);
         switch (mode) {
@@ -292,7 +300,11 @@ Program make_tlds(Rng& r) {
         }
         x = static_cast<u32>(static_cast<s32>(x) + ox);
         y = static_cast<u32>(static_cast<s32>(y) + oy);
-        for (const auto& [reg, channel] : compact_results(select, rd, rd2)) out.r[reg] = bits(texel(x, y, z, layer, level, channel));
+        for (const auto& [reg, channel] : compact_results(select, rd, rd2)) {
+            const float value = texel(x, y, z, layer, level, channel);
+            const u8 byte = static_cast<u8>(static_cast<u32>(value) + 133);
+            out.r[reg] = kind == 1 ? byte : kind == 2 ? static_cast<u32>(static_cast<s8>(byte)) : bits(value);
+        }
     };
     return p;
 }
@@ -565,6 +577,13 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     u32* bank2 = gpu.bank_words(2);
     for (u32 s = 0; s < 4; ++s)
         for (u32 k = 0; k < 2; ++k) bank2[handle_index(s, k)] = handle_value(s, k);
+    Image integer_images[2];
+    for (u32 i = 0; i < 2; ++i) {
+        integer_images[i] = make_texture(gpu, kTex[1], i ? VK_FORMAT_R8G8B8A8_SINT : VK_FORMAT_R8G8B8A8_UINT);
+        gpu.write_sampled(T2D, 7 + i, integer_images[i].view);
+        bank2[8 + 2 * (8 + i)] = 7 + i;
+        bank2[(i ? kSignedTextureMask : kUnsignedTextureMask) / 4] = 1u << (8 + i);
+    }
     // the storage image of SUST: 2D, 16 by 16, id 5 in the 2D storage array
     Image storage = make_image(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, {16, 16, 1}, 1, 1, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     CheckGpu::Buffer readback = gpu.make_buffer(16 * 16 * 16);
@@ -597,6 +616,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         stage.code.insts.push_back(mx_decode(0xE30000000007000Full, offset));
         TranslateOptions topt;
         topt.alu_test = true;
+        topt.draw_formats = true;
         topt.test_register_count = kRegs;
         const TranslateResult tr = translate_shader(stage, topt);
         if (!tr.ok) {
@@ -609,7 +629,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         return true;
     };
 
-    const std::function<Program(Rng&)> makers[] = {make_tlds, make_texs, [](Rng& r) { return make_tex_full(r, false); }, [](Rng& r) { return make_tex_full(r, true); }, make_txq, make_txq_image, make_tld4s, make_tld4};
+    const std::function<Program(Rng&)> makers[] = {[](Rng& r) { return make_tlds(r, 0); }, [](Rng& r) { return make_tlds(r, 1); }, [](Rng& r) { return make_tlds(r, 2); }, make_texs, [](Rng& r) { return make_tex_full(r, false); }, [](Rng& r) { return make_tex_full(r, true); }, make_txq, make_txq_image, make_tld4s, make_tld4};
     for (const auto& make : makers) {
         for (u32 module = 0; module < kModules; ++module) {
             Program program = make(rng);
@@ -741,6 +761,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     gpu.destroy(table);
     destroy_image(storage);
     for (Image& i : images) destroy_image(i);
+    for (Image& i : integer_images) destroy_image(i);
     for (VkSampler s : samplers) vkDestroySampler(vk().device, s, nullptr);
     const bool ok = total_mismatches == 0 && total_declined == 0 && total_refused == 0;
     result.field("mode", "check_tex").field("ok", ok);

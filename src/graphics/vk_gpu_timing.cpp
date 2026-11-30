@@ -60,7 +60,7 @@ std::string program_of(const char* kind, const ShaderRow* first, const ShaderRow
     auto tag = [](const ShaderRow* row) -> std::string {
         if (!row) return {};
         const char* k = row->kind == ShaderKind::Vertex ? "vs" : row->kind == ShaderKind::Pixel ? "ps" : row->kind == ShaderKind::Compute ? "cs" : "ts";
-        return std::format("{}={}", k, (row->base_hash.empty() ? row->hash : row->base_hash).substr(0, 12));
+        return std::format("{}={}", k, row->hash.substr(0, 12));
     };
     if (!first && !second) return kind;
     std::string text = tag(first);

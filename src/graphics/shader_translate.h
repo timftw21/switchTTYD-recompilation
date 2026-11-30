@@ -80,7 +80,7 @@ namespace ttyd {
 // The translator's version, in the key of the records of work done on its modules (shader_record.h) and in the key of the runtime's cache of driver binaries (vk_shaders.cpp
 // cache_key). That cache names a binary by the game's stage hash, not by the module's content, so change the version with EVERY change of what a module contains, not only
 // with a change of meaning no module shows: under an old version a run keeps using the binaries of the old modules (M4l's fix ran in no game run until m4m.1 for that reason).
-inline constexpr const char* kShaderTranslatorVersion = "m4n.3";  // m4n.3: Maxwell ALU and surface instruction encodings; m4n.2: predicate texture accesses as well as their results; m4n.1: preserve loop exit arms and post-loop joins in structured control flow; m4m.1: (M4m) an invocation that leaves through a conditional EXIT with barriers ahead stays, marked dead, and executes the stage's own barriers with the others in uniform control flow (structured form; no barrier copies in divergent control flow); (M4l) a TXQ of an image handle (bank 2 at 0x120 + 8 i) queries the storage image through the image half of the type table, not the sampled arrays, which hold nothing under an image id (every such size was 0); m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
+inline constexpr const char* kShaderTranslatorVersion = "aot.1";  // aot.1: draw formats are data in the installed modules. m4n.3: Maxwell ALU and surface instruction encodings; m4n.2: predicate texture accesses as well as their results; m4n.1: preserve loop exit arms and post-loop joins in structured control flow; m4m.1: (M4m) an invocation that leaves through a conditional EXIT with barriers ahead stays, marked dead, and executes the stage's own barriers with the others in uniform control flow (structured form; no barrier copies in divergent control flow); (M4l) a TXQ of an image handle (bank 2 at 0x120 + 8 i) queries the storage image through the image half of the type table, not the sampled arrays, which hold nothing under an image id (every such size was 0); m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
 
 // The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
 // an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
@@ -120,6 +120,7 @@ struct Unsupported {
     u32 count = 0;
 };
 struct ShaderInterface {
+    u32 depth_compare_slots = 0;  // statically bound sampled slots used with a comparison reference
     std::vector<ShaderAttribute> inputs, outputs;
     u32 banks_used = 0;      // bit b: constant bank b is read (other than bank 1)
     // The two banks the runtime fills (the driver's own): c0 holds the storage buffer descriptors, c2 the bound texture and image handles (knowledge/README.md). The byte offsets a
@@ -152,7 +153,12 @@ struct ShaderInterface {
 // per-vertex location of `location_mask` copied, the levels from push constant bytes 64 to 83 (outer 0 to 3, inner 0 and 1). The module is the stage itself: shader_translate_tess.cpp.
 std::vector<u32> shader_passthrough_tess_control(u32 patch_vertices, u32 location_mask);
 
+// The draw writes these per-stage words after the last NVN handle in bank 2.
+inline constexpr u32 kVertexFormatWords = 0x320;
+inline constexpr u32 kUnsignedTextureMask = 0x3a0, kSignedTextureMask = 0x3a4;
+
 struct TranslateOptions {
+    bool draw_formats = false;  // installed shader ABI: select vertex and texture numeric types using draw data
     bool force_dispatcher = false;  // for tests: use the universal fallback even where the structurizer would do
     // The check tools' mode: a compute module of 32 invocations per workgroup over a test buffer (set 7, binding 0): invocation g = GlobalInvocationId.x owns the words from
     // g * stride (stride = test_register_count + 14): registers R0 to R(test_register_count - 1), then P0 to P6 (0 or 1), the flags Z S C O, then (flow_test) the sink word, the
@@ -191,7 +197,7 @@ struct TranslateOptions {
     u32 probe_register = 0;
     // A vertex stage's generic inputs are vec4 float unless the draw's attribute for that location has an integer format (UINT or SINT): the hardware then delivers the raw
     // integer as the word the shader reads, and Vulkan needs the input declared uvec4 (ivec4 for SINT) to match the format. Bit n of `unsigned_inputs` / `signed_inputs` is
-    // location n declared so (the runtime asks for this variant of the module per draw: vk_shaders.cpp); both zero is the plain module, byte for byte.
+    // location n declared so in a fixed-format diagnostic module. Installed modules use draw_formats.
     u32 unsigned_inputs = 0;
     u32 signed_inputs = 0;
     // A vertex stage declares an output only where its code writes one. When the draw's pixel stage reads a generic location the vertex stage never writes (the game pairs such
@@ -201,8 +207,7 @@ struct TranslateOptions {
     // The sampled arrays are declared with a float sampled type, and Vulkan wants the type to match the format's numeric type: on the console the texture's format decides, so
     // one stage can read float and integer textures. Bit i of `unsigned_textures` / `signed_textures` says the texture the draw binds at handle slot i (bank 2 byte 0x20 + 8 i)
     // has a UINT / SINT format: the samples and fetches through that slot's handle read it through an image of that sampled type, declared on the same binding (aliasing a
-    // binding with another sampled type is allowed), and the results are the integers' bits, as the hardware delivers them. The runtime asks for this variant per draw
-    // (vk_shaders.cpp); both zero is the plain module, byte for byte.
+    // binding with another sampled type is allowed), and the results are the integers' bits, as the hardware delivers them. These fixed-format options are for diagnostics. Installed modules select the type from the draw's bank.
     u32 unsigned_textures = 0;
     u32 signed_textures = 0;
 };

@@ -115,7 +115,15 @@ std::vector<std::string> PlayHostImpl::instance_extensions() {
     return names;
 }
 
+bool PlayHostImpl::shader_progress(u32 done, u32 total) {
+    bool running = true;
+    poll_events(running);
+    SDL_SetWindowTitle(window_, std::format("Preparing shaders ({}/{})", done, total).c_str());
+    return running;
+}
+
 void PlayHostImpl::graphics_ready() {
+    SDL_SetWindowTitle(window_, "Paper Mario: The Thousand-Year Door");
     display_ = std::make_unique<Display>(window_);
     std::string error;
     if (!display_->create({settings_.display.scaling, settings_.display.filter, settings_.display.vsync}, error)) fail("the window's picture: {}", error);
@@ -188,7 +196,7 @@ void PlayHostImpl::poll_events(bool& keep_running) {
             handle_capture(event);  // the next key or pad input is the new binding's, not the overlay's or the game's
             continue;
         }
-        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && (event.key.scancode == SDL_SCANCODE_F9 || event.key.scancode == SDL_SCANCODE_F10)) {  // the debug captures
+        if (display_ && event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && (event.key.scancode == SDL_SCANCODE_F9 || event.key.scancode == SDL_SCANCODE_F10)) {  // the debug captures
             capture_note_ = event.key.scancode == SDL_SCANCODE_F9 ? request_frame_capture((event.key.mod & SDL_KMOD_SHIFT) != 0, (event.key.mod & SDL_KMOD_SHIFT) ? "Shift+F9" : "F9")
                                                                  : request_perf_capture(150, "F10");
             capture_note_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);

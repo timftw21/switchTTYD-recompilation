@@ -56,6 +56,11 @@ It builds the tools, checks every file against Nintendo's own hashes, and
 unpacks the game into `data\local\` (about 5.5 GB). If something is wrong, it
 stops and says what, for example a damaged file or a missing key.
 
+Install translates the game shaders and prepares a native shader pack for your
+GPU and driver. Existing installs can run `ttyd-tool shader --translate` and
+`ttyd-tool shader --prepare` after rebuilding. A driver change rebuilds the
+pack before gameplay. Subsequent launches load the saved pack.
+
 ## Folders
 
 | Folder | What it holds |

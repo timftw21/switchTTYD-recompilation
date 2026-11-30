@@ -76,11 +76,14 @@ struct VkQueueData {
 };
 
 // Creates and destroys the queue behind an NVN queue.
+void vk_masked_clear_init();
 void vk_queue_create(NvnQueue& queue);
 void vk_queue_destroy(NvnQueue& queue);
 u64 vk_queue_completed(VkQueueData& queue);  // the timeline's counter now
 // Runs `fn` on the completion thread once the queue's timeline has reached `value`.
 void vk_queue_after(VkQueueData& queue, u64 value, std::function<void()> fn);
+// Always runs on the completion thread, after earlier actions for the same timeline value.
+void vk_queue_after_ordered(VkQueueData& queue, u64 value, std::function<void()> fn);
 // The open command buffer and the value it signals (opens one if none is open).
 VkCommandBuffer vk_queue_cb(VkQueueData& queue);
 u64 vk_queue_open_value(VkQueueData& queue);

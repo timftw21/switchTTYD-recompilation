@@ -125,10 +125,16 @@ bool ShaderObjectCreator::compile_binary(ShaderKind kind, const void* data, u64 
 }
 
 bool ShaderObjectCreator::binary_of(VkShaderEXT shader, std::vector<u8>& out) const {
-    size_t size = 0;
-    if (vkGetShaderBinaryDataEXT(vk().device, shader, &size, nullptr) != VK_SUCCESS || size == 0) return false;
-    out.resize(size);
-    return vkGetShaderBinaryDataEXT(vk().device, shader, &size, out.data()) == VK_SUCCESS;
+    for (;;) {
+        size_t size = 0;
+        if (vkGetShaderBinaryDataEXT(vk().device, shader, &size, nullptr) != VK_SUCCESS || !size) return false;
+        out.resize(size);
+        const auto result = vkGetShaderBinaryDataEXT(vk().device, shader, &size, out.data());
+        if (result == VK_INCOMPLETE) continue;
+        if (result != VK_SUCCESS || !size) return false;
+        out.resize(size);
+        return true;
+    }
 }
 
 bool ShaderObjectCreator::create(ShaderKind kind, VkShaderCodeTypeEXT code_type, const void* code, u64 bytes, VkShaderEXT& shader, std::string& error, const ShaderSpecialization* spec) const {

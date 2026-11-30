@@ -82,8 +82,34 @@ u32 make_offset(Tx& t, const Request& r) {
     return t.m.op(spv::Op::OpCompositeConstruct, r.offsets.size() == 2 ? t.t_v2s32 : t.t_v3s32, r.offsets);
 }
 
-// The sample, fetch or gather: a vec4 of floats (a depth-compare result is replicated into all four lanes).
-u32 emit(Tx& t, const Request& r) {
+// The numeric type of a bound view is draw data. Emit all three typed accesses offline.
+// Only the matching descriptor is accessed, under a condition uniform across the draw.
+template <typename Access>
+u32 typed_access(Tx& t, u32 handle, u32 type, Access access) {
+    const auto offset = t.c2_static_offsets.find(handle);
+    if (!t.options.draw_formats || offset == t.c2_static_offsets.end() || offset->second < 0x20 || offset->second >= 0x120 || (offset->second - 0x20) % 8)
+        return access();
+    const u32 bit = t.cu(1u << ((offset->second - 0x20) / 8));
+    const u32 is_uint = t.ine(t.and_(t.bank_load(2, t.cu(kUnsignedTextureMask)), bit), t.c0);
+    const u32 is_sint = t.ine(t.and_(t.bank_load(2, t.cu(kSignedTextureMask)), bit), t.c0);
+    const u32 kind = t.sel(is_uint, t.c1, t.sel(is_sint, t.c2, t.c0));
+    const u32 merge = t.m.new_id(), labels[] = {t.m.new_id(), t.m.new_id(), t.m.new_id()};
+    t.m.selection_merge(merge);
+    t.m.op_void(spv::Op::OpSwitch, {kind, labels[0], 1, labels[1], 2, labels[2]});
+    std::vector<u32> incoming;
+    for (int k = 0; k < 3; ++k) {
+        t.m.label(labels[k]);
+        t.active_texture_kind = k;
+        incoming.push_back(access());
+        incoming.push_back(labels[k]);
+        t.m.branch(merge);
+    }
+    t.active_texture_kind = 0;
+    t.m.label(merge);
+    return t.m.op(spv::Op::OpPhi, type, incoming);
+}
+
+u32 emit_typed(Tx& t, const Request& r) {
     const u32 coord = make_coord(t, r);
     const u32 const_offset = make_const_offset(t, r);
     const u32 offset = r.gather ? make_offset(t, r) : 0;
@@ -143,6 +169,16 @@ u32 emit(Tx& t, const Request& r) {
     const u32 result = t.m.op(op, r.dref ? t.t_f32 : result_type, ops);
     if (!r.dref) return as_float_bits(result);
     return t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {result, result, result, result});
+}
+
+u32 emit(Tx& t, const Request& r) {
+    if (r.dref) {
+        const auto at = t.c2_static_offsets.find(r.handle);
+        if (at != t.c2_static_offsets.end() && at->second >= 0x20 && at->second < 0x120 && (at->second - 0x20) % 8 == 0)
+            t.result.iface.depth_compare_slots |= 1u << ((at->second - 0x20) / 8);
+        return emit_typed(t, r);  // depth comparisons always sample a floating-point depth aspect
+    }
+    return typed_access(t, r.handle, t.t_v4f32, [&] { return emit_typed(t, r); });
 }
 
 // Packed offsets: 4-bit signed fields, one per coordinate, from one register (bit 0 x, bit 4 y, bit 8 z): constants when the register holds a known immediate (the usual case),
@@ -365,31 +401,34 @@ void op_tld4(Tx& t, const MxInst& i) {
     const u32 component = field(i, 56, 2);
     const u32 x = t.ld_reg_f(i.ra()), y = t.ld_reg_f(i.ra() == kMxRZ ? kMxRZ : i.ra() + 1);
     const u32 coord = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2f32, {x, y});
-    const u32 combined = t.sampled_image_of(D2, r.handle);
-    // an integer texture (TranslateOptions::unsigned_textures): gathered as its sampled type, kept as the same bits
-    const int kind = t.texture_kind(r.handle);
-    const u32 gather_type = kind == 0 ? t.t_v4f32 : t.m.type_vector(kind == 1 ? t.t_u32 : t.t_s32, 4);
-    auto gather = [&](std::vector<u32> ops) {
-        const u32 value = t.m.op(spv::Op::OpImageGather, gather_type, ops);
-        return kind == 0 ? value : t.m.op(spv::Op::OpBitcast, t.t_v4f32, {value});
-    };
-    u32 result;
-    if (offset_mode == 0) {
-        result = gather({combined, coord, t.cu(component)});
-    } else {
-        t.m.capability(spv::Capability::ImageGatherExtended);
-        u32 texel[4];
-        for (u32 j = 0; j < 4; ++j) {
-            // the signed byte of the offset (x for even, y for odd entries 2j and 2j + 1), six bits wide
-            const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
-            const u32 ox = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6))), oy = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)));
-            const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
-            const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
-            texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, j});
+    const u32 bits = typed_access(t, r.handle, t.t_v4f32, [&] {
+        const u32 combined = t.sampled_image_of(D2, r.handle);
+        // an integer texture (TranslateOptions::unsigned_textures): gathered as its sampled type, kept as the same bits
+        const int kind = t.texture_kind(r.handle);
+        const u32 gather_type = kind == 0 ? t.t_v4f32 : t.m.type_vector(kind == 1 ? t.t_u32 : t.t_s32, 4);
+        auto gather = [&](std::vector<u32> ops) {
+            const u32 value = t.m.op(spv::Op::OpImageGather, gather_type, ops);
+            return kind == 0 ? value : t.m.op(spv::Op::OpBitcast, t.t_v4f32, {value});
+        };
+        u32 result;
+        if (offset_mode == 0) {
+            result = gather({combined, coord, t.cu(component)});
+        } else {
+            t.m.capability(spv::Capability::ImageGatherExtended);
+            u32 texel[4];
+            for (u32 j = 0; j < 4; ++j) {
+                // the signed byte of the offset (x for even, y for odd entries 2j and 2j + 1), six bits wide
+                const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
+                const u32 ox = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6))), oy = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)));
+                const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
+                const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
+                texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, j});
+            }
+            result = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {texel[0], texel[1], texel[2], texel[3]});
         }
-        result = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {texel[0], texel[1], texel[2], texel[3]});
-    }
-    write_components(t, i.rd(), field(i, 31, 4), result);
+        return result;
+    });
+    write_components(t, i.rd(), field(i, 31, 4), bits);
 }
 
 // ---- TLD4S: the compact gather ----------------------------------------------------------------------------------------------------------------------
@@ -526,16 +565,19 @@ void op_txq(Tx& t, const MxInst& i) {
     t.m.op_void(spv::Op::OpSwitch, switch_ops);
     for (u32 k = 0; k < 6; ++k) {
         t.m.label(labels[k]);
-        const u32 image = t.image_of(k, handle);
-        const u32 size = t.m.op(spv::Op::OpImageQuerySizeLod, k == D1 ? t.t_s32 : ((k == D2 || k == DC) ? t.t_v2s32 : t.t_v3s32), {image, t.as_s(lod)});
-        const u32 parts = k == D1 ? 1 : ((k == D2 || k == DC) ? 2 : 3);
-        for (u32 c = 0; c < 3; ++c) {
-            u32 v = t.c0;
-            if (c < parts) v = t.as_u(parts == 1 ? size : t.m.op(spv::Op::OpCompositeExtract, t.t_s32, {size, c}));
-            else if (c == 2 && parts == 2) v = t.c1;
-            t.m.op_void(spv::Op::OpStore, {outputs[c], v});
-        }
-        t.m.op_void(spv::Op::OpStore, {outputs[3], t.m.op(spv::Op::OpImageQueryLevels, t.t_u32, {image})});
+        typed_access(t, handle, t.t_u32, [&] {
+            const u32 image = t.image_of(k, handle);
+            const u32 size = t.m.op(spv::Op::OpImageQuerySizeLod, k == D1 ? t.t_s32 : ((k == D2 || k == DC) ? t.t_v2s32 : t.t_v3s32), {image, t.as_s(lod)});
+            const u32 parts = k == D1 ? 1 : ((k == D2 || k == DC) ? 2 : 3);
+            for (u32 c = 0; c < 3; ++c) {
+                u32 v = t.c0;
+                if (c < parts) v = t.as_u(parts == 1 ? size : t.m.op(spv::Op::OpCompositeExtract, t.t_s32, {size, c}));
+                else if (c == 2 && parts == 2) v = t.c1;
+                t.m.op_void(spv::Op::OpStore, {outputs[c], v});
+            }
+            t.m.op_void(spv::Op::OpStore, {outputs[3], t.m.op(spv::Op::OpImageQueryLevels, t.t_u32, {image})});
+            return t.c0;
+        });
         t.m.branch(merge);
     }
     t.m.label(fallback);
@@ -574,7 +616,7 @@ void op_tmml(Tx& t, const MxInst& i) {
     const u32 count = r.dim == D1 ? 1 : (r.dim == D2 ? 2 : 3);
     for (u32 k = 0; k < count; ++k) r.coords.push_back(t.ld_reg_f(a.take()));
     t.m.capability(spv::Capability::ImageQuery);
-    const u32 lod = t.m.op(spv::Op::OpImageQueryLod, t.t_v2f32, {t.sampled_image_of(r.dim, r.handle), make_coord(t, r)});
+    const u32 lod = typed_access(t, r.handle, t.t_v2f32, [&] { return t.m.op(spv::Op::OpImageQueryLod, t.t_v2f32, {t.sampled_image_of(r.dim, r.handle), make_coord(t, r)}); });
     const u32 x = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 0}), y = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 1});
     const u32 scale = t.cf(256.0f);
     const u32 first = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(y, scale)})), second = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(x, scale)}));

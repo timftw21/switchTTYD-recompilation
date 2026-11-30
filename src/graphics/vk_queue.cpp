@@ -163,14 +163,6 @@ void completion_loop(VkQueueData* q) {
 
 // ---- the samples-passed counter -----------------------------------------------------------------------------------------------------------
 
-// An action for the completion thread that is never run inline, even when the GPU has already passed `value` (the sum it touches is the completion thread's, and the actions of
-// the earlier command buffers must have run first).
-void queue_action_in_order(VkQueueData& q, u64 value, std::function<void()> fn) {
-    std::lock_guard lock(q.action_lock);
-    q.actions.emplace(value, std::move(fn));
-    q.action_cv.notify_one();
-}
-
 // The completion thread, once a command buffer is done: the results of its scopes (scopes[first, last)) join the sum, unless they came before the last reset.
 void occlusion_retire(VkQueueData& q, u64 first, u64 last) {
     VkOcclusion& oc = *q.occlusion;
@@ -509,37 +501,7 @@ void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* v
     const VkImageView image_view = vk_texture_view(*target.texture, view);
     std::lock_guard lock(g_masked_clear.lock);
     MaskedClear& m = g_masked_clear;
-    if (!m.pipeline) {
-        VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        set_info.bindingCount = 1;
-        set_info.pBindings = &binding;
-        vk_check(vkCreateDescriptorSetLayout(v.device, &set_info, nullptr, &m.set_layout), "vkCreateDescriptorSetLayout (masked clear)");
-        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MaskedClearPush)};
-        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        layout_info.setLayoutCount = 1;
-        layout_info.pSetLayouts = &m.set_layout;
-        layout_info.pushConstantRangeCount = 1;
-        layout_info.pPushConstantRanges = &range;
-        vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &m.layout), "vkCreatePipelineLayout (masked clear)");
-        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        module_info.codeSize = sizeof kMaskedClearSpirv;
-        module_info.pCode = kMaskedClearSpirv;
-        VkShaderModule module;
-        vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (masked clear)");
-        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
-        info.layout = m.layout;
-        vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &m.pipeline), "vkCreateComputePipelines (masked clear)");
-        vkDestroyShaderModule(v.device, module, nullptr);
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
-        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        pool_info.maxSets = 1;
-        pool_info.poolSizeCount = 1;
-        pool_info.pPoolSizes = &size;
-        vk_check(vkCreateDescriptorPool(v.device, &pool_info, nullptr, &m.pool), "vkCreateDescriptorPool (masked clear)");
-    }
+
     VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocate.descriptorPool = m.pool;
     allocate.descriptorSetCount = 1;
@@ -855,7 +817,7 @@ void reset_counter(VkQueueData& q, u32 type) {
     oc.on = true;
     const u64 at = oc.begun;
     VkOcclusion* counter = &oc;
-    queue_action_in_order(q, vk_queue_open_value(q), [counter, at] {
+    vk_queue_after_ordered(q, vk_queue_open_value(q), [counter, at] {
         counter->epoch_start = at;
         counter->sum = 0;
     });
@@ -885,13 +847,48 @@ void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
         std::memcpy(host, report, sizeof report);
         vk_count(kVcReports);
     };
-    if (samples) queue_action_in_order(q, value, std::move(write));  // behind the retirement of the command buffer's scopes, on the thread that owns the sum
+    if (samples) vk_queue_after_ordered(q, value, std::move(write));  // behind the retirement of the command buffer's scopes, on the thread that owns the sum
     else vk_queue_after(q, value, std::move(write));
 }
 
 }  // namespace
 
 // ---- the queue --------------------------------------------------------------------------------------------------------------------------
+
+void vk_masked_clear_init() {
+    VkContext& v = vk();
+    MaskedClear& m = g_masked_clear;
+    if (m.pipeline) return;
+    VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    set_info.bindingCount = 1;
+    set_info.pBindings = &binding;
+    vk_check(vkCreateDescriptorSetLayout(v.device, &set_info, nullptr, &m.set_layout), "vkCreateDescriptorSetLayout (masked clear)");
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MaskedClearPush)};
+    VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &m.set_layout;
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &range;
+    vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &m.layout), "vkCreatePipelineLayout (masked clear)");
+    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module_info.codeSize = sizeof kMaskedClearSpirv;
+    module_info.pCode = kMaskedClearSpirv;
+    VkShaderModule module;
+    vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (masked clear)");
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+    info.layout = m.layout;
+    vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &m.pipeline), "vkCreateComputePipelines (masked clear)");
+    vkDestroyShaderModule(v.device, module, nullptr);
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
+    VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &size;
+    vk_check(vkCreateDescriptorPool(v.device, &pool_info, nullptr, &m.pool), "vkCreateDescriptorPool (masked clear)");
+}
 
 void vk_end_rendering(VkQueueData& q) { end_rendering(q); }
 void vk_begin_rendering(Context& c, VkQueueData& q) { begin_rendering(c, q); }
@@ -1003,6 +1000,12 @@ void vk_queue_destroy(NvnQueue& nq) {
 
 u64 vk_queue_completed(VkQueueData& queue) { return timeline_value(queue); }
 
+void vk_queue_after_ordered(VkQueueData& q, u64 value, std::function<void()> fn) {
+    std::lock_guard lock(q.action_lock);
+    q.actions.emplace(value, std::move(fn));
+    q.action_cv.notify_one();
+}
+
 void vk_queue_after(VkQueueData& q, u64 value, std::function<void()> fn) {
     {
         std::lock_guard lock(q.action_lock);
@@ -1056,7 +1059,7 @@ u64 vk_queue_flush(VkQueueData& q) {
         const u64 first = oc.flushed, last = oc.begun;
         oc.flushed = last;
         VkQueueData* queue = &q;
-        queue_action_in_order(q, q.open_value, [queue, first, last] { occlusion_retire(*queue, first, last); });
+        vk_queue_after_ordered(q, q.open_value, [queue, first, last] { occlusion_retire(*queue, first, last); });
     }
     vk_check(vkEndCommandBuffer(q.cb), "vkEndCommandBuffer");
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};

@@ -75,6 +75,8 @@ std::string describe(const Note& n) {
     const std::string_view kind(c.kind);
     if (kind == "dispatch") {
         text += std::format(": compute stage {}, {}x{}x{} groups", stage_name(c.stages[0]), c.a, c.b, c.c);
+    } else if (kind == "capture diff") {
+        text += std::format(": capture command {}, texture {}", c.a, c.b);
     } else if (kind.starts_with("texture") || kind.starts_with("copy") || kind.starts_with("clear") || kind.starts_with("fill") || kind.starts_with("update") || kind.starts_with("begin") || kind.starts_with("end")) {  // a transfer: a, b, c, d say what (vk_texture.cpp, vk_queue.cpp)
         if (kind.starts_with("texture")) text += std::format(": texture {} (NVN format {}, {} levels, {} layers)", c.a, c.c, c.b, c.d);
         else text += std::format(": words {} {} {} {}", c.a, c.b, c.c, c.d);

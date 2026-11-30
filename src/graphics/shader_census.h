@@ -23,6 +23,7 @@
 namespace ttyd {
 
 struct ShaderOptions {
+    bool prepare = false;    // prepare the native device shader pack from installed SPIR-V
     bool census = false;     // shader --census
     bool translate = false;  // shader --translate: every distinct stage to SPIR-V (shader_tool.cpp)
     bool create = false;     // shader --translate --create: also a VkShaderEXT per valid stage on the real driver
