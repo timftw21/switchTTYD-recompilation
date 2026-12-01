@@ -9,7 +9,7 @@
 //     `run --present-interval` still forces an interval, in vblanks of that faster clock.
 // What the render-only passes draw is the state the update left, so with nothing interpolated they show the frame before again (bit for bit in the movie scenes; in rooms a few
 // pixels of time-driven shading differ, knowledge/README.md; the render task has no side effect on the game's logic). The interpolation of the state between steps is the Vulkan
-// back end's job (it asks the functions below on the recording thread); this file only runs the passes.
+// back end's job (graphics/vk_interpolate.h: it asks the functions below on the recording thread); this file only runs the passes.
 //
 // The render task is the task during whose run a present happens (found at the first present: the game's own render task, main 0x30dcac through the wrapper main 0x2e7428).
 // A step ends when the render task has run, presenting or not. Should the render task ever be replaced (another task presents, and the old one is not called for several passes'

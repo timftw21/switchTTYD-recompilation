@@ -24,6 +24,7 @@
 #include "graphics/texel.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_framecap.h"
+#include "graphics/vk_interpolate.h"
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
@@ -38,6 +39,7 @@ constexpr u32 kSampledCount = kSampledArrayCount, kSamplerCount = kSamplerArrayC
 constexpr u32 kBankBytes = 3072;      // per stage and draw in the ring: 2 KiB of c0 (the storage descriptors) and 1 KiB of c2 (the texture and image handles)
 constexpr u32 kC0Bytes = 2048, kC2Bytes = 1024;
 constexpr u64 kRingBytes = 8u << 20;  // per command buffer of the queue's ring
+constexpr u64 kBlendReserve = 128u << 10;  // free ring bytes a command buffer keeps for the blended copies of the draw that follows while the frame-rate enhancement interpolates (one that does not fit is bound as the game wrote it; a frame writes about 20 KB in all)
 constexpr u32 kSetsPerSlot = 2048;
 
 // ---- what the report counts -----------------------------------------------------------------------------------------------------------
@@ -117,6 +119,7 @@ struct SlotData {
     u8* ring_mapped = nullptr;
     VkDeviceAddress ring_address = 0;
     u64 ring_used = 0;
+    u64 generation = 0;   // counts the times the slot was opened again (vk_draw_slot_reset): the interpolation's per-pass cache names a range of the ring by it
     u64 sets_used = 0;
     VkCommandBuffer bound_in = VK_NULL_HANDLE;  // the command buffer the global set is bound in (it is bound once per command buffer)
     u64 bound_value = 0;
@@ -865,7 +868,8 @@ private:
 constexpr size_t kMostStages = 3;  // vertex, tessellation evaluation and pixel (a dispatch has one)
 
 // Makes the global arrays hold what the handles name (their images and samplers) and prepares the textures (their layout and contents) first.
-void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const StageBinding* const> stages, std::span<const ShaderRow* const> rows) {
+// `key`: the frame-rate enhancement's key of the draw (vk_interpolate.h), when it is on: the handles each stage uses are added to it.
+void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const StageBinding* const> stages, std::span<const ShaderRow* const> rows, InterpHash* key = nullptr) {
     Globals& g = globals();
     bool bindless = false;
     for (const ShaderRow* row : rows) bindless |= row->bindless;
@@ -876,6 +880,11 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
     StageUse uses[kMostStages];  // each stage's handles, listed once (they are read again for the stamps at the end: nothing changes them in between)
     for (size_t s = 0; s < stages.size(); ++s) {
         uses[s] = handles_used(*stages[s], *rows[s]);
+        if (key) {
+            for (const u32 h : uses[s].textures) key->add(h & 0xFFFFF);  // the texture, not its sampler
+            for (const u32 h : uses[s].images) key->add((u64{1} << 32) | (h & 0xFFFFF));
+            key->add(~u64{0});
+        }
         for (const u32 h : uses[s].textures) items.push_back({h & 0xFFFFF, false, rows[s], s});
         for (const u32 h : uses[s].images) items.push_back({h & 0xFFFFF, true, rows[s], s});
     }
@@ -1197,6 +1206,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     std::array<VkWriteDescriptorSet, 17> writes{};
     u32 n = 0;
     const VkBuffer ring = slot.ring;
+    const bool interpolating = !groups && vk_interp_on();  // graphics stages only, while the frame-rate enhancement interpolates
     for (u32 bank = 0; bank < 18; ++bank) {
         if (bank == 1) continue;
         VkDescriptorBufferInfo& info = infos[bank];
@@ -1214,6 +1224,12 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                 if (range.offset % g.min_uniform_alignment != 0) vk_stop("draw", std::format("uniform buffer {} of stage {} is at pool offset 0x{:x}, not a multiple of the device's {}-byte uniform buffer alignment", bank - 3, nvn_stage, range.offset, g.min_uniform_alignment));
                 gpu_use_note(range.pool->use, q, value);
                 info = {range.buffer, range.offset, range_size};
+                if (interpolating && range.pool->host_visible && range.pool->pool) {
+                    // The frame-rate enhancement: the draw binds the words of this buffer between the game's last two states (vk_interpolate.h), in the ring, when they are not the game's own.
+                    InterpRing interp_ring{slot.ring_mapped, &slot.ring_used, kRingBytes - 5 * kBankBytes, g.min_uniform_alignment, slot.ring_allocation, &slot, slot.generation};
+                    const InterpBank blend = vk_interp_bank(nvn_stage, bank, u.address, reinterpret_cast<const u32*>(range.pool->pool->memory + range.offset), range_size, interp_ring);
+                    if (blend.blended) info = {ring, blend.offset, range_size};
+                }
             }
         }
         VkWriteDescriptorSet& w = writes[n++];
@@ -1773,7 +1789,7 @@ void note_bindings(VkDiagCommand& note, const DrawState& d, u32 nvn_stage, const
         if (!seen) note.storage[note.storage_count++] = {slot, b.storage[slot].address, b.storage[slot].size};
     }
     for (u32 bank = 3; bank < 18 && note.uniform_count < 3; ++bank)
-        if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.uniform[note.uniform_count++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size};
+        if (((row.banks >> bank) & 1) && b.uniform[bank - 3].bound) note.uniform[note.uniform_count++] = {bank, b.uniform[bank - 3].address, b.uniform[bank - 3].size, reinterpret_cast<u64>(vk_interp_shown(nvn_stage, bank))};
 }
 
 // The textures a stage binds at the slots it reads, and for a pixel stage its uniform buffers, into the note (VkDiagCommand::textures): what the report of a command the GPU did
@@ -2182,9 +2198,28 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     }
     const std::span<const StageBinding* const> bindings(binding_list, stage_count);
     const std::span<const ShaderRow* const> rows(row_list, stage_count);
+    const bool interpolating = vk_interp_on();
+    // The frame-rate enhancement (vk_interpolate.h) names the draw again in the next pass by its key: its programs, index buffer, counts and the textures it binds (bind_handles adds
+    // those). The buffers of its vertex streams are not in it: a game that allocates them per frame moves them, and the draws that kept the key from one pass to the next were 99.3%
+    // without them and 92.8% with them (knowledge/README.md).
+    InterpHash key;
+    u64 key_ticks = 0;
+    if (interpolating) {
+        const u64 started = vk_interp_ticks();
+        for (const ShaderRow* row : rows) key.add(reinterpret_cast<u64>(row));
+        key.add(draw.indexed ? draw.index_address : 0);
+        key.add((u64{draw.index_type} << 32) | draw.mode);
+        key.add((u64{draw.count} << 32) | draw.first);
+        key.add((u64{static_cast<u32>(draw.base_vertex)} << 32) | draw.instance_count);
+        key.add(draw.base_instance);
+        key_ticks = vk_interp_ticks() - started;
+    }
     {
         PerfScope zone(PerfZone::VkDescriptors);
-        bind_handles(c, q, d, bindings, rows);
+        bind_handles(c, q, d, bindings, rows, interpolating ? &key : nullptr);
+    }
+    if (interpolating) {
+        vk_interp_draw_begin(key.value, key_ticks);
     }
     if (vk_framecap_recording()) {
         std::vector<FcUniform> uniforms;
@@ -2361,7 +2396,7 @@ bool vk_draw_slot_full(VkQueueData& q) {
     if (!q.cb || !q.draw_data) return false;
     const SlotData& s = queue_draw(q).slot[q.open_slot];
     constexpr u32 kMostSetsPerCommand = 5;  // a draw builds one per stage it runs (vertex, tessellation, pixel: 3 at most), a dispatch one
-    return s.sets_used + kMostSetsPerCommand > kSetsPerSlot || s.ring_used + kMostSetsPerCommand * kBankBytes > kRingBytes;
+    return s.sets_used + kMostSetsPerCommand > kSetsPerSlot || s.ring_used + kMostSetsPerCommand * kBankBytes + (vk_interp_on() ? kBlendReserve : 0) > kRingBytes;
 }
 
 void vk_draw_state_invalidate(VkQueueData& q) {
@@ -2373,6 +2408,7 @@ void vk_draw_slot_reset(VkQueueData& q, u32 slot) {
     SlotData& s = queue_draw(q).slot[slot];
     if (s.pool) vkResetDescriptorPool(vk().device, s.pool, 0);
     s.ring_used = 0;
+    ++s.generation;
     s.sets_used = 0;
     s.bound_in = VK_NULL_HANDLE;
 }
@@ -2402,6 +2438,7 @@ void vk_draw_report(JsonWriter& json) {
             .field("bindless_walk_ms", static_cast<double>(g.bindless.ns) / 1e6).field("bindless_refreshes", g.bindless.refreshes).field("bindless_refresh_ms", static_cast<double>(g.bindless.refresh_ns) / 1e6);
     }
     json.end_object();
+    vk_interp_report(json);  // the frame-rate enhancement's interpolation (only while it is on)
     // the fields by name, each one's values from the lowest, as the map of maps this was made of listed them; a field the game never noted is not listed
     std::array<u32, kStateFieldCount> order;
     for (u32 i = 0; i < kStateFieldCount; ++i) order[i] = i;

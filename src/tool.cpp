@@ -119,7 +119,7 @@ commands:
                                 still steps at 30 Hz; each step is drawn hz/30 times: the first pass runs every task of the main loop, the others only its render task, and
                                 the window's virtual vblank is 60*hz/30 Hz (the game's present interval is kept). The report's nvn.frame_rate counts steps and passes
                --interpolation on|off  with --frame-rate: whether the back end may draw the steps between the game's states (default on; off: the extra passes
-                                draw the same state again; the back end does not interpolate yet)
+                                draw the same state again; on: the Vulkan back end draws the state between the game's last two steps, src/graphics/vk_interpolate.h)
                --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its virtual clock (60 Hz, or 60*hz/30 Hz with
                                 --frame-rate; 1 to 4) whatever interval the game set (it still reads back its own)
                --render-twice   the first experiment of --frame-rate: the same as --frame-rate 60 --interpolation off (it ignores --present-interval)

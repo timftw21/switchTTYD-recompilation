@@ -32,6 +32,7 @@ struct VkDiagCommand {
     struct Bound {
         u32 index = 0;
         u64 address = 0, size = 0;
+        u64 shown = 0;  // the host address of the words the draw binds instead of the buffer's own memory (the frame-rate enhancement's blended copy, vk_interpolate.h), or 0
     };
     Bound storage[4], uniform[3];
     u32 storage_count = 0, uniform_count = 0;

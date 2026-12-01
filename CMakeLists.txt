@@ -183,6 +183,7 @@ add_library(ttyd_core STATIC
     src/graphics/vk_device.cpp
     src/graphics/vk_diag.cpp
     src/graphics/vk_draw.cpp
+    src/graphics/vk_interpolate.cpp
     src/graphics/vk_dump.cpp
     src/graphics/vk_framecap.cpp
     src/graphics/vk_gpu_timing.cpp

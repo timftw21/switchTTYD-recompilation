@@ -433,10 +433,8 @@ struct TraceState {
     std::FILE* file = nullptr;
 } g_trace;
 
-std::string words_hex(u64 gpu_address, u64 size) {
+std::string words_hex_host(const void* host, u64 size) {
     const u64 n = std::min<u64>(size, 128) & ~u64{3};
-    const void* host = n ? nvn_gpu_memory(gpu_address, n) : nullptr;
-    if (!host) return "(no host memory behind the address)";
     std::string text;
     for (u64 i = 0; i < n / 4; ++i) {
         u32 word;
@@ -444,6 +442,12 @@ std::string words_hex(u64 gpu_address, u64 size) {
         text += std::format("{}{:08x}", i ? " " : "", word);
     }
     return text;
+}
+
+std::string words_hex(u64 gpu_address, u64 size) {
+    const u64 n = std::min<u64>(size, 128) & ~u64{3};
+    const void* host = n ? nvn_gpu_memory(gpu_address, n) : nullptr;
+    return host ? words_hex_host(host, size) : "(no host memory behind the address)";
 }
 }  // namespace
 
@@ -475,7 +479,11 @@ void vk_diag_trace(u64 seq) {
         if (!match) return;
     }
     std::string text = vk_diag_describe_command(seq, true) + "\n";
-    for (u32 i = 0; i < c.uniform_count; ++i) text += std::format("    uniform bank c{} first words: {}\n", c.uniform[i].index, words_hex(c.uniform[i].address, c.uniform[i].size));
+    for (u32 i = 0; i < c.uniform_count; ++i) {
+        text += std::format("    uniform bank c{} first words: {}\n", c.uniform[i].index, words_hex(c.uniform[i].address, c.uniform[i].size));
+        // the frame-rate enhancement's interpolation: the words the draw binds instead (the buffer shown between the game's last two states, vk_interpolate.h)
+        if (c.uniform[i].shown) text += std::format("    uniform bank c{} shown words: {}\n", c.uniform[i].index, words_hex_host(reinterpret_cast<const void*>(c.uniform[i].shown), c.uniform[i].size));
+    }
     for (u32 i = 0; i < c.storage_count; ++i) text += std::format("    storage buffer {} first words: {}\n", c.storage[i].index, words_hex(c.storage[i].address, c.storage[i].size));
     std::lock_guard lock(g_trace.lock);
     std::fputs(text.c_str(), g_trace.file);

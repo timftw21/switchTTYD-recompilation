@@ -941,3 +941,45 @@ Addresses are sdk offsets unless they name main.
   result) 60 Hz holds (60.1 fps shown, none dropped, 17 late flips in 1,504 presents) and 120 Hz does not through the boot: about 81 fps, 23 game steps per second,
   1,326 late flips of 2,324 (the average pass takes 12 ms there). The display thread draws every flip it is given (frames received equal images
   presented, none dropped, in both modes); the game is the limit.
+
+## Frame interpolation in the Vulkan back end (2026-12-01)
+
+- **What it does.** With `--frame-rate 60|120` (and `--interpolation on`, the default) every draw of a graphics stage binds, for each uniform buffer of banks c3 and up that lives in a CPU-visible
+  pool, the words between the game's last two steps instead of the pool's own (src/graphics/vk_interpolate.cpp; build_stage_set in vk_draw.cpp binds the ring range it returns). A word that
+  changed starts at the value shown in the pass before and reaches the new one after R passes; a buffer that shows the game's content as it is keeps the zero-copy binding. Off (30 Hz, or
+  `--interpolation off`) nothing of it runs (an atomic load per draw). Nothing in the game's memory is touched; the layer only reads it at record time.
+- **Draw identity.** The key is the programs (row pointers), the index buffer address and type, the counts, first/base vertex and instance, and the texture ids of the stages, plus the draw's
+  place among the draws of that key in the pass. Over the Rogueport walk (about 380 draws a pass) 99.3% of the draws at R = 2 and 99.6% at R = 4 were in the pass before; with the
+  vertex streams' buffer addresses in the key it was 92.8% and 93.0% (the game moves its dynamic vertex buffers), so they are not in it.
+- **Words.** From the second pass of a draw: `cur` (what the game wrote last), `from` (what was shown when it changed) and the pass of the change, per word; the shown value is
+  `from + (cur - from) * min(1, (P - changed + 1) / R)`, exactly `cur` when the fraction reaches 1. What is not blended and why:
+  - NaN, infinity, denormals, anything of 1e7 or more and anything below 1e-5: integers read as floats are denormal or tiny (a texture handle `sampler << 20 | id` is a float of 1e-29 for
+    sampler 256; the reflection stages' bank c14 holds such handles and 64-bit GPU addresses such as 0x1_10001154), and a handle or an address moved a fraction of the way names nothing.
+  - Word pairs that are an address inside a live memory pool (the table of pool ranges is taken at each pass); none was found in the walk after the limit above.
+  - The unused words of a buffer: the game's standard object draws bind 64 words of c10 of which 13 are data, and the other 51 hold whatever the memory held before (random every step, two
+    patterns alternating). A word that jumps or turns into a non-number twice in a row is shown as it is and no longer makes its buffer snap (the snaps of the walk fell from 97,544 to
+    2,314 with this).
+- **Snap.** A step of a word over 8.0 (floats) shows the whole buffer as the game wrote it (a cut, a teleport); so does a step over 0.5 inside the unit range (a texture offset wrapping from
+  0.99 to 0.01). A step that continues the word's own motion (the same way, at most 4 times the previous one) is a motion, however long: the cloud shadows' volume moves 11 units a step
+  (c10 words 6 and 7), the title's and the menus' slides 80 or more. The histogram in the report (`changed_buffers_by_largest_word_step`) over the walk: of 344,000 changed buffers, 227,000 move
+  by less than 0.001, 306,000 by less than 1, 18,600 from 2 to 4, 4,500 from 4 to 8, 2,700 from 8 to 64 and 1,300 by more than 64 (Mario's and the camera's steps are below 1). 1,500 buffers snapped by
+  a step and 460 by a wrap in 2,900 passes. 8.0 was kept: the buffers between 4 and 64 are the sliding ones, and the trend rule takes them.
+- **Bug worth remembering.** A blended copy written to the command buffer's ring must leave `ring_used` a multiple of the uniform buffer offset alignment (256): the next stage set's c0 and c2
+  are bound at `ring_used`, and a misaligned offset made the driver read other bytes (storage addresses of 0 in a reflection shader, the same fault).
+- **The camera lags by one pass.** c5 changes at pass index 0, c8 (the ring copy the render task makes one pass ahead) at index 1, so c8's shown view is the c5 one a pass later. At R = 2 the
+  view x went -18.5, -18.519, -18.5375, -18.875, -19.2, -19.55, -19.89 over presents 2306 to 2312 (the game's steps -18.5375, -19.2, -19.89): even, monotonic. In the update pass the game's own frame already has the camera
+  one step behind the objects' new state; the layer has it one pass behind.
+- **Results (60 Hz, the user's save, input script of the Rogueport walk).** Consecutive presents of the pan differ evenly: the pairs are 41.0, 41.0, 38.1, 38.1 ... dB where interpolation off
+  alternates 38 and 87 dB (a repeated frame). At R = 4 the four steps inside a game step differ equally (25.2, 25.2, 25.3, 25.3 dB). Mario's cap on screen moves in equal parts
+  (R = 2: dy -2.4, -2.6, -2.5 against -5.1 in a step with the layer off; R = 4: -1.7, -2.3, -1.6, -2.0 in one step, the centroid of the cap's pixels being noisy by half a pixel). The curtains of the title and of the arrival in Rogueport, the white fade and the book scene show
+  no slide. The windows at steps 60, 100, 243 and 244 of the boot are bit-identical to the 30 Hz run's in the update pass and the last render-only pass, at 60 and 120 Hz.
+  Validation core (60 Hz 2,900 presents, 120 Hz 3,200): 0 errors, 0 warnings, the same single message id as with the layer off.
+- **The game's logic reads the clock.** With interpolation off at 60 Hz the camera's x per step is the 30 Hz run's, bit for bit, in three runs. With interpolation on and a trace of the camera's
+  bank (`--trace-commands`, which makes more frames late: 52 to 68 late flips of 2,345 against 36 to 40) the pan comes out different, run to run, from the fourth step on; with `--time-scale 0.5`
+  (no late frames) it equals the 30 Hz run's for all 17 steps. So the game's camera depends on frame times, and a layer that makes frames late changes the trajectory; the layer itself
+  writes nothing the game reads. Without the trace, the late flips with and without the layer are the same (37 to 43 against 38 in 2,300 to 2,900 presents at 60 Hz).
+- **Cost.** In the walk (about 380 draws, 2,260 uniform bindings a pass, about 40 of them blended): 0.36 ms a pass at 60 Hz (median 0.36, p99 0.87, max 1.2) and 0.33 ms at 120 Hz
+  (median 0.37, p99 0.81, max 1.3), measured with the time stamp counter; a third of it is the key and the draw's place, the rest the history. 15 to 22 KB of blended words a pass into the ring.
+- **Limits.** A draw order that changes between passes (sorted transparent draws of one key) swaps two draws' histories (a slide when they are closer than 8 units); a packed integer
+  that happens to be a float between 1e-5 and 1e7 and changes would be blended (none seen); data a command writes into a uniform buffer after record time (UpdateUniformBuffer: none in the game
+  so far, `uniform_updates` is 0) would not be seen; the first step of a fast motion is shown unblended (a snap) and the later ones blended.
