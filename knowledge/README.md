@@ -896,3 +896,26 @@ Addresses are sdk offsets unless they name main.
   and 703 = 704; each update changes the picture, 45 to 47 dB). So drawing
   advances nothing: the render-only pass is where an interpolated state can be
   drawn.
+- **The camera (2026-12-01).** Found from a headless walk in Rogueport (the
+  user's save through `run --save`, then the stick; the camera pans x 18.5 to
+  22.3 over game frames 1150 to 1167). The view constant bank c8 (a ring of
+  0x140-byte buffers, a new one each pass) holds view then projection; c5
+  (one fixed buffer) holds view, inverse view and more. Their source is a
+  heap matrix set: a 16-byte header, then 4x4 column-major view, inverse view
+  (its translation is the camera position), projection, view-projection and
+  one more matrix. One update task (delegate thunk main 0x329fec, not the
+  render task) writes the set every frame. The render task copies it into
+  the c8 ring one pass ahead (the draws submitted in pass N use the c8 written
+  in pass N-1). The pointer path from that task is task `+0x98` → `+0x340`
+  → `+0x8` (a camera manager; a second camera's set is at its `+0xb8`) → the
+  set. Heap addresses vary between runs.
+- **Camera blending works.** With `--render-twice`, writing the midpoint of
+  the previous and new matrix sets into the block before the update pass's
+  render task, and restoring it after, made c8's view move every present in
+  half-steps (x −18.5, −18.6875, −18.875, −19.1, …). The game's own camera
+  trajectory stayed identical to a normal run's: no feedback into game
+  logic. Still to do: c5 is written on the update side and keeps whole-frame
+  values; object transforms (Mario, partners, NPCs) are not interpolated, so
+  a followed character would judder on screen against the smooth camera; the
+  set must be located by its pointer path. The experiment code is in
+  data/local/debug/camera-hunt-2026-12-01.patch (local, not committed).
