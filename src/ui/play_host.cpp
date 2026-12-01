@@ -106,6 +106,16 @@ bool PlayHostImpl::init_window(std::string& error) {
     return true;
 }
 
+double PlayHostImpl::display_refresh_hz() const {
+    if (!window_) return 0.0;
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+    if (!display) return 0.0;
+    const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(display);
+    if (!mode) return 0.0;
+    if (mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0) return static_cast<double>(mode->refresh_rate_numerator) / static_cast<double>(mode->refresh_rate_denominator);
+    return static_cast<double>(mode->refresh_rate);  // 0 when unspecified
+}
+
 std::vector<std::string> PlayHostImpl::instance_extensions() {
     std::vector<std::string> names;
     Uint32 count = 0;

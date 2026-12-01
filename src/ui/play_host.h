@@ -35,6 +35,8 @@ public:
 
     // SDL's video, gamepad and event systems and the window (before the run starts, on the main thread). False with the reason.
     bool init_window(std::string& error);
+    // The refresh rate of the display the window is on, in Hz (the mode's exact rational rate when it gives one: 143.981...), or 0 when SDL does not know it. After init_window.
+    double display_refresh_hz() const;
 
     // A scripted session (`ttyd --script <file>`, a test aid, not in the usage text): lines "<seconds> <command> ..." from the first pump on, run on the main thread:
     //   set display.fullscreen|display.vsync|audio.mute true|false      set display.scaling fit|integer|stretch      set display.filter linear|nearest

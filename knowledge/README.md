@@ -983,3 +983,69 @@ Addresses are sdk offsets unless they name main.
 - **Limits.** A draw order that changes between passes (sorted transparent draws of one key) swaps two draws' histories (a slide when they are closer than 8 units); a packed integer
   that happens to be a float between 1e-5 and 1e7 and changes would be blended (none seen); data a command writes into a uniform buffer after record time (UpdateUniformBuffer: none in the game
   so far, `uniform_updates` is 0) would not be seen; the first step of a fast motion is shown unblended (a snap) and the later ones blended.
+
+## Time-based steps and any display rate (2026-12-01)
+
+Supersedes the fixed R passes per step and the 60 R Hz clock of "The frame-rate framework" above (the game still steps at 30 Hz of its own time; the rest of that
+section stands).
+
+- **The model.** `run --frame-rate <hz>` takes any whole number from 30 to 360 (30 is off and hooks nothing: the 30 Hz run has no `frame_rate` block, and its boot frames are M2's byte for byte at presents 60, 100 and 243;
+  in the opening movie, which the audio clocks, M2's frames 150 and 200 are this build's 149 and 199 in every run of the final build, and were 150 and 200 in an earlier build of the day). The settings offer Original (30), 60, 120, 144, 165, 240 and "Match display" (stored as 0; ttyd resolves it
+  after the window exists from `SDL_GetCurrentDisplayMode` of the window's display, exact numerator/denominator, clamped to 31..360, 60 when unknown; a file with another number
+  falls back to 30 with a note, files with 30, 60 and 120 load as they were). With H above 30 the window's virtual vblank is H Hz and every pass presents at interval 1 of it,
+  one flip per slot (nvn_window.cpp). The step clock is the game's: a step is due every n/60 s of guest time, n being the present interval the game set on the window (2), which
+  is r = n H / 60 slots (4 at 120 Hz, 4.8 at 144, 5.5 at 165). When the render task returns, `frame_schedule_next` (graphics/frame_rate.cpp, a pure function) picks the next pass:
+  its planned slot is max(the slot after this pass's flip, the slot after now); it is the update pass (index 0, every task runs) when that slot is at or past the due time less
+  half a slot, else a render-only pass. An update moves the due time on by r; when its slot is more than r past the due time the due time restarts from the slot (the game
+  slows as on the console and never makes the lost time up in a burst). `--unpaced` has no clock and keeps round(H/30) passes per step (4.00 passes per step at 120 Hz, 5.00 at
+  144). `--present-interval` with `--frame-rate` above 30 is a usage error (exit 2), as are non-integers and rates outside 30..360; `--render-twice` is `--frame-rate 60
+  --interpolation off`. The self-test simulates the rule against a model of the 2-texture swap chain: 60, 120, 144, 165, 240 and 360 Hz with fast passes give 30.0 steps a
+  second and H/30 passes per step (144 Hz: 4 and 5 in the proportion 1 to 4, 165 Hz: 5 and 6, no restarts); passes of 12 ms at 120 and 144 Hz and of 4+9 ms keep 30.0 steps a
+  second with fewer passes (2.78 and 3.26 on average) and no restarts; an update + render of 40 ms slows the steps to 25.0 a second, restarts the due time and makes no burst
+  when fast passes return (at most 31 steps in any second). The rule needs no estimate of a pass's duration: the flip slots already carry it (a late pass flips at the slot after
+  now, so the next planned slot moves with it).
+- **API for the back end** (frame_rate.h, valid on the recording thread from the start of the render task until it presents): the pass number and index, `frame_rate_pass_slot()`
+  (planned display slot), `frame_rate_pass_expected_slot()`, `frame_rate_pass_anchor()`, `frame_rate_step_slots()` (r) and the display and step periods in ns. Times are in
+  slots of the display clock because every planned time is a whole slot, so differences are exact (ns would put 4 d at 33333332 against T = 33333333 and break the settled
+  test). `frame_rate_passes()` is only the nominal H/30 (table sizes, wording). `frame_rate_step_number()` is the game step being run (the present at 30 Hz): `run --inputs`
+  scripts count steps while the enhancement is on, so the one walk script plays at every rate, and `--trace-steps` and `--screenshot-steps` select presents by game step. The
+  report's `nvn.frame_rate` has steps and presents per second (and by second), passes per step (mean, min, max, histogram), `render_only_dropped` (slots before the due time
+  that a flip skipped), `due_restarts`, `late_passes` (flipped after the planned slot), the present of every 50th step's update pass, and `render_runs_without_a_present` /
+  `presents_beyond_one_per_render_run` in place of phase_mismatches. `nvn.windows` reports the swap chain: **the game's window has 2 textures**.
+- **The interpolation layer by time.** shown = from + (cur - from) * min(1, (t[P] - t[changed] + d) / T), times in slots, d = 1, T = r, from a 256-pass ring of recent passes' times
+  (a change older than the ring is settled; the settled test, gap reset and eviction are in slots too). With whole passes per step it is the old formula bit for bit (it
+  multiplies `float(slots) * (1.0f / float(r))` as `float(k+1) * inverse` did). Checks: 60 Hz pairs of the pan 41.4 41.5 38.5 38.4 37.7 37.6 34.2 34.0 22.9 22.9 22.4 dB against
+  M2's 41.0 41.0 38.1 38.1 37.4 37.3 34.2 34.0 22.9 22.9 22.5 (the pan falls at another present: the step-keyed script and the load stalls move it), c8's view x -18.6875 -18.875 -19.1
+  -19.325 .. at 60 Hz; at 120 Hz (`--time-scale 0.5`) groups of four equal pairs (45.0, 40.2, 39.0, 36.0, 25.2 dB) as M2's. Two refinements, both equal to the formula when slots
+  hold whole steps: a pass is timed by the slot it is *expected* to flip at when it is recorded (the planned slot, or the one after now when the pass is late), and a change is
+  counted from its pass's *nominal* slot (the planned slot less the rounding of its step's update pass to a slot). Evidence (c8 view x, the pan's six steps of 0.45, fit against
+  display slot, `--time-scale 0.25` so that no pass is late): 144 Hz worst residual from a straight line 10.1% of a step's motion (rms 3.1%) with the brief's planned slots, 6.3%
+  (2.2%) with nominal ones; 165 Hz 6.8% (3.4%) against 6.4% (3.0%); 120 Hz 0.0%. The remaining 6% is the single pass of a late-rounded update that must still hold the old state.
+- **Acceptance.** *Walk with the user's save, one script at every rate* (`present` numbers are steps, a Rogueport pan at steps 1150 to 1167): steps a second over the seconds after
+  the loads, 30.00 at 60 Hz, 30.03 at 120 (30 to 31 in any second), 30.00 at 144, 30.00 at 165, with 60, 85, 74 and 78 presents a second, 2.0, 2.8, 2.5 and 2.6 passes a step:
+  headless the walk's ~1,000-draw frames do not fit every slot above 60 Hz (below), so render-only passes are dropped and the steps keep their pace (before: 23 steps a second
+  through the 120 Hz boot, M1). In the boot scenes, where passes are short, 144 Hz gives 144 presents and 30 steps a second (4.8 passes a step, 4 or 5). 240 and 360 Hz through the
+  walk: 30 steps a second again, 100 presents a second at both (the loads cost the same wall time at every rate, so the whole-run mean is 27.9 steps a second). *The game's
+  logic does not see the 4/5-slot jitter*: with `--time-scale 0.25` (no late pass; 0.5 at 120 Hz) the 15 distinct c8 view x values of the pan (-18.5 -18.875 -19.325 .. -22.2999,
+  printed to four decimals) are the 30 Hz run's at 120, 144 and 165 Hz (a traced run at ordinary speed, whose passes are late, is not: the game reads the clock, M2). *Consecutive presents of the pan at 144 Hz differ* (PSNR 24 to 28 dB
+  between neighbours during the 0.45-per-step stretch, 52 to 54 dB only in the first passes of the pan, when the camera has moved a few hundredths; 91 presents with `--time-scale 0.25`
+  and 45 at ordinary speed). *Boot at 144 Hz:* all 21 passes of the steps 60, 100, 150, 200 and 243 are byte-identical to the 30 Hz frames. *A door* (the inn): `walk.txt` up to step 1056, then
+  `present 1150 for 19: stick_l=-1,0`, `present 1170 for 6: stick_l=0,1`, `present 1184 for 3: A` (up shows the "A Open" prompt, A opens it; 33 steps of walking left overshoots):
+  the door, Mario's entry, the game's own vertical wipe and the inn interior at 144 Hz are the 30 Hz picture with the wipe moving in finer steps (no slide of scene content; the 77 presents of
+  steps 1205 to 1240 against the 30 Hz run's steps 1222 to 1245). Mario's own motion could not be isolated in the trace (his draw's matrix was not found among the
+  c10 buffers in a few tries) and his cap's pixel centroid is too noisy (the camera follows him): not measured.
+- **Why the walk does not keep up (measure, no optimization yet).** `--perf-capture` over 300 presents of the walk, main game thread, ms per pass (the capture adds
+  `by_pass_kind` to perf.json): 144 Hz, render-only pass: interval 12.6, CPU 7.8 = guest render task about 1.5 + NVN submit walk 0.6 (nvn_submit) + 1.5 (vk_draw) + 2.2 (vk_descriptors,
+  the largest) + 0.24 (transfers) + 0.1 (queue submit) + 1.7 (nvn_present: the capture's bookkeeping, the present itself) and **3.9 ms waiting in nvn_acquire_wait** (+0.9 blocked
+  elsewhere); update pass: interval 15.7, CPU 13.5, about 5.7 ms more than a render-only pass (the update tasks), no acquire wait; GPU 4.0 ms either way, 505 draws. 120 Hz: render-only 14.1 interval, CPU 8.8, acquire wait
+  4.1; update 18.5, CPU 15.8. The interpolation layer costs 0.27 ms a render-only pass and 0.48 an update pass (whole-run means; median 0.23; p99 0.8 to 1.1). The wait is the
+  texture: the game's swap chain has 2 textures, so a pass cannot start drawing before the flip of the pass before it, and a render-only pass of 8 ms CPU against a slot of 6.9 or 8.3
+  ms waits for the next flip (about half a slot on average): every pass that does not fit one slot takes two, as with double buffering and a vsync. Cheaper passes (the 4.6 ms of
+  descriptors and draw recording) or an acquire that does not wait for the flip of a texture nothing reads would give more passes; neither was tried.
+- **Validation.** `--vk-validation core`, 3,300 presents of the walk: 60 Hz, 120 Hz and a second 144 Hz run 0 errors and 0 warnings with the loader's one message id, as the 30 Hz run
+  (3,000 presents). The first 144 Hz run had two errors, once each, at present 1207, with the texture 4843's first clear: `VUID-VkImageViewCreateInfo-subresourceRange-01718` (levelCount 9
+  on an image of 6 levels) and `-image-01761` (BC5_SNORM view of a BC7_SRGB image): a texture descriptor naming another texture's image while the game loads a scene. Not reproduced in
+  the other three runs; it looks like the texture-pool walk racing a texture the game is rewriting, which more render passes per second make likelier, but this is a guess.
+- **Open.** (1) The two errors above. (2) Render-only passes cost 8 ms and wait half a slot: only 2.5 to 3 passes a step in the busy walk at 120 to 165 Hz. (3) The 4/5-slot
+  update jitter is invisible to the camera but other clock-readers were not checked. (4) The windowed `ttyd` was not run: Match display is checked in the settings self-test and
+  the resolution only compiled.

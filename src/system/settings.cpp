@@ -63,7 +63,7 @@ bool enhancement_enabled(const Settings& settings, std::string_view name) {
 }
 
 const std::vector<u32>& enhancement_frame_rates() {
-    static const std::vector<u32> rates{kFrameRateBase, 60, 120};
+    static const std::vector<u32> rates{kFrameRateBase, 60, 120, 144, 165, 240, kFrameRateMatchDisplay};
     return rates;
 }
 
@@ -176,7 +176,7 @@ void settings_validate(Settings& s, u32 supported_languages, std::vector<Setting
     validate_bindings(s.input.gamepad, d.input.gamepad, "input.gamepad", notes);
     const std::vector<u32>& rates = enhancement_frame_rates();
     if (std::find(rates.begin(), rates.end(), s.enhancements.frame_rate) == rates.end()) {
-        note(notes, "enhancements.frame_rate", std::format("{} is not 30, 60 or 120: the default {} is used", s.enhancements.frame_rate, d.enhancements.frame_rate));
+        note(notes, "enhancements.frame_rate", std::format("{} is not 30, 60, 120, 144, 165, 240 or 0 (match the display): the default {} is used", s.enhancements.frame_rate, d.enhancements.frame_rate));
         s.enhancements.frame_rate = d.enhancements.frame_rate;
     }
     const std::vector<std::string>& known = enhancement_names();
@@ -548,8 +548,39 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         f.enhancements.original = false;
         const u32 while_changed = enhancement_frame_rate(f);
         f.enhancements.frame_rate = 60;
-        check("settings: the frame rate is 30 while the Original switch is on, whatever its value, and the value (60 or 120) once it is off",
-              while_original == 30 && while_changed == 120 && enhancement_frame_rate(f) == 60 && enhancement_frame_rates() == std::vector<u32>{30, 60, 120});
+        check("settings: the frame rate is 30 while the Original switch is on, whatever its value, and the value once it is off; the choices are 30, 60, 120, 144, 165, 240 and match display (0)",
+              while_original == 30 && while_changed == 120 && enhancement_frame_rate(f) == 60 && enhancement_frame_rates() == std::vector<u32>{30, 60, 120, 144, 165, 240, 0});
+        {  // a file of an older version (30, 60 or 120), a new rate and match display load as they are; a rate that is not in the list falls back to 30 with a note naming the field
+            std::string loaded_rates;
+            for (const char* text : {R"({"enhancements":{"original":false,"frame_rate":30}})", R"({"enhancements":{"original":false,"frame_rate":60}})", R"({"enhancements":{"original":false,"frame_rate":120}})", R"({"enhancements":{"original":false,"frame_rate":144}})",
+                                     R"({"enhancements":{"original":false,"frame_rate":165}})", R"({"enhancements":{"original":false,"frame_rate":240}})", R"({"enhancements":{"original":false,"frame_rate":0}})"}) {
+                Settings one;
+                notes.clear();
+                settings_from_json(text, kAll, one, notes);
+                loaded_rates += std::format("{}{}", notes.empty() ? "" : "!", one.enhancements.frame_rate) + " ";
+            }
+            check("settings: old files with 30, 60 and 120 still load, and so do 144, 165, 240 and 0 (match display), each with no note", loaded_rates == "30 60 120 144 165 240 0 ");
+            Settings odd;
+            notes.clear();
+            settings_from_json(R"({"enhancements":{"original":false,"frame_rate":100}})", kAll, odd, notes);
+            const bool note_names_it = has_note(notes, "enhancements.frame_rate");
+            Settings negative;
+            std::vector<SettingsNote> negative_notes;
+            settings_from_json(R"({"enhancements":{"original":false,"frame_rate":-60}})", kAll, negative, negative_notes);
+            check("settings: a rate that is not in the list (100, -60) falls back to 30 with a note that names the field", odd.enhancements.frame_rate == 30 && note_names_it && negative.enhancements.frame_rate == 30 && has_note(negative_notes, "enhancements.frame_rate"));
+            Settings match = defaults;
+            match.enhancements.frame_rate = kFrameRateMatchDisplay;
+            const u32 while_original_match = enhancement_frame_rate(match);
+            match.enhancements.original = false;
+            check("settings: match display is the value 0 while the Original switch is off (the window resolves it to the display's refresh rate), 30 while it is on, and it survives the round trip",
+                  while_original_match == 30 && enhancement_frame_rate(match) == kFrameRateMatchDisplay && frame_rate_match_display(144.0) == 144.0 && frame_rate_match_display(0.0) == 60.0 && frame_rate_match_display(30.0) == 60.0 && frame_rate_match_display(400.0) == 360.0 &&
+                      [&] {
+                          Settings back;
+                          std::vector<SettingsNote> n2;
+                          settings_from_json(settings_to_json(match), kAll, back, n2);
+                          return n2.empty() && back == match;
+                      }());
+        }
         Settings wrong_type;
         notes.clear();
         settings_from_json(R"({"enhancements":{"original":false,"frame_rate":"fast"}})", kAll, wrong_type, notes);

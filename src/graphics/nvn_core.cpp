@@ -87,7 +87,7 @@ void nvn_start(const NvnOptions& options) {
         vk_diag_guard_start(options.shader_guard);
         if (!vk_shaders_load(options.shader_guard ? options.shader_guard_dir : options.shader_dir, options.shader_guard, why)) fail("shader preparation: {}", why);
     }
-    if (!options.screenshots.empty() || options.screenshot_every) {
+    if (!options.screenshots.empty() || options.screenshot_every || !options.screenshot_steps.empty()) {
         std::error_code ignored;
         fs::remove_all(options.screenshot_dir, ignored);  // the files of an earlier run would be mistaken for this one's
         vk_png_start(options.screenshot_dir);
@@ -114,6 +114,7 @@ void nvn_report(JsonWriter& json) {
     capture_snapshot();
     json.field("frames_presented", capture_frames()).field("flips", nvn_display_flips()).field("late_flips", nvn_display_late_flips());
     if (nvn_options().present_interval) json.field("present_interval_forced", nvn_options().present_interval);
+    nvn_display_report(json);
     frame_rate_report(json);  // the frame-rate enhancement's passes (only when it is on)
     json.key("diagnostics").begin_object().field("counters_zero", nvn_options().zero_counters).field("deepest_call_commands_nesting", nvn_deepest_call());
     nvn_zeroed_counter_report(json);

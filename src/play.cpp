@@ -14,12 +14,14 @@
 #include <SDL3/SDL_version.h>
 #include <imgui.h>
 
+#include <cmath>
 #include <print>
 #include <string>
 #include <string_view>
 
 #include "common/file.h"
 #include "common/json.h"
+#include "graphics/frame_rate.h"
 #include "install/install.h"
 #include "system/boot.h"
 #include "system/platform_config.h"
@@ -132,6 +134,12 @@ int main(int argc, char** argv) {
         host.set_debug_root(paths.local / "debug");
         std::string error;
         if (!host.init_window(error)) fail("the window: {}", error);
+        if (options.frame_rate == kFrameRateMatchDisplay) {  // "Match display": the refresh rate of the display the window is on (the enhancement is off while the Original switch is on: that gives 30, not 0)
+            const double refresh = host.display_refresh_hz(), hz = frame_rate_match_display(refresh);
+            options.frame_rate_exact = hz;
+            options.frame_rate = static_cast<u32>(std::lround(hz));
+            std::println(stderr, "play: frame rate: match display: the display runs at {:.3f} Hz{}: using {:.3f} Hz", refresh, refresh > 0 ? "" : " (unknown)", hz);
+        }
         if (!script_path.empty() && !host.set_script(script_path, error)) fail("the script {}: {}", display(script_path), error);
         options.headless = false;
         options.host = &host;

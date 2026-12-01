@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "diagnostics/perf.h"
+#include "graphics/frame_rate.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
@@ -1435,7 +1436,11 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
         if (window.ready_value[index]) vk_queue_after(q, window.ready_value[index], [now] { note_gpu_latency(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count()); });
     }
     const NvnOptions& options = nvn_options();
-    const bool wanted = std::binary_search(options.screenshots.begin(), options.screenshots.end(), static_cast<u32>(frame)) || (options.screenshot_every && frame % options.screenshot_every == 0);
+    bool wanted = std::binary_search(options.screenshots.begin(), options.screenshots.end(), static_cast<u32>(frame)) || (options.screenshot_every && frame % options.screenshot_every == 0);
+    if (!wanted && !options.screenshot_steps.empty()) {  // run --screenshot-steps: every present of the game steps listed (the step being presented)
+        const u64 step = frame_rate_on() ? frame_rate_step_number() : frame;  // (a present is a step with the enhancement off)
+        for (const auto& [from, to] : options.screenshot_steps) wanted |= step >= from && step <= to;
+    }
     if (frame % 60 == 0) vk_vram_sample();
     vk_diag_present(frame);
     vk_lifetime_present(frame);  // run --lifetime-check: the objects whose delayed destruction is due

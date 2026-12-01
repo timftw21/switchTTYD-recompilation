@@ -85,8 +85,11 @@ commands:
                --trace-commands <from>[-<to>]  a diagnostic: every draw and dispatch of those presents (only the stages whose hash starts with --trace-stage <prefix>, when given)
                                 is written to data/local/reports/command-trace.txt with its stages, group or vertex counts, the buffers it binds (pool, offset), the textures and images
                                 of its stages and the first 128 bytes of each uniform buffer it reads (the guest memory behind the buffer: for a GPU-only pool that is its first contents)
+               --trace-steps <from>[-<to>]  --trace-commands for the presents of those game steps (with --frame-rate above 30 a step has several presents; at 30 Hz it is the present)
+               --screenshot-steps <list>  --screenshots of every present of those game steps (100,1150-1166: a step's presents are what the pan of a script looks like at any rate)
                --nv-diagnostics  an evaluation: VK_NV_device_diagnostics_config with automatic checkpoints, resource tracking and shader debug info (no Aftermath library)
-               --inputs <file>  a scripted controller timeline: lines of `present <n>[ for <k>]: A+B stick_l=0,1 ...` (src/system/input.h has the format)
+               --inputs <file>  a scripted controller timeline: lines of `present <n>[ for <k>]: A+B stick_l=0,1 ...` (src/system/input.h has the format). The numbers are
+                                presents, except with --frame-rate above 30: then they count game steps (the game's own 30 per second), so one script plays at every rate
                --unpaced        benchmark: the window does not wait for the 60 Hz virtual vblank (the report's frame_timing then shows what the renderer can do)
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
                --shader-guard <n>  a diagnostic, never in accuracy runs: the stages are the ones translated with a hang guard
@@ -115,14 +118,16 @@ commands:
                --random         host cryptographic random for the console's CSRNG (default: a fixed seed, so runs repeat)
                --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
-               --frame-rate <hz>  the frame-rate enhancement (never in accuracy runs): a multiple of 30 from 30 to 360, 30 (the default) being the game as it shipped. The game
-                                still steps at 30 Hz; each step is drawn hz/30 times: the first pass runs every task of the main loop, the others only its render task, and
-                                the window's virtual vblank is 60*hz/30 Hz (the game's present interval is kept). The report's nvn.frame_rate counts steps and passes
+               --frame-rate <hz>  the frame-rate enhancement (never in accuracy runs): a whole number of Hz from 30 to 360, 30 (the default) being the game as it shipped. The game
+                                still steps 30 times a second; the window's virtual vblank is hz Hz and every pass flips at its interval 1. A step is due every n/60 s (n: the
+                                game's present interval, 2); the pass that follows the render task is the step's update (every task of the main loop runs) when its planned
+                                flip is at or past the due time, else a render-only pass (only the render task runs), so a pass the machine cannot fit is the first thing
+                                dropped (--unpaced: a fixed round(hz/30) passes per step). The report's nvn.frame_rate has steps and presents per second, passes per step and drops
                --interpolation on|off  with --frame-rate: whether the back end may draw the steps between the game's states (default on; off: the extra passes
                                 draw the same state again; on: the Vulkan back end draws the state between the game's last two steps, src/graphics/vk_interpolate.h)
-               --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its virtual clock (60 Hz, or 60*hz/30 Hz with
-                                --frame-rate; 1 to 4) whatever interval the game set (it still reads back its own)
-               --render-twice   the first experiment of --frame-rate: the same as --frame-rate 60 --interpolation off (it ignores --present-interval)
+               --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its 60 Hz virtual clock (1 to 4) whatever interval the
+                                game set (it still reads back its own). Not with --frame-rate above 30 (usage error: every pass flips at interval 1 of the hz clock)
+               --render-twice   the first experiment of --frame-rate: the same as --frame-rate 60 --interpolation off
                --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
                                 full: also each submitted command stream and the memory it references (src/graphics/capture.h);
                                 off: no summaries and no per-command counting (what ttyd does in play: the presents are only counted)
@@ -299,6 +304,7 @@ int command_selftest(JsonWriter& result) {
     vk_lifetime_selftest(check);  // run --lifetime-check: every kind of violation on made-up objects
     vk_diag_selftest(check);      // the crash ring's record formatter against the snprintf it replaced
     perf_selftest(check);         // the performance capture's cadence: the present interval, not the nearest multiple of 16.67 ms
+    frame_rate_selftest(check);   // the frame-rate scheduler: a pure decision, simulated against a model of the display
     stop_recovery_selftest(fs::temp_directory_path() / "ttyd-stop-selftest", check);  // children that stop with a bad text pointer, a faulting or blocked hook, two threads at once
     settings_selftest(check);
 
@@ -538,9 +544,11 @@ int main(int argc, char** argv) {
         else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--present-interval") run_options.present_interval = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 4));
         else if (arg == "--frame-rate") {
-            const long hz = std::atol(display(value).c_str());
-            if (!frame_rate_valid(static_cast<u32>(std::clamp(hz, 0l, 100000l)))) {
-                std::print(stderr, "--frame-rate takes a multiple of 30 from 30 to {} (30 is the game as it is; got {})\n{}", kFrameRateBase * kFrameRateMaxPasses, display(value), kUsage);
+            const std::string text = display(value);
+            char* end = nullptr;
+            const long hz = std::strtol(text.c_str(), &end, 10);
+            if (text.empty() || *end != '\0' || !frame_rate_valid(static_cast<u32>(std::clamp(hz, 0l, 100000l)))) {
+                std::print(stderr, "--frame-rate takes a whole number of Hz from {} to {} (30 is the game as it is; got {})\n{}", kFrameRateBase, kFrameRateMax, text, kUsage);
                 return 2;
             }
             run_options.frame_rate = static_cast<u32>(hz);
@@ -562,6 +570,23 @@ int main(int argc, char** argv) {
             const size_t dash = text.find('-');
             run_options.trace_from = static_cast<u32>(std::max(1l, std::atol(text.c_str())));
             run_options.trace_to = dash == std::string::npos ? run_options.trace_from : static_cast<u32>(std::max<long>(run_options.trace_from, std::atol(text.c_str() + dash + 1)));
+        }
+        else if (arg == "--trace-steps" || arg == "--screenshot-steps") {  // <from>[-<to>] (--screenshot-steps: a comma list of them): game steps (the enhancement's update passes; presents at 30 Hz)
+            const std::string list = display(value);
+            for (size_t at = 0; at < list.size();) {
+                size_t end = list.find(',', at);
+                if (end == std::string::npos) end = list.size();
+                const std::string text = list.substr(at, end - at);
+                const size_t dash = text.find('-');
+                const u32 from = static_cast<u32>(std::max(1l, std::atol(text.c_str()))), to = dash == std::string::npos ? from : static_cast<u32>(std::max<long>(from, std::atol(text.c_str() + dash + 1)));
+                if (arg == "--trace-steps") {
+                    run_options.trace_step_from = from;
+                    run_options.trace_step_to = to;
+                } else {
+                    run_options.screenshot_steps.emplace_back(from, to);
+                }
+                at = end + 1;
+            }
         }
         else if (arg == "--trace-stage") run_options.trace_stage = display(value);
         else if (arg == "--gpu-sync-timeout") run_options.gpu_sync_timeout_ms = static_cast<u32>(std::clamp(std::atol(display(value).c_str()), 1l, 1500l));
@@ -663,11 +688,13 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (render_twice) {  // the old experiment: 60 Hz, the extra pass drawing the state again. It sets the cadence itself (the window's clock is 60 R Hz), so a forced interval of the old recipe would be wrong
+    if (render_twice) {  // the old experiment: 60 Hz, the extra pass drawing the state again
         run_options.frame_rate = 60;
         run_options.frame_interpolation = false;
-        if (run_options.present_interval) std::println(stderr, "run: --render-twice is --frame-rate 60 --interpolation off and sets the cadence itself: --present-interval {} is ignored", run_options.present_interval);
-        run_options.present_interval = 0;
+    }
+    if (run_options.present_interval && run_options.frame_rate > kFrameRateBase) {  // every pass flips at interval 1 of the hz clock: a forced interval has no meaning
+        std::print(stderr, "--present-interval does not go with --frame-rate above 30 (every pass flips at interval 1 of the {} Hz clock){}\n{}", run_options.frame_rate, render_twice ? " or --render-twice" : "", kUsage);
+        return 2;
     }
     const bool inspect_shader_mode = command == "inspect" && !inspect_shader.empty();
     if (command == "crash-test" && !crash_child_mode.empty()) {  // the child of the crash ring's self-test: it dies by design

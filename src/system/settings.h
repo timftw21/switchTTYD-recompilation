@@ -75,14 +75,16 @@ struct InputSettings {
 struct EnhancementSettings {
     bool original = true;                 // the one switch: on, every enhancement is off whatever its own setting
     std::map<std::string, bool> enabled;  // by name, only names in enhancement_names()
-    u32 frame_rate = 30;                  // the frame-rate enhancement (graphics/frame_rate.h): 30 is the game as it shipped (off), else one of enhancement_frame_rates()
+    u32 frame_rate = 30;                  // the frame-rate enhancement (graphics/frame_rate.h): 30 is the game as it shipped (off), 0 is "Match display" (the refresh rate of the display the window is on, resolved when the game starts), else one of enhancement_frame_rates()
 };
 const std::vector<std::string>& enhancement_names();
-const std::vector<u32>& enhancement_frame_rates();  // the values the setting takes: 30 (off), 60, 120
+const std::vector<u32>& enhancement_frame_rates();  // the values the setting takes: 30 (off), 60, 120, 144, 165, 240, and 0 (Match display)
+constexpr u32 kFrameRateMatchDisplay = 0;           // the setting's value for "Match display"
 struct Settings;
 // Whether the named enhancement is in effect: the Original switch is off and the enhancement is on. What a native source change asks.
 bool enhancement_enabled(const Settings& settings, std::string_view name);
-// The frame rate in effect: 30 (the game's own) while the Original switch is on, else the setting. Read at start (ttyd): a change applies after a restart.
+// The frame rate in effect: 30 (the game's own) while the Original switch is on, else the setting (0: match the display, which ttyd resolves when the window exists, frame_rate.h).
+// Read at start (ttyd): a change applies after a restart.
 u32 enhancement_frame_rate(const Settings& settings);
 
 struct AdvancedSettings {

@@ -45,7 +45,8 @@ struct RunOptions {
     bool random = false;     // --random: host cryptographic random instead of the fixed seed
     std::string save;        // --save <dir>: a console save to copy into the run's save directory first
     u32 frames = 1;          // --frames <n>: stop after n presents (exit 0, reason frames_done); --until first-present is --frames 1
-    u32 frame_rate = 30;       // --frame-rate <hz> (or the settings' enhancement): the frame-rate enhancement, a multiple of 30; 30 is the game as it shipped (graphics/frame_rate.h)
+    u32 frame_rate = 30;       // --frame-rate <hz> (or the settings' enhancement): the frame-rate enhancement, a whole number of Hz from 30 to 360; 30 is the game as it shipped; 0 (the settings' "Match display") is resolved by the window to frame_rate_exact before the run starts (graphics/frame_rate.h)
+    double frame_rate_exact = 0;  // the exact display rate (143.98) that "Match display" resolved to: when above 0 it is the rate, and frame_rate is its rounding
     bool frame_interpolation = true;  // --interpolation on|off: with a frame rate above 30, whether the back end draws the steps between the game's states
     u32 present_interval = 0;  // --present-interval <n>: the window flips every n vblanks of its virtual clock whatever the game set (an experiment; 0: the game's own)
     bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references
@@ -58,6 +59,8 @@ struct RunOptions {
     u32 gpu_sync_from = 0;      // --gpu-sync-from <present>
     u32 gpu_sync_timeout_ms = 500;  // --gpu-sync-timeout <ms>
     u32 trace_from = 0, trace_to = 0;  // --trace-commands <from>[-<to>]
+    u32 trace_step_from = 0, trace_step_to = 0;            // --trace-steps <from>[-<to>]: the presents of those game steps
+    std::vector<std::pair<u32, u32>> screenshot_steps;      // --screenshot-steps 100,1150-1166: every present of those game steps (ranges, inclusive)
     std::string trace_stage;        // --trace-stage <hash prefix>
     u32 lifetime_check = 0;     // --lifetime-check [stop|count]: 1 stop, 2 count
     bool nv_diagnostics = false;  // --nv-diagnostics

@@ -53,6 +53,8 @@ struct NvnOptions {
     // run --trace-commands <from>[-<to>] [--trace-stage <hash prefix>] (vk_diag.h): every draw and dispatch of those presents (of the stages whose hash starts with the prefix) is written, with the
     // buffers and textures it binds and the first bytes of its uniform buffers, to data/local/reports/command-trace.txt. 0: off.
     u32 trace_from = 0, trace_to = 0;
+    u32 trace_step_from = 0, trace_step_to = 0;            // run --trace-steps <from>[-<to>]: the same, for the presents of those game steps (frame_rate.h: the step is a present with the enhancement off)
+    std::vector<std::pair<u32, u32>> screenshot_steps;      // run --screenshot-steps 100,1150-1166: a screenshot of every present of those game steps (ranges, inclusive)
     std::string trace_stage;
     // run --lifetime-check [stop|count] (vk_lifetime.h): every finalized object is recorded dead and the real destruction of its GPU side is delayed; a later use stops the run by name
     // (stop) or is counted in the report (count). 0 off, 1 stop, 2 count.
@@ -99,5 +101,8 @@ u64 nvn_vram_use_bytes();
 [[noreturn]] void run_end_frames_done(u64 frames);
 // A frame was presented (the number so far): the run's input script moves on to the state for the next one (boot.cpp).
 void run_presented(u64 presents);
+// With the frame-rate enhancement on, game step `step` (1 is the first) is about to run: its update pass was chosen (graphics/frame_rate.cpp). The run's input script counts steps
+// then, not presents (boot.cpp).
+void run_step_begins(u64 step);
 
 }  // namespace ttyd

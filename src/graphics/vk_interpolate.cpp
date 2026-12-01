@@ -44,7 +44,12 @@ constexpr float kTrendRatio = 4.0f;
 constexpr u32 kPlausibleLow = 0x3727C5ACu;   // 1e-5f
 constexpr u32 kPlausibleLimit = 0x4B189680u;  // 1e7f
 constexpr u32 kMaxWords = 16384;              // a buffer of more than 64 KiB is passed through
-constexpr u32 kEvictPasses = 4;               // in units of R: an entry not seen for 4 R passes is dropped
+constexpr u32 kEvictSteps = 4;                // an entry not seen for 4 step periods is dropped
+constexpr u32 kSettled = ~0u;                 // a change so long ago that its motion is over (a new entry's words; no pass has this number)
+constexpr u32 kTimeRing = 256;                // the display slots of the last passes (a step is at most a few dozen slots: the 360 Hz display has 12 per step of the game's interval 2)
+constexpr double kSlotEpsilon = 1e-6;         // slots are whole numbers and the step period is a rational one: a motion is over when it has run for the step period less this
+constexpr bool kNominalChange = true;         // a change is counted from its pass's nominal slot (frame_rate_pass_anchor: the slot less its step's update pass's rounding to a slot), not from the slot itself: equal with whole passes per step, and it makes the motion linear in time at 144 and 165 Hz (knowledge/README.md)
+constexpr bool kExpectedSlot = true;          // a pass is timed by the slot it is expected to flip at when it is recorded (frame_rate_pass_expected_slot: the planned slot, or the one after now when the pass is late); false: by the planned slot
 constexpr u32 kStageCount = 6, kBankCount = 18;
 constexpr u64 kHistoryHistogramMax = 1u << 20;  // passes whose cost is kept for the percentiles (the totals go on)
 constexpr float kDeltaBuckets[11] = {0.001f, 0.01f, 0.05f, 0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 64.0f};  // the report's histogram of the largest step of a changed buffer
@@ -64,11 +69,12 @@ inline u64 mix(u64 a, u64 b) {
 // ---- the history ---------------------------------------------------------------------------------------------------------------------
 
 // What the layer remembers of one buffer of one draw: for each word, the content the game last wrote (cur), the value that was shown when it last changed (from) and the pass of
-// that change. The value shown at pass P is from + (cur - from) * min(1, (P - changed + 1) / R).
+// that change. The value shown at pass P is from + (cur - from) * min(1, (t[P] - t[changed] + d) / T): t[] is the display time (slot) a pass is planned to flip at, d the display
+// period (one slot) and T the step period (r slots, frame_rate.h). With passes in every slot, T = R d, this is (P - changed + 1) / R.
 struct Entry {
     u64 last_seen = 0;
     u32 words = 0;
-    u32 latest = 0;          // the pass of the newest change of any word: from latest + R - 1 on, the whole buffer shows `cur`
+    u32 latest = 0;          // the pass of the newest change of any word: once its motion has run for a step period, the whole buffer shows `cur`
     std::vector<u32> data;   // cur[words], from[words], changed[words]
     std::array<u32, 32> shown_head{};  // the first words of the blended copy that was last written to the ring, for the trace (the ring is write-combined memory: slow to read)
     std::vector<float> step;  // per word: the signed step of its latest change that was a number (0: none yet)
@@ -115,13 +121,22 @@ struct Counters {
     u64 delta_histogram[12] = {};  // changed buffers by the largest step of a word (kDeltaBuckets)
 };
 
+struct PassTime {  // the display slot of one recent pass
+    u64 pass = ~u64{0};
+    double slot = 0;     // the slot it is expected to flip at
+    double nominal = 0;  // where it would be if the step clock were exact (frame_rate_pass_anchor): the slot less the rounding of its step's update pass to a slot
+};
+
 struct State {
-    u32 passes_per_step = 1;
+    double step_slots = 1.0;  // r = T / d: the step period in display periods (frame_rate_step_slots)
     u32 pass_index = 0;
     u64 pass = ~u64{0};
+    double pass_slot = 0;     // the slot of the pass being recorded
+    std::array<PassTime, kTimeRing> times{};  // the slots of the last kTimeRing passes that drew, by pass number
     u64 pass_ticks = 0;
     std::mutex report_lock;      // the report reads what a pass adds to these from another thread
     std::vector<u64> pass_cost;  // the layer's time of each finished pass, in clock ticks
+    std::vector<u64> pass_cost_kind[2];  // the same, of the update passes (0) and of the render-only passes (1) alone
     std::atomic<u64> history_size{0};
     std::unordered_map<u64, Entry> history;
     std::unordered_map<CacheKey, CacheValue, CacheKeyHash> cache;
@@ -156,10 +171,42 @@ State& state() {
     return *s;
 }
 
-void evict(State& s, u64 pass) {
-    const u64 limit = u64{kEvictPasses} * s.passes_per_step;
+// The display slot of a recent pass that drew; false for a pass older than the ring (or one that never drew), which is longer ago than any motion lasts.
+inline bool slot_of(const State& s, u64 pass, double& slot) {
+    const PassTime& entry = s.times[pass % kTimeRing];
+    if (entry.pass != pass) return false;
+    slot = entry.slot;
+    return true;
+}
+
+// The time a change that began at pass `pass` is counted from (its slot, or its nominal slot); false when the pass is too old to know.
+inline bool change_time(const State& s, u64 pass, double& time) {
+    const PassTime& entry = s.times[pass % kTimeRing];
+    if (entry.pass != pass) return false;
+    time = kNominalChange ? entry.nominal : entry.slot;
+    return true;
+}
+
+// How long ago pass `since` was, in display periods: this pass's slot minus its own (0 for the pass itself), or a negative number when it is too old to know.
+inline double slots_since(const State& s, u64 since) {
+    double slot;
+    return slot_of(s, since, slot) ? s.pass_slot - slot : -1.0;
+}
+
+// A motion that started at the pass `since` shows the fraction (slots_since + 1) / r of its way now (1 when it is over); `over` says the whole way has been made. A pass that is not
+// known is a motion that is over.
+inline bool motion_over(const State& s, u64 since, double& x) {
+    double time;
+    if (!change_time(s, since, time)) return true;
+    x = s.pass_slot - time + 1.0;
+    return x >= s.step_slots - kSlotEpsilon;
+}
+
+void evict(State& s) {
+    const double limit = kEvictSteps * s.step_slots + 0.5;
     for (auto it = s.history.begin(); it != s.history.end();) {
-        if (pass - it->second.last_seen > limit) {
+        const double ago = slots_since(s, it->second.last_seen);
+        if (ago < 0.0 || ago > limit) {
             it = s.history.erase(it);
             ++s.counters.evictions;
         } else {
@@ -167,7 +214,8 @@ void evict(State& s, u64 pass) {
         }
     }
     for (auto it = s.ordinals.begin(); it != s.ordinals.end();) {
-        if (pass - it->second.pass > limit) it = s.ordinals.erase(it);
+        const double ago = slots_since(s, it->second.pass);
+        if (ago < 0.0 || ago > limit) it = s.ordinals.erase(it);
         else ++it;
     }
 }
@@ -176,10 +224,13 @@ void begin_pass(State& s, u64 pass) {
     if (s.pass != ~u64{0}) {
         const std::lock_guard lock(s.report_lock);
         if (s.pass_cost.size() < kHistoryHistogramMax) s.pass_cost.push_back(s.pass_ticks);
+        if (s.pass_cost.size() < kHistoryHistogramMax) s.pass_cost_kind[s.pass_index == 0 ? 0 : 1].push_back(s.pass_ticks);  // (the index is still the finished pass's)
     }
     s.pass_ticks = 0;
     s.pass = pass;
-    s.passes_per_step = frame_rate_passes();
+    s.step_slots = frame_rate_step_slots();
+    s.pass_slot = static_cast<double>(kExpectedSlot ? frame_rate_pass_expected_slot() : frame_rate_pass_slot());
+    s.times[pass % kTimeRing] = {pass, s.pass_slot, frame_rate_pass_anchor()};
     s.pass_index = frame_rate_pass_index();
     ++s.counters.passes;
     s.cache.clear();
@@ -188,7 +239,7 @@ void begin_pass(State& s, u64 pass) {
         if (!pool.virtual_pool) s.pools.emplace_back(pool.gpu_base, pool.gpu_base + pool.size);
     });
     std::sort(s.pools.begin(), s.pools.end());
-    if (pass % s.passes_per_step == 0) evict(s, pass);
+    if (s.pass_index == 0) evict(s);
     s.counters.entries_peak = std::max<u64>(s.counters.entries_peak, s.history.size());
     s.history_size.store(s.history.size(), std::memory_order_relaxed);
 }
@@ -213,10 +264,10 @@ inline u32 change_kind(float a, float b, float previous_step) {
 }
 
 // Takes the game's words `now` into `e` at pass `pass` and leaves the value to show for each word in `shown`; returns whether any differs from `now` (the buffer needs the ring).
-bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32 R, u32* shown) {
+bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32* shown) {
     Counters& c = s.counters;
-    const u32 last = static_cast<u32>(e.last_seen);
-    if (e.words != n || e.data.empty() || pass - last > R) {  // new, or not seen for more than a step: no history to move from
+    const double since_last = slots_since(s, e.last_seen);
+    if (e.words != n || e.data.empty() || since_last < 0.0 || since_last > s.step_slots + 0.5) {  // new, or not seen for more than a step period: no history to move from
         if (!e.data.empty() && e.words == n) ++c.gap_resets;
         e.words = n;
         e.data.assign(3 * size_t{n}, 0);
@@ -224,8 +275,8 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32 R, u32* sh
         e.wild.assign(n, 0);
         std::memcpy(e.cur(), now, size_t{n} * 4);
         std::memcpy(e.from(), now, size_t{n} * 4);
-        std::fill_n(e.changed(), n, pass - (R - 1));
-        e.latest = pass - (R - 1);
+        std::fill_n(e.changed(), n, kSettled);
+        e.latest = kSettled;
         e.last_seen = pass;
         ++c.buffers_new;
         return false;
@@ -233,7 +284,8 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32 R, u32* sh
     u32* cur = e.cur();
     u32* from = e.from();
     u32* changed = e.changed();
-    const bool settled = pass - e.latest >= R - 1;
+    double x_latest;
+    const bool settled = motion_over(s, e.latest, x_latest);
     if (settled && std::memcmp(cur, now, size_t{n} * 4) == 0) {  // nothing moves: the game's content is shown as it is
         e.last_seen = pass;
         ++c.buffers_settled;
@@ -293,17 +345,26 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32 R, u32* sh
         e.last_seen = pass;
         return false;
     }
+    const float inverse = 1.0f / static_cast<float>(s.step_slots);
     if (nchanged) {
-        const float inverse = 1.0f / static_cast<float>(R);
+        // a change that began at pass P (the words of one buffer mostly changed together): the fraction of its way the word was at in the pass this buffer was seen in last, or 1
+        u32 memo_pass = kSettled;
+        double memo_x = 0.0;
+        bool memo_over = true;
+        const double slot_last = s.pass_slot - since_last;
         for (u32 w = 0; w < n; ++w) {
             const u32 b = now[w];
             if (cur[w] == b) continue;
             // the value shown in the pass this buffer was seen in last
-            const u32 k = std::min(last - changed[w], R - 1);
+            if (changed[w] != memo_pass) {
+                memo_pass = changed[w];
+                double time_changed;
+                memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = slot_last - time_changed + 1.0) >= s.step_slots - kSlotEpsilon;
+            }
             u32 previous = cur[w];
-            if (k < R - 1 && from[w] != cur[w] && plausible(from[w]) && plausible(cur[w])) {
+            if (!memo_over && from[w] != cur[w] && plausible(from[w]) && plausible(cur[w])) {
                 const float f = as_float(from[w]), t = as_float(cur[w]);
-                previous = as_bits(f + (t - f) * (static_cast<float>(k + 1) * inverse));
+                previous = as_bits(f + (t - f) * (static_cast<float>(memo_x) * inverse));
             }
             from[w] = s.blendable[w] && plausible(previous) ? previous : b;
             cur[w] = b;
@@ -312,19 +373,25 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32 R, u32* sh
         e.latest = pass;
     }
     e.last_seen = pass;
-    if (pass - e.latest >= R - 1) {  // every word has arrived
+    if (motion_over(s, e.latest, x_latest)) {  // every word has arrived
         ++c.buffers_settled;
         return false;
     }
     ++c.buffers_moving;
-    const float inverse = 1.0f / static_cast<float>(R);
+    u32 memo_pass = kSettled;
+    double memo_x = 0.0;
+    bool memo_over = true;
     u64 blended = 0;
     for (u32 w = 0; w < n; ++w) {
-        const u32 k = std::min(pass - changed[w], R - 1);
+        if (changed[w] != memo_pass) {
+            memo_pass = changed[w];
+            double time_changed;
+            memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = s.pass_slot - time_changed + 1.0) >= s.step_slots - kSlotEpsilon;
+        }
         u32 value = cur[w];
-        if (k < R - 1 && from[w] != cur[w]) {
+        if (!memo_over && from[w] != cur[w]) {
             const float f = as_float(from[w]), t = as_float(cur[w]);
-            value = as_bits(f + (t - f) * (static_cast<float>(k + 1) * inverse));
+            value = as_bits(f + (t - f) * (static_cast<float>(memo_x) * inverse));
         }
         shown[w] = value;
         blended += value != cur[w];
@@ -378,7 +445,6 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
         ++c.buffers_skipped_size;
         return finish();
     }
-    const u32 R = s.passes_per_step;
     const CacheKey cache_key{gpu_address, bytes, ring.slot, ring.generation};
     // A buffer another draw of this pass bound already (the camera's, say) is shown as it was then, if the game's words are still the ones it was made from.
     Memo& memo = s.memo[nvn_stage][bank];
@@ -398,7 +464,7 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
     const u64 key = mix(mix(s.draw_key, s.draw_ordinal), (u64{nvn_stage} << 8) | bank);
     Entry& entry = s.history[key];
     s.scratch.resize(n);
-    const bool differs = process(s, entry, host, n, static_cast<u32>(s.pass), R, s.scratch.data());
+    const bool differs = process(s, entry, host, n, static_cast<u32>(s.pass), s.scratch.data());
     CacheValue value;
     value.entry = &entry;
     if (differs) {
@@ -425,6 +491,8 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
     return finish();
 }
 
+double vk_interp_pass_slot() { return state().pass_slot; }
+
 const u32* vk_interp_shown(u32 nvn_stage, u32 bank) {
     if (!vk_interp_on() || nvn_stage >= kStageCount || bank >= kBankCount) return nullptr;
     return state().shown[nvn_stage][bank];
@@ -436,11 +504,14 @@ void vk_interp_report(JsonWriter& json) {
     const Counters& c = s.counters;
     const double ticks_now = static_cast<double>(ticks() - s.start_ticks);
     const double ms_per_tick = ticks_now > 0 ? static_cast<double>(steady_ns() - s.start_ns) / 1e6 / ticks_now : 0.0;
-    std::vector<u64> times;
+    std::vector<u64> times, kind_times[2];
     {
         const std::lock_guard lock(s.report_lock);
         times = s.pass_cost;
+        kind_times[0] = s.pass_cost_kind[0];
+        kind_times[1] = s.pass_cost_kind[1];
     }
+    for (std::vector<u64>& v : kind_times) std::sort(v.begin(), v.end());
     std::sort(times.begin(), times.end());
     const auto percentile = [&](double p) { return times.empty() ? 0.0 : static_cast<double>(times[std::min<size_t>(times.size() - 1, static_cast<size_t>(p * static_cast<double>(times.size())))]) * ms_per_tick; };
     double sum = 0;
@@ -456,10 +527,17 @@ void vk_interp_report(JsonWriter& json) {
     for (u32 i = 0; i < 12; ++i) json.field(i == 0 ? std::string("below_0.001") : std::format("from_{}", kDeltaBuckets[i - 1]), c.delta_histogram[i]);
     json.end_object();
     json.key("buffers_changed_at_pass_index").begin_array();
-    for (u32 i = 0; i < std::max<u32>(s.passes_per_step, 1); ++i) json.value(c.changed_at_index[i]);
+    for (u32 i = 0; i < 16; ++i) json.value(c.changed_at_index[i]);
     json.end_array();
     json.key("layer_ms_per_pass").begin_object().field("mean", times.empty() ? 0.0 : sum / static_cast<double>(times.size()) * ms_per_tick).field("median", percentile(0.5)).field("p99", percentile(0.99));
     json.field("max", times.empty() ? 0.0 : static_cast<double>(times.back()) * ms_per_tick).field("passes_timed", static_cast<u64>(times.size())).end_object();
+    for (u32 kind = 0; kind < 2; ++kind) {  // the cost of an update pass against a render-only pass
+        const std::vector<u64>& v = kind_times[kind];
+        double kind_sum = 0;
+        for (const u64 t : v) kind_sum += static_cast<double>(t);
+        json.key(kind == 0 ? "layer_ms_per_update_pass" : "layer_ms_per_render_only_pass").begin_object().field("passes_timed", static_cast<u64>(v.size())).field("mean", v.empty() ? 0.0 : kind_sum / static_cast<double>(v.size()) * ms_per_tick);
+        json.field("median", v.empty() ? 0.0 : static_cast<double>(v[v.size() / 2]) * ms_per_tick).field("p99", v.empty() ? 0.0 : static_cast<double>(v[std::min(v.size() - 1, v.size() * 99 / 100)]) * ms_per_tick).end_object();
+    }
     json.field("ms_total_in_draw_begin_and_hashing", static_cast<double>(c.ticks_draw_begin) * ms_per_tick).field("ms_total_in_buffers", static_cast<double>(c.ticks_buffers) * ms_per_tick);
     json.end_object();
 }

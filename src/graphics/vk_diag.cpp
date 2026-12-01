@@ -16,8 +16,10 @@
 #include <string_view>
 
 #include "diagnostics/crash_ring.h"
+#include "graphics/frame_rate.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_draw.h"
+#include "graphics/vk_interpolate.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
 
@@ -427,7 +429,7 @@ std::string vk_diag_describe_command(u64 seq, bool buffers) {
 
 namespace {
 struct TraceState {
-    u32 from = 0, to = 0;
+    u32 from = 0, to = 0, step_from = 0, step_to = 0;
     std::string stage;
     std::mutex lock;
     std::FILE* file = nullptr;
@@ -458,14 +460,21 @@ void vk_diag_gpu_sync_start(const NvnOptions& options) {
     g_sync.timeout_ms = options.gpu_sync_timeout_ms;
     g_trace.from = options.trace_from;
     g_trace.to = options.trace_to;
+    g_trace.step_from = options.trace_step_from;
+    g_trace.step_to = options.trace_step_to;
     g_trace.stage = options.trace_stage;
     if (!options.crash_file.empty()) g_reports_dir = options.crash_file.parent_path();
-    if (g_trace.from) g_trace.file = std::fopen(display(options.crash_file.parent_path() / "command-trace.txt").c_str(), "wb");
+    if (g_trace.from || g_trace.step_from) g_trace.file = std::fopen(display(options.crash_file.parent_path() / "command-trace.txt").c_str(), "wb");
 }
 
 bool vk_diag_trace_on() {
     const u64 present = g_present.load(std::memory_order_relaxed);
-    return g_trace.from != 0 && g_trace.file && present >= g_trace.from && present <= g_trace.to;
+    if (!g_trace.file) return false;
+    if (g_trace.step_from) {
+        const u64 step = frame_rate_step_number();
+        if (step >= g_trace.step_from && step <= g_trace.step_to) return true;
+    }
+    return g_trace.from != 0 && present >= g_trace.from && present <= g_trace.to;
 }
 
 void vk_diag_trace(u64 seq) {
@@ -479,6 +488,10 @@ void vk_diag_trace(u64 seq) {
         if (!match) return;
     }
     std::string text = vk_diag_describe_command(seq, true) + "\n";
+    // the frame-rate enhancement's pass this draw is recorded in: its number, its place in the step, the display slot it is planned to flip at, the slot its step was due at, and the step period in slots
+    // (slot: planned at the decision, used: the slot the interpolation timed the pass by, flipped_before: the slot the pass before really flipped at)
+    if (frame_rate_on()) text += std::format("    pass {} index {} slot {} anchor {:.3f} step_slots {:.4f} used {:.0f} flipped_before {}\n", frame_rate_pass_number(), frame_rate_pass_index(), frame_rate_pass_slot(), frame_rate_pass_anchor(), frame_rate_step_slots(),
+                                             vk_interp_on() ? vk_interp_pass_slot() : 0.0, frame_rate_pass_number() ? frame_rate_flip_slot_of(frame_rate_pass_number() - 1) : 0);
     for (u32 i = 0; i < c.uniform_count; ++i) {
         text += std::format("    uniform bank c{} first words: {}\n", c.uniform[i].index, words_hex(c.uniform[i].address, c.uniform[i].size));
         // the frame-rate enhancement's interpolation: the words the draw binds instead (the buffer shown between the game's last two states, vk_interpolate.h)

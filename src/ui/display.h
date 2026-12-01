@@ -12,8 +12,8 @@
 // game's GPU work), runs display_blit.comp (scaling, letterboxing, the flip of a lower-left origin, raw bytes: no colour conversion), draws the overlay with dynamic rendering and
 // leaves the image ready to present. The texture of the frame is released to the game once the submit after it has completed (the display's own timeline semaphore).
 //
-// Pacing. The game paces itself: nvn_window.cpp flips at the game's present interval against a 60 Hz virtual clock (30 fps for interval 2; 60 or 120 fps with the frame-rate enhancement, whose clock is 60 R Hz), and the hook fires at each flip, so the
-// display draws a new picture exactly when the game shows one. Between game frames it redraws only while the overlay is up (at the refresh rate, so menus are smooth) or something
+// Pacing. The game paces itself: nvn_window.cpp flips at the game's present interval against a 60 Hz virtual clock (30 fps for interval 2); with the frame-rate enhancement the clock is H Hz
+// (any rate from 31 to 360, frame_rate.h) and every pass flips at its interval 1, one new picture per slot, and the hook fires at each flip, so the display draws a new picture exactly when the game shows one. Between game frames it redraws only while the overlay is up (at the refresh rate, so menus are smooth) or something
 // changed (a resize, a setting).
 
 #include <SDL3/SDL.h>
@@ -49,7 +49,7 @@ struct DisplayStats {
     u64 minimised_skips = 0;     // passes skipped because the window had no area
     u64 redraws_skipped = 0;     // overlay redraws (no new game frame) skipped because the swap chain was busy: they never wait
     double pass_ms_mean = 0, pass_ms_max = 0;  // CPU time of a pass of the display thread (not counting its waits)
-    double game_fps = 0;         // flips per second over the last second (the game's frame rate: 30, or 60 or 120 with the frame-rate enhancement)
+    double game_fps = 0;         // flips per second over the last second (the game's frame rate: 30, or the display clock's H Hz with the frame-rate enhancement when the machine keeps up)
     double shown_fps = 0;        // game frames the display thread drew per second (fewer than game_fps when the monitor is slower than the game: the newest frame replaces one it never drew)
     u32 width = 0, height = 0;   // the swap chain
     std::string present_mode;

@@ -216,7 +216,7 @@ NVN_FN(QueuePresentTexture) {
     nvn_window_present(*window, index);
     const NvnTexture* texture = window->textures[index];
     const u64 frame = capture_present(window->storage, index, window->present_interval, texture ? texture->id : 0);
-    perf_note_present_interval(nvn_window_interval(*window), frame_rate_passes());  // the game's cadence (its interval in the vblanks of the clock, which is faster with the frame-rate enhancement), for the performance capture's verdict (perf_present, called by vk_present below)
+    perf_note_present_interval(nvn_window_interval(*window), frame_rate_on() ? frame_rate_display_hz() : 60.0, frame_rate_on());  // the cadence (the interval in the vblanks of the clock: 60 Hz, or H Hz at interval 1 with the frame-rate enhancement), for the performance capture's verdict (perf_present, called by vk_present below)
     {
         std::lock_guard lock(g_submit_lock);
         vk_present(c, *queue, *window, index, frame);  // the texture is free again when the GPU work so far completes; a screenshot of it, when one is asked for

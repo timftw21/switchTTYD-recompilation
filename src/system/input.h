@@ -11,6 +11,9 @@
 //   <what> is `release`, or any of: a button name (A B X Y L R ZL ZR Plus Minus Left Up Right Down StickL StickR) joined with '+', `stick_l=<x>,<y>`, `stick_r=<x>,<y>`
 //   (each from -1 to 1, or an integer from -32767 to 32767), `touch=<x>,<y>` (pixels of the 1280x720 touch screen). The state holds from present <n> on (the present the game is
 //   building: 1 is the first), until another line changes it or, with `for <k>`, for k presents and then everything is released. Lines must be in order of present.
+//   With the frame-rate enhancement on (`run --frame-rate` above 30, graphics/frame_rate.h) the numbers count game STEPS, the game's own 30 per second, instead of presents: the
+//   script's state for step n is set when step n's update pass is chosen, so one script plays at every rate (at 30 Hz a step is a present and nothing changes). `--frames`
+//   and `--screenshots` stay in presents.
 //   Example:   present 120 for 3: A
 //              present 200: stick_l=0,1 Right
 //              present 260: release

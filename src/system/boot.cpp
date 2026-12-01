@@ -59,6 +59,7 @@ int command_run(const InstallPaths&, const RunOptions&, JsonWriter& result) {
 
 [[noreturn]] void run_end_frames_done(u64) { std::_Exit(1); }  // nothing runs without the generated code
 void run_presented(u64) {}
+void run_step_begins(u64) {}
 
 #else
 
@@ -431,8 +432,16 @@ struct Ending {
 
 }  // namespace
 
-// The graphics layer presented a frame: the controller takes the state the input script has for the next one.
-void run_presented(u64 presents) { input_script_after_present(presents); }
+// The graphics layer presented a frame: the controller takes the state the input script has for the next one. With the frame-rate enhancement the script counts game steps instead
+// (run_step_begins), so that one script plays at every rate.
+void run_presented(u64 presents) {
+    if (!frame_rate_on()) input_script_after_present(presents);
+}
+
+// The game's step `step` (1 is the first, and its state was set before the guest started) is about to run: the controller takes the state the script has for it.
+void run_step_begins(u64 step) {
+    if (frame_rate_on() && step > 1) input_script_after_present(step - 1);
+}
 
 // The graphics layer counted the presents the run asked for (--frames): the run ends here, with the report.
 [[noreturn]] void run_end_frames_done(u64 frames) {
@@ -590,13 +599,18 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.gpu_sync_timeout_ms = options.gpu_sync_timeout_ms;
         nvn.trace_from = options.trace_from;
         nvn.trace_to = options.trace_to;
+        nvn.trace_step_from = options.trace_step_from;
+        nvn.trace_step_to = options.trace_step_to;
+        nvn.screenshot_steps = options.screenshot_steps;
         nvn.trace_stage = options.trace_stage;
         nvn.lifetime_check = options.lifetime_check;
         nvn.nv_diagnostics = options.nv_diagnostics;
         nvn.robust_images = options.robust_images;
         nvn.paced = !options.unpaced;
         nvn.present_interval = options.present_interval;
-        frame_rate_install(options.frame_rate, options.frame_interpolation);  // the passes of the frame-rate enhancement (graphics/frame_rate.h): the hook on the game's main loop, before guest code runs; 30 installs nothing
+        // the passes of the frame-rate enhancement (graphics/frame_rate.h): the hook on the game's main loop, before guest code runs; 30 installs nothing. The exact rate wins when the
+        // window resolved one ("Match display"); 0 means the display's rate is not known: 60.
+        frame_rate_install(options.frame_rate_exact > 0 ? options.frame_rate_exact : options.frame_rate == 0 ? frame_rate_match_display(0.0) : static_cast<double>(options.frame_rate), options.frame_interpolation, !options.unpaced);
         nvn.shader_guard = options.shader_guard;
         nvn.shader_guard_dir = paths.local / "shaders-guard";
         nvn.screenshots = options.screenshots;

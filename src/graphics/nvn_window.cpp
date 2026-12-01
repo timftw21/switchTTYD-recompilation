@@ -1,4 +1,4 @@
-// NVN windows: the swap chain a game draws into and presents, and the display's 60 Hz virtual vblank.
+// NVN windows: the swap chain a game draws into and presents, and the display's virtual vblank (60 Hz, or H Hz with the frame-rate enhancement).
 //
 // The window's storage and builder are the game's (the builder is plain state, nvn_state.cpp). Facts from the driver (sdk, translated):
 //   nvnWindowInitialize (0x460ff0) fails (returns false) without a native window; keeps at most 4 textures (the builder's count, capped
@@ -7,9 +7,10 @@
 //   nvnWindowAcquireTexture (0x4614e0) returns 0 for success and writes the texture index; the index goes round the swap chain
 //   nvnWindowSetCrop (0x461370) with a zero width or height crops to the whole texture
 //
-// Pacing (DESIGN.txt section 3, last paragraph): frames follow the game's own present interval against a 60 Hz virtual vblank (60 R Hz with the frame-rate enhancement, frame_rate.h).
-// The vblank clock is the host's steady clock, independent of any monitor. nvnQueuePresentTexture never blocks: the flip happens at the first
-// vblank that is at least `interval` vblanks after the previous flip, and nvnWindowAcquireTexture waits for a texture to be free (not on
+// Pacing (DESIGN.txt section 3, last paragraph): frames follow the game's own present interval against a 60 Hz virtual vblank. With the frame-rate enhancement (frame_rate.h) the
+// vblank is H Hz (any rate from 31 to 360, not only a multiple of 30) and every present is at interval 1 of it: the game's interval sets the pace of its steps, not of the flips (the
+// step clock is frame_rate.cpp's, which asks nvn_display_clock for the slots). The vblank clock is the host's steady clock, independent of any monitor. nvnQueuePresentTexture
+// never blocks: the flip happens at the first vblank that is at least `interval` vblanks after the previous flip, and nvnWindowAcquireTexture waits for a texture to be free (not on
 // screen, not waiting for its flip, not already handed out), which is what holds the game's frame rate.
 
 #include <algorithm>
@@ -35,9 +36,12 @@ namespace ttyd {
 namespace {
 
 constexpr double kVblankSeconds = 1.0 / 60.0;
-// The vblank in real time: the 60 Hz of the guest's clock, or 60 R Hz with the frame-rate enhancement (R render passes per game step, frame_rate.h: the game's present interval then
-// spaces the presents by 1 / (30 R) s instead of 1 / 30 s). run --time-scale makes the guest's clock faster than the host's (common/time_scale.h).
-inline double vblank_real_seconds() { return kVblankSeconds * 1000.0 / (time_scale_milli() * static_cast<double>(frame_rate_passes())); }
+// The vblank in real time: the 60 Hz of the guest's clock, or H Hz of it with the frame-rate enhancement (frame_rate.h: every present is at interval 1, one flip per slot of the clock).
+// run --time-scale makes the guest's clock faster than the host's (common/time_scale.h).
+inline double vblank_real_seconds() {
+    if (frame_rate_on()) return 1000.0 / (frame_rate_display_hz() * time_scale_milli());
+    return kVblankSeconds * 1000.0 / time_scale_milli();
+}
 
 struct Display {
     std::mutex lock;
@@ -58,8 +62,10 @@ std::set<NvnWindow*> g_held_windows;
 
 }  // namespace
 
-// The interval the window flips at: the game's, unless run --present-interval overrides it (the game still reads back its own: nvnWindowGetPresentInterval).
+// The interval the window flips at: the game's, unless run --present-interval overrides it (the game still reads back its own: nvnWindowGetPresentInterval). With the frame-rate
+// enhancement every pass flips at interval 1 of the H Hz clock (the game's interval is the step clock's, frame_rate.h; run --present-interval is refused with it).
 u32 nvn_window_interval(const NvnWindow& window) {
+    if (frame_rate_on()) return 1;
     const u32 forced = nvn_options().present_interval;
     return std::max<u32>(forced ? forced : window.present_interval, 1);
 }
@@ -163,6 +169,28 @@ u64 nvn_display_late_flips() {
     return g_display.late_flips;
 }
 
+void nvn_display_report(JsonWriter& json) {
+    std::lock_guard lock(g_display.lock);
+    json.key("windows").begin_array();
+    for (const auto& [window, pending] : g_pending) {
+        json.begin_object().field("textures", window->texture_count).field("active_textures", window->active_count).field("game_present_interval", window->present_interval).field("presents", window->presents);
+        json.field("queued_flips_at_the_end", pending.count).end_object();
+    }
+    json.end_array();
+}
+
+bool nvn_display_clock(u64& now_slot, u64& last_slot) {
+    std::lock_guard lock(g_display.lock);
+    if (!g_display.paced || !g_display.started) return false;
+    now_slot = vblank_at(std::chrono::steady_clock::now());
+    u64 last = 0;
+    for (const auto& [window, pending] : g_pending) last = std::max(last, pending.count ? pending.vblank[pending.count - 1] : pending.last_flip);
+    last_slot = last;
+    return true;
+}
+
+double nvn_display_slot_seconds() { return vblank_real_seconds(); }
+
 void nvn_window_present(NvnWindow& window, u32 index) {
     std::lock_guard lock(g_display.lock);
     if (!g_display.started) {
@@ -183,7 +211,7 @@ void nvn_window_present(NvnWindow& window, u32 index) {
     window.queued_mask |= 1u << index;
     window.acquired_mask &= ~(1u << index);
     ++window.presents;
-    frame_rate_note_present();
+    frame_rate_note_present(target, std::max<u32>(window.present_interval, 1));
     process_flips(window, now);
 }
 

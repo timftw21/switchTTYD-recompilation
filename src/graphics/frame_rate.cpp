@@ -1,38 +1,194 @@
-// The frame-rate enhancement's passes (frame_rate.h): R render passes per game step, by hooking the call of the game's main loop that runs each task.
+// The frame-rate enhancement's passes (frame_rate.h): the hook on the game's main loop that decides, when the render task returns, whether the next pass is a step's update pass or a
+// render-only pass, against the display clock of nvn_window.cpp.
 //
 // Facts (knowledge/README.md, "The update/draw split"): the main loop main 0x2e6d5c runs about 30 tasks per pass in priority order through their run method (vtable slot 2), the call at
 // main 0x2e6e54. One of them is the render task (main 0x30dcac through the wrapper main 0x2e7428): it acquires the window texture, builds and submits the frame and presents. A pass of
 // only that task draws the state again and has no effect on the game's logic.
 //
-// The order is cyclic: [tasks before the render task] [render task] [tasks after it]. The pass counter advances when the render task presents, so a step is the tasks that follow one
-// step's render task, the tasks before the next one and then that render task; the R-1 render-only passes come right after it. Every task still runs once per step, in its own order.
+// The order is cyclic: [tasks before the render task] [render task] [tasks after it]. A pass ends when the render task returns; the tasks that follow it belong to the next pass, so an
+// update pass is the tasks after one render task, the tasks before the next one and then that render task. Every task still runs once per step, in its own order.
 
 #include "graphics/frame_rate.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <format>
+#include <string>
+#include <tuple>
+#include <vector>
 
 #include "cpu/dispatch_hook.h"
+#include "graphics/nvn.h"
+#include "graphics/nvn_window.h"
 
 namespace ttyd {
+
+// ---- the decision ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+FrameDecision frame_schedule_next(FrameStepClock& clock, u64 last_slot, u64 now_slot, double step_slots) {
+    FrameDecision d;
+    d.slot = std::max(last_slot + 1, now_slot + 1);
+    // the pass that just presented was an update pass at `last_slot`, or this is the very first decision: the next step is due one step period after it
+    if (!clock.started) {
+        clock.started = true;
+        clock.due = static_cast<double>(last_slot) + step_slots;
+    }
+    const double due = clock.due;
+    if (static_cast<double>(d.slot) >= due - 0.5) {
+        d.update = true;
+        d.restarted = static_cast<double>(d.slot) > due + step_slots;
+        d.anchor = d.restarted ? static_cast<double>(d.slot) : due;
+        clock.due = d.anchor + step_slots;
+    } else {
+        d.anchor = due;
+    }
+    return d;
+}
+
+u64 frame_schedule_dropped(u64 previous_slot, u64 slot, double due) {
+    if (slot <= previous_slot + 1) return 0;
+    const double first_update = std::ceil(due - 0.5);  // the first slot the next update pass could have flipped at
+    const u64 limit = first_update <= 0 ? 0 : std::min(slot, static_cast<u64>(first_update));
+    return limit > previous_slot + 1 ? limit - (previous_slot + 1) : 0;
+}
+
+bool frame_rate_valid(u32 hz) { return hz >= kFrameRateBase && hz <= kFrameRateMax; }
+
+double frame_rate_match_display(double refresh_hz) {
+    if (!(refresh_hz > static_cast<double>(kFrameRateBase))) return 60.0;  // unknown (0, NaN) or 30 and less
+    return std::min(refresh_hz, static_cast<double>(kFrameRateMax));
+}
+
+u32 frame_rate_fixed_passes(double hz) { return std::max<u32>(1, static_cast<u32>(std::lround(hz / kFrameRateBase))); }
 
 namespace {
 
 constexpr u64 kMainLoopTaskCall = 0x2e6e54;  // main: the indirect call of each task's run method
+constexpr u32 kPassHistogram = 17;           // passes per step: 1 to 16, and more in the last
+constexpr u32 kSecondBuckets = 3600;
 
-std::atomic<u32> g_hz{kFrameRateBase}, g_passes{1}, g_index{0};
-std::atomic<bool> g_interpolate{false};
-std::atomic<u64> g_pass_number{0};           // presents so far: the number of the pass being recorded until it presents
-std::atomic<u64> g_steps{0}, g_render_only_passes{0}, g_tasks_skipped{0}, g_render_task_changes{0}, g_phase_mismatches{0}, g_recoveries{0};
-u64 g_render_task = 0;                       // the task whose run presented last (the guest's main thread only, as the rest)
-u64 g_calls_since_render = 0, g_calls_per_pass = 0;  // task calls since the render task last ran, and between its last two runs (about 30: every task of the loop is visited once a pass)
+using Clock = std::chrono::steady_clock;
+
+std::atomic<double> g_hz{static_cast<double>(kFrameRateBase)};
+std::atomic<bool> g_interpolate{false}, g_paced{true};
+std::atomic<u32> g_nominal_passes{1}, g_fixed_passes{1};
+std::atomic<double> g_step_slots{1.0};                // r
+std::atomic<u64> g_pass_number{0};                    // presents so far: the number of the pass being recorded until it presents
+std::atomic<u32> g_index{0};
+std::atomic<u64> g_pass_slot{0};
+std::atomic<double> g_pass_anchor{0.0};   // the pass's nominal slot: where it would be if the step clock were exact (its planned slot less the update pass's rounding to a slot)
+std::atomic<double> g_pass_due{0.0};      // the step due time the pass was chosen against (an update pass: its own; a render-only pass: the next step's)
+double g_step_shift = 0.0;                // the update pass's planned slot less the slot its step was due at
+std::atomic<bool> g_render_only{false};               // the pass being run is a render-only one
+
+// counters (relaxed: the guest's main thread writes them, the report reads them at the end)
+std::atomic<u64> g_steps{0}, g_render_only_passes{0}, g_tasks_skipped{0}, g_render_task_changes{0}, g_recoveries{0}, g_restarts{0}, g_dropped{0}, g_late_passes{0};
+std::atomic<u64> g_slots_without_frame{0}, g_runs_without_present{0}, g_extra_presents{0};
+std::atomic<u64> g_pass_histogram[kPassHistogram] = {};
+std::atomic<u64> g_pass_sum{0}, g_pass_steps{0};
+std::atomic<u32> g_pass_min{~0u}, g_pass_max{0};
+std::atomic<s64> g_first_present_ns{0}, g_last_present_ns{0};
+std::atomic<u16> g_steps_by_second[kSecondBuckets] = {}, g_presents_by_second[kSecondBuckets] = {};
+// the present (counted from 1, as the screenshots and --frames are) the update pass of every 50th step is, to tie a step of an input script to a present
+constexpr u64 kCheckpointEvery = 50;
+constexpr u32 kCheckpoints = 512;
+std::atomic<u64> g_checkpoint_present[kCheckpoints] = {};
+constexpr u32 kFlipLog = 4096;
+std::atomic<u64> g_flip_log[kFlipLog] = {};  // the slot each recent pass flipped at, by pass number
+
+// the scheduler's own state: the guest's main thread only (the hook and the presents it makes)
+u64 g_render_task = 0;                                // the task whose run presented last
+u64 g_calls_since_render = 0, g_calls_per_pass = 0;   // task calls since the render task last ran, and between its last two runs (about 30: every task of the loop is visited once a pass)
+FrameStepClock g_clock;
+std::atomic<u64> g_step_number{1};                    // the step being run (1-based): what run --inputs scripts count
+u32 g_passes_in_step = 0;
+u32 g_presents_in_run = 0;                            // presents since the render task began its run
+u64 g_flip_slot = 0, g_previous_flip_slot = 0;        // the slots of the last two flips
+
+s64 now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
+
+void bump_second(std::atomic<u16>* buckets, s64 at_ns) {
+    const s64 first = g_first_present_ns.load(std::memory_order_relaxed);
+    if (!first) return;
+    const s64 second = (at_ns - first) / 1000000000;
+    if (second >= 0 && second < kSecondBuckets) buckets[second].fetch_add(1, std::memory_order_relaxed);
+}
+
+void set_pass(bool update, u32 index, u64 slot, double due) {
+    const double anchor = update ? due : static_cast<double>(slot) - g_step_shift;
+    g_pass_due.store(due, std::memory_order_relaxed);
+    g_render_only.store(!update, std::memory_order_relaxed);
+    g_index.store(index, std::memory_order_relaxed);
+    g_pass_slot.store(slot, std::memory_order_relaxed);
+    g_pass_anchor.store(anchor, std::memory_order_relaxed);
+}
+
+// The render task has returned: close its pass and decide the next one.
+void pass_finished() {
+    const bool was_update = !g_render_only.load(std::memory_order_relaxed);
+    const u32 index = g_index.load(std::memory_order_relaxed);
+    const s64 now = now_ns();
+    g_calls_per_pass = g_calls_since_render;
+    g_calls_since_render = 0;
+    if (g_presents_in_run == 0) g_runs_without_present.fetch_add(1, std::memory_order_relaxed);
+    else if (g_presents_in_run > 1) g_extra_presents.fetch_add(g_presents_in_run - 1, std::memory_order_relaxed);
+    const bool presented = g_presents_in_run != 0;
+    g_presents_in_run = 0;
+    if (was_update) {
+        g_steps.fetch_add(1, std::memory_order_relaxed);
+        bump_second(g_steps_by_second, now);
+    } else {
+        g_render_only_passes.fetch_add(1, std::memory_order_relaxed);
+    }
+    ++g_passes_in_step;
+
+    const bool paced = g_paced.load(std::memory_order_relaxed);
+    bool update = true;
+    u64 slot = g_pass_number.load(std::memory_order_relaxed);
+    double anchor = static_cast<double>(slot);
+    bool restarted = false;
+    u64 now_slot = 0, last_slot = 0;
+    if (paced && nvn_display_clock(now_slot, last_slot)) {
+        if (presented && g_clock.started) g_dropped.fetch_add(frame_schedule_dropped(g_previous_flip_slot, g_flip_slot, g_pass_due.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+        const FrameDecision d = frame_schedule_next(g_clock, last_slot, now_slot, g_step_slots.load(std::memory_order_relaxed));
+        update = d.update;
+        slot = d.slot;
+        anchor = d.anchor;
+        restarted = d.restarted;
+    } else if (!paced) {
+        // fixed passes per step: the pass after the render-only ones that fit
+        update = index + 1 >= g_fixed_passes.load(std::memory_order_relaxed);
+        anchor = static_cast<double>(slot);
+    }  // else the display clock has not started (no pass has asked for a texture yet): a full pass
+    if (restarted) g_restarts.fetch_add(1, std::memory_order_relaxed);
+    if (update) {
+        // a step is complete: its passes
+        if (g_passes_in_step) {
+            g_pass_histogram[std::min(g_passes_in_step, kPassHistogram) - 1].fetch_add(1, std::memory_order_relaxed);
+            g_pass_sum.fetch_add(g_passes_in_step, std::memory_order_relaxed);
+            g_pass_steps.fetch_add(1, std::memory_order_relaxed);
+            u32 low = g_pass_min.load(std::memory_order_relaxed), high = g_pass_max.load(std::memory_order_relaxed);
+            while (g_passes_in_step < low && !g_pass_min.compare_exchange_weak(low, g_passes_in_step)) {}
+            while (g_passes_in_step > high && !g_pass_max.compare_exchange_weak(high, g_passes_in_step)) {}
+        }
+        g_passes_in_step = 0;
+        const u64 step = g_step_number.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (step % kCheckpointEvery == 0 && step / kCheckpointEvery < kCheckpoints) g_checkpoint_present[step / kCheckpointEvery].store(g_pass_number.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        g_step_shift = static_cast<double>(slot) - anchor;
+        set_pass(true, 0, slot, anchor);
+        run_step_begins(step);  // the input script's state for this step (boot.cpp)
+    } else {
+        set_pass(false, index + 1, slot, anchor);
+    }
+}
 
 void scheduler_task(Context& c, u64 target, GuestFn fn) {
     (void)target;
     const u64 task = c.x[0];
-    u32 index = g_index.load(std::memory_order_relaxed);
     ++g_calls_since_render;
-    if (index != 0 && task != g_render_task) {
+    if (g_render_only.load(std::memory_order_relaxed) && task != g_render_task) {
         // Render-only pass: the task stays in the loop (a run method that returns false is removed by it). A render task that is gone (the game made another) would leave every pass
         // skipping everything for good: when many more calls than a pass has went by without it, the passes start again from a full one, and the next present names the render task.
         if (g_calls_since_render <= 4 * g_calls_per_pass + 32) {
@@ -42,7 +198,10 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
         }
         g_recoveries.fetch_add(1, std::memory_order_relaxed);
         g_calls_since_render = 0;
-        g_index.store(index = 0, std::memory_order_relaxed);
+        g_clock = FrameStepClock{};
+        g_passes_in_step = 0;
+        g_step_shift = 0.0;
+        set_pass(true, 0, g_pass_slot.load(std::memory_order_relaxed), static_cast<double>(g_pass_slot.load(std::memory_order_relaxed)));
     }
     const u64 before = g_pass_number.load(std::memory_order_relaxed);
     fn(c);
@@ -51,48 +210,256 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
         g_render_task_changes.fetch_add(1, std::memory_order_relaxed);
     }
     if (task != g_render_task) return;
-    // The render task has run, presenting or not: the next pass is the one after it in the step.
-    g_calls_per_pass = g_calls_since_render;
-    g_calls_since_render = 0;
-    if (index == 0) g_steps.fetch_add(1, std::memory_order_relaxed);
-    else g_render_only_passes.fetch_add(1, std::memory_order_relaxed);
-    g_index.store((index + 1) % g_passes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    pass_finished();  // the render task has run, presenting or not: the next pass is decided
+}
+
+// r, the step period in display periods, for the game's present interval n
+double step_slots_for(u32 game_interval) {
+    if (!g_paced.load(std::memory_order_relaxed)) return static_cast<double>(g_fixed_passes.load(std::memory_order_relaxed));
+    const double r = static_cast<double>(std::max<u32>(game_interval, 1)) * g_hz.load(std::memory_order_relaxed) / 60.0;
+    const double whole = std::round(r);
+    return std::fabs(r - whole) < 1e-9 ? whole : r;  // 120 Hz and the interval 2 are exactly 4: the layer's blend is then the whole-pass one bit for bit
 }
 
 }  // namespace
 
-bool frame_rate_valid(u32 hz) { return hz >= kFrameRateBase && hz % kFrameRateBase == 0 && hz / kFrameRateBase <= kFrameRateMaxPasses; }
-
-void frame_rate_install(u32 hz, bool interpolate) {
-    if (!frame_rate_valid(hz)) hz = kFrameRateBase;
+void frame_rate_install(double hz, bool interpolate, bool paced) {
+    if (!(hz > static_cast<double>(kFrameRateBase)) || hz > static_cast<double>(kFrameRateMax)) hz = static_cast<double>(kFrameRateBase);
     g_hz.store(hz);
-    g_passes.store(hz / kFrameRateBase);
+    g_paced.store(paced);
+    g_nominal_passes.store(std::max<u32>(1, static_cast<u32>(std::lround(hz / kFrameRateBase))));
+    g_fixed_passes.store(frame_rate_fixed_passes(hz));
     g_interpolate.store(interpolate && hz > kFrameRateBase);
+    g_step_slots.store(hz > kFrameRateBase ? step_slots_for(2) : 1.0);
     g_index.store(0);
-    if (hz == kFrameRateBase) return;
+    g_render_only.store(false);
+    if (hz <= kFrameRateBase) return;
     const u64 base = guest_module_base("main");
     if (base) dispatch_set_site_hook(base + kMainLoopTaskCall, &scheduler_task);
 }
 
-u32 frame_rate_hz() { return g_hz.load(std::memory_order_relaxed); }
-u32 frame_rate_passes() { return g_passes.load(std::memory_order_relaxed); }
+bool frame_rate_on() { return g_hz.load(std::memory_order_relaxed) > static_cast<double>(kFrameRateBase); }
+double frame_rate_display_hz() { return g_hz.load(std::memory_order_relaxed); }
+u32 frame_rate_hz() { return static_cast<u32>(std::lround(g_hz.load(std::memory_order_relaxed))); }
+u32 frame_rate_passes() { return g_nominal_passes.load(std::memory_order_relaxed); }
 bool frame_rate_interpolating() { return g_interpolate.load(std::memory_order_relaxed); }
+u64 frame_rate_step_number() { return frame_rate_on() ? g_step_number.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed) + 1; }
 u64 frame_rate_pass_number() { return g_pass_number.load(std::memory_order_relaxed); }
 u32 frame_rate_pass_index() { return g_index.load(std::memory_order_relaxed); }
+u64 frame_rate_flip_slot_of(u64 pass) { return g_flip_log[pass % kFlipLog].load(std::memory_order_relaxed); }
 
-void frame_rate_note_present() {
+u64 frame_rate_pass_expected_slot() {
+    const u64 planned = frame_rate_pass_slot();
+    u64 now_slot = 0, last_slot = 0;
+    if (!g_paced.load(std::memory_order_relaxed) || !nvn_display_clock(now_slot, last_slot)) return planned;
+    return std::max({planned, now_slot + 1, last_slot + 1});
+}
+
+u64 frame_rate_pass_slot() { return g_paced.load(std::memory_order_relaxed) ? g_pass_slot.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed); }
+double frame_rate_pass_anchor() { return g_paced.load(std::memory_order_relaxed) ? g_pass_anchor.load(std::memory_order_relaxed) : static_cast<double>(g_pass_number.load(std::memory_order_relaxed)); }
+double frame_rate_step_slots() { return g_step_slots.load(std::memory_order_relaxed); }
+double frame_rate_display_period_ns() { return g_paced.load(std::memory_order_relaxed) && frame_rate_on() ? nvn_display_slot_seconds() * 1e9 : 1.0; }
+double frame_rate_step_period_ns() { return frame_rate_step_slots() * frame_rate_display_period_ns(); }
+
+void frame_rate_note_present(u64 slot, u32 game_interval) {
     const u64 number = g_pass_number.fetch_add(1, std::memory_order_relaxed);
-    // The pass index the API gives must be the number's place in its step: a present made outside the render task's run would break it, and is counted
-    const u32 passes = g_passes.load(std::memory_order_relaxed);
-    if (passes > 1 && number % passes != g_index.load(std::memory_order_relaxed)) g_phase_mismatches.fetch_add(1, std::memory_order_relaxed);
+    if (!frame_rate_on()) return;
+    const s64 now = now_ns();
+    if (!g_first_present_ns.load(std::memory_order_relaxed)) g_first_present_ns.store(now);
+    g_last_present_ns.store(now, std::memory_order_relaxed);
+    bump_second(g_presents_by_second, now);
+    ++g_presents_in_run;
+    g_flip_log[number % kFlipLog].store(slot, std::memory_order_relaxed);
+    g_step_slots.store(step_slots_for(game_interval), std::memory_order_relaxed);
+    if (!g_paced.load(std::memory_order_relaxed)) return;
+    g_previous_flip_slot = g_flip_slot;
+    g_flip_slot = slot;
+    if (number > 0) {
+        if (slot > g_pass_slot.load(std::memory_order_relaxed)) g_late_passes.fetch_add(1, std::memory_order_relaxed);  // the planned slot had passed when the pass presented
+        if (slot > g_previous_flip_slot + 1) g_slots_without_frame.fetch_add(slot - g_previous_flip_slot - 1, std::memory_order_relaxed);
+    }
 }
 
 void frame_rate_report(JsonWriter& json) {
-    if (frame_rate_hz() == kFrameRateBase) return;
+    if (!frame_rate_on()) return;
+    const double display_ms = frame_rate_display_period_ns() / 1e6, step_ms = frame_rate_step_period_ns() / 1e6;
+    const s64 first = g_first_present_ns.load(), last = g_last_present_ns.load();
+    const double seconds = last > first ? static_cast<double>(last - first) / 1e9 : 0.0;
+    const u64 presents = g_pass_number.load(), steps = g_steps.load();
     json.key("frame_rate").begin_object();
-    json.field("hz", frame_rate_hz()).field("passes_per_step", frame_rate_passes()).field("interpolation", frame_rate_interpolating());
-    json.field("presents", g_pass_number.load()).field("steps", g_steps.load()).field("render_only_passes", g_render_only_passes.load()).field("task_runs_skipped", g_tasks_skipped.load());
-    json.field("render_task_changes", g_render_task_changes.load()).field("recoveries", g_recoveries.load()).field("phase_mismatches", g_phase_mismatches.load()).end_object();
+    json.field("hz", frame_rate_display_hz()).field("paced", g_paced.load()).field("interpolation", frame_rate_interpolating()).field("nominal_passes_per_step", frame_rate_passes());
+    json.field("display_period_ms", display_ms).field("step_period_ms", step_ms).field("step_slots", frame_rate_step_slots());
+    json.field("presents", presents).field("steps", steps).field("render_only_passes", g_render_only_passes.load()).field("seconds_first_to_last_present", seconds);
+    json.field("steps_per_second", seconds > 0 ? static_cast<double>(steps) / seconds : 0.0).field("presents_per_second", seconds > 0 ? static_cast<double>(presents) / seconds : 0.0);
+    json.key("passes_per_step").begin_object();
+    const u64 counted = g_pass_steps.load();
+    json.field("mean", counted ? static_cast<double>(g_pass_sum.load()) / static_cast<double>(counted) : 0.0).field("min", counted ? g_pass_min.load() : 0u).field("max", g_pass_max.load()).field("steps_counted", counted);
+    json.key("histogram").begin_array();
+    for (u32 i = 0; i < kPassHistogram; ++i) json.value(g_pass_histogram[i].load());
+    json.end_array().end_object();
+    json.field("render_only_dropped", g_dropped.load()).field("due_restarts", g_restarts.load()).field("late_passes", g_late_passes.load()).field("slots_without_a_new_frame", g_slots_without_frame.load());
+    json.field("task_runs_skipped", g_tasks_skipped.load()).field("render_task_changes", g_render_task_changes.load()).field("recoveries", g_recoveries.load());
+    json.field("render_runs_without_a_present", g_runs_without_present.load()).field("presents_beyond_one_per_render_run", g_extra_presents.load());
+    json.key("present_of_every_50th_step").begin_array();  // [step, the present (counted from 1) its update pass makes]
+    for (u32 i = 1; i < kCheckpoints; ++i)
+        if (const u64 present = g_checkpoint_present[i].load()) json.begin_array().value(i * kCheckpointEvery).value(present).end_array();
+    json.end_array();
+    const u32 buckets = std::min<u32>(kSecondBuckets, static_cast<u32>(seconds));
+    json.key("steps_per_second_by_second").begin_array();
+    for (u32 i = 0; i < buckets; ++i) json.value(static_cast<u64>(g_steps_by_second[i].load()));
+    json.end_array();
+    json.key("presents_per_second_by_second").begin_array();
+    for (u32 i = 0; i < buckets; ++i) json.value(static_cast<u64>(g_presents_by_second[i].load()));
+    json.end_array();
+    json.end_object();
+}
+
+// ---- the self-test --------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// A model of the pipeline the scheduler runs in: the game presents a pass at `now`, the window flips it at max(the slot after now, the slot after the last flip), the game waits for a free
+// texture before it renders (two flips may be in the queue), and a pass takes `update_ms` before it asks for the texture (the update tasks: only update passes) and `render_ms` after.
+struct SimPhase {
+    double seconds, update_ms, render_ms;
+};
+struct SimResult {
+    std::vector<u32> passes_per_step;       // of the steps that completed
+    std::vector<u32> steps_per_second;      // by second of simulated time
+    std::vector<double> step_seconds;       // the time each update pass flipped at
+    u64 restarts = 0, passes = 0, steps = 0;
+    double elapsed = 0;
+};
+
+SimResult simulate(double hz, u32 game_interval, const std::vector<SimPhase>& phases) {
+    const double period_ms = 1000.0 / hz, step_slots = static_cast<double>(game_interval) * hz / 60.0;
+    FrameStepClock clock;
+    SimResult out;
+    double now = 0, end = 0, phase_end = 0;
+    for (const SimPhase& p : phases) end += p.seconds * 1000.0;
+    u64 last_slot = 0;
+    std::vector<double> flip_ms;  // when each present flips
+    bool update = true;
+    u32 in_step = 0;
+    size_t phase = 0;
+    u32 seed = 12345;
+    phase_end = phases[0].seconds * 1000.0;
+    while (now < end) {
+        while (phase + 1 < phases.size() && now >= phase_end) phase_end += phases[++phase].seconds * 1000.0;
+        seed = seed * 1103515245u + 12345u;
+        const double jitter = (static_cast<double>((seed >> 16) & 0x7fff) / 32767.0 - 0.5) * 0.1;  // +-5% on every pass
+        double asks = now + (update ? phases[phase].update_ms : 0.0);
+        const size_t k = flip_ms.size();
+        if (k >= 2) asks = std::max(asks, flip_ms[k - 2]);  // a texture is free when the flip two presents ago has happened
+        now = asks + phases[phase].render_ms * (1.0 + jitter);
+        const u64 now_slot = static_cast<u64>(std::floor(now / period_ms));
+        last_slot = std::max(now_slot + 1, last_slot + 1);
+        flip_ms.push_back(static_cast<double>(last_slot) * period_ms);
+        ++in_step;
+        ++out.passes;
+        if (update) {
+            ++out.steps;
+            const size_t second = static_cast<size_t>(flip_ms.back() / 1000.0);
+            if (out.steps_per_second.size() <= second) out.steps_per_second.resize(second + 1, 0);
+            ++out.steps_per_second[second];
+            out.step_seconds.push_back(flip_ms.back() / 1000.0);
+        }
+        const FrameDecision d = frame_schedule_next(clock, last_slot, now_slot, step_slots);
+        out.restarts += d.restarted;
+        if (d.update) {
+            if (out.steps > 1) out.passes_per_step.push_back(in_step);  // the first step is the start-up: it has no earlier due time to be measured against
+            in_step = 0;
+        }
+        update = d.update;
+    }
+    out.elapsed = now / 1000.0;
+    return out;
+}
+
+// steps per second over the whole seconds from `from` to `to` (simulated time)
+double steps_per_second(const SimResult& r, size_t from, size_t to) {
+    u64 total = 0;
+    for (size_t s = from; s < to && s < r.steps_per_second.size(); ++s) total += r.steps_per_second[s];
+    return to > from ? static_cast<double>(total) / static_cast<double>(to - from) : 0.0;
+}
+
+double mean_of(const std::vector<u32>& v) {
+    double sum = 0;
+    for (const u32 x : v) sum += x;
+    return v.empty() ? 0.0 : sum / static_cast<double>(v.size());
+}
+
+}  // namespace
+
+void frame_rate_selftest(const std::function<void(std::string_view, bool)>& check) {
+    check("frame rate: 30 to 360 whole Hz are the rates run takes (30 is off), nothing else", frame_rate_valid(30) && frame_rate_valid(31) && frame_rate_valid(144) && frame_rate_valid(165) && frame_rate_valid(360) && !frame_rate_valid(0) && !frame_rate_valid(29) &&
+                                                                                                !frame_rate_valid(361));
+    check("frame rate: match display is the display's own rate from 31 to 360 Hz (59.94 stays 59.94), and 60 when it is unknown or 30 or less",
+          frame_rate_match_display(59.94) == 59.94 && frame_rate_match_display(143.98) == 143.98 && frame_rate_match_display(240.0) == 240.0 && frame_rate_match_display(31.0) == 31.0 && frame_rate_match_display(500.0) == 360.0 &&
+              frame_rate_match_display(0.0) == 60.0 && frame_rate_match_display(30.0) == 60.0 && frame_rate_match_display(29.97) == 60.0 && frame_rate_match_display(std::nan("")) == 60.0 && frame_rate_match_display(-5.0) == 60.0);
+    check("frame rate: without a display clock a step has round(hz / 30) passes (at least 1)", frame_rate_fixed_passes(60) == 2 && frame_rate_fixed_passes(120) == 4 && frame_rate_fixed_passes(144) == 5 && frame_rate_fixed_passes(165) == 6 &&
+                                                                                                   frame_rate_fixed_passes(360) == 12 && frame_rate_fixed_passes(31) == 1);
+    {  // the rule by hand: 120 Hz (r = 4) with the first pass flipping at slot 10
+        FrameStepClock clock;
+        const FrameDecision a = frame_schedule_next(clock, 10, 8, 4.0), b = frame_schedule_next(clock, 11, 9, 4.0), c = frame_schedule_next(clock, 12, 10, 4.0), d = frame_schedule_next(clock, 13, 11, 4.0);
+        check("frame rate scheduler: at 120 Hz a step has 4 passes: slots 11 to 13 are render-only, slot 14 is the update, due 4 slots after the first pass's flip",
+              !a.update && a.slot == 11 && !b.update && b.slot == 12 && !c.update && c.slot == 13 && d.update && d.slot == 14 && !d.restarted && d.anchor == 14.0 && clock.due == 18.0);
+        // the slot after now wins when the flip is behind: a machine that was late for 3 slots
+        FrameStepClock late;
+        frame_schedule_next(late, 10, 8, 4.0);
+        const FrameDecision l = frame_schedule_next(late, 11, 20, 4.0);
+        check("frame rate scheduler: the planned slot is the slot after now when the last flip is behind it; an update more than a step period late restarts the due time from its slot",
+              l.update && l.slot == 21 && l.restarted && l.anchor == 21.0 && late.due == 25.0);
+        FrameStepClock edge;
+        frame_schedule_next(edge, 10, 8, 4.0);  // due 14
+        const FrameDecision m = frame_schedule_next(edge, 17, 12, 4.0);
+        check("frame rate scheduler: an update that is late by less than a step period keeps the due time's rhythm (it is not a restart)", m.update && m.slot == 18 && !m.restarted && m.anchor == 14.0 && edge.due == 18.0);
+        check("frame rate scheduler: the slots a render-only pass was due in and the machine missed (before the due time only)", frame_schedule_dropped(10, 14, 20.0) == 3 && frame_schedule_dropped(10, 11, 20.0) == 0 && frame_schedule_dropped(10, 30, 14.0) == 3 &&
+                                                                                                                         frame_schedule_dropped(10, 14, 12.0) == 1 && frame_schedule_dropped(10, 14, 5.0) == 0);
+    }
+    // the pipeline model: fast passes
+    {
+        std::string failures;
+        for (const double hz : {60.0, 120.0, 144.0, 165.0, 240.0, 360.0}) {
+            const SimResult r = simulate(hz, 2, {{40, 0.5, 0.5}});
+            const double steps = steps_per_second(r, 2, 38), mean = mean_of(r.passes_per_step);
+            u32 low = 99, high = 0;
+            for (const u32 p : r.passes_per_step) {
+                low = std::min(low, p);
+                high = std::max(high, p);
+            }
+            const u32 expect_low = static_cast<u32>(std::floor(hz / 30.0)), expect_high = static_cast<u32>(std::ceil(hz / 30.0));
+            if (std::fabs(steps - 30.0) > 0.05 || std::fabs(mean - hz / 30.0) > 0.01 || low != expect_low || high != expect_high || r.restarts != 0) failures += std::format(" {} Hz: {:.3f} steps/s, {:.3f} passes per step ({} to {}), {} restarts;", hz, steps, mean, low, high, r.restarts);
+        }
+        check(std::format("frame rate scheduler: with fast passes 60, 120, 144, 165, 240 and 360 Hz give 30.0 steps per second and hz/30 passes per step on average (144 Hz: 4 and 5; 165 Hz: 5 and 6; no restarts){}", failures), failures.empty());
+        const SimResult r144 = simulate(144.0, 2, {{20, 0.5, 0.5}});
+        u32 fours = 0, fives = 0, others = 0;
+        for (const u32 p : r144.passes_per_step) (p == 4 ? fours : p == 5 ? fives : others) += 1;
+        check("frame rate scheduler: at 144 Hz the steps have 4 or 5 passes, in the proportion 1 to 4 (4.8 on average)", others == 0 && fours > 0 && std::fabs(static_cast<double>(fives) / static_cast<double>(fours) - 4.0) < 0.1);
+    }
+    // slow passes: a machine that cannot make every slot keeps the steps and drops the render-only passes
+    {
+        std::string failures;
+        for (const auto& [hz, update_ms, render_ms] : {std::tuple{120.0, 0.0, 12.0}, std::tuple{144.0, 0.0, 12.0}, std::tuple{120.0, 4.0, 9.0}, std::tuple{240.0, 4.0, 9.0}, std::tuple{60.0, 4.0, 9.0}}) {
+            const SimResult r = simulate(hz, 2, {{40, update_ms, render_ms}});
+            const double steps = steps_per_second(r, 2, 38), mean = mean_of(r.passes_per_step);
+            if (std::fabs(steps - 30.0) > 0.1 || r.restarts != 0 || (hz > 60.0 && !(mean < hz / 30.0 - 0.3)) || mean < 1.0) failures += std::format(" {} Hz, passes of {}+{} ms: {:.3f} steps/s, {:.2f} passes per step, {} restarts;", hz, update_ms, render_ms, steps, mean, r.restarts);
+        }
+        check(std::format("frame rate scheduler: passes too slow for the display (12 ms at 120 and 144 Hz, 4+9 ms) keep the game at 30.0 steps per second with fewer passes per step and no restarts{}", failures), failures.empty());
+    }
+    // an update and its render longer than a step: the game slows (to one step per update + render), the due time restarts, and a return to fast passes makes no burst of steps
+    {
+        const SimResult r = simulate(120.0, 2, {{10, 0.5, 0.5}, {10, 25.0, 15.0}, {10, 0.5, 0.5}});
+        const double before = steps_per_second(r, 2, 9), slow = steps_per_second(r, 12, 19), after = steps_per_second(r, 22, 29);
+        u32 busiest = 0;
+        for (size_t s = 8; s < r.steps_per_second.size(); ++s) busiest = std::max(busiest, r.steps_per_second[s]);
+        check(std::format("frame rate scheduler: an update and render longer than a step slow the steps ({:.1f} per second for 40 ms of work, 30.0 before, {:.1f} after) and restart the due time, with no burst afterwards (at most {} in any second)", slow, after, busiest),
+              std::fabs(before - 30.0) < 0.1 && slow > 24.0 && slow < 26.0 && r.restarts > 0 && std::fabs(after - 30.0) < 0.1 && busiest <= 31);
+    }
+    {  // the game's present interval sets the step period
+        const SimResult a = simulate(144.0, 2, {{20, 0.5, 0.5}}), b = simulate(144.0, 1, {{20, 0.5, 0.5}});
+        check("frame rate scheduler: the game's present interval sets the step period (interval 1 at 144 Hz is 2.4 slots, 60 steps per second)", std::fabs(steps_per_second(a, 2, 18) - 30.0) < 0.1 && std::fabs(steps_per_second(b, 2, 18) - 60.0) < 0.2);
+    }
 }
 
 }  // namespace ttyd

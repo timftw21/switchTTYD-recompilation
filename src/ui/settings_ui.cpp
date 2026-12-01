@@ -270,9 +270,9 @@ void SettingsUi::page_enhancements() {
     const std::vector<std::string>& names = enhancement_names();
     ImGui::BeginDisabled(working_.enhancements.original);
     ImGui::SeparatorText("Frame rate");
-    ImGui::TextWrapped("The game still runs at its own 30 steps per second; each step is drawn 2 (60) or 4 (120) times. 30 is the game as it shipped. It is read when the game starts.");
+    ImGui::TextWrapped("The game still runs 30 steps per second; the frames between are interpolated (Match display follows the refresh rate of the window's display). Read when the game starts.");
     for (const u32 rate : enhancement_frame_rates()) {
-        const std::string label = rate == 30 ? "30 (the game's own)" : std::to_string(rate);
+        const std::string label = rate == 30 ? "30 (the game's own)" : rate == kFrameRateMatchDisplay ? "Match display" : std::to_string(rate);
         if (ImGui::RadioButton(label.c_str(), working_.enhancements.frame_rate == rate)) {
             working_.enhancements.frame_rate = rate;
             mark_changed();
