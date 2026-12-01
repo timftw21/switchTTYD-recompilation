@@ -25,6 +25,12 @@ struct NpadValues {
 };
 void hid_set_npad_values(const NpadValues& values);
 
+struct NpadRumble {
+    u16 low = 0, high = 0;  // low- and high-frequency motor strengths
+    bool operator==(const NpadRumble&) const = default;
+};
+NpadRumble hid_take_rumble();  // current strength, including pulses since the last host poll
+
 // nv:: (bind_nv.cpp): the allocator and the memory the game gave the graphics driver (recorded, never used: NVN is native).
 struct GraphicsAllocation {
     bool allocator_set = false;

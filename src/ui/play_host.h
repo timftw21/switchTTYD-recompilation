@@ -15,6 +15,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,7 +56,10 @@ public:
 
 private:
     void poll_events(bool& keep_running);
+    void open_gamepad(SDL_JoystickID id);
     void update_controller();
+    void update_rumble();
+    void send_rumble(NpadRumble rumble);
     void apply_settings(const Settings& settings);
     void rebuild_bindings();
     void update_diagnostics();
@@ -83,6 +87,10 @@ private:
     void open_audio_for_game();       // the main thread's loop: opens the output for the format the game's renderer mixes (the first quantum names it)
 
     std::map<SDL_JoystickID, SDL_Gamepad*> pads_;
+    std::mutex pad_lock_;  // stopping can run on a guest thread while the main thread handles hotplug or rumble
+    NpadRumble last_rumble_;
+    std::chrono::steady_clock::time_point refresh_rumble_{};
+    std::string rumble_error_;
     std::vector<std::string> key_names_;  // "key:<name>" by scancode, built once
     std::vector<BindingEntry> keyboard_entries_, gamepad_entries_;
     std::vector<InputBinding> keyboard_, gamepad_;

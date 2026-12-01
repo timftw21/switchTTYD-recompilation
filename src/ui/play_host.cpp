@@ -100,8 +100,7 @@ bool PlayHostImpl::init_window(std::string& error) {
     }
     int count = 0;
     if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
-        for (int i = 0; i < count; ++i)
-            if (SDL_Gamepad* pad = SDL_OpenGamepad(ids[i])) pads_[ids[i]] = pad;
+        for (int i = 0; i < count; ++i) open_gamepad(ids[i]);
         SDL_free(ids);
     }
     return true;
@@ -179,14 +178,24 @@ void PlayHostImpl::handle_capture(const SDL_Event& event) {
     }
 }
 
+void PlayHostImpl::open_gamepad(SDL_JoystickID id) {
+    std::lock_guard lock(pad_lock_);
+    if (pads_.contains(id)) return;
+    if (SDL_Gamepad* pad = SDL_OpenGamepad(id)) {
+        pads_.emplace(id, pad);
+        refresh_rumble_ = {};
+    }
+}
+
 void PlayHostImpl::poll_events(bool& keep_running) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         ++events_;
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) keep_running = false;
         if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
-            if (SDL_Gamepad* pad = SDL_OpenGamepad(event.gdevice.which)) pads_[event.gdevice.which] = pad;
+            open_gamepad(event.gdevice.which);
         } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+            std::lock_guard lock(pad_lock_);
             if (const auto it = pads_.find(event.gdevice.which); it != pads_.end()) {
                 SDL_CloseGamepad(it->second);
                 pads_.erase(it);
@@ -238,6 +247,27 @@ void PlayHostImpl::update_controller() {
     if (npad_values_for_style(input, docked_ ? npad_style::FullKey : npad_style::Handheld, values)) hid_set_npad_values(values);
     last_input_ = input;
     controller_sent_ = true;
+}
+
+void PlayHostImpl::send_rumble(NpadRumble rumble) {
+    for (const auto& [id, pad] : pads_) {
+        if (!SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)) continue;
+        if (!SDL_RumbleGamepad(pad, rumble.low, rumble.high, rumble == NpadRumble{} ? 0 : 250)) {
+            const std::string error = std::format("rumble on {}: {}", SDL_GetGamepadName(pad), SDL_GetError());
+            if (error != rumble_error_) std::println(stderr, "play: {}", error);
+            rumble_error_ = error;
+        }
+    }
+    last_rumble_ = rumble;
+}
+
+void PlayHostImpl::update_rumble() {
+    const NpadRumble rumble = hid_take_rumble();
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(pad_lock_);
+    if (stopped_ || (rumble == last_rumble_ && (rumble == NpadRumble{} || now < refresh_rumble_))) return;
+    send_rumble(rumble);
+    refresh_rumble_ = now + std::chrono::milliseconds(125);  // renew held effects before the SDL request expires
 }
 
 // ---- the scripted session ----------------------------------------------------------------------------------------------------------------------------
@@ -435,6 +465,7 @@ bool PlayHostImpl::pump() {
     poll_events(keep_running);
     if (!keep_running) return false;
     update_controller();
+    update_rumble();
     open_audio_for_game();
     run_script();
     if (script_quit_) return false;
@@ -459,7 +490,13 @@ bool PlayHostImpl::pump() {
 }
 
 void PlayHostImpl::stopping(JsonWriter& report) {
-    if (std::exchange(stopped_, true)) return;
+    size_t pad_count;
+    {
+        std::lock_guard lock(pad_lock_);
+        if (std::exchange(stopped_, true)) return;
+        if (last_rumble_ != NpadRumble{}) send_rumble({});
+        pad_count = pads_.size();
+    }
     audio_set_output(nullptr, nullptr);  // the renderer thread stops pushing before the ring goes
     if (display_) {
         const bool ended = display_->stop();  // never waits more than 3 s, and may be called with the display lock held (a stop inside a flip)
@@ -475,7 +512,7 @@ void PlayHostImpl::stopping(JsonWriter& report) {
     bool saved = true;
     if (dirty_) saved = settings_save(settings_path_, settings_);
     report.field("settings_file", display(settings_path_)).field("settings_saved_at_stop", dirty_ ? saved : true);
-    report.field("pumps", pumps_).field("window_events", events_).field("gamepads", static_cast<u64>(pads_.size()));
+    report.field("pumps", pumps_).field("window_events", events_).field("gamepads", static_cast<u64>(pad_count));
     if (!script_.empty()) {
         report.key("script").begin_array();
         for (const std::string& line : script_log_) report.value(line);

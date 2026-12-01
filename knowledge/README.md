@@ -136,6 +136,13 @@ audio shutdown, movie playback and thread scheduling.
 - **Input sampling:** the binary holds no input sampling period. The run
   assumes 5 ms, the SDK's vibration sample interval; the game never reads the
   sampling number.
+- **Controller rumble.** The SDK flushes vibration through `SendVibrationValues`.
+  Each handle identifies a controller and one of its two actuators (sdk
+  0x4a6e20). Each actuator supplies a low- and a high-frequency amplitude.
+  Play takes the stronger amplitude in each band across the two actuators
+  and sends the pair to SDL's gamepad motors. A headless gameplay run produced
+  nonzero values in both bands and explicit stops. An SDL virtual gamepad
+  received pulses, held effects and stops in both docked and handheld mode.
 - **NVN function table:** the driver's lookup (sdk 0x455010, behind both
   `nvnBootstrapLoader` and `nvnDeviceGetProcAddress`) binary-searches a sorted
   table of 534 names (strings at sdk 0xb34373, offsets at 0xb37cdc, function
@@ -835,3 +842,12 @@ Addresses are sdk offsets unless they name main.
   it (Windows evaluates arguments right to left). A draw can keep a uniform
   binding into a pool the game finalized; the capture notes it instead of
   resolving it (which stopped the run).
+- **Petalburg cloud shadows (2026-11-30).** Moving toward the inn switches
+  the cloud draw from an indexed volume (`6e2c5a355e30`) to a full-screen
+  triangle (`25275847b1c8`). Both use pixel shader `0d6025e2881a`, which
+  divides the projected X and Y by W to locate the ground in the depth
+  texture. The triangle exports only X and Y. Initializing its unwritten W
+  to zero broke the projection. With vertex outputs initialized to
+  (0, 0, 0, 1), a headless walk toward the inn switched shaders at present
+  1055. At present 1095 the triangle changed 132,788 pixels in the ground
+  shadow mask.

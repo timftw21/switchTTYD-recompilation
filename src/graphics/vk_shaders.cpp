@@ -407,7 +407,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 TranslateOptions opt;
                 opt.draw_formats = true;
                 for (const auto& row : s.rows)
-                    if (row->kind == ShaderKind::Pixel || row->kind == ShaderKind::TessEval) opt.zero_outputs |= row->input_locations;
+                    if (row->kind == ShaderKind::Pixel || row->kind == ShaderKind::TessEval) opt.consumer_locations |= row->input_locations;
                 opt.hang_guard = options.shader_guard;
                 opt.hang_guard_tag = static_cast<u32>(std::strtoul(blob.hash.substr(0, 8).c_str(), nullptr, 16));
                 opt.probe_offset = static_cast<s32>(options.probe_address) - static_cast<s32>(stage.code_start);

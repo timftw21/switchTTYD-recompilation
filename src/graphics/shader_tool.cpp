@@ -641,7 +641,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     };
 
     // Every producer can be paired with any downstream program set by the guest.
-    // Collect consumer locations once so missing varyings can be zeroed in the installed module.
+    // Collect consumer locations once so each installed module exposes the outputs its consumers can read.
     u32 consumer_locations = 0;
     shader_blobs_for_each(paths, [&](const ShaderBlob& blob) {
         if (blob.slot != static_cast<u32>(ShaderKind::Pixel) && blob.slot != static_cast<u32>(ShaderKind::TessEval)) return;
@@ -684,7 +684,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         TranslateOptions topt;
         row.bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
         topt.draw_formats = true;
-        topt.zero_outputs = consumer_locations;
+        topt.consumer_locations = consumer_locations;
         topt.cache_salt = options.salt;
         topt.hang_guard = options.hang_guard;
         topt.hang_guard_tag = static_cast<u32>(std::strtoul(blob.hash.substr(0, 8).c_str(), nullptr, 16));

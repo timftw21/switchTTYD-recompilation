@@ -313,7 +313,7 @@ Tx::Attr Tx::classify_attribute(u32 a) {
 u32 Tx::io_var(std::map<u32, Io>& table, u32 location, bool input, bool flat, bool noperspective, bool centroid) {
     if (const auto it = table.find(location); it != table.end()) return it->second.var;
     const u32 pointer = m.type_pointer(input ? spv::StorageClass::Input : spv::StorageClass::Output, t_v4f32);
-    const u32 var = m.global_variable(pointer, input ? spv::StorageClass::Input : spv::StorageClass::Output);
+    const u32 var = m.global_variable(pointer, input ? spv::StorageClass::Input : spv::StorageClass::Output, input ? 0 : vertex_output_default);
     if (!(options.draw_formats && stage.kind == ShaderKind::Vertex && input)) m.decorate(var, spv::Decoration::Location, {location});
     if (flat) m.decorate(var, spv::Decoration::Flat);
     if (noperspective) m.decorate(var, spv::Decoration::NoPerspective);
@@ -419,12 +419,11 @@ u32 Tx::frag_coord_component(u32 component) {
 // an undefined element can clip), and every element is set to 0.0 so that one written on only some paths is defined on all.
 void Tx::prepare_outputs() {
     if (stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::TessEval) return;
-    // Outputs the draw's pixel stage reads and this stage never writes (TranslateOptions::zero_outputs): declared and set to 0.0, so that Vulkan's interface match holds and the pixel
-    // stage reads a defined value.
+    // Maxwell supplies (0, 0, 0, 1) for unwritten components of position and generic outputs.
+    // A full-screen triangle can export just X and Y even when the pixel shader divides them by W.
+    vertex_output_default = m.constant_composite(t_v4f32, {f_zero, f_zero, f_zero, f_one});
     for (u32 location = 0; location < 32; ++location) {
-        if (!((options.zero_outputs >> location) & 1)) continue;
-        const u32 var = io_var(generic_out, location, false, false, false, false);
-        for (u32 k = 0; k < 4; ++k) m.op_void(spv::Op::OpStore, {m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {var, cu(k)}), f_zero});
+        if ((options.consumer_locations >> location) & 1) io_var(generic_out, location, false, false, false, false);
     }
     for (const MxInst& i : stage.code.insts) {
         if (i.op != MxOp::AST || !i.known()) continue;
@@ -468,7 +467,7 @@ void Tx::output_component(u32 address, u32 value_bits) {
         case Attr::Position: {
             iface.writes_position = true;
             if (!position_out) {
-                position_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, t_v4f32), spv::StorageClass::Output);
+                position_out = m.global_variable(m.type_pointer(spv::StorageClass::Output, t_v4f32), spv::StorageClass::Output, vertex_output_default);
                 m.decorate(position_out, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::Position)});
                 interface_ids.push_back(position_out);
             }

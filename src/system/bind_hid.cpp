@@ -7,8 +7,7 @@
 // IHidServer proxies (sdk 0x4b0bf0): InitializeNpad, SetSupportedNpadIdType, SetSupportedNpadStyleSet, SetNpadJoyHoldType,
 // InitializeVibrationDevice, GetVibrationDeviceInfo and detail::SendVibrationValues reach the service; GetNpadStyleSet and
 // GetNpadState read the page. Everything else (VibrationNode, VibrationPlayer and the rest, and GetVibrationDeviceHandles with its
-// handle encoding, sdk 0x4a6e20) is pure SDK code and stays translated: a rumble request becomes SendVibrationValues, which is
-// accepted and recorded with no device behind it. ShowControllerSupport is an applet (step 5) and stays unbound.
+// handle encoding, sdk 0x4a6e20) is pure SDK code and stays translated. Play polls the requested vibration alongside controller input.
 //
 // Layouts (evidence: the game's polling function main 0x3119ec reads them, the SDK checks the ids at sdk 0x49ee80):
 //   NpadIdType        u32: No1..No8 = 0..7, Other = 0x10, Handheld = 0x20
@@ -20,6 +19,7 @@
 //   VibrationDeviceHandle u32: the right device has bit 16 set (sdk 0x4a6e20 builds both)
 //   VibrationValue    { f32 amplitudeLow, frequencyLow, amplitudeHigh, frequencyHigh }
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 
@@ -58,8 +58,17 @@ struct Hid {
     u64 sample_number = 0;
     u64 start_tick = 0;  // CNTPCT when InitializeNpad ran
     std::atomic<u64> state_reads{0}, vibration_devices_initialized{0}, vibration_sends{0}, vibration_values{0};
-    float last_vibration[4] = {};
+    NpadRumble vibration[2], peak_since_poll;
 } g_hid;
+
+NpadRumble strongest(NpadRumble a, NpadRumble b) {
+    return {std::max(a.low, b.low), std::max(a.high, b.high)};
+}
+
+u16 motor_strength(float amplitude) {
+    if (!(amplitude > 0.0f)) return 0;
+    return static_cast<u16>(std::min(amplitude, 1.0f) * 65535.0f + 0.5f);
+}
 
 // The style of the controller connected as `id`, 0 when none is.
 u32 connected_style(u32 id) {
@@ -108,6 +117,14 @@ void hid_set_npad_values(const NpadValues& values) {
     std::lock_guard lock(g_hid.lock);
     if (g_hid.npad_initialized) latch_sample();
     g_hid.pending = values;
+}
+
+NpadRumble hid_take_rumble() {
+    std::lock_guard lock(g_hid.lock);
+    const auto current = strongest(g_hid.vibration[0], g_hid.vibration[1]);
+    const auto output = strongest(current, g_hid.peak_since_poll);
+    g_hid.peak_since_poll = {};
+    return output;
 }
 
 void hid_report(JsonWriter& json) {
@@ -175,15 +192,23 @@ TTYD_NATIVE(_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_
 }
 
 // nn::hid::detail::SendVibrationValues(const VibrationDeviceHandle*, const VibrationValue*, int count): the SDK's vibration nodes
-// end here when they flush; there is no motor, so the values are only counted and the last one kept.
+// flush both frequency bands of each actuator. SDL exposes one pair of fixed-frequency motors for the whole controller.
 TTYD_NATIVE(_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi) {
-    const float* values = arg_ptr<const float>(c, 1);
+    struct Value { float amplitude_low, frequency_low, amplitude_high, frequency_high; };
+    const auto* handles = arg_ptr<const u32>(c, 0);
+    const auto* values = arg_ptr<const Value>(c, 1);
     const s32 count = static_cast<s32>(arg32(c, 2));
     ++g_hid.vibration_sends;
     if (count > 0) {
         g_hid.vibration_values += static_cast<u64>(count);
         std::lock_guard lock(g_hid.lock);
-        std::memcpy(g_hid.last_vibration, values + 4 * (count - 1), sizeof g_hid.last_vibration);
+        // GetVibrationDeviceHandles (sdk 0x4a6e20) packs the device type, npad id and side in successive bytes.
+        const u32 left = platform_config().docked ? 3u | (kIdNo1 << 8) : 4u | (kIdHandheld << 8);
+        for (s32 i = 0; i < count; ++i) {
+            if ((handles[i] & ~0x10000u) != left) continue;
+            g_hid.vibration[handles[i] >> 16] = {motor_strength(values[i].amplitude_low), motor_strength(values[i].amplitude_high)};
+        }
+        g_hid.peak_since_poll = strongest(g_hid.peak_since_poll, strongest(g_hid.vibration[0], g_hid.vibration[1]));
     }
     set_result(c, 0);
 }

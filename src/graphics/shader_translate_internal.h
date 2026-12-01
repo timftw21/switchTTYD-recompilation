@@ -159,6 +159,7 @@ struct Tx {
     u32 interpolated(u32 byte_address, u32 mode, u32 sample_mode, u32 rb_bits);
     u32 imap_value(u32 location, u32 component) const;  // the pixel program header's map of generic inputs: 0 none, 1 constant, 2 perspective, 3 screen-linear
     u32 frag_coord_component(u32 component);            // FragCoord x, y (window origin as the render parameters say), z or w (1/w)
+    u32 vertex_output_default = 0;                      // initializer for position and generic output vectors
     u32 clip_count = 0;                                 // the clip distances a vertex stage writes: the highest index + 1 (prepare_outputs)
     void prepare_outputs();                             // sizes and zeroes the clip distance output before the code runs
     // the I/O variables, made on first use
