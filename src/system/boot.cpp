@@ -570,7 +570,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             nvn.instance_extensions = options.host->instance_extensions();
             nvn.present = true;
         }
-        nvn.capture = options.capture_full ? CaptureMode::Full : CaptureMode::Summary;
+        nvn.capture = options.host ? CaptureMode::Off : options.capture_full ? CaptureMode::Full : options.capture_off ? CaptureMode::Off : CaptureMode::Summary;  // play builds and writes nothing per frame
         nvn.zero_counters = options.zero_counters;
         nvn.selftest = !options.selftest.empty();
         nvn.shader_dir = paths.local / "shaders";

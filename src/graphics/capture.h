@@ -46,7 +46,7 @@ struct FrameStats {
 
 void capture_start(const NvnOptions& options);
 FrameStats& capture_stats();  // the current frame's counters, for the command walk (one thread at a time: a submit holds the queue lock)
-// Writes the summary (and the .cap file) of the frame that just presented, then starts the next. Returns the frame number.
+// Writes the summary (and the .cap file) of the frame that just presented, then starts the next; with CaptureMode::Off it only counts the present. Returns the frame number.
 u64 capture_present(u64 window_storage, u32 texture_index, u32 interval, u64 texture_id);
 // A run that ends before its first present writes frame-000000.json: the same summary of what the game did until then.
 void capture_snapshot();
@@ -54,6 +54,8 @@ void capture_snapshot();
 void capture_stream(u64 queue_id, const u32* words, u64 count);
 void capture_reference(u64 gpu_address, u64 size);
 bool capture_full();
+// False in CaptureMode::Off (play, run --capture off): no frame summaries are built and the walk over the command streams counts nothing; the presents are still numbered (capture_present).
+bool capture_counting();
 u64 capture_frames();
 void capture_report(JsonWriter& json);
 

@@ -202,7 +202,7 @@ void crash_ring_record(u64 seq, const char* text) {
     if (!g_map || seq == 0) return;
     u8* slot = g_map + kRecordsAt + kCrashRingRecordBytes * (seq % kCrashRingRecords);
     char buffer[kCrashRingRecordBytes - 8] = {};
-    std::snprintf(buffer, sizeof buffer, "%s", text);
+    std::memcpy(buffer, text, strnlen(text, sizeof buffer - 1));  // the text cut to what fits and ended with a NUL, as snprintf("%s") did (without its call: it allocates)
     std::atomic_ref<u64> number(*reinterpret_cast<u64*>(slot));
     number.store(0, std::memory_order_relaxed);  // the slot is being rewritten: not whole until its number is back
     std::atomic_thread_fence(std::memory_order_release);

@@ -12,7 +12,9 @@
 //
 // All of it is for stopping the run with a name; none of it changes what the GPU computes.
 
+#include <functional>
 #include <string>
+#include <string_view>
 
 #include "graphics/vk_device.h"
 
@@ -48,8 +50,13 @@ struct VkDiagCommand {
     u32 stage_storage_count[2] = {};
 };
 
-// Notes a command about to be recorded into `cb` and sets the checkpoint that follows it; returns its number (1 on).
+// Notes a command about to be recorded into `cb` (in the ring of notes, in the crash forensics file, and as the GPU breadcrumbs), and sets the driver's checkpoint that follows it when the run asked
+// for checkpoints (run --nv-diagnostics or --gpu-sync: a driver call per command); returns its number (1 on).
 u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command);
+// The text of a command's record in the crash forensics file (`#12 present=3 queue=0 kind=draw vertex=... storage=3:0x...+0x...`, what ttyd-tool crash-report prints), made without snprintf (which
+// allocates) into `out` of `size` bytes, cut at the end like snprintf's. Returns its length. vk_diag_selftest compares it with the snprintf version it replaced.
+size_t vk_diag_format_record(char* out, size_t size, u64 seq, u64 present, const VkDiagCommand& command);
+void vk_diag_selftest(const std::function<void(std::string_view, bool)>& check);
 // The present the back end is on, for the notes (called at each present).
 void vk_diag_present(u64 present);
 u64 vk_diag_present_now();  // the present the back end is on (for notes made outside the recording path)

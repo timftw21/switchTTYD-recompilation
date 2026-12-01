@@ -87,6 +87,54 @@ std::string describe(const Note& n) {
     return text;
 }
 
+// The driver's checkpoint after every command (vkCmdSetCheckpointNV) is a driver call per draw, and the GPU breadcrumbs below name the unfinished command without it: it is made only when
+// asked for (run --nv-diagnostics, run --gpu-sync). Set by vk_diag_gpu_sync_start.
+bool g_checkpoint_commands = false;
+
+// Text into a fixed buffer, cut at the end like snprintf's. No allocation and no locale: the ucrt's snprintf (which allocates) cost ~2 ms of the 29 ms of a game frame of 1,000 draws.
+class RecordText {
+public:
+    RecordText(char* buffer, size_t size) : buffer_(buffer), size_(size) { buffer_[0] = 0; }  // size >= 1
+    size_t length() const { return length_; }
+    void put(char c) {
+        if (length_ + 1 < size_) buffer_[length_++] = c;
+    }
+    void put(const char* text) {  // %s
+        while (*text) put(*text++);
+    }
+    void put_most(const char* text, size_t most) {  // %.<most>s
+        for (size_t i = 0; i < most && text[i]; ++i) put(text[i]);
+    }
+    void put_dec(u64 value) {  // %llu, %u
+        char digits[20];
+        size_t n = 0;
+        do {
+            digits[n++] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        } while (value);
+        while (n) put(digits[--n]);
+    }
+    void put_signed(s32 value) {  // %d
+        if (value < 0) put('-');
+        put_dec(value < 0 ? u64{0} - static_cast<u64>(static_cast<s64>(value)) : static_cast<u64>(value));
+    }
+    void put_hex(u64 value) {  // %llx
+        char digits[16];
+        size_t n = 0;
+        do {
+            digits[n++] = "0123456789abcdef"[value & 15];
+            value >>= 4;
+        } while (value);
+        while (n) put(digits[--n]);
+    }
+    void finish() { buffer_[length_] = 0; }
+
+private:
+    char* buffer_;
+    size_t size_;
+    size_t length_ = 0;
+};
+
 // ---- GPU breadcrumbs (VK_AMD_buffer_marker) -------------------------------------------------------------------------------------------------------------------
 //
 // Before each noted command the GPU writes the command's number (its low 32 bits) twice into host memory: word 2 q when the front end of queue q reaches it (top of pipe), word
@@ -257,6 +305,60 @@ void vk_diag_stall_seen(u32 queue, u64 completed, u64 submitted, u64 since_progr
     hang_evidence(when);
 }
 
+size_t vk_diag_format_record(char* out, size_t size, u64 seq, u64 present, const VkDiagCommand& command) {
+    auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
+    RecordText text(out, size);
+    text.put('#');
+    text.put_dec(seq);
+    text.put(" present=");
+    text.put_dec(present);
+    text.put(" queue=");
+    text.put_dec(command.queue);
+    if (std::string_view(command.kind) == "dispatch") {
+        text.put(" kind=dispatch compute=");
+        text.put_most(hash(command.stages[0]), 12);
+        text.put(" groups=");
+        text.put_dec(command.a);
+        text.put('x');
+        text.put_dec(command.b);
+        text.put('x');
+        text.put_dec(command.c);
+    } else {
+        text.put(" kind=");
+        text.put(command.kind);
+        text.put(" vertex=");
+        text.put_most(hash(command.stages[0]), 12);
+        text.put(" fragment=");
+        text.put_most(hash(command.stages[1]), 12);
+        text.put(" other=");
+        text.put_most(hash(command.stages[2]), 12);
+        text.put(" count=");
+        text.put_dec(command.a);
+        text.put(" instances=");
+        text.put_dec(command.b);
+        text.put(" base_vertex=");
+        text.put_signed(static_cast<s32>(command.c));
+        text.put(" topology=");
+        text.put_dec(command.d);
+    }
+    // the buffers the stage reads through c0 (storage, by slot) and c3 and up (uniform, by bank): "storage=3:0x<address>+0x<size> uniform=3:..."; an entry is only started with 48 bytes left
+    auto bounds = [&](const VkDiagCommand::Bound* list, u32 count, const char* first) {
+        for (u32 i = 0; i < count && text.length() + 48 < size; ++i) {
+            if (i == 0) text.put(first);
+            else text.put(',');
+            text.put_dec(list[i].index);
+            text.put(":0x");
+            text.put_hex(list[i].address);
+            text.put("+0x");
+            text.put_hex(list[i].size);
+        }
+    };
+    bounds(command.storage, command.storage_count, " storage=");
+    bounds(command.uniform, command.uniform_count, " uniform=");
+    text.finish();
+    return text.length();
+}
+
 u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
     if (g_stalled.load(std::memory_order_relaxed)) wait_while_stalled();
     const u64 seq = g_seq.fetch_add(1) + 1;
@@ -270,27 +372,12 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
         label.pLabelName = name.c_str();
         vkCmdInsertDebugUtilsLabelEXT(cb, &label);
     }
-    if (crash_ring_active()) {  // the crash forensics file keeps the last 256: a snprintf into the slot and one store, no allocation
-        auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
+    if (crash_ring_active()) {  // the crash forensics file keeps the last 256: the text made by hand into a buffer on the stack and one store into the slot, no allocation
         char text[kCrashRingRecordBytes];
-        if (std::string_view(command.kind) == "dispatch")
-            std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=dispatch compute=%.12s groups=%ux%ux%u", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(n.present), command.queue,
-                          hash(command.stages[0]), command.a, command.b, command.c);
-        else
-            std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=%s vertex=%.12s fragment=%.12s other=%.12s count=%u instances=%u base_vertex=%d topology=%u", static_cast<unsigned long long>(seq),
-                          static_cast<unsigned long long>(n.present), command.queue, command.kind, hash(command.stages[0]), hash(command.stages[1]), hash(command.stages[2]), command.a, command.b,
-                          static_cast<s32>(command.c), command.d);
-        // the buffers the stage reads through c0 (storage, by slot) and c3 and up (uniform, by bank): "storage=3:0x<address>+0x<size> uniform=3:..."
-        size_t at = std::strlen(text);
-        for (u32 i = 0; i < command.storage_count && at + 48 < sizeof text; ++i)
-            at += static_cast<size_t>(std::snprintf(text + at, sizeof text - at, "%s%u:0x%llx+0x%llx", i == 0 ? " storage=" : ",", command.storage[i].index, static_cast<unsigned long long>(command.storage[i].address),
-                                                    static_cast<unsigned long long>(command.storage[i].size)));
-        for (u32 i = 0; i < command.uniform_count && at + 48 < sizeof text; ++i)
-            at += static_cast<size_t>(std::snprintf(text + at, sizeof text - at, "%s%u:0x%llx+0x%llx", i == 0 ? " uniform=" : ",", command.uniform[i].index, static_cast<unsigned long long>(command.uniform[i].address),
-                                                    static_cast<unsigned long long>(command.uniform[i].size)));
+        vk_diag_format_record(text, sizeof text, seq, n.present, command);
         crash_ring_record(seq, text);
     }
-    if (vk().checkpoints && vkCmdSetCheckpointNV) vkCmdSetCheckpointNV(cb, reinterpret_cast<const void*>(static_cast<uintptr_t>(seq)));
+    if (g_checkpoint_commands && vk().checkpoints && vkCmdSetCheckpointNV) vkCmdSetCheckpointNV(cb, reinterpret_cast<const void*>(static_cast<uintptr_t>(seq)));
     if (crumbs_ready()) {  // the breadcrumbs (above): reached, and everything before it finished
         const VkDeviceSize at = (command.queue % kCrumbQueues) * 8;
         vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_crumbs.buffer, at, static_cast<u32>(seq));
@@ -362,6 +449,7 @@ std::string words_hex(u64 gpu_address, u64 size) {
 
 void vk_diag_gpu_sync_start(const NvnOptions& options) {
     g_sync.mode = options.gpu_sync;
+    g_checkpoint_commands = options.nv_diagnostics || options.gpu_sync != NvnOptions::GpuSync::Off;  // the driver's checkpoint after every command: on request only
     g_sync.from = options.gpu_sync_from;
     g_sync.timeout_ms = options.gpu_sync_timeout_ms;
     g_trace.from = options.trace_from;
@@ -483,7 +571,8 @@ std::string vk_diag_device_lost_report() {
     std::lock_guard guard(lock);
     std::string text;
     u64 low = ~u64{0}, high = 0;
-    if (v.checkpoints && vkGetQueueCheckpointDataNV) {
+    if (v.checkpoints && !g_checkpoint_commands) text += " no driver checkpoints were set (run --nv-diagnostics or --gpu-sync makes them): the GPU breadcrumbs name the command;";
+    if (v.checkpoints && g_checkpoint_commands && vkGetQueueCheckpointDataNV) {
         u32 count = 0;
         vkGetQueueCheckpointDataNV(v.queue, &count, nullptr);
         std::vector<VkCheckpointDataNV> data(count);
@@ -555,7 +644,7 @@ void vk_diag_report(JsonWriter& json) {
     VkContext& v = vk();
     const u64 total = g_seq.load();
     json.key("diagnostics").begin_object();
-    json.field("checkpoints", v.checkpoints).field("device_fault_report", v.device_fault).field("robust_image_access", v.robust_images).field("shader_guard_blocks", g_guard_budget);
+    json.field("checkpoints", v.checkpoints).field("checkpoint_per_command", g_checkpoint_commands).field("device_fault_report", v.device_fault).field("robust_image_access", v.robust_images).field("shader_guard_blocks", g_guard_budget);
     json.field("commands_noted", total).field("nv_device_diagnostics_config", v.nv_diagnostics);
     json.field("breadcrumbs", v.buffer_marker ? (g_crumbs.words ? crumbs_text() : std::string(" (none written)")) : std::string("off (on in play through the window)"));
     sync_report(json);
@@ -691,6 +780,95 @@ void vk_diag_guard_check(const char* where) {
     const ShaderRow* row = vk_shader_with_tag(tag);
     vk_stop("shader guard", std::format("an invocation of stage {} (tag {:08x}) ran {} blocks without ending and the guard ended it, at block {} (found {}): a loop that does not end; the commands before: {}",
                                         stage_name(row), tag, g_guard_budget, block ? block - 1 : 0, where, vk_diag_device_lost_report()));
+}
+
+// ---- the self-test ---------------------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// The record as vk_diag_mark made it with snprintf before the formatter above: what the self-test holds the formatter to.
+std::string reference_record(u64 seq, u64 present, const VkDiagCommand& command) {
+    auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
+    char text[kCrashRingRecordBytes];
+    if (std::string_view(command.kind) == "dispatch")
+        std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=dispatch compute=%.12s groups=%ux%ux%u", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(present), command.queue,
+                      hash(command.stages[0]), command.a, command.b, command.c);
+    else
+        std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=%s vertex=%.12s fragment=%.12s other=%.12s count=%u instances=%u base_vertex=%d topology=%u", static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(present), command.queue, command.kind, hash(command.stages[0]), hash(command.stages[1]), hash(command.stages[2]), command.a, command.b,
+                      static_cast<s32>(command.c), command.d);
+    size_t at = std::strlen(text);
+    for (u32 i = 0; i < command.storage_count && at + 48 < sizeof text; ++i)
+        at += static_cast<size_t>(std::snprintf(text + at, sizeof text - at, "%s%u:0x%llx+0x%llx", i == 0 ? " storage=" : ",", command.storage[i].index, static_cast<unsigned long long>(command.storage[i].address),
+                                                static_cast<unsigned long long>(command.storage[i].size)));
+    for (u32 i = 0; i < command.uniform_count && at + 48 < sizeof text; ++i)
+        at += static_cast<size_t>(std::snprintf(text + at, sizeof text - at, "%s%u:0x%llx+0x%llx", i == 0 ? " uniform=" : ",", command.uniform[i].index, static_cast<unsigned long long>(command.uniform[i].address),
+                                                static_cast<unsigned long long>(command.uniform[i].size)));
+    return text;
+}
+
+}  // namespace
+
+void vk_diag_selftest(const std::function<void(std::string_view, bool)>& check) {
+    ShaderRow vertex, pixel, other, empty;
+    vertex.hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    pixel.hash = "fedcba98";  // shorter than the 12 characters the record keeps
+    other.hash = "00ff00ff00ff00ff00ff";
+    const ShaderRow* const rows[] = {&vertex, &pixel, &other, &empty, nullptr};
+    static const char* const kinds[] = {"draw", "draw indexed", "dispatch", "texture upload", "copy texture", "clear texture", "begin rendering", "a kind with a long name that runs on and on to push the record toward its end"};
+    u64 state = 0x2545F4914F6CDD1Dull;
+    auto next = [&] {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    };
+    auto wide = [&](u64 r) -> u64 { return (r & 3) == 0 ? ~u64{0} : (r & 3) == 1 ? r >> 33 : r; };  // a mix of small, large and the largest values
+    u32 cases = 0, mismatches = 0, cut = 0;
+    std::string first_difference;
+    for (u32 i = 0; i < 4000; ++i) {
+        VkDiagCommand command;
+        command.kind = kinds[next() % std::size(kinds)];
+        for (const ShaderRow*& stage : command.stages) stage = rows[next() % std::size(rows)];
+        command.a = static_cast<u32>(wide(next()));
+        command.b = static_cast<u32>(wide(next()));
+        command.c = static_cast<u32>(wide(next()));
+        command.d = static_cast<u32>(wide(next()));
+        command.queue = static_cast<u32>(next() % 5);
+        command.storage_count = static_cast<u32>(next() % 5);
+        command.uniform_count = static_cast<u32>(next() % 4);
+        for (u32 k = 0; k < command.storage_count; ++k) command.storage[k] = {static_cast<u32>(wide(next()) % 20), wide(next()), wide(next())};
+        for (u32 k = 0; k < command.uniform_count; ++k) command.uniform[k] = {static_cast<u32>(wide(next()) % 20), wide(next()), wide(next())};
+        const u64 seq = wide(next()), present = wide(next());
+        char text[kCrashRingRecordBytes];
+        const size_t length = vk_diag_format_record(text, sizeof text, seq, present, command);
+        const std::string want = reference_record(seq, present, command);
+        ++cases;
+        cut += want.size() >= kCrashRingRecordBytes - 1;
+        if (want != text || length != want.size()) {
+            ++mismatches;
+            if (first_difference.empty()) first_difference = std::format("wanted \"{}\", got \"{}\"", want, text);
+        }
+    }
+    check(std::format("crash ring: the allocation-free record formatter writes the text of the snprintf version ({} commands of every kind, {} of them cut at the end of the record){}", cases, cut,
+                      mismatches ? std::format(": {} differ, the first {}", mismatches, first_difference) : std::string()),
+          mismatches == 0 && cut > 0);
+    // a record of a draw as the crash report knows it: the fields, in order, and the buffers
+    VkDiagCommand draw;
+    draw.kind = "draw indexed";
+    draw.stages[0] = &vertex;
+    draw.stages[1] = &pixel;
+    draw.a = 36;
+    draw.b = 2;
+    draw.c = static_cast<u32>(-5);
+    draw.d = 4;
+    draw.storage_count = 1;
+    draw.storage[0] = {3, 0x12345000, 0x40};
+    draw.uniform_count = 1;
+    draw.uniform[0] = {4, 0xabc0, 0x100};
+    char text[kCrashRingRecordBytes];
+    vk_diag_format_record(text, sizeof text, 7, 12, draw);
+    check("crash ring: a draw's record reads as the crash report expects", std::string_view(text) == "#7 present=12 queue=0 kind=draw indexed vertex=0123456789ab fragment=fedcba98 other=- count=36 instances=2 base_vertex=-5 topology=4 storage=3:0x12345000+0x40 uniform=4:0xabc0+0x100");
 }
 
 }  // namespace ttyd

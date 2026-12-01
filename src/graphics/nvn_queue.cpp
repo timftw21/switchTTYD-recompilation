@@ -104,8 +104,10 @@ NVN_FN(QueueFenceSync) {
     NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 1));
     std::lock_guard lock(g_submit_lock);
     vk_queue_fence_sync(*queue, *sync);
-    ++capture_stats().fences;
-    ++capture_stats().syncs_signalled;
+    if (capture_counting()) {
+        ++capture_stats().fences;
+        ++capture_stats().syncs_signalled;
+    }
 }
 
 // void nvnQueueWaitSync(NVNqueue*, const NVNsync*): the GPU waits for the sync, so the queue's later work waits on the timeline value the sync was fenced at.
@@ -115,7 +117,7 @@ NVN_FN(QueueWaitSync) {
     NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 1));
     std::lock_guard lock(g_submit_lock);
     vk_queue_wait_sync(c, *queue, *sync);
-    ++capture_stats().waits;
+    if (capture_counting()) ++capture_stats().waits;
 }
 
 // void nvnQueueSubmitCommands(NVNqueue*, int numCommands, const NVNcommandHandle* handles)
@@ -126,7 +128,7 @@ NVN_FN(QueueSubmitCommands) {
     const u64* handles = arg_ptr<const u64>(c, 2);
     std::lock_guard lock(g_submit_lock);
     ++queue->submits;
-    ++capture_stats().submits;
+    if (capture_counting()) ++capture_stats().submits;
     vk_submit_begin(c, *queue);
     for (s32 i = 0; i < count; ++i) nvn_commands_submit(c, *queue, handles[i]);
     vk_submit_end(c, *queue);
@@ -213,6 +215,7 @@ NVN_FN(QueuePresentTexture) {
     nvn_window_present(*window, index);
     const NvnTexture* texture = window->textures[index];
     const u64 frame = capture_present(window->storage, index, window->present_interval, texture ? texture->id : 0);
+    perf_note_present_interval(std::max<u32>(window->present_interval, 1));  // the game's cadence, for the performance capture's verdict (perf_present, called by vk_present below)
     {
         std::lock_guard lock(g_submit_lock);
         vk_present(c, *queue, *window, index, frame);  // the texture is free again when the GPU work so far completes; a screenshot of it, when one is asked for

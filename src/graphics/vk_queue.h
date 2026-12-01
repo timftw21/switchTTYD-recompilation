@@ -3,7 +3,8 @@
 //
 // One VkQueue serves every NVN queue; each NVN queue has its own timeline semaphore and a completion thread. A queue's submit walks the recorded NVN
 // commands on the submitting thread and translates them into one VkCommandBuffer taken from a ring of the queue's own (nothing is allocated in the
-// steady state). A fence, a report or a wait on another queue's work ends the command buffer there and submits it, so each of them has a timeline
+// steady state). A fence, a value or timestamp report or a wait on another queue's work ends the command buffer there and submits it (a samples-passed
+// report stays in it and is written when the whole command buffer is done), so each of them has a timeline
 // value of its own; the completion thread waits for the queue's timeline to reach those values, in order, and then runs what was registered for
 // them: it signals the NvnSync (and its kernel event, which wakes the guest threads waiting in nvnSyncWait), writes a report's value and
 // timestamp into the guest's memory (the GPU does not write it: the completion thread does, with the guest clock nvn_gpu_time_ns, so a report's

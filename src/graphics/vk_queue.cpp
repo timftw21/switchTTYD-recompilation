@@ -178,6 +178,17 @@ void occlusion_retire(VkQueueData& q, u64 first, u64 last) {
     oc.retired.store(last, std::memory_order_release);
 }
 
+// The scopes recorded since the last call join the sum when the open command buffer is done: an ordered action of its value, so a reset or a report registered after it
+// sees them, and one registered before it does not. Called at a samples-passed report and when the command buffer is handed to the GPU.
+void occlusion_retire_recorded(VkQueueData& q) {
+    VkOcclusion& oc = *q.occlusion;
+    if (oc.begun <= oc.flushed) return;
+    const u64 first = oc.flushed, last = oc.begun;
+    oc.flushed = last;
+    VkQueueData* queue = &q;
+    vk_queue_after_ordered(q, vk_queue_open_value(q), [queue, first, last] { occlusion_retire(*queue, first, last); });
+}
+
 // Before vkCmdBeginRendering: a slot for the scope's query, reset here (a reset is not allowed inside a render pass instance). False when the counter is not in use.
 bool occlusion_slot(VkQueueData& q) {
     VkOcclusion& oc = *q.occlusion;
@@ -831,8 +842,18 @@ void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
     if (!host) vk_stop("report", "a report address that is not in any memory pool");
     end_rendering(q);
     if (samples) q.occlusion->on = true;  // a report before any reset counts from here: the scopes before it are not known
-    const u64 value = vk_queue_flush(q);
-    vk_count(kVcSplits);
+    // A samples-passed report stays in the open command buffer: the scopes before it are retired as a group of their own, and the report is written behind them when the
+    // command buffer is done (NVN makes a report visible only after a flush; a submit always ends with one here). Ending the command buffer at each report cost a submit per
+    // report, and a burst of reports went round the ring of command buffers and waited for the frame's work. Other reports (a value or a timestamp) still end it, so their
+    // value is written as soon as the work before them is done.
+    u64 value;
+    if (samples) {
+        occlusion_retire_recorded(q);
+        value = vk_queue_open_value(q);
+    } else {
+        value = vk_queue_flush(q);
+        vk_count(kVcSplits);
+    }
     VkOcclusion* counter = q.occlusion;
     auto write = [host, value_form, first, samples, counter] {
         u64 report[2] = {value_form ? u64{first} : 0, nvn_gpu_time_ns()};
@@ -1055,12 +1076,7 @@ u64 vk_queue_flush(VkQueueData& q) {
     if (!q.cb) return q.submitted.load();
     end_rendering(q);
     PerfScope zone(PerfZone::VkQueueSubmit);
-    if (VkOcclusion& oc = *q.occlusion; oc.begun > oc.flushed) {  // the results of this command buffer's scopes are read when it is done
-        const u64 first = oc.flushed, last = oc.begun;
-        oc.flushed = last;
-        VkQueueData* queue = &q;
-        vk_queue_after_ordered(q, q.open_value, [queue, first, last] { occlusion_retire(*queue, first, last); });
-    }
+    occlusion_retire_recorded(q);  // the results of this command buffer's scopes are read when it is done
     vk_check(vkEndCommandBuffer(q.cb), "vkEndCommandBuffer");
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = q.timeline;

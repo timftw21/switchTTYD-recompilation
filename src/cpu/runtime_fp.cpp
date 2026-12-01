@@ -4,6 +4,7 @@
 
 #include <cmath>
 
+#include "cpu/fp_estimate.h"
 #include "cpu/guest.h"
 
 namespace ttyd {
@@ -116,22 +117,10 @@ u64 fp_convert_nan(Context& c, u64 bits, u32 src_bits, u32 dst_bits) {
 
 namespace {
 
-u32 recip_estimate(u32 a) {  // a in 256..511
-    a = a * 2 + 1;
-    const u32 b = (1u << 19) / a;
-    return (b + 1) / 2;
-}
-u32 recip_sqrt_estimate(u32 a) {  // a in 128..511
-    if (a < 256) {
-        a = a * 2 + 1;
-    } else {
-        a = (a >> 1) << 1;
-        a = (a + 1) * 2;
-    }
-    u32 b = 512;
-    while (static_cast<u64>(a) * (b + 1) * (b + 1) < (1ull << 28)) ++b;
-    return (b + 1) / 2;
-}
+// The estimates of the Arm ARM's RecipEstimate and RecipSqrtEstimate are looked up in tables the compiler made from the reference loops (fp_estimate.h; the square root's loop took up
+// to ~500 steps per call). `ttyd-tool cpu --smoke` compares every entry with the loops.
+u32 recip_estimate(u32 a) { return recip_estimate_lookup(a); }           // a in 256..511
+u32 recip_sqrt_estimate(u32 a) { return recip_sqrt_estimate_lookup(a); }  // a in 128..511
 
 // True when a result of magnitude overflow goes to infinity under the FPCR rounding mode.
 bool overflow_to_inf(const Context& c, bool sign) {

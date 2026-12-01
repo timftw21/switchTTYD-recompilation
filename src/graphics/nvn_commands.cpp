@@ -380,7 +380,8 @@ u32 call_commands_opcode() {
 void walk_recording(Context& c, NvnQueue& queue, u64 handle, u32 depth) {
     if (!(handle & 1)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a command handle without its low bit");
     FrameStats& stats = capture_stats();
-    ++stats.command_buffers;
+    const bool counting = capture_counting();  // off in play: nothing is counted (FrameStats is only read by the frame summaries)
+    if (counting) ++stats.command_buffers;
     const u32* at = reinterpret_cast<const u32*>(handle & 0x0000'FFFF'FFFF'FFFEull);
     const u32* part = at;  // the part of the stream (up to a jump, a call or the end) not yet handed to the full capture
     auto flush_part = [&](const u32* end) {
@@ -391,7 +392,7 @@ void walk_recording(Context& c, NvnQueue& queue, u64 handle, u32 depth) {
         const u32 header = *at;
         const u32 opcode = command_opcode(header), words = command_words(header);
         if (words == 0) nvn_unsupported(c, "nvnQueueSubmitCommands", "a zero-length command in a command stream");
-        ++stats.command_words;
+        if (counting) ++stats.command_words;
         queue.command_memory_used += u64{words} * 4;
         if (opcode == kOpEnd) {
             flush_part(at + 1);
@@ -447,9 +448,13 @@ void nvn_zeroed_counter_report(JsonWriter& json) {
 // pass they happen in), the rendering counters are answered or stopped on (run --counters zero), and every command is handed to the Vulkan back end, which
 // executes it (vk_queue.cpp: fences, reports and waits are the timelines' business there).
 void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at, u32 words) {
+    // The counting below is the frame summary's (capture.h); with the capture off (play) none of it runs. What a command must do whatever the capture says (the checks on a report) stays.
+    const bool counting = capture_counting();
     FrameStats& stats = capture_stats();
-    if (stats.by_opcode.empty()) stats.by_opcode.assign(kOpMax, 0);
-    ++stats.by_opcode[opcode];
+    if (counting) {
+        if (stats.by_opcode.empty()) stats.by_opcode.assign(kOpMax, 0);
+        ++stats.by_opcode[opcode];
+    }
     const std::string_view name = nvn_command_name(opcode);
     auto pass = [&]() -> CapturePass& {
         if (stats.passes.empty()) stats.passes.emplace_back();
@@ -457,18 +462,26 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
     };
     auto u64_at = [&](u32 index) { return u64{at[index]} | (u64{at[index + 1]} << 32); };
     if (name.starts_with("Draw")) {
-        ++stats.draws;
-        ++pass().draws;
+        if (counting) {
+            ++stats.draws;
+            ++pass().draws;
+        }
     } else if (name.starts_with("Clear")) {
-        ++stats.clears;
-        ++pass().clears;
+        if (counting) {
+            ++stats.clears;
+            ++pass().clears;
+        }
     } else if (name.starts_with("Dispatch")) {
-        ++stats.dispatches;
-        ++pass().dispatches;
+        if (counting) {
+            ++stats.dispatches;
+            ++pass().dispatches;
+        }
     } else if (name.starts_with("Copy")) {
-        ++stats.copies;
-        ++pass().copies;
-    } else if (name == "SetRenderTargets") {
+        if (counting) {
+            ++stats.copies;
+            ++pass().copies;
+        }
+    } else if (name == "SetRenderTargets" && counting) {
         CapturePass next;
         const u32 count = at[1];
         u32 index = 2;
@@ -481,8 +494,10 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
         stats.passes.push_back(std::move(next));
     } else if (name == "FenceSync") {
         // The Vulkan back end signals the sync when its queue's timeline reaches the fence (vk_queue.cpp); counted here as the capture always did.
-        ++stats.fences;
-        ++stats.syncs_signalled;
+        if (counting) {
+            ++stats.fences;
+            ++stats.syncs_signalled;
+        }
     } else if (name == "ReportValue" || name == "ReportCounter") {
         // The GPU writes a 16-byte report for the CPU: { u32 value; u32 0; u64 timestamp } for ReportValue, { u64 counter; u64 timestamp }
         // for ReportCounter, written by the Vulkan back end's completion thread once the GPU has passed the command (vk_queue.cpp), with the virtual
@@ -505,10 +520,10 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
             g_zeroed_by_type[std::min<u32>(first, 31)].fetch_add(1, std::memory_order_relaxed);
         }
         if (!nvn_gpu_memory(address, 16)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a report address that is not in any memory pool");
-        ++stats.reports;
+        if (counting) ++stats.reports;
         if (capture_full()) capture_reference(address, 16);
     } else if (name == "WaitSync") {
-        ++stats.waits;
+        if (counting) ++stats.waits;
     }
     if (capture_full()) {
         // The memory a stream names: the buffers it binds and the indices it draws with. (Textures are named by handles in descriptor

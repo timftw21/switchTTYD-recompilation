@@ -14,6 +14,7 @@
 #include "cpu/cpu_cases.h"
 #include "cpu/cpu_checks.h"
 #include "cpu/dispatch.h"
+#include "cpu/fp_estimate.h"
 #include "cpu/guest.h"
 #include "cpu/stop.h"
 #include "cpu/report_watchdog.h"
@@ -989,6 +990,33 @@ void map_guest_images(Oracle& oracle, const GuestTables& tables) {
 }
 #endif
 
+// The FRECPE / URECPE and FRSQRTE / URSQRTE estimate tables (fp_estimate.h, what runtime_fp.cpp looks up) against the reference loops they were made from, for every input: the 256
+// inputs 256..511 of the reciprocal and the 384 inputs 128..511 of the reciprocal square root. The input goes through a volatile so that the loop runs here, at run time.
+struct EstimateCheck {
+    u32 recip_inputs = 0, recip_mismatches = 0, rsqrt_inputs = 0, rsqrt_mismatches = 0, out_of_range = 0;
+    bool ok() const { return recip_inputs == 256 && rsqrt_inputs == 384 && recip_mismatches == 0 && rsqrt_mismatches == 0 && out_of_range == 0; }
+};
+
+EstimateCheck check_estimate_tables() {
+    EstimateCheck check;
+    volatile u32 input = 0;
+    for (u32 a = 256; a < 512; ++a) {
+        input = a;
+        const u32 loop = recip_estimate_reference(input), table = recip_estimate_lookup(a);
+        ++check.recip_inputs;
+        check.recip_mismatches += loop != table;
+        check.out_of_range += table < 256 || table > 511;
+    }
+    for (u32 a = 128; a < 512; ++a) {
+        input = a;
+        const u32 loop = recip_sqrt_estimate_reference(input), table = recip_sqrt_estimate_lookup(a);
+        ++check.rsqrt_inputs;
+        check.rsqrt_mismatches += loop != table;
+        check.out_of_range += table < 256 || table > 511;
+    }
+    return check;
+}
+
 // cpu --smoke: calls translated C-library exports and compares them with the host's C library. Returns true without mismatches.
 bool run_smoke(const GuestTables& tables, JsonWriter& result) {
     Smoke smoke_run(tables);
@@ -1044,8 +1072,11 @@ bool run_smoke(const GuestTables& tables, JsonWriter& result) {
         required_found &= found;
     }
     result.field("total_cases", total_cases).field("total_mismatches", total_mismatches).field("required_functions_tested", required_found);
+    const EstimateCheck estimates = check_estimate_tables();
+    result.key("estimate_tables").begin_object().field("recip_inputs", estimates.recip_inputs).field("recip_mismatches", estimates.recip_mismatches).field("rsqrt_inputs", estimates.rsqrt_inputs);
+    result.field("rsqrt_mismatches", estimates.rsqrt_mismatches).field("results_out_of_range", estimates.out_of_range).field("ok", estimates.ok()).end_object();
     result.end_object();
-    return total_mismatches == 0 && required_found;
+    return total_mismatches == 0 && required_found && estimates.ok();
 }
 
 constexpr u64 kMemoryBudget = u64{2} << 30;  // private bytes a heavy command may use

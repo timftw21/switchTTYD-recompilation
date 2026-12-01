@@ -21,7 +21,8 @@
 
 namespace ttyd {
 
-enum class CaptureMode : u8 { Summary, Full };
+// Summary: a JSON file per presented frame (the run default). Full: also the command streams. Off: nothing is built or written, the presents are only counted (play).
+enum class CaptureMode : u8 { Summary, Full, Off };
 
 struct NvnOptions {
     u32 frames = 1;                  // stop after this many presents (run --frames)

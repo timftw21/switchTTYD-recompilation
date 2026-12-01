@@ -3,6 +3,7 @@
 #include "graphics/capture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <format>
@@ -28,7 +29,7 @@ struct CaptureState {
     NvnOptions options;
     std::mutex lock;
     FrameStats stats;
-    u64 frames = 0;
+    std::atomic<u64> frames{0};  // the presents seen (read by other threads); counted in every mode
     u64 bytes_written = 0;
     u64 created_at_last_frame[static_cast<size_t>(NvnKind::Count)] = {};
     std::chrono::steady_clock::time_point started;
@@ -90,7 +91,8 @@ void capture_start(const NvnOptions& options) {
 
 FrameStats& capture_stats() { return g_capture.stats; }
 bool capture_full() { return g_capture.options.capture == CaptureMode::Full; }
-u64 capture_frames() { return g_capture.frames; }
+bool capture_counting() { return g_capture.options.capture != CaptureMode::Off; }
+u64 capture_frames() { return g_capture.frames.load(std::memory_order_relaxed); }
 
 void capture_stream(u64 queue_id, const u32* words, u64 count) {
     std::lock_guard lock(g_capture.lock);
@@ -247,19 +249,25 @@ u64 write_frame(u64 frame, bool presented, u64 window_storage, u32 texture_index
 }  // namespace
 
 u64 capture_present(u64 window_storage, u32 texture_index, u32 interval, u64 texture_id) {
+    if (!capture_counting()) return g_capture.frames.fetch_add(1, std::memory_order_relaxed) + 1;  // off: only the count (the present's number is what the other layers key on)
     std::lock_guard lock(g_capture.lock);
-    return write_frame(++g_capture.frames, true, window_storage, texture_index, interval, texture_id);
+    return write_frame(g_capture.frames.fetch_add(1, std::memory_order_relaxed) + 1, true, window_storage, texture_index, interval, texture_id);
 }
 
 void capture_snapshot() {
+    if (!capture_counting()) return;
     std::lock_guard lock(g_capture.lock);
-    if (g_capture.frames == 0) write_frame(0, false, 0, 0, 0, 0);
+    if (g_capture.frames.load() == 0) write_frame(0, false, 0, 0, 0, 0);
 }
 
 void capture_report(JsonWriter& json) {
     std::lock_guard lock(g_capture.lock);
-    json.key("capture").begin_object().field("mode", capture_full() ? "full" : "summary").field("directory", display(g_capture.options.capture_dir));
-    json.field("frames_written", g_capture.frames).field("bytes_written", g_capture.bytes_written).end_object();
+    json.key("capture").begin_object().field("mode", capture_full() ? "full" : capture_counting() ? "summary" : "off").field("directory", display(g_capture.options.capture_dir));
+    if (capture_counting()) {
+        json.field("frames_written", g_capture.frames.load()).field("bytes_written", g_capture.bytes_written).end_object();
+    } else {
+        json.field("frames_written", u64{0}).field("frames_presented", g_capture.frames.load()).field("bytes_written", u64{0}).end_object();  // off: nothing built or written
+    }
 }
 
 }  // namespace ttyd

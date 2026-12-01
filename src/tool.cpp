@@ -16,9 +16,11 @@
 #include "diagnostics/compare.h"
 #include "diagnostics/capture_tool.h"
 #include "diagnostics/crash_ring.h"
+#include "diagnostics/perf.h"
 #include "graphics/astc.h"
 #include "graphics/maxwell_decode.h"
 #include "graphics/shader_census.h"
+#include "graphics/vk_diag.h"
 #include "graphics/vk_lifetime.h"
 #include "install/install.h"
 #include "recompiler/a64_selftest.h"
@@ -113,7 +115,8 @@ commands:
                --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
                --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
-                                full: also each submitted command stream and the memory it references (src/graphics/capture.h)
+                                full: also each submitted command stream and the memory it references (src/graphics/capture.h);
+                                off: no summaries and no per-command counting (what ttyd does in play: the presents are only counted)
                --counters zero  diagnostic: reports of counters that count rendering write 0 (the samples-passed counter is otherwise
                                 answered by occlusion queries) and those of the other counters, which stop the run by default, too
                --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
@@ -285,6 +288,8 @@ int command_selftest(JsonWriter& result) {
     audio_ring_selftest(check);
     crash_ring_selftest(fs::temp_directory_path() / "ttyd-crash-selftest", check);  // starts child processes of this executable that die by a deliberate fault
     vk_lifetime_selftest(check);  // run --lifetime-check: every kind of violation on made-up objects
+    vk_diag_selftest(check);      // the crash ring's record formatter against the snprintf it replaced
+    perf_selftest(check);         // the performance capture's cadence: the present interval, not the nearest multiple of 16.67 ms
     stop_recovery_selftest(fs::temp_directory_path() / "ttyd-stop-selftest", check);  // children that stop with a bad text pointer, a faulting or blocked hook, two threads at once
     settings_selftest(check);
 
@@ -518,7 +523,10 @@ int main(int argc, char** argv) {
         else if (arg == "--save") run_options.save = display(value);
         else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
-        else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full")) run_options.capture_full = display(value) == "full";
+        else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full" || display(value) == "off")) {
+            run_options.capture_full = display(value) == "full";
+            run_options.capture_off = display(value) == "off";
+        }
         else if (arg == "--counters" && display(value) == "zero") run_options.zero_counters = true;
         else if (arg == "--inputs") run_options.inputs = display(value);
         else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";

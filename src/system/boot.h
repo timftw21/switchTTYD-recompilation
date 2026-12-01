@@ -46,6 +46,7 @@ struct RunOptions {
     std::string save;        // --save <dir>: a console save to copy into the run's save directory first
     u32 frames = 1;          // --frames <n>: stop after n presents (exit 0, reason frames_done); --until first-present is --frames 1
     bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references
+    bool capture_off = false;   // --capture off: no frame summaries and no per-command counting (play, which has a host, is always off)
     bool zero_counters = false; // --counters zero: a report of a counter that counts rendering (samples passed, ...) writes 0 instead of stopping the run.
                                 // A diagnostic for surveying frames before step 4 renders; the run report says it was on.
     bool vk_validation = false; // --vk-validation: the Khronos validation layer, its messages counted in the run report
