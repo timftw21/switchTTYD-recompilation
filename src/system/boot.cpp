@@ -35,6 +35,7 @@
 #include "cpu/stop.h"
 #include "diagnostics/perf.h"
 #include "graphics/nvn.h"
+#include "graphics/nvn_window.h"
 #include "graphics/vk_framecap.h"
 #include "system/bindings.h"
 #include "system/input.h"
@@ -594,6 +595,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.robust_images = options.robust_images;
         nvn.paced = !options.unpaced;
         nvn.present_interval = options.present_interval;
+        if (options.render_twice) nvn_render_twice_install();  // the hook on the game's main loop (nvn_window.cpp), before guest code runs
         nvn.shader_guard = options.shader_guard;
         nvn.shader_guard_dir = paths.local / "shaders-guard";
         nvn.screenshots = options.screenshots;

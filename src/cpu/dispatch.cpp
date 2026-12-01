@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 #include <utility>
 
+#include "cpu/dispatch_hook.h"
 #include "cpu/service_entries.h"
 #include "cpu/stop.h"
 
@@ -91,10 +93,32 @@ void runtime_entry_set(u32 index, GuestFn fn, const char* name) {
     g_runtime[index] = {fn, name};
 }
 
+namespace {
+u64 g_hook_site = 0;  // 0: no hook (no call is made from address 0)
+DispatchSiteHook g_site_hook = nullptr;
+}  // namespace
+
+void dispatch_set_site_hook(u64 site, DispatchSiteHook hook) {
+    g_site_hook = hook;
+    g_hook_site = hook ? site : 0;
+}
+
+u64 guest_module_base(const char* name) {
+    const GuestTables* t = g_tables;
+    if (!t) return 0;
+    for (size_t i = 0; i < t->module_count; ++i)
+        if (std::string_view(t->modules[i].name) == name) return t->modules[i].base;
+    return 0;
+}
+
 void dispatch_call(Context& c, u64 target, u64 site) {
     if (target == 0) guest_stop(c, StopReason::NullCall, site, target);
     const GuestFn fn = dispatch_find(target);
     if (!fn) guest_stop(c, StopReason::DispatchMiss, site, target);
+    if (site == g_hook_site) [[unlikely]] {
+        g_site_hook(c, target, fn);
+        return;
+    }
     fn(c);
 }
 

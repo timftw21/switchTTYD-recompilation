@@ -112,6 +112,8 @@ void nvn_report(JsonWriter& json) {
     json.key("nvn").begin_object();
     capture_snapshot();
     json.field("frames_presented", capture_frames()).field("flips", nvn_display_flips()).field("late_flips", nvn_display_late_flips());
+    if (nvn_options().present_interval) json.field("present_interval_forced", nvn_options().present_interval);
+    if (nvn_render_twice_passes()) json.key("render_twice").begin_object().field("render_only_passes", nvn_render_twice_passes()).field("task_runs_skipped", nvn_render_twice_skipped()).end_object();
     json.key("diagnostics").begin_object().field("counters_zero", nvn_options().zero_counters).field("deepest_call_commands_nesting", nvn_deepest_call());
     nvn_zeroed_counter_report(json);
     json.end_object();

@@ -876,3 +876,23 @@ Addresses are sdk offsets unless they name main.
   transforms (the approach of the N64 recompilations), or the frame-step
   constants of every system found and halved. Image interpolation is the
   fallback (a frame of latency, artifacts on the paper sprites and the UI).
+- **The update/draw split (2026-12-01).** The main loop main 0x2e6d5c runs
+  about 30 tasks per frame in priority order through their run method
+  (vtable slot 2, the call at main 0x2e6e54). Most are wrappers (main
+  0x2e7428) of a delegate whose thunk tail-calls the work. The render task is
+  main 0x30dcac. In order, it acquires the window texture (main 0x206b68),
+  sets up and waits on its syncs (main 0x1fe2xx, 0x1ff320), builds the
+  scene's draws with the gfx::ParallelManager workers (main 0x3492ac),
+  submits (main 0x204668) and presents (main 0x204714). In the user's
+  1,077-draw scene it takes ~9.4 ms of the ~13.6 ms main thread, ~6.3 ms of it
+  our NVN translation of the submit. The largest update task is main 0x2f2670
+  (~2.5 ms).
+- **The render task can run alone.** `run --present-interval 1
+  --render-twice` hooks the task call (dispatch site hook, cpu/dispatch_hook.h)
+  so that every other pass of the loop runs only the render task (the one
+  whose run presents). The game then presents at 60 fps at its normal speed:
+  transitions at presents 487 and 967, 8.3 s apart as at 30 fps. Each
+  render-only frame is bit-identical to the frame before it (frames 701 = 702
+  and 703 = 704; each update changes the picture, 45 to 47 dB). So drawing
+  advances nothing: the render-only pass is where an interpolated state can be
+  drawn.

@@ -116,6 +116,8 @@ commands:
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
                --present-interval <n>  an experiment for higher frame rates, never in accuracy runs: the window flips every n vblanks of 60 Hz (1 to 4)
                                 whatever interval the game set (it still reads back its own)
+               --render-twice   an experiment with --present-interval 1: every other pass of the game's main loop runs only its render task, so the
+                                game updates at 30 Hz and draws at 60 (the same state twice; the report's nvn.render_twice counts the passes)
                --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
                                 full: also each submitted command stream and the memory it references (src/graphics/capture.h);
                                 off: no summaries and no per-command counting (what ttyd does in play: the presents are only counted)
@@ -419,6 +421,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--unpaced") {
             run_options.unpaced = true;
+            continue;
+        }
+        if (arg == "--render-twice") {
+            run_options.render_twice = true;
             continue;
         }
         if (arg == "--vk-validation") {  // optional mode: core (the default), sync or gpu-av
