@@ -453,15 +453,11 @@ Cmd classify(std::string_view name) {
     return Cmd::Unknown;
 }
 
-Cmd kind_of(u32 opcode, std::string_view name) {
-    static std::vector<u8> table;
-    static std::mutex lock;
-    std::lock_guard guard(lock);
-    if (table.empty()) table.assign(kOpMax, 0xFF);
-    if (opcode < table.size() && table[opcode] != 0xFF) return static_cast<Cmd>(table[opcode]);
-    const Cmd kind = classify(name);
-    if (opcode < table.size()) table[opcode] = static_cast<u8>(kind);
-    return kind;
+// The kind of each opcode: the table is made from the command names once (static initialisation is thread safe), and a command costs one load. It took a mutex and, the first time an
+// opcode was seen, the string comparisons of classify, for every command. An opcode past the table is no command (name "?": Unknown).
+Cmd kind_of(u32 opcode) {
+    static const std::vector<Cmd> table = nvn_opcode_table<Cmd>(classify);
+    return opcode < table.size() ? table[opcode] : Cmd::Unknown;
 }
 
 // ---- a colour clear with a partial channel mask ----
@@ -1059,6 +1055,7 @@ VkCommandBuffer vk_queue_cb(VkQueueData& q) {
     if (slot.value) wait_timeline(q, slot.value, ~u64{0});
     vk_check(vkResetCommandBuffer(slot.cb, 0), "vkResetCommandBuffer");
     vk_draw_slot_reset(q, q.open_slot);  // what the command buffer's last use held (descriptor sets, the driver banks' memory) is free
+    vk_draw_state_invalidate(q);         // and a new command buffer holds no dynamic state, shader object or vertex buffer yet (vk_draw.cpp skips a call that repeats what it holds)
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_check(vkBeginCommandBuffer(slot.cb, &begin), "vkBeginCommandBuffer");
@@ -1143,7 +1140,7 @@ void vk_submit_end(Context&, NvnQueue& nq) {
 
 void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, const u32* at, u32 words) {
     VkQueueData& q = *nq.vk;
-    const Cmd kind = kind_of(opcode, name);
+    const Cmd kind = kind_of(opcode);
     // run --gpu-sync before-dispatch (and command): the work recorded so far is finished before a dispatch is recorded
     if (kind == Cmd::Dispatch && vk_diag_gpu_sync_before_dispatch() && q.cb) vk_queue_flush(q);
     // One submit of the game's can hold more draws than one command buffer has descriptor sets and bank memory for (a submit of more than 1,024 draws in the prologue stopped the

@@ -20,6 +20,8 @@
 
 namespace ttyd {
 
+std::atomic<u64> g_vk_texture_state_epoch{1};
+
 namespace {
 
 constexpr u32 kPoolShaderCode = 0x40, kPoolPhysical = 0x100;
@@ -258,6 +260,8 @@ u64 vk_counter(VkCounterId id) { return g_counters[id].load(std::memory_order_re
 const char* vk_counter_name(VkCounterId id) { return kCounterNames[id]; }
 
 VkPoolData& vk_pool_data(NvnPool& pool) {
+    // The common case takes no lock: the pool's data was found complete by an earlier call (below), and nothing but vk_pool_destroy takes it back (it clears this under the lock).
+    if (VkPoolData* ready = pool.vk_ready.load(std::memory_order_acquire)) return *ready;
     std::lock_guard lock(g_pool_lock);
     if (pool.virtual_pool) vk_stop("memory pool", "a virtual pool (sparse mappings) is used by a command: they are not implemented");
     if (pool.flags & kPoolPhysical) vk_stop("memory pool", "a physical pool is used by a command: they are not implemented");
@@ -266,6 +270,7 @@ VkPoolData& vk_pool_data(NvnPool& pool) {
         pool.vk->contents_pending = false;
         fill_device_pool(*pool.vk);
     }
+    pool.vk_ready.store(pool.vk, std::memory_order_release);
     return *pool.vk;
 }
 
@@ -298,6 +303,7 @@ void vk_pool_destroy(NvnPool& pool) {
         std::lock_guard lock(g_pool_lock);
         d = pool.vk;
         pool.vk = nullptr;
+        pool.vk_ready.store(nullptr, std::memory_order_release);
     }
     if (!d) return;
     vk_defer_destroy(d->use, [d] {
@@ -313,14 +319,21 @@ void vk_pool_destroy(NvnPool& pool) {
     }, "memory pool", pool.id);
 }
 
-VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what) {
+bool vk_resolve_if_mapped(u64 gpu_address, u64 size, const char* what, VkBufferRange& out) {
     NvnPool* pool = nvn_pool_at_gpu(gpu_address);
-    if (!pool) vk_stop(what, std::format("the GPU address 0x{:x} is in no memory pool ({})", gpu_address, nvn_describe_address(gpu_address)));
+    if (!pool) return false;
     if (vk_lifetime_on()) vk_lifetime_pool_resolved(*pool, gpu_address, size, what);  // run --lifetime-check: a finalized pool is a use after the end of its life
     const u64 offset = gpu_address - pool->gpu_base;
     if (offset + size > pool->size) vk_stop(what, std::format("the range 0x{:x}+0x{:x} runs past the end of its memory pool", gpu_address, size));
     VkPoolData& d = vk_pool_data(*pool);
-    return {d.buffer, offset, &d};
+    out = {d.buffer, offset, &d};
+    return true;
+}
+
+VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what) {
+    VkBufferRange range;
+    if (!vk_resolve_if_mapped(gpu_address, size, what, range)) vk_stop(what, std::format("the GPU address 0x{:x} is in no memory pool ({})", gpu_address, nvn_describe_address(gpu_address)));
+    return range;
 }
 
 u64 vk_write_version() { return g_write_version.load(std::memory_order_acquire); }
@@ -428,6 +441,7 @@ void vk_pool_gpu_write(const VkBufferRange& range, u64 size) {
     const u64 version = g_write_version.fetch_add(1, std::memory_order_acq_rel) + 1;
     const u64 last = (range.offset + size - 1) / kPage;  // vk_resolve checked the entire range
     std::fill(d.page_version.begin() + range.offset / kPage, d.page_version.begin() + last + 1, version);
+    g_vk_texture_state_epoch.fetch_add(1, std::memory_order_release);  // after the page versions: a reader of the new epoch sees them (vk_texture_needs_prepare)
 }
 
 bool vk_pool_written_since(const VkPoolData& d, u64 offset, u64 size, u64 version) {

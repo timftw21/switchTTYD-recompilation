@@ -19,6 +19,10 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at);
 void vk_draw_render_targets_set(VkQueueData& q);
 // A command buffer of the queue's ring is opened again: what it held (descriptor sets, the driver banks' memory) is free.
 void vk_draw_slot_reset(VkQueueData& q, u32 slot);
+// Forgets the dynamic state, shader objects and vertex buffers a draw last recorded into the queue's command buffer (vk_draw.cpp keeps them to skip a call that would record what the
+// command buffer holds). Called whenever a command buffer begins (vk_queue_cb), and by any code that records one of those into a game queue's command buffer other than emit_state and
+// vk_draw_command (none does today: every other vkCmd* in the back end is a compute bind, a push constant, a descriptor set, a barrier, a copy, a query or a clear).
+void vk_draw_state_invalidate(VkQueueData& q);
 // True when the open command buffer has no room for the per-stage descriptor sets and driver banks of one more draw or dispatch (2,048 sets, 8 MiB of banks per command
 // buffer): the caller submits it first, and the command goes into a new one.
 bool vk_draw_slot_full(VkQueueData& q);

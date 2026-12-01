@@ -112,6 +112,8 @@ struct VkImageRec {
 struct VkTexData {
     NvnTexture* texture = nullptr;
     VkImageRec* image = nullptr;  // made on first use
+    // The epoch (vk_texture_state_epoch) at which vk_texture_needs_prepare last found nothing to record for a texture in a device-local pool; 0: no such verdict (epochs start at 1).
+    std::atomic<u64> clean_epoch{0};
 };
 
 void vk_texture_init();
@@ -132,7 +134,9 @@ VkImageView vk_texture_view(NvnTexture& texture, const VkViewInfo& view);
 VkImageSubresourceRange vk_texture_range(NvnTexture& texture, const VkViewInfo& view);
 // The index of the view type a sampled view of the texture has in the global descriptor set (shader_translate.h: 0 1D, 1 2D, 2 2D array, 3 3D, 4 cube, 5 cube array).
 u32 vk_texture_view_class(NvnTexture& texture, const VkViewInfo& view);
-// Whether a use of the texture records anything (its layout, its zero fill, an upload): the draw ends its render pass only when one does.
+// Whether a use of the texture records anything (its layout, its zero fill, an upload): the draw ends its render pass only when one does. For a texture in a device-local pool a
+// "no" is remembered and answered again without looking at the image, the pool or its page versions until a prepare changes an image's state or a GPU write lands in a pool (see the
+// comment at the definition); a texture in a CPU-visible pool is looked at every time, because the CPU can write it at any moment and only the OS's write watch says so.
 bool vk_texture_needs_prepare(NvnTexture& texture, VkTexUse use);
 
 void vk_texture_report(JsonWriter& json);

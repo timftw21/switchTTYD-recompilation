@@ -61,12 +61,51 @@ struct GpuSpace {
 // its buffer goes when the GPU is done with it, and an address in it stops the run by name, so a longer use shows.
 constexpr u64 kRetirePresents = 3600;
 
+// The lookup of a pool by GPU address ran for every uniform, vertex and index buffer of every draw (a mutex and a std::map search, about twice per buffer). Each thread now keeps the
+// last few LIVE pools it found, and a lookup that lands in one of them takes no lock.
+//
+// What keeps the cache exact: g_pool_generation is bumped, under g_space.lock and after the change, by everything that changes which pools are live or where they are (a pool made, a pool
+// finalized, a retired pool freed). A thread's cache is valid for one generation only: it is emptied the first time the thread sees another, and it is filled only by the locked search, under
+// the lock, with the generation read there. So a cached entry is a pool that was live and at that range when the generation was current, and a lookup that finds the generation unchanged
+// finds what the locked search would have (a lookup that races a finalize is ordered before it, as under the lock; one that is ordered after it, by the game's own synchronization,
+// reads the bumped generation). A pool that is not live is never cached: an address in a finalized pool that still resolves (g_space.retiring) always takes the locked search, which counts
+// the lookup and the age of the pool exactly as before. A pool structure outlives its live period by kRetirePresents, so a pointer returned just after a finalize is still valid, as it was
+// when the lock was released before the caller used it.
+std::atomic<u64> g_pool_generation{1};
+struct PoolCache {
+    static constexpr u32 kEntries = 8;  // a draw's buffers sit in a handful of pools
+    struct Entry {
+        u64 base, size;
+        NvnPool* pool;
+    };
+    u64 generation = 0;
+    u32 count = 0, next = 0;
+    Entry entry[kEntries];
+};
+thread_local PoolCache t_pool_cache;
+
 }  // namespace
 
 NvnPool* nvn_pool_at_gpu(u64 gpu_address) {
+    PoolCache& cache = t_pool_cache;
+    if (cache.generation == g_pool_generation.load(std::memory_order_acquire))
+        for (u32 i = 0; i < cache.count; ++i)
+            if (gpu_address - cache.entry[i].base < cache.entry[i].size) return cache.entry[i].pool;  // unsigned: below the base is a miss too
     std::lock_guard lock(g_space.lock);
     auto it = g_space.pools.upper_bound(gpu_address);
-    if (it != g_space.pools.begin() && gpu_address < std::prev(it)->first + std::prev(it)->second->size) return std::prev(it)->second;
+    if (it != g_space.pools.begin() && gpu_address < std::prev(it)->first + std::prev(it)->second->size) {
+        NvnPool* pool = std::prev(it)->second;
+        const u64 generation = g_pool_generation.load(std::memory_order_relaxed);  // under the lock: what the search just saw
+        if (cache.generation != generation) {
+            cache.generation = generation;
+            cache.count = cache.next = 0;
+        }
+        PoolCache::Entry& slot = cache.entry[cache.next];
+        slot = {pool->gpu_base, pool->size, pool};
+        cache.next = (cache.next + 1) % PoolCache::kEntries;
+        cache.count = std::max(cache.count, cache.next == 0 ? PoolCache::kEntries : cache.next);
+        return pool;
+    }
     auto r = g_space.retiring.upper_bound(gpu_address);
     if (r == g_space.retiring.begin()) return nullptr;
     --r;
@@ -98,6 +137,7 @@ void nvn_pools_retire(u64 present) {
                 ++it;
             }
         }
+        if (!done.empty()) g_pool_generation.fetch_add(1, std::memory_order_release);  // a retired pool was never cached (only live ones are), but every change to the pools bumps it
     }
     for (NvnPool* pool : done) {
         vk_pool_destroy(*pool);  // when no queue uses it any more
@@ -188,6 +228,7 @@ NVN_FN(MemoryPoolInitialize) {
         const bool overlaps = (after != g_space.pools.end() && after->first < pool->gpu_base + size) || (after != g_space.pools.begin() && std::prev(after)->first + std::prev(after)->second->size > pool->gpu_base);
         if (overlaps) nvn_unsupported(c, __func__, "a memory pool whose Vulkan device address range overlaps another pool's");
         g_space.pools[pool->gpu_base] = pool;
+        g_pool_generation.fetch_add(1, std::memory_order_release);
         g_space.lowest = std::min(g_space.lowest, pool->gpu_base);
         g_space.highest = std::max(g_space.highest, pool->gpu_base + size);
         g_space.min_alignment = std::min<u64>(g_space.min_alignment, pool->gpu_base & -pool->gpu_base);
@@ -204,6 +245,7 @@ NVN_FN(MemoryPoolFinalize) {
     {
         std::lock_guard lock(g_space.lock);
         g_space.pools.erase(pool->gpu_base);
+        g_pool_generation.fetch_add(1, std::memory_order_release);  // every thread's cache of live pools is stale from here (nvn_pool_at_gpu)
         g_space.finalized.push_back({pool->id, pool->gpu_base, pool->size, pool->flags, pool->memory, pool->created_present, vk_diag_present_now(), c.x[30]});
         if (g_space.finalized.size() > 4096) g_space.finalized.erase(g_space.finalized.begin(), g_space.finalized.begin() + 1024);
         pool->finalized_by = c.x[30];

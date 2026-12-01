@@ -89,7 +89,17 @@ struct NvnDriverRegistrar {
 NvnCommandBuffer* nvn_command_buffer_at(u64 storage);
 u32 nvn_command_register(const char* name, const char* spec);  // the opcode of a command: the order they register in
 const char* nvn_command_name(u32 opcode);
+std::string_view nvn_command_name_view(u32 opcode);  // the same name, measured once at registration: what the per-command paths use
+u32 nvn_command_count();                             // the commands registered: their opcodes are 0 to count - 1 (every one registers before main)
 u32 nvn_command_find(std::string_view name);  // the opcode of a command by name, or kOpEnd when there is none
+// A table indexed by opcode, made from the command names: `kind_of_name(name)` for each registered command, `unknown` for any other opcode (a name of "?"). The paths that run for every
+// command (the walk, the Vulkan back end) make theirs once, in a static, instead of comparing the name with strings per command.
+template <class T, class Classify>
+std::vector<T> nvn_opcode_table(Classify&& kind_of_name) {
+    std::vector<T> table(nvn_command_count());
+    for (u32 opcode = 0; opcode < table.size(); ++opcode) table[opcode] = kind_of_name(nvn_command_name_view(opcode));
+    return table;
+}
 void record_command(Context& c, u32 opcode, const char* spec);
 void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle);
 u32 nvn_deepest_call();            // the deepest nesting of CallCommands a submit walked (1: a submitted recording called others, which called none)

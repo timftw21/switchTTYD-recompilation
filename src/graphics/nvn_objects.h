@@ -52,6 +52,9 @@ struct NvnPool : NvnHeader {
     bool virtual_pool = false;
     u64 device = 0;   // the game's device storage
     VkPoolData* vk = nullptr;  // the pool's Vulkan buffer (vk_resources.cpp); null until it is needed for a pool without one
+    // `vk` once vk_pool_data has found it complete (made, its contents in place): what a command's lookup reads without taking vk_resources.cpp's lock. Stored under the lock, cleared by
+    // vk_pool_destroy; null before a command first uses the pool.
+    std::atomic<VkPoolData*> vk_ready{nullptr};
 };
 
 struct NvnBuffer : NvnHeader {

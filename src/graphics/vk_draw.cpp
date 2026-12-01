@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <span>
+#include <type_traits>
 #include <unordered_map>
 
 #include "common/json.h"
@@ -71,6 +72,7 @@ constexpr u32 kOverflowSlots = 1024;     // the larger ones (a sampler id, say) 
 
 struct Stats {
     std::atomic<u64> draws{0}, indexed{0}, instanced{0}, dispatches{0}, skipped_empty{0}, state_commands{0};
+    std::atomic<u64> dynamic_calls_made{0}, dynamic_calls_skipped{0};  // dynamic state, shader object and vertex buffer calls a draw made, and the ones it skipped as the command buffer held them already
     std::atomic<u64> nonzero_base_vertex{0}, nonzero_base_instance{0}, texture_descriptor_writes{0}, slots_of_recreated_textures{0}, descriptor_class_changes{0}, sampler_creates{0}, set_allocations{0}, render_passes_split_for_textures{0}, descriptor_waits{0};
     // the values the game's state commands carry, by field
     std::atomic<u64> small_values[kStateFieldCount][kSmallValues] = {};
@@ -120,8 +122,103 @@ struct SlotData {
     u64 bound_value = 0;
 };
 
+// ---- the dynamic state the open command buffer holds ----------------------------------------------------------------------------------------
+//
+// A draw used to record every dynamic state (about forty vkCmdSet* calls), the five shader objects and the vertex buffers whether or not the game had changed any of them since
+// the draw before: 2.6 ms of a frame of 1,077 draws. The arguments of the last call of each kind that was recorded into the open command buffer are kept here, and a call whose
+// arguments equal them is not made.
+//
+// Why a skipped call changes nothing: Vulkan keeps a dynamic state value, a bound shader object and a bound vertex buffer in the command buffer until a command replaces it, through
+// draws, rendering scopes (vkCmdBeginRendering and vkCmdEndRendering, vkCmdClearAttachments), barriers, copies, queries, and the compute work this back end records between draws
+// (a compute pipeline or compute shader object replaces the compute stage's binding only, which is not touched here). So at any draw the command buffer holds the last value recorded
+// into it, and a call with that value is a no-op. Only emit_state and vk_draw_command record these (every other vkCmd* in src/graphics and src/ui is a compute bind, a push constant,
+// a descriptor set bind or work that reads no dynamic state; push constants, descriptor sets and the index buffer are bound at every draw as before). The shadow is therefore
+// empty whenever a command buffer begins (vk_draw_state_invalidate, from vk_queue_cb) and it also remembers the timeline value of the command buffer it describes: a draw that finds
+// another value starts it empty, so that a path that opens command buffers some other way cannot leave a stale one.
+//
+// The comparison is bytewise (a float -0.0 differs from 0.0, as the two are different arguments); an argument made of several values is compared as the whole it was passed as.
+template <class T>
+struct Last {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T value{};
+    bool known = false;
+    // True when `now` is not what the command buffer holds (the call is to be made); the shadow takes it.
+    bool changed(const T& now) {
+        if (known && std::memcmp(&value, &now, sizeof(T)) == 0) return false;
+        value = now;
+        known = true;
+        return true;
+    }
+};
+// The same for a call that takes a count and an array of that many elements: the first `n` are compared.
+template <class T, u32 N>
+struct LastArray {
+    static_assert(std::is_trivially_copyable_v<T>);
+    std::array<T, N> value{};
+    u32 count = 0;
+    bool known = false;
+    bool changed(const T* now, u32 n) {
+        if (known && n == count && std::memcmp(value.data(), now, n * sizeof(T)) == 0) return false;
+        std::memcpy(value.data(), now, n * sizeof(T));
+        count = n;
+        known = true;
+        return true;
+    }
+};
+
+// A vertex input binding or attribute as emit_state builds it, without the structure type and chain pointer that never vary (those structures have padding, so they cannot be compared bytewise).
+struct VertexBindingKey {
+    u32 binding, stride, rate, divisor;
+};
+struct VertexAttributeKey {
+    u32 location, binding, format, offset;
+};
+struct VertexBufferKey {
+    VkBuffer buffer;
+    VkDeviceSize offset, size;
+};
+static_assert(sizeof(VertexBindingKey) == 16 && sizeof(VertexAttributeKey) == 16 && sizeof(VertexBufferKey) == 24);
+
+struct DynamicShadow {
+    u64 value = 0;  // the timeline value of the command buffer this describes (0: none)
+    // rasterization
+    Last<VkBool32> rasterizer_discard, depth_clamp, depth_bias_enable, alpha_to_coverage, primitive_restart;
+    Last<VkCullModeFlags> cull;
+    Last<VkFrontFace> front_face;
+    Last<VkPrimitiveTopology> topology;
+    Last<VkPolygonMode> polygon_mode;
+    Last<u32> constants;  // the states that never vary (depth clip range, alpha to one, provoking vertex): recorded once per command buffer
+    Last<std::array<float, 3>> depth_bias;
+    Last<float> line_width;
+    Last<VkSampleCountFlagBits> samples;
+    Last<std::array<u32, 2>> sample_mask;  // the samples and the mask, the arguments of vkCmdSetSampleMaskEXT
+    // depth and stencil
+    Last<VkBool32> depth_test, depth_write, depth_bounds_test, stencil_test;
+    Last<VkCompareOp> depth_compare;
+    Last<std::array<float, 2>> depth_bounds;
+    Last<std::array<u32, 4>> stencil_op[2];  // by face: fail, pass, depth fail, compare
+    Last<u32> stencil_compare_mask[2], stencil_write_mask[2], stencil_reference[2];
+    // colour blending, the first `count` attachments
+    LastArray<VkBool32, 8> blend_enable;
+    LastArray<VkColorBlendEquationEXT, 8> blend_equation;
+    LastArray<VkColorComponentFlags, 8> color_write_mask;
+    Last<VkBool32> logic_op_enable;
+    Last<VkLogicOp> logic_op;
+    Last<std::array<float, 4>> blend_constants;
+    // viewports, scissors, vertex input and buffers
+    LastArray<VkViewport, 16> viewports;
+    LastArray<VkRect2D, 16> scissors;
+    LastArray<VertexBindingKey, 32> vertex_bindings;
+    LastArray<VertexAttributeKey, 64> vertex_attributes;
+    Last<VertexBufferKey> vertex_buffer[32];
+    // tessellation and the shader objects
+    Last<u32> patch_control_points, tessellation_domain_origin;
+    Last<std::array<VkShaderEXT, 5>> shaders;  // vertex, tessellation control, tessellation evaluation, geometry, fragment
+};
+
 struct QueueDraw {
     SlotData slot[kCommandRing];
+    DynamicShadow shadow;
 };
 
 // An entry of the global arrays remembers the last command buffer that used it (its queue and timeline value): the entry is rewritten only after that one has finished (settle_entry).
@@ -253,6 +350,16 @@ Globals& globals() {
 QueueDraw& queue_draw(VkQueueData& q) {
     if (!q.draw_data) q.draw_data = new QueueDraw();
     return *static_cast<QueueDraw*>(q.draw_data);
+}
+
+// The shadow of the command buffer a draw records into (`value` is its timeline value): empty unless it was last used for this very command buffer.
+DynamicShadow& dynamic_shadow(VkQueueData& q, u64 value) {
+    DynamicShadow& shadow = queue_draw(q).shadow;
+    if (shadow.value != value) {
+        shadow = DynamicShadow{};
+        shadow.value = value;
+    }
+    return shadow;
 }
 
 SlotData& slot_data(VkQueueData& q) {
@@ -1100,10 +1207,10 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
             const BufferRange& u = binding.uniform[bank - 3];
             if (u.bound && u.size && (row.banks & (1u << bank))) {  // only the banks the stage reads
                 const u64 range_size = std::min<u64>(u.size, g.max_uniform_range);
-                if (!nvn_pool_at_gpu(u.address))
+                VkBufferRange range;  // one pool lookup for the stop and the range
+                if (!vk_resolve_if_mapped(u.address, range_size, "BindUniformBuffer", range))
                     vk_stop("BindUniformBuffer", std::format("stage {} ({}) reads bank c{} (uniform buffer {}), bound at 0x{:x}+0x{:x} at present {}, and that address is in no memory pool ({})", row.hash.substr(0, 12),
                                                              shader_kind_name(row.kind), bank, bank - 3, u.address, u.size, vk_diag_present_now(), nvn_describe_address(u.address)));
-                const VkBufferRange range = vk_resolve(u.address, range_size, "BindUniformBuffer");
                 if (range.offset % g.min_uniform_alignment != 0) vk_stop("draw", std::format("uniform buffer {} of stage {} is at pool offset 0x{:x}, not a multiple of the device's {}-byte uniform buffer alignment", bank - 3, nvn_stage, range.offset, g.min_uniform_alignment));
                 gpu_use_note(range.pool->use, q, value);
                 info = {range.buffer, range.offset, range_size};
@@ -1167,7 +1274,31 @@ bool vk_origin_lower_left() { return device_word(0) == 0; }
 
 namespace {
 
-void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, const DrawInfo& draw, const ShaderRow& vertex, const VertexFormats& formats) {
+// What a draw's recording of dynamic state did: the calls made and the ones skipped because the command buffer held their arguments already (DynamicShadow).
+struct CallTally {
+    u32 made = 0, skipped = 0;
+};
+// Calls `call` when `now` is not what the command buffer holds for this state, and tallies which.
+template <class T, class Call>
+void set_if_changed(CallTally& tally, Last<T>& last, const T& now, Call&& call) {
+    if (last.changed(now)) {
+        call();
+        ++tally.made;
+    } else {
+        ++tally.skipped;
+    }
+}
+template <class T, u32 N, class Call>
+void set_array_if_changed(CallTally& tally, LastArray<T, N>& last, const T* now, u32 n, Call&& call) {
+    if (last.changed(now, n)) {
+        call();
+        ++tally.made;
+    } else {
+        ++tally.skipped;
+    }
+}
+
+void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow, CallTally& tally, DrawState& d, const DrawInfo& draw, const ShaderRow& vertex, const VertexFormats& formats) {
     (void)c;
     RecordState& r = *q.record;
     const u32 colors = static_cast<u32>(r.colors.size());
@@ -1183,34 +1314,45 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
     VkPrimitiveTopology topology;
     if (!nvn::topology(draw.mode, topology)) vk_stop("draw", std::format("a draw with the NVN primitive {} (Vulkan has no line loop, quads or polygon)", draw.mode));
     note_value(StateField::DrawPrimitive, draw.mode);
-    vkCmdSetRasterizerDiscardEnable(cb, d.rasterizer_discard ? VK_TRUE : VK_FALSE);
-    vkCmdSetCullMode(cb, cull);
+    set_if_changed(tally, shadow.rasterizer_discard, d.rasterizer_discard ? VK_TRUE : VK_FALSE, [&] { vkCmdSetRasterizerDiscardEnable(cb, d.rasterizer_discard ? VK_TRUE : VK_FALSE); });
+    set_if_changed(tally, shadow.cull, cull, [&] { vkCmdSetCullMode(cb, cull); });
     // NVN's winding is the window's: with the lower-left origin (the default) it is GL's, which is Vulkan's other sense (see the viewport below)
-    vkCmdSetFrontFace(cb, ((bits(polygon, 2, 1) != 0) != vk_origin_lower_left()) != nvn_options().debug_flip_front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-    vkCmdSetPrimitiveTopology(cb, topology);
-    vkCmdSetPolygonModeEXT(cb, fill);
-    vkCmdSetDepthClampEnableEXT(cb, d.depth_clamp ? VK_TRUE : VK_FALSE);
-    vkCmdSetDepthClipEnableEXT(cb, d.depth_clamp ? VK_FALSE : VK_TRUE);
-    vkCmdSetDepthClipNegativeOneToOneEXT(cb, VK_FALSE);  // the depth mode is NEAR_IS_ZERO (checked below): clip depth is 0 to w, Vulkan's own
-    vkCmdSetAlphaToOneEnableEXT(cb, VK_FALSE);           // NVN has no alpha-to-one
-    vkCmdSetProvokingVertexModeEXT(cb, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+    const VkFrontFace front_face = ((bits(polygon, 2, 1) != 0) != vk_origin_lower_left()) != nvn_options().debug_flip_front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    set_if_changed(tally, shadow.front_face, front_face, [&] { vkCmdSetFrontFace(cb, front_face); });
+    set_if_changed(tally, shadow.topology, topology, [&] { vkCmdSetPrimitiveTopology(cb, topology); });
+    set_if_changed(tally, shadow.polygon_mode, fill, [&] { vkCmdSetPolygonModeEXT(cb, fill); });
+    // the clamp and the clip are one state of the game's (depth clamp on means clip off), so one shadow holds both
+    const VkBool32 depth_clamp = d.depth_clamp ? VK_TRUE : VK_FALSE;
+    set_if_changed(tally, shadow.depth_clamp, depth_clamp, [&] {
+        vkCmdSetDepthClampEnableEXT(cb, depth_clamp);
+        vkCmdSetDepthClipEnableEXT(cb, d.depth_clamp ? VK_FALSE : VK_TRUE);
+    });
+    // never varies: the depth mode is NEAR_IS_ZERO (checked below): clip depth is 0 to w, Vulkan's own; NVN has no alpha-to-one; the provoking vertex is the last
+    set_if_changed(tally, shadow.constants, 1u, [&] {
+        vkCmdSetDepthClipNegativeOneToOneEXT(cb, VK_FALSE);
+        vkCmdSetAlphaToOneEnableEXT(cb, VK_FALSE);
+        vkCmdSetProvokingVertexModeEXT(cb, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+    });
     {
         const u32 enables = bits(polygon, 15, 4);
         const u32 want = fill == VK_POLYGON_MODE_POINT ? 1u : (fill == VK_POLYGON_MODE_LINE ? 2u : 4u);
         note_value(StateField::PolygonOffsetEnables, enables);
-        vkCmdSetDepthBiasEnable(cb, (enables & want) ? VK_TRUE : VK_FALSE);
-        vkCmdSetDepthBias(cb, d.polygon_offset_units, d.polygon_offset_clamp, d.polygon_offset_factor);
+        const VkBool32 bias_enable = (enables & want) ? VK_TRUE : VK_FALSE;
+        set_if_changed(tally, shadow.depth_bias_enable, bias_enable, [&] { vkCmdSetDepthBiasEnable(cb, bias_enable); });
+        const std::array<float, 3> bias = {d.polygon_offset_units, d.polygon_offset_clamp, d.polygon_offset_factor};
+        set_if_changed(tally, shadow.depth_bias, bias, [&] { vkCmdSetDepthBias(cb, bias[0], bias[1], bias[2]); });
     }
-    vkCmdSetLineWidth(cb, d.line_width);
+    set_if_changed(tally, shadow.line_width, d.line_width, [&] { vkCmdSetLineWidth(cb, d.line_width); });
     // the samples are the targets' (the multisample state's own counts say the same when the game is right)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     for (const Target& t : r.colors)
         if (t.texture) samples = vk_texture_image(*t.texture).samples;
     if (r.depth.texture) samples = vk_texture_image(*r.depth.texture).samples;
-    vkCmdSetRasterizationSamplesEXT(cb, samples);
+    set_if_changed(tally, shadow.samples, samples, [&] { vkCmdSetRasterizationSamplesEXT(cb, samples); });
     const VkSampleMask mask = d.sample_mask;
-    vkCmdSetSampleMaskEXT(cb, samples, &mask);
-    vkCmdSetAlphaToCoverageEnableEXT(cb, d.multisample_set && bits(d.multisample[0], 1, 1) ? VK_TRUE : VK_FALSE);
+    set_if_changed(tally, shadow.sample_mask, std::array<u32, 2>{static_cast<u32>(samples), mask}, [&] { vkCmdSetSampleMaskEXT(cb, samples, &mask); });
+    const VkBool32 alpha_to_coverage = d.multisample_set && bits(d.multisample[0], 1, 1) ? VK_TRUE : VK_FALSE;
+    set_if_changed(tally, shadow.alpha_to_coverage, alpha_to_coverage, [&] { vkCmdSetAlphaToCoverageEnableEXT(cb, alpha_to_coverage); });
     // ---- depth and stencil
     VkCompareOp depth_func;
     if (!nvn::compare_op(bits(d.depth_stencil[0], 4, 4), depth_func)) vk_stop("draw", std::format("an NVN depth func of {}", bits(d.depth_stencil[0], 4, 4)));
@@ -1218,12 +1360,15 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
     note_value(StateField::DepthWriteEnable, bits(d.depth_stencil[0], 1, 1));
     note_value(StateField::DepthFunc, bits(d.depth_stencil[0], 4, 4));
     note_value(StateField::StencilTestEnable, bits(d.depth_stencil[0], 2, 1));
-    vkCmdSetDepthTestEnable(cb, bits(d.depth_stencil[0], 0, 1) ? VK_TRUE : VK_FALSE);
-    vkCmdSetDepthWriteEnable(cb, bits(d.depth_stencil[0], 1, 1) ? VK_TRUE : VK_FALSE);
-    vkCmdSetDepthCompareOp(cb, depth_func);
-    vkCmdSetDepthBoundsTestEnable(cb, d.depth_bounds_enable ? VK_TRUE : VK_FALSE);
-    vkCmdSetDepthBounds(cb, d.depth_bounds[0], d.depth_bounds[1]);
-    vkCmdSetStencilTestEnable(cb, bits(d.depth_stencil[0], 2, 1) ? VK_TRUE : VK_FALSE);
+    const VkBool32 depth_test = bits(d.depth_stencil[0], 0, 1) ? VK_TRUE : VK_FALSE, depth_write = bits(d.depth_stencil[0], 1, 1) ? VK_TRUE : VK_FALSE;
+    set_if_changed(tally, shadow.depth_test, depth_test, [&] { vkCmdSetDepthTestEnable(cb, depth_test); });
+    set_if_changed(tally, shadow.depth_write, depth_write, [&] { vkCmdSetDepthWriteEnable(cb, depth_write); });
+    set_if_changed(tally, shadow.depth_compare, depth_func, [&] { vkCmdSetDepthCompareOp(cb, depth_func); });
+    const VkBool32 bounds_test = d.depth_bounds_enable ? VK_TRUE : VK_FALSE;
+    set_if_changed(tally, shadow.depth_bounds_test, bounds_test, [&] { vkCmdSetDepthBoundsTestEnable(cb, bounds_test); });
+    set_if_changed(tally, shadow.depth_bounds, std::array<float, 2>{d.depth_bounds[0], d.depth_bounds[1]}, [&] { vkCmdSetDepthBounds(cb, d.depth_bounds[0], d.depth_bounds[1]); });
+    const VkBool32 stencil_test = bits(d.depth_stencil[0], 2, 1) ? VK_TRUE : VK_FALSE;
+    set_if_changed(tally, shadow.stencil_test, stencil_test, [&] { vkCmdSetStencilTestEnable(cb, stencil_test); });
     for (u32 face = 0; face < 2; ++face) {
         const u32 w1 = d.depth_stencil[1];
         const u32 shift = face == 0 ? 0 : 16;
@@ -1232,10 +1377,11 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
         if (!nvn::compare_op(bits(w1, shift, 4), func) || !nvn::stencil_op(bits(w1, shift + 4, 4), fail) || !nvn::stencil_op(bits(w1, shift + 8, 4), pass) || !nvn::stencil_op(bits(w1, shift + 12, 4), depth_fail))
             vk_stop("draw", std::format("an NVN stencil func or op in 0x{:08x}", w1));
         const VkStencilFaceFlags faces = face == 0 ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_BACK_BIT;
-        vkCmdSetStencilOp(cb, faces, fail, pass, depth_fail, func);
-        vkCmdSetStencilCompareMask(cb, faces, d.stencil_value_mask[face]);
-        vkCmdSetStencilWriteMask(cb, faces, d.stencil_write_mask[face]);
-        vkCmdSetStencilReference(cb, faces, d.stencil_ref[face]);
+        set_if_changed(tally, shadow.stencil_op[face], std::array<u32, 4>{static_cast<u32>(fail), static_cast<u32>(pass), static_cast<u32>(depth_fail), static_cast<u32>(func)},
+                       [&] { vkCmdSetStencilOp(cb, faces, fail, pass, depth_fail, func); });
+        set_if_changed(tally, shadow.stencil_compare_mask[face], d.stencil_value_mask[face], [&] { vkCmdSetStencilCompareMask(cb, faces, d.stencil_value_mask[face]); });
+        set_if_changed(tally, shadow.stencil_write_mask[face], d.stencil_write_mask[face], [&] { vkCmdSetStencilWriteMask(cb, faces, d.stencil_write_mask[face]); });
+        set_if_changed(tally, shadow.stencil_reference[face], d.stencil_ref[face], [&] { vkCmdSetStencilReference(cb, faces, d.stencil_ref[face]); });
     }
     // ---- colour blending, per attachment
     if (colors) {
@@ -1270,17 +1416,18 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
             write[i] = ((nibble & 1) ? VK_COLOR_COMPONENT_R_BIT : 0) | ((nibble & 2) ? VK_COLOR_COMPONENT_G_BIT : 0) | ((nibble & 4) ? VK_COLOR_COMPONENT_B_BIT : 0) | ((nibble & 8) ? VK_COLOR_COMPONENT_A_BIT : 0);
         }
         const u32 n = std::min(colors, 8u);
-        vkCmdSetColorBlendEnableEXT(cb, 0, n, enable.data());
-        vkCmdSetColorBlendEquationEXT(cb, 0, n, equation.data());
-        vkCmdSetColorWriteMaskEXT(cb, 0, n, write.data());
+        set_array_if_changed(tally, shadow.blend_enable, enable.data(), n, [&] { vkCmdSetColorBlendEnableEXT(cb, 0, n, enable.data()); });
+        set_array_if_changed(tally, shadow.blend_equation, equation.data(), n, [&] { vkCmdSetColorBlendEquationEXT(cb, 0, n, equation.data()); });
+        set_array_if_changed(tally, shadow.color_write_mask, write.data(), n, [&] { vkCmdSetColorWriteMaskEXT(cb, 0, n, write.data()); });
     }
     const u32 logic = bits(d.color_state, 16, 8);
     VkLogicOp logic_op;
     if (!nvn::logic_op(logic, logic_op)) vk_stop("draw", std::format("an NVN logic op of {}", logic));
     note_value(StateField::LogicOp, logic);
-    vkCmdSetLogicOpEnableEXT(cb, logic != 3 ? VK_TRUE : VK_FALSE);
-    vkCmdSetLogicOpEXT(cb, logic_op);
-    vkCmdSetBlendConstants(cb, d.blend_color);
+    const VkBool32 logic_enable = logic != 3 ? VK_TRUE : VK_FALSE;
+    set_if_changed(tally, shadow.logic_op_enable, logic_enable, [&] { vkCmdSetLogicOpEnableEXT(cb, logic_enable); });
+    set_if_changed(tally, shadow.logic_op, logic_op, [&] { vkCmdSetLogicOpEXT(cb, logic_op); });
+    set_if_changed(tally, shadow.blend_constants, std::array<float, 4>{d.blend_color[0], d.blend_color[1], d.blend_color[2], d.blend_color[3]}, [&] { vkCmdSetBlendConstants(cb, d.blend_color); });
     // ---- viewports and scissors. The window origin is the device's: NVN's default (the game leaves it) is the lower left, where window y runs up from row 0 of the render target's
     // memory, which is Vulkan's own mapping of NDC y = -1 to row 0, so the viewport and the scissors need no change. What does change is the winding (GL's counter-clockwise, in
     // coordinates that run up, is Vulkan's clockwise, which computes its area with the other sign) and the display: a window with a lower-left origin is shown flipped
@@ -1289,19 +1436,19 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
     note_value(StateField::DeviceDepthMode, device_word(4));
     if (device_word(4) != 1) vk_stop("draw", std::format("the depth mode is {}: only NEAR_IS_ZERO (1) is built (the game sets it at start)", device_word(4)));
     const u32 count = std::max(d.viewport_count, 1u);
-    std::array<VkViewport, 16> viewports{};
-    std::array<VkRect2D, 16> scissors{};
+    std::array<VkViewport, 16> viewports;  // the first `count` are set below; the rest are never read
+    std::array<VkRect2D, 16> scissors;
     for (u32 i = 0; i < count && i < 16; ++i) {
         const float near_depth = d.depth_range[i][0], far_depth = d.depth_range[i][1];
         viewports[i] = {d.viewport[i][0], d.viewport[i][1], d.viewport[i][2], d.viewport[i][3], near_depth, far_depth};
         const s32 x = std::max(d.scissor[i][0], 0), y = std::max(d.scissor[i][1], 0);
         scissors[i] = {{x, y}, {static_cast<u32>(std::max(d.scissor[i][2] - (x - d.scissor[i][0]), 0)), static_cast<u32>(std::max(d.scissor[i][3] - (y - d.scissor[i][1]), 0))}};
     }
-    vkCmdSetViewportWithCount(cb, count, viewports.data());
-    vkCmdSetScissorWithCount(cb, count, scissors.data());
+    set_array_if_changed(tally, shadow.viewports, viewports.data(), std::min(count, 16u), [&] { vkCmdSetViewportWithCount(cb, count, viewports.data()); });
+    set_array_if_changed(tally, shadow.scissors, scissors.data(), std::min(count, 16u), [&] { vkCmdSetScissorWithCount(cb, count, scissors.data()); });
     // ---- vertex input
-    std::array<VkVertexInputBindingDescription2EXT, 32> bindings{};
-    std::array<VkVertexInputAttributeDescription2EXT, 64> attributes{};
+    std::array<VkVertexInputBindingDescription2EXT, 32> bindings;  // the first binding_count and attribute_count are set below; the rest are never read
+    std::array<VkVertexInputAttributeDescription2EXT, 64> attributes;
     u32 binding_count = 0, attribute_count = 0;
     std::array<bool, 32> binding_seen{};
     for (u32 i = 0; i < 32; ++i)
@@ -1336,7 +1483,21 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
         note_value(StateField::VertexStreamDivisor, st.divisor);
         if (s != fallback && st.divisor > 1) vk_stop("draw", std::format("vertex stream {} has the instance divisor {}: only 0 and 1 are built", s, st.divisor));
     }
-    vkCmdSetVertexInputEXT(cb, binding_count, bindings.data(), attribute_count, attributes.data());
+    {
+        // the arguments of the call, compared without the structure types and chain pointers (which never vary, and whose structures have padding)
+        std::array<VertexBindingKey, 32> binding_keys;
+        std::array<VertexAttributeKey, 64> attribute_keys;
+        for (u32 i = 0; i < binding_count; ++i) binding_keys[i] = {bindings[i].binding, bindings[i].stride, static_cast<u32>(bindings[i].inputRate), bindings[i].divisor};
+        for (u32 i = 0; i < attribute_count; ++i) attribute_keys[i] = {attributes[i].location, attributes[i].binding, static_cast<u32>(attributes[i].format), attributes[i].offset};
+        const bool bindings_changed = shadow.vertex_bindings.changed(binding_keys.data(), binding_count);  // both are taken: neither comparison may skip the other's update
+        const bool attributes_changed = shadow.vertex_attributes.changed(attribute_keys.data(), attribute_count);
+        if (bindings_changed || attributes_changed) {
+            vkCmdSetVertexInputEXT(cb, binding_count, bindings.data(), attribute_count, attributes.data());
+            ++tally.made;
+        } else {
+            ++tally.skipped;
+        }
+    }
     for (u32 b = 0; b < binding_count; ++b) {
         const u32 s = bindings[b].binding;
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -1351,12 +1512,12 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DrawState& d, co
             offset = range.offset;
             size = d.vertex_buffer[s].size;
         }
-        vkCmdBindVertexBuffers2(cb, s, 1, &buffer, &offset, &size, nullptr);
+        set_if_changed(tally, shadow.vertex_buffer[s], VertexBufferKey{buffer, offset, size}, [&] { vkCmdBindVertexBuffers2(cb, s, 1, &buffer, &offset, &size, nullptr); });
     }
     const bool restart = d.primitive_restart && draw.indexed;
     if (restart && d.primitive_restart_index != UINT32_MAX && !(draw.index_type == 1 && d.primitive_restart_index == UINT16_MAX))
         vk_stop("draw", std::format("primitive restart marker 0x{:x} is unsupported for NVN index type {}", d.primitive_restart_index, draw.index_type));
-    vkCmdSetPrimitiveRestartEnable(cb, restart);
+    set_if_changed(tally, shadow.primitive_restart, restart ? VK_TRUE : VK_FALSE, [&] { vkCmdSetPrimitiveRestartEnable(cb, restart); });
 }
 
 }  // namespace
@@ -1390,15 +1551,11 @@ S classify_state(std::string_view name) {
     return it == table.end() ? S::None : it->second;
 }
 
-// The kind of each opcode, found by name the first time it is seen. One byte per opcode, 0 for "not yet" and the kind + 1 after, so the lookup takes no lock (it ran for every state
-// command under a mutex); two threads that classify the same opcode store the same byte.
-S state_kind(u32 opcode, std::string_view name) {
-    static std::atomic<u8> cache[kOpMax];
-    if (opcode < kOpMax)
-        if (const u8 seen = cache[opcode].load(std::memory_order_relaxed)) return static_cast<S>(seen - 1);
-    const S kind = classify_state(name);
-    if (opcode < kOpMax) cache[opcode].store(static_cast<u8>(static_cast<u8>(kind) + 1), std::memory_order_relaxed);
-    return kind;
+// The kind of each opcode, from the table made once from the command names (static initialisation is thread safe): a state command costs one load, and no name is compared. An opcode
+// past the table is no command (name "?": None, which stops the run by name in vk_state_command).
+S state_kind(u32 opcode) {
+    static const std::vector<S> table = nvn_opcode_table<S>(classify_state);
+    return opcode < table.size() ? table[opcode] : S::None;
 }
 
 u64 u64_of(const u32* words) { return u64{words[0]} | (u64{words[1]} << 32); }
@@ -1419,7 +1576,7 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
     (void)c;
     (void)words;
     DrawState& d = q.record->draw;
-    const S kind = state_kind(opcode, name);
+    const S kind = state_kind(opcode);
     bump(stats().state_commands);
     switch (kind) {
         case S::None: vk_stop("command", std::format("nvnCommandBuffer{} is state this back end does not record yet", name));
@@ -1655,6 +1812,24 @@ void note_textures(VkDiagCommand& note, DrawState& d, u32 nvn_stage, const Shade
         for (u32 i = 0; i < note.stage_storage_count[which]; ++i) seen |= note.stage_storage[which][i].index == slot;
         if (!seen) note.stage_storage[which][note.stage_storage_count[which]++] = {slot, b.storage[slot].address, b.storage[slot].size};
     }
+}
+
+// Which Draw* command an opcode is, from the table made once from the command names. Any other command that vk_command sends here (one named Draw... that is not built) is NotBuilt, which
+// stops the run by name.
+enum class DrawKind : u8 { NotBuilt, Arrays, ArraysInstanced, Elements, ElementsBaseVertex, ElementsInstanced };
+
+DrawKind draw_kind_of_name(std::string_view name) {
+    if (name == "DrawArrays") return DrawKind::Arrays;
+    if (name == "DrawArraysInstanced") return DrawKind::ArraysInstanced;
+    if (name == "DrawElements") return DrawKind::Elements;
+    if (name == "DrawElementsBaseVertex") return DrawKind::ElementsBaseVertex;
+    if (name == "DrawElementsInstanced") return DrawKind::ElementsInstanced;
+    return DrawKind::NotBuilt;
+}
+
+DrawKind draw_kind(u32 opcode) {
+    static const std::vector<DrawKind> table = nvn_opcode_table<DrawKind>(draw_kind_of_name);
+    return opcode < table.size() ? table[opcode] : DrawKind::NotBuilt;
 }
 
 const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {
@@ -1927,7 +2102,6 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
 }  // namespace
 
 void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words) {
-    (void)opcode;
     (void)words;
     if (nvn_options().selftest) {  // a self-test's draws have no program: counted, not executed
         vk_count(kVcDrawsNotRendered);
@@ -1935,29 +2109,35 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     }
     DrawState& d = q.record->draw;
     DrawInfo draw;
-    if (name == "DrawArrays") {
-        draw.mode = at[1];
-        draw.first = at[2];
-        draw.count = at[3];
-    } else if (name == "DrawArraysInstanced") {
-        draw.mode = at[1];
-        draw.first = at[2];
-        draw.count = at[3];
-        draw.base_instance = at[4];
-        draw.instance_count = at[5];
-    } else if (name == "DrawElements" || name == "DrawElementsBaseVertex" || name == "DrawElementsInstanced") {
-        draw.indexed = true;
-        draw.mode = at[1];
-        draw.index_type = at[2];
-        draw.count = at[3];
-        draw.index_address = u64_of(at + 4);
-        if (name != "DrawElements") draw.base_vertex = static_cast<s32>(at[6]);
-        if (name == "DrawElementsInstanced") {
-            draw.base_instance = at[7];
-            draw.instance_count = at[8];
-        }
-    } else {
-        vk_stop("draw", std::format("nvnCommandBuffer{} is not built", name));
+    const DrawKind kind = draw_kind(opcode);
+    switch (kind) {
+        case DrawKind::Arrays:
+            draw.mode = at[1];
+            draw.first = at[2];
+            draw.count = at[3];
+            break;
+        case DrawKind::ArraysInstanced:
+            draw.mode = at[1];
+            draw.first = at[2];
+            draw.count = at[3];
+            draw.base_instance = at[4];
+            draw.instance_count = at[5];
+            break;
+        case DrawKind::Elements:
+        case DrawKind::ElementsBaseVertex:
+        case DrawKind::ElementsInstanced:
+            draw.indexed = true;
+            draw.mode = at[1];
+            draw.index_type = at[2];
+            draw.count = at[3];
+            draw.index_address = u64_of(at + 4);
+            if (kind != DrawKind::Elements) draw.base_vertex = static_cast<s32>(at[6]);
+            if (kind == DrawKind::ElementsInstanced) {
+                draw.base_instance = at[7];
+                draw.instance_count = at[8];
+            }
+            break;
+        case DrawKind::NotBuilt: vk_stop("draw", std::format("nvnCommandBuffer{} is not built", name));
     }
     {
         Stats& s = stats();
@@ -2021,10 +2201,12 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         slot.bound_in = cb;
         slot.bound_value = value;
     }
+    DynamicShadow& shadow = dynamic_shadow(q, value);
+    CallTally tally;
     {
         const VkShaderStageFlagBits stages[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-        const VkShaderEXT objects[5] = {vertex_object, tess_control_object, tess_eval_object, VK_NULL_HANDLE, pixel_object};
-        vkCmdBindShadersEXT(cb, 5, stages, objects);
+        const std::array<VkShaderEXT, 5> objects = {vertex_object, tess_control_object, tess_eval_object, VK_NULL_HANDLE, pixel_object};
+        set_if_changed(tally, shadow.shaders, objects, [&] { vkCmdBindShadersEXT(cb, 5, stages, objects.data()); });
     }
     for (size_t s = 0; s < rows.size(); ++s) {
         PerfScope zone(PerfZone::VkDescriptors);
@@ -2033,11 +2215,14 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
     }
     push_parameters(cb, q, d, draw.base_vertex, draw.base_instance);
-    emit_state(c, q, cb, d, draw, vertex, formats);
+    emit_state(c, q, cb, shadow, tally, d, draw, vertex, formats);
     if (tess_eval) {
-        vkCmdSetPatchControlPointsEXT(cb, d.patch_size);
-        if (vk().tess_domain_origin) vkCmdSetTessellationDomainOriginEXT(cb, VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);  // the window origin is the lower left (emit_state)
+        set_if_changed(tally, shadow.patch_control_points, d.patch_size, [&] { vkCmdSetPatchControlPointsEXT(cb, d.patch_size); });
+        if (vk().tess_domain_origin)
+            set_if_changed(tally, shadow.tessellation_domain_origin, 1u, [&] { vkCmdSetTessellationDomainOriginEXT(cb, VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT); });  // the window origin is the lower left (emit_state)
     }
+    bump(stats().dynamic_calls_made, tally.made);
+    bump(stats().dynamic_calls_skipped, tally.skipped);
     {
         VkDiagCommand note;
         note.kind = draw.indexed ? "draw indexed" : "draw";
@@ -2110,7 +2295,7 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     vkCmdBindDescriptorSets(cb, point, g.layout, 0, 1, &g.set, 0, nullptr);
     slot.bound_in = VK_NULL_HANDLE;  // the graphics bind point's copy is separate: bound again at the next draw
     const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    vkCmdBindShadersEXT(cb, 1, &stage, &object);
+    vkCmdBindShadersEXT(cb, 1, &stage, &object);  // the compute stage only: the graphics stages stay bound, so DynamicShadow's record of them stays true (no invalidation)
     const VkDescriptorSet set = build_stage_set(c, q, d, 5, compute, at + 1);
     vkCmdBindDescriptorSets(cb, point, g.layout, 1 + static_cast<u32>(ShaderKind::Compute), 1, &set, 0, nullptr);
     push_parameters(cb, q, d, 0, 0);
@@ -2179,6 +2364,10 @@ bool vk_draw_slot_full(VkQueueData& q) {
     return s.sets_used + kMostSetsPerCommand > kSetsPerSlot || s.ring_used + kMostSetsPerCommand * kBankBytes > kRingBytes;
 }
 
+void vk_draw_state_invalidate(VkQueueData& q) {
+    if (q.draw_data) static_cast<QueueDraw*>(q.draw_data)->shadow.value = 0;  // dynamic_shadow starts the next draw's shadow empty
+}
+
 void vk_draw_slot_reset(VkQueueData& q, u32 slot) {
     if (!q.draw_data) return;
     SlotData& s = queue_draw(q).slot[slot];
@@ -2205,6 +2394,7 @@ void vk_draw_report(JsonWriter& json) {
     const auto n = [](const std::atomic<u64>& counter) { return counter.load(std::memory_order_relaxed); };
     json.key("draws").begin_object().field("rendered", n(s.draws)).field("indexed", n(s.indexed)).field("instanced", n(s.instanced)).field("empty_skipped", n(s.skipped_empty)).field("dispatches", n(s.dispatches));
     json.field("state_commands_recorded", n(s.state_commands)).field("draws_with_a_base_vertex", n(s.nonzero_base_vertex)).field("draws_with_a_base_instance", n(s.nonzero_base_instance));
+    json.field("dynamic_state_calls_made", n(s.dynamic_calls_made)).field("dynamic_state_calls_skipped_as_held", n(s.dynamic_calls_skipped));
     json.field("texture_descriptor_writes", n(s.texture_descriptor_writes)).field("descriptor_slots_of_textures_made_again_at_the_same_address", n(s.slots_of_recreated_textures)).field("descriptor_ids_whose_view_class_changed", n(s.descriptor_class_changes)).field("samplers_created", n(s.sampler_creates)).field("bank_sets_allocated", n(s.set_allocations)).field("render_passes_split_for_textures", n(s.render_passes_split_for_textures)).field("descriptor_rewrites_that_waited", n(s.descriptor_waits));
     {
         const Globals& g = globals();

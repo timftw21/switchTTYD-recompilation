@@ -73,10 +73,17 @@ struct VkBufferRange {
 };
 // The VkBuffer and offset of `size` bytes at a GPU address of the game's; stops the run (naming `what`) when the range is in no pool or crosses one's end.
 VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what);
+// The same, except that an address in no memory pool returns false (and `out` is left alone) instead of stopping the run, for a caller that has more to say about it than the address
+// (build_stage_set names the stage and the bank). One pool lookup, where asking nvn_pool_at_gpu first and resolving after made two.
+bool vk_resolve_if_mapped(u64 gpu_address, u64 size, const char* what, VkBufferRange& out);
 
 // Updates page versions from Windows write-watch or the observed Linux range and returns the current version.
 u64 vk_pool_sync_writes(VkPoolData& data, u64 offset = 0, u64 size = ~u64{0});
 void vk_pool_gpu_write(const VkBufferRange& range, u64 size);
+// The epoch of what vk_texture_needs_prepare's verdicts depend on (starts at 1): every GPU write into pool memory that vk_pool_gpu_write records (a page version of a device-local pool
+// changes only with one) and every change vk_texture_prepare makes to an image's state (vk_texture.cpp) counts one. A verdict taken at one epoch holds while the epoch is the same.
+extern std::atomic<u64> g_vk_texture_state_epoch;
+inline u64 vk_texture_state_epoch() { return g_vk_texture_state_epoch.load(std::memory_order_acquire); }
 // True when any page of [offset, offset + size) of the pool was written after `version`.
 bool vk_pool_written_since(const VkPoolData& data, u64 offset, u64 size, u64 version);
 u64 vk_write_version();

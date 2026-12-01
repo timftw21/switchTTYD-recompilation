@@ -34,6 +34,7 @@ constexpr u64 kMinCommandMemoryEvent = 512, kMinControlMemoryEvent = 256;
 
 struct CommandInfo {
     const char* name;
+    std::string_view name_view;  // the same name, measured once when the command registers (the walk asks for it once per command)
     const char* spec;
 };
 std::vector<CommandInfo>& command_table() {
@@ -64,7 +65,7 @@ NvnCommandBuffer* nvn_command_buffer_at(u64 storage) { return nvn_object_at<NvnC
 
 // The 32-bit header and arguments of a command are written by record_command (below); the opcode table is shared with the walk.
 u32 nvn_command_register(const char* name, const char* spec) {
-    command_table().push_back({name, spec});
+    command_table().push_back({name, std::string_view(name), spec});
     return static_cast<u32>(command_table().size() - 1);
 }
 const char* nvn_command_name(u32 opcode) {
@@ -72,6 +73,12 @@ const char* nvn_command_name(u32 opcode) {
     if (opcode == kOpEnd) return "End";
     return opcode < command_table().size() ? command_table()[opcode].name : "?";
 }
+std::string_view nvn_command_name_view(u32 opcode) {
+    if (opcode == kOpJump) return "Jump";
+    if (opcode == kOpEnd) return "End";
+    return opcode < command_table().size() ? command_table()[opcode].name_view : "?";
+}
+u32 nvn_command_count() { return static_cast<u32>(command_table().size()); }
 
 // Writes one command. `spec` says how the registers become the command's words:
 //   i  a 32-bit integer (from x1, x2, ... in order)    q  a 64-bit integer or pointer, kept as a value    f  a float (from v0, v1, ...)
@@ -375,6 +382,43 @@ u32 call_commands_opcode() {
     return opcode;
 }
 
+// What nvn_command_execute does with each command, worked out from its name once: the walk used to compare the name with a dozen strings for every command (about 15,000 a
+// frame). The commands all register before main (nvn_command_defs.cpp's static initialisers), so a table made on the first command is complete.
+enum class Counted : u8 { Other, Draw, Clear, Dispatch, Copy, SetRenderTargets, FenceSync, ReportValue, ReportCounter, WaitSync };
+// The full capture's list of the memory a command names (capture_reference).
+enum class Referenced : u8 { Nothing, VertexBuffer, StageBuffer, VertexBuffers, StageBuffers, Indices };
+struct CommandFacts {
+    std::string_view name = "?";
+    Counted counted = Counted::Other;
+    Referenced referenced = Referenced::Nothing;
+};
+
+CommandFacts facts_of(std::string_view name) {
+    CommandFacts f;
+    f.name = name;
+    if (name.starts_with("Draw")) f.counted = Counted::Draw;
+    else if (name.starts_with("Clear")) f.counted = Counted::Clear;
+    else if (name.starts_with("Dispatch")) f.counted = Counted::Dispatch;
+    else if (name.starts_with("Copy")) f.counted = Counted::Copy;
+    else if (name == "SetRenderTargets") f.counted = Counted::SetRenderTargets;
+    else if (name == "FenceSync") f.counted = Counted::FenceSync;
+    else if (name == "ReportValue") f.counted = Counted::ReportValue;
+    else if (name == "ReportCounter") f.counted = Counted::ReportCounter;
+    else if (name == "WaitSync") f.counted = Counted::WaitSync;
+    if (name == "BindVertexBuffer") f.referenced = Referenced::VertexBuffer;
+    else if (name == "BindUniformBuffer" || name == "BindStorageBuffer") f.referenced = Referenced::StageBuffer;
+    else if (name == "BindVertexBuffers") f.referenced = Referenced::VertexBuffers;
+    else if (name == "BindUniformBuffers" || name == "BindStorageBuffers") f.referenced = Referenced::StageBuffers;
+    else if (name.starts_with("DrawElements") && name != "DrawElementsIndirect") f.referenced = Referenced::Indices;
+    return f;
+}
+
+const CommandFacts& command_facts(u32 opcode) {
+    static const std::vector<CommandFacts> table = nvn_opcode_table<CommandFacts>(facts_of);
+    static const CommandFacts unknown;  // an opcode that is no command (a corrupt stream): the name "?" and nothing counted, as the names gave
+    return opcode < table.size() ? table[opcode] : unknown;
+}
+
 // Walks one recording to its end: each command is executed in order, and a CallCommands is replaced by the recordings it names, walked
 // in place (a flat order, which is also what the full capture stores: the stream before the call, then the called streams, then the rest).
 void walk_recording(Context& c, NvnQueue& queue, u64 handle, u32 depth) {
@@ -455,89 +499,111 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
         if (stats.by_opcode.empty()) stats.by_opcode.assign(kOpMax, 0);
         ++stats.by_opcode[opcode];
     }
-    const std::string_view name = nvn_command_name(opcode);
+    const CommandFacts& facts = command_facts(opcode);  // the name's classes, from the table made once (no string is compared per command)
+    const std::string_view name = facts.name;
     auto pass = [&]() -> CapturePass& {
         if (stats.passes.empty()) stats.passes.emplace_back();
         return stats.passes.back();
     };
     auto u64_at = [&](u32 index) { return u64{at[index]} | (u64{at[index + 1]} << 32); };
-    if (name.starts_with("Draw")) {
-        if (counting) {
-            ++stats.draws;
-            ++pass().draws;
-        }
-    } else if (name.starts_with("Clear")) {
-        if (counting) {
-            ++stats.clears;
-            ++pass().clears;
-        }
-    } else if (name.starts_with("Dispatch")) {
-        if (counting) {
-            ++stats.dispatches;
-            ++pass().dispatches;
-        }
-    } else if (name.starts_with("Copy")) {
-        if (counting) {
-            ++stats.copies;
-            ++pass().copies;
-        }
-    } else if (name == "SetRenderTargets" && counting) {
-        CapturePass next;
-        const u32 count = at[1];
-        u32 index = 2;
-        for (u32 i = 0; i < count; ++i, index += 7) {
-            const u64 storage = u64_at(index);
-            next.color_textures.push_back(storage ? nvn_object_at<NvnTexture>(storage)->id : 0);
-        }
-        const u64 depth = u64_at(index);
-        next.depth_texture = depth ? nvn_object_at<NvnTexture>(depth)->id : 0;
-        stats.passes.push_back(std::move(next));
-    } else if (name == "FenceSync") {
-        // The Vulkan back end signals the sync when its queue's timeline reaches the fence (vk_queue.cpp); counted here as the capture always did.
-        if (counting) {
-            ++stats.fences;
-            ++stats.syncs_signalled;
-        }
-    } else if (name == "ReportValue" || name == "ReportCounter") {
-        // The GPU writes a 16-byte report for the CPU: { u32 value; u32 0; u64 timestamp } for ReportValue, { u64 counter; u64 timestamp }
-        // for ReportCounter, written by the Vulkan back end's completion thread once the GPU has passed the command (vk_queue.cpp), with the virtual
-        // GPU clock (nanoseconds) as the timestamp. The driver gives the timestamp counter a command of its own (type 16 is a plain semaphore
-        // release, sdk 0x47ba74); every other type selects a hardware counter (samples passed and so on), which counts what rendering did, so it
-        // stops the run, except the samples-passed counter (type 1), which the Vulkan back end answers with occlusion queries (step 4 M4e).
-        const bool value_form = name == "ReportValue";
-        const u32 first = at[1];
-        const u64 address = u64_at(2);
-        // The samples-passed counter (type 1) is answered by occlusion queries (vk_queue.cpp) unless `run --counters zero` asks for the zero.
-        const bool counts_rendering = !value_form && first != 16 && !(first == 1 && !nvn_options().zero_counters);
-        if (counts_rendering) {
-            // run --counters zero (a diagnostic, off by default): the report says 0, the answer of a GPU that drew nothing, and is counted
-            if (!nvn_options().zero_counters) {
-                static thread_local char text[128];
-                std::snprintf(text, sizeof text, "nvnCommandBufferReportCounter(type %u) reports a hardware counter that counts rendering", first);
-                nvn_unsupported(c, "nvnQueueSubmitCommands", text);
+    switch (facts.counted) {
+        case Counted::Draw:
+            if (counting) {
+                ++stats.draws;
+                ++pass().draws;
             }
-            g_zeroed_counter_reports.fetch_add(1, std::memory_order_relaxed);
-            g_zeroed_by_type[std::min<u32>(first, 31)].fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Counted::Clear:
+            if (counting) {
+                ++stats.clears;
+                ++pass().clears;
+            }
+            break;
+        case Counted::Dispatch:
+            if (counting) {
+                ++stats.dispatches;
+                ++pass().dispatches;
+            }
+            break;
+        case Counted::Copy:
+            if (counting) {
+                ++stats.copies;
+                ++pass().copies;
+            }
+            break;
+        case Counted::SetRenderTargets:
+            if (counting) {
+                CapturePass next;
+                const u32 count = at[1];
+                u32 index = 2;
+                for (u32 i = 0; i < count; ++i, index += 7) {
+                    const u64 storage = u64_at(index);
+                    next.color_textures.push_back(storage ? nvn_object_at<NvnTexture>(storage)->id : 0);
+                }
+                const u64 depth = u64_at(index);
+                next.depth_texture = depth ? nvn_object_at<NvnTexture>(depth)->id : 0;
+                stats.passes.push_back(std::move(next));
+            }
+            break;
+        case Counted::FenceSync:
+            // The Vulkan back end signals the sync when its queue's timeline reaches the fence (vk_queue.cpp); counted here as the capture always did.
+            if (counting) {
+                ++stats.fences;
+                ++stats.syncs_signalled;
+            }
+            break;
+        case Counted::ReportValue:
+        case Counted::ReportCounter: {
+            // The GPU writes a 16-byte report for the CPU: { u32 value; u32 0; u64 timestamp } for ReportValue, { u64 counter; u64 timestamp }
+            // for ReportCounter, written by the Vulkan back end's completion thread once the GPU has passed the command (vk_queue.cpp), with the virtual
+            // GPU clock (nanoseconds) as the timestamp. The driver gives the timestamp counter a command of its own (type 16 is a plain semaphore
+            // release, sdk 0x47ba74); every other type selects a hardware counter (samples passed and so on), which counts what rendering did, so it
+            // stops the run, except the samples-passed counter (type 1), which the Vulkan back end answers with occlusion queries (step 4 M4e).
+            const bool value_form = facts.counted == Counted::ReportValue;
+            const u32 first = at[1];
+            const u64 address = u64_at(2);
+            // The samples-passed counter (type 1) is answered by occlusion queries (vk_queue.cpp) unless `run --counters zero` asks for the zero.
+            const bool counts_rendering = !value_form && first != 16 && !(first == 1 && !nvn_options().zero_counters);
+            if (counts_rendering) {
+                // run --counters zero (a diagnostic, off by default): the report says 0, the answer of a GPU that drew nothing, and is counted
+                if (!nvn_options().zero_counters) {
+                    static thread_local char text[128];
+                    std::snprintf(text, sizeof text, "nvnCommandBufferReportCounter(type %u) reports a hardware counter that counts rendering", first);
+                    nvn_unsupported(c, "nvnQueueSubmitCommands", text);
+                }
+                g_zeroed_counter_reports.fetch_add(1, std::memory_order_relaxed);
+                g_zeroed_by_type[std::min<u32>(first, 31)].fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!nvn_gpu_memory(address, 16)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a report address that is not in any memory pool");
+            if (counting) ++stats.reports;
+            if (capture_full()) capture_reference(address, 16);
+            break;
         }
-        if (!nvn_gpu_memory(address, 16)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a report address that is not in any memory pool");
-        if (counting) ++stats.reports;
-        if (capture_full()) capture_reference(address, 16);
-    } else if (name == "WaitSync") {
-        if (counting) ++stats.waits;
+        case Counted::WaitSync:
+            if (counting) ++stats.waits;
+            break;
+        case Counted::Other: break;
     }
-    if (capture_full()) {
+    if (facts.referenced != Referenced::Nothing && capture_full()) {
         // The memory a stream names: the buffers it binds and the indices it draws with. (Textures are named by handles in descriptor
         // pools, not by address here.)
-        if (name == "BindVertexBuffer") capture_reference(u64_at(2), u64_at(4));
-        else if (name == "BindUniformBuffer" || name == "BindStorageBuffer") capture_reference(u64_at(3), u64_at(5));
-        else if (name == "BindVertexBuffers" || name == "BindUniformBuffers" || name == "BindStorageBuffers") {
-            const bool uniform = name != "BindVertexBuffers";  // stage, first, count, ranges (the vertex form has no stage)
-            const u32 count = at[uniform ? 3 : 2];
-            const u32* ranges = at + (uniform ? 4 : 3);
-            for (u32 i = 0; i < count; ++i) capture_reference(u64{ranges[4 * i]} | (u64{ranges[4 * i + 1]} << 32), u64{ranges[4 * i + 2]} | (u64{ranges[4 * i + 3]} << 32));
-        } else if (name.starts_with("DrawElements") && name != "DrawElementsIndirect") {
-            const u32 index_bytes = at[2] == 0 ? 1 : at[2] == 1 ? 2 : 4;  // NVNindexType: unsigned byte, short, int
-            capture_reference(u64_at(4), u64{at[3]} * index_bytes);
+        switch (facts.referenced) {
+            case Referenced::VertexBuffer: capture_reference(u64_at(2), u64_at(4)); break;
+            case Referenced::StageBuffer: capture_reference(u64_at(3), u64_at(5)); break;
+            case Referenced::VertexBuffers:
+            case Referenced::StageBuffers: {
+                const bool uniform = facts.referenced == Referenced::StageBuffers;  // stage, first, count, ranges (the vertex form has no stage)
+                const u32 count = at[uniform ? 3 : 2];
+                const u32* ranges = at + (uniform ? 4 : 3);
+                for (u32 i = 0; i < count; ++i) capture_reference(u64{ranges[4 * i]} | (u64{ranges[4 * i + 1]} << 32), u64{ranges[4 * i + 2]} | (u64{ranges[4 * i + 3]} << 32));
+                break;
+            }
+            case Referenced::Indices: {
+                const u32 index_bytes = at[2] == 0 ? 1 : at[2] == 1 ? 2 : 4;  // NVNindexType: unsigned byte, short, int
+                capture_reference(u64_at(4), u64{at[3]} * index_bytes);
+                break;
+            }
+            case Referenced::Nothing: break;
         }
     }
     vk_command(c, queue, opcode, name, at, words);  // the one back end: translated into Vulkan commands (the capture above only observes)

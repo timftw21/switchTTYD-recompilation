@@ -110,10 +110,21 @@ constexpr FormatRow kFormats[] = {
     BLOCK(80, VK_FORMAT_BC6H_UFLOAT_BLOCK, 16, 0),
 };
 
-const FormatRow* find_row(u32 id) {
+constexpr u32 kFormatIds = 128;  // the ids the table indexes: its rows end at 80
+static_assert([] {
     for (const FormatRow& r : kFormats)
-        if (r.id == id) return &r;
-    return nullptr;
+        if (r.id >= kFormatIds) return false;
+    return true;
+}());
+
+// The row of an NVN format id. The table is indexed by id once: the scan of its rows ran several times for every texture of every draw.
+const FormatRow* find_row(u32 id) {
+    static const std::array<const FormatRow*, kFormatIds> index = [] {
+        std::array<const FormatRow*, kFormatIds> t{};
+        for (const FormatRow& r : kFormats) t[r.id] = &r;
+        return t;
+    }();
+    return id < kFormatIds ? index[id] : nullptr;
 }
 
 bool format_supported(VkFormat format, VkFormatFeatureFlags needed) {
@@ -179,7 +190,10 @@ bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why) {
                           entry[13], entry[14], entry[15], entry[18], entry[19]);
         return false;
     }
-    {
+    // A row is checked against the driver's entry the first time its id is asked for, and the verdict never changes: once it is "agrees" it is read without the lock (this ran under
+    // a mutex for every texture of every draw, several times). A row that disagrees keeps taking the locked path, which reports why.
+    static std::atomic<u8> agreed[kFormatIds];
+    if (!agreed[nvn_format].load(std::memory_order_acquire)) {  // nvn_format < kFormatIds: find_row found a row
         std::lock_guard lock(g_format_lock);
         auto it = g_format_problems.find(nvn_format);
         if (it == g_format_problems.end()) it = g_format_problems.emplace(nvn_format, verify_row(*row)).first;
@@ -187,6 +201,7 @@ bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why) {
             why = std::format("NVN format {}: {}", nvn_format, it->second);
             return false;
         }
+        agreed[nvn_format].store(1, std::memory_order_release);
     }
     out.format = row->vk;
     // run --debug-float-targets (a diagnostic): the 10-bit colour target is a half-float one, so that a shader's values past 1 can be read (vk_dump.h); never in an accuracy run
@@ -856,10 +871,12 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
     gpu_use_note(img.use, q, value);
     gpu_use_note(pool.use, q, value);
     bool fresh = false;
+    bool state_changed = false;  // what vk_texture_needs_prepare's remembered verdicts depend on (g_vk_texture_state_epoch)
     if (!img.initialized) {
         init_layout(cb, img);
         img.initialized = true;
         fresh = true;
+        state_changed = true;
     }
     u64 version = 0;
     const bool upload = needs_upload(img, t, use, overwrites_all, pool, &version);
@@ -875,18 +892,47 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
         }
     }
     if (upload || overwrites_all) {
+        if (!img.uploaded || img.uploaded_version != version) state_changed = true;  // a whole-image overwrite each frame (a clear, a copy) leaves a device-local image's state as it was
         img.uploaded = true;  // subsequent reads preserve GPU writes until the backing store changes
         img.uploaded_version = version;
     }
-    if (use != VkTexUse::Source) img.rendered = true;
+    if (use != VkTexUse::Source && !img.rendered) {
+        img.rendered = true;
+        state_changed = true;
+    }
+    // A texture in a CPU-visible pool never has a remembered verdict (vk_texture_needs_prepare), so a change to its image's state cannot make one stale.
+    if (state_changed && !pool.host_visible) g_vk_texture_state_epoch.fetch_add(1, std::memory_order_release);  // after the writes: whoever reads the new epoch sees the new state
 }
 
+static std::atomic<u64> g_needs_prepare_asked{0}, g_needs_prepare_remembered{0}, g_needs_prepare_cpu_visible{0};  // the report's: the asks, the ones the remembered verdict answered, and the ones that looked at a CPU-visible pool
+
+// Whether a use of the texture needs vk_texture_prepare to record something, and the early-out for the draws that ask again about a texture that needed nothing.
+//
+// The answer is a function of: the image's state (initialized, uploaded, rendered, uploaded_version: written only by vk_texture_prepare, which counts each change to the image of a device-local pool's texture in the epoch), the
+// texture's own constants (offset, size, flags, format, pool), and the page versions of the texture's range in its pool and, for a pool the CPU can write, the OS's write watch.
+// For a texture in a device-local pool (CPU_NO_ACCESS: the game cannot write it from the CPU, and vk_pool_sync_writes does not look at such a pool) the page versions change only in
+// vk_pool_gpu_write, which counts each write in the same epoch. So a "no" taken at the current epoch stays a "no" for as long as the epoch is the same, in any command buffer, and is
+// answered with one load and one compare: no image lookup, no pool lookup, no page scan (these ran for every texture of every draw). The epoch is read before the check that
+// stores a verdict, so a change that races the check leaves the verdict stored for the older epoch, which no longer matches: it is checked again.
+//
+// A texture in a CPU-visible pool gets no early-out: whether the CPU wrote it since the last look is known only by asking the OS (vk_pool_sync_writes), and that is what decides the
+// upload, so it is asked every time. Only a "no" for a use that reads (not a render target's: that "no" does not look at the page versions at all) is remembered.
 bool vk_texture_needs_prepare(NvnTexture& t, VkTexUse use) {
+    VkTexData& cache = *t.vk;
+    const u64 epoch = vk_texture_state_epoch();
+    g_needs_prepare_asked.fetch_add(1, std::memory_order_relaxed);
+    if (cache.clean_epoch.load(std::memory_order_relaxed) == epoch) {
+        g_needs_prepare_remembered.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     VkImageRec& img = *ensure(t);
     if (!img.initialized) return true;
     VkPoolData& pool = vk_pool_data(*t.pool);
     u64 version = 0;
-    return needs_upload(img, t, use, false, pool, &version, false);
+    if (pool.host_visible) g_needs_prepare_cpu_visible.fetch_add(1, std::memory_order_relaxed);
+    const bool needs = needs_upload(img, t, use, false, pool, &version, false);
+    if (!needs && use != VkTexUse::RenderTarget && !pool.host_visible) cache.clean_epoch.store(epoch, std::memory_order_relaxed);
+    return needs;
 }
 
 VkImageSubresourceRange vk_texture_range(NvnTexture& t, const VkViewInfo& view) {
@@ -994,6 +1040,8 @@ void vk_texture_report(JsonWriter& json) {
     json.key("textures").begin_object();
     json.field("images_created", vk_counter(kVcImagesCreated)).field("images_shared_by_address", vk_counter(kVcImagesShared)).field("aliasing_not_served", vk_counter(kVcAliasUnserved));
     json.field("astc_images", vk_counter(kVcAstcImages)).field("astc_blocks_decoded", vk_counter(kVcAstcBlocks)).field("uploads", vk_counter(kVcUploads)).field("upload_bytes", vk_counter(kVcUploadBytes)).field("uploads_skipped_clean", vk_counter(kVcUploadsSkippedClean));
+    json.field("needs_prepare_asked", g_needs_prepare_asked.load(std::memory_order_relaxed)).field("needs_prepare_answered_by_remembered_verdict", g_needs_prepare_remembered.load(std::memory_order_relaxed))
+        .field("needs_prepare_looked_at_cpu_visible_pool", g_needs_prepare_cpu_visible.load(std::memory_order_relaxed));
     json.field("write_watch_checks", vk_counter(kVcWriteWatchChecks)).field("write_watch_dirty_pages", vk_counter(kVcWriteWatchDirtyPages)).field("write_watch_ms", static_cast<double>(vk_write_watch_ns()) / 1e6);
     {
         std::lock_guard lock(g_notes_lock);
