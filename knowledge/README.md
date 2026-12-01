@@ -851,3 +851,28 @@ Addresses are sdk offsets unless they name main.
   (0, 0, 0, 1), a headless walk toward the inn switched shaders at present
   1055. At present 1095 the triangle changed 132,788 pixels in the ground
   shadow mask.
+
+## Findings on higher frame rates (2026-12-01)
+
+- **The game's logic is frame-locked.** `ttyd-tool run --present-interval 1`
+  lets the window flip every 60 Hz vblank. The game then presents at about
+  60 fps, and every scene transition of the no-input boot happens at the same
+  present number as at its own interval 2 (presents 244/243 and 487/484). The
+  243 frames between them took 4.4 s instead of 8.3 s: the game runs at
+  double speed, with no catch-up.
+- **The interval is a constant of the graphics manager.** The game's present
+  wrapper (main 0x204714, called from the frame function main 0x30dcac) reads
+  the interval from its graphics manager (`+0x7448`, set to 2), asks
+  `nvnWindowGetPresentInterval` once per present and sets it only when it
+  differs. Writing 1 into that field as well (so the game believes it chose
+  60 fps) changed nothing: transitions at presents 242/486. No timestep comes
+  from it.
+- **Clock reads.** The game module reads the system counter only through
+  `nn::os::GetSystemTick` (43 call sites). Two are beside the main loop
+  (main 0x2e7678 and 0x2e7750, callers of the loop main 0x2e7428); what they
+  measure is not known yet. They do not keep the game at real-time speed.
+- **So:** real frames above 30 fps need the simulation kept at 30 Hz and
+  extra frames drawn between updates with interpolated camera and object
+  transforms (the approach of the N64 recompilations), or the frame-step
+  constants of every system found and halved. Image interpolation is the
+  fallback (a frame of latency, artifacts on the paper sprites and the UI).

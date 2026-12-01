@@ -10,6 +10,8 @@ u64 nvn_display_flips();             // flips so far
 u64 nvn_display_late_flips();        // presents (paced runs) that the vblank they were due at had already passed when the game made them: the run was slower than the 60 Hz it is paced to (run --time-scale)
 // QueuePresentTexture's effect on the swap chain: queues texture `index` for the flip its interval allows.
 void nvn_window_present(NvnWindow& window, u32 index);
+// The interval the window flips at, in 60 Hz vblanks: the game's own, or run --present-interval's.
+u32 nvn_window_interval(const NvnWindow& window);
 // WindowAcquireTexture's: the next texture to draw into, waiting for a free one.
 u32 nvn_window_acquire(NvnWindow& window);
 

@@ -54,6 +54,16 @@ std::atomic<void*> g_hook_user{nullptr};
 std::mutex g_held_lock;
 std::set<NvnWindow*> g_held_windows;
 
+}  // namespace
+
+// The interval the window flips at: the game's, unless run --present-interval overrides it (the game still reads back its own: nvnWindowGetPresentInterval).
+u32 nvn_window_interval(const NvnWindow& window) {
+    const u32 forced = nvn_options().present_interval;
+    return std::max<u32>(forced ? forced : window.present_interval, 1);
+}
+
+namespace {
+
 u64 vblank_at(std::chrono::steady_clock::time_point t) {
     return static_cast<u64>(std::chrono::duration<double>(t - g_display.epoch).count() / vblank_real_seconds());
 }
@@ -111,7 +121,7 @@ void vk_display_flip(NvnWindow& window, u32 index) {
     frame.height = image.height;
     std::copy(std::begin(window.crop), std::end(window.crop), std::begin(frame.crop));
     frame.flip_y = vk_origin_lower_left();
-    frame.interval = std::max<u32>(window.present_interval, 1);
+    frame.interval = nvn_window_interval(window);
     frame.window = &window;
     frame.index = index;
     window.display_hold.fetch_or(1u << index);
@@ -159,7 +169,7 @@ void nvn_window_present(NvnWindow& window, u32 index) {
     }
     const u64 now = vblank_at(std::chrono::steady_clock::now());
     PendingFlips& pending = g_pending[&window];
-    const u32 interval = std::max<u32>(window.present_interval, 1);
+    const u32 interval = nvn_window_interval(window);
     const u64 previous = pending.count ? pending.vblank[pending.count - 1] : pending.last_flip;
     const u64 target = g_display.paced ? std::max(now + 1, previous + interval) : now;
     if (g_display.paced && now + 1 > previous + interval && previous != 0) ++g_display.late_flips;  // the vblank this flip was due at is past
@@ -272,6 +282,7 @@ NVN_FN(WindowSetNumActiveTextures) {
     NvnWindow* window = nvn_object_at<NvnWindow>(arg(c, 0));
     window->active_count = std::min<u32>(arg32(c, 1), window->texture_count);
 }
+// The game asks once per present (main 0x204750, its present wrapper 0x204714) and sets the interval only when it differs from the one its graphics manager holds (+0x7448: 2).
 NVN_FN(WindowGetPresentInterval) { set_result(c, nvn_object_at<NvnWindow>(arg(c, 0))->present_interval); }
 NVN_FN(WindowSetPresentInterval) { nvn_object_at<NvnWindow>(arg(c, 0))->present_interval = arg32(c, 1); }
 

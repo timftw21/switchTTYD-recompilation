@@ -114,6 +114,8 @@ commands:
                --random         host cryptographic random for the console's CSRNG (default: a fixed seed, so runs repeat)
                --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
+               --present-interval <n>  an experiment for higher frame rates, never in accuracy runs: the window flips every n vblanks of 60 Hz (1 to 4)
+                                whatever interval the game set (it still reads back its own)
                --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
                                 full: also each submitted command stream and the memory it references (src/graphics/capture.h);
                                 off: no summaries and no per-command counting (what ttyd does in play: the presents are only counted)
@@ -522,6 +524,7 @@ int main(int argc, char** argv) {
         else if (arg == "--clock") run_options.clock = display(value);
         else if (arg == "--save") run_options.save = display(value);
         else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        else if (arg == "--present-interval") run_options.present_interval = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 4));
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full" || display(value) == "off")) {
             run_options.capture_full = display(value) == "full";

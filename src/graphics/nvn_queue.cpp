@@ -215,7 +215,7 @@ NVN_FN(QueuePresentTexture) {
     nvn_window_present(*window, index);
     const NvnTexture* texture = window->textures[index];
     const u64 frame = capture_present(window->storage, index, window->present_interval, texture ? texture->id : 0);
-    perf_note_present_interval(std::max<u32>(window->present_interval, 1));  // the game's cadence, for the performance capture's verdict (perf_present, called by vk_present below)
+    perf_note_present_interval(nvn_window_interval(*window));  // the game's cadence, for the performance capture's verdict (perf_present, called by vk_present below)
     {
         std::lock_guard lock(g_submit_lock);
         vk_present(c, *queue, *window, index, frame);  // the texture is free again when the GPU work so far completes; a screenshot of it, when one is asked for
