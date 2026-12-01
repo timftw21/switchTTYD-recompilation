@@ -7,8 +7,8 @@
 //   nvnWindowAcquireTexture (0x4614e0) returns 0 for success and writes the texture index; the index goes round the swap chain
 //   nvnWindowSetCrop (0x461370) with a zero width or height crops to the whole texture
 //
-// Pacing (DESIGN.txt section 3, last paragraph): frames follow the game's own present interval against a 60 Hz virtual vblank. The
-// vblank clock is the host's steady clock, independent of any monitor. nvnQueuePresentTexture never blocks: the flip happens at the first
+// Pacing (DESIGN.txt section 3, last paragraph): frames follow the game's own present interval against a 60 Hz virtual vblank (60 R Hz with the frame-rate enhancement, frame_rate.h).
+// The vblank clock is the host's steady clock, independent of any monitor. nvnQueuePresentTexture never blocks: the flip happens at the first
 // vblank that is at least `interval` vblanks after the previous flip, and nvnWindowAcquireTexture waits for a texture to be free (not on
 // screen, not waiting for its flip, not already handed out), which is what holds the game's frame rate.
 
@@ -20,7 +20,7 @@
 #include <set>
 
 #include "common/time_scale.h"
-#include "cpu/dispatch_hook.h"
+#include "graphics/frame_rate.h"
 #include "diagnostics/perf.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
@@ -35,8 +35,9 @@ namespace ttyd {
 namespace {
 
 constexpr double kVblankSeconds = 1.0 / 60.0;
-// The vblank in real time: the 60 Hz of the guest's clock (run --time-scale makes the guest's clock faster than the host's, common/time_scale.h)
-inline double vblank_real_seconds() { return kVblankSeconds * 1000.0 / time_scale_milli(); }
+// The vblank in real time: the 60 Hz of the guest's clock, or 60 R Hz with the frame-rate enhancement (R render passes per game step, frame_rate.h: the game's present interval then
+// spaces the presents by 1 / (30 R) s instead of 1 / 30 s). run --time-scale makes the guest's clock faster than the host's (common/time_scale.h).
+inline double vblank_real_seconds() { return kVblankSeconds * 1000.0 / (time_scale_milli() * static_cast<double>(frame_rate_passes())); }
 
 struct Display {
     std::mutex lock;
@@ -182,7 +183,7 @@ void nvn_window_present(NvnWindow& window, u32 index) {
     window.queued_mask |= 1u << index;
     window.acquired_mask &= ~(1u << index);
     ++window.presents;
-    nvn_render_twice_note_present();
+    frame_rate_note_present();
     process_flips(window, now);
 }
 
@@ -284,52 +285,6 @@ NVN_FN(WindowSetNumActiveTextures) {
     NvnWindow* window = nvn_object_at<NvnWindow>(arg(c, 0));
     window->active_count = std::min<u32>(arg32(c, 1), window->texture_count);
 }
-namespace ttyd {
-
-// ---- run --render-twice: the experiment of a render task run more often than the game's update -----------------------------------------------------------
-//
-// The game's main loop (main 0x2e6d5c, once per frame) runs its tasks (about 30) in priority order through their run method (vtable slot 2, the call at main 0x2e6e54). Most are
-// wrappers (run method main 0x2e7428) of a delegate whose thunk tail-calls the work; the render task's work is main 0x30dcac (it acquires the window texture, builds and submits the
-// frame's commands and presents). The render task is found as the one during whose run a present happens. With the hook, every other pass of the loop runs the render task alone:
-// the rest run once per two passes, as at the game's own 30 Hz when the window flips at 60 (run --present-interval 1). What it shows: whether the render task only draws the state
-// the update left (a pure second frame) or advances something itself.
-namespace {
-
-u64 g_main_base = 0;
-u64 g_render_task = 0;            // the task whose run presented last (the guest's main thread only, as the rest)
-bool g_render_only_pass = false;
-std::atomic<u64> g_presents_seen{0}, g_tasks_skipped{0}, g_render_only_passes{0};
-
-void scheduler_task(Context& c, u64 target, GuestFn fn) {
-    (void)target;
-    const u64 task = c.x[0];
-    if (g_render_only_pass && task != g_render_task) {
-        c.x[0] = 1;  // the task stays (a run method that returns false is removed by the loop)
-        g_tasks_skipped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    const u64 before = g_presents_seen.load(std::memory_order_relaxed);
-    fn(c);
-    if (g_presents_seen.load(std::memory_order_relaxed) != before) {  // this task presented: it is the render task, and the pass after it is the other kind
-        g_render_task = task;
-        if (g_render_only_pass) g_render_only_passes.fetch_add(1, std::memory_order_relaxed);
-        g_render_only_pass = !g_render_only_pass;
-    }
-}
-
-}  // namespace
-
-void nvn_render_twice_install() {
-    g_main_base = guest_module_base("main");
-    if (g_main_base) dispatch_set_site_hook(g_main_base + 0x2e6e54, &scheduler_task);
-}
-
-void nvn_render_twice_note_present() { g_presents_seen.fetch_add(1, std::memory_order_relaxed); }
-
-u64 nvn_render_twice_passes() { return g_render_only_passes.load(std::memory_order_relaxed); }
-u64 nvn_render_twice_skipped() { return g_tasks_skipped.load(std::memory_order_relaxed); }
-
-}  // namespace ttyd
 
 // The game asks once per present (main 0x204750, its present wrapper 0x204714) and sets the interval only when it differs from the one its graphics manager holds (+0x7448: 2).
 NVN_FN(WindowGetPresentInterval) { set_result(c, nvn_object_at<NvnWindow>(arg(c, 0))->present_interval); }

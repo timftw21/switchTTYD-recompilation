@@ -104,12 +104,13 @@ struct PerfRequest {
 };
 // Asks for a capture (any thread). While one is recording, a second request ends it early (F10 again). False with the reason when one is still being written.
 bool perf_request(const PerfRequest& request, std::string& why);
-// The window's present interval, noted by the graphics layer at every present before perf_present: the game's cadence is that many 60 Hz virtual vblanks (the verdict compares the frame
-// interval with it, nvn_window.cpp has the vblank).
-void perf_note_present_interval(u32 interval);
-// The cadence the verdict holds the frame interval to, in ms: the window's present interval times the 60 Hz virtual vblank (in real time: a --time-scale run has its vblanks closer). With
+// The window's present interval, noted by the graphics layer at every present before perf_present: the game's cadence is that many virtual vblanks, 60 Hz each, or 60 R Hz each with the
+// frame-rate enhancement's `passes` = R render passes per game step (frame_rate.h; the update runs every R-th present). The verdict compares the frame
+// interval with it, nvn_window.cpp has the vblank.
+void perf_note_present_interval(u32 interval, u32 passes = 1);
+// The cadence the verdict holds the frame interval to, in ms: the window's present interval times the virtual vblank, 1/60 s divided by `passes` (in real time: a --time-scale run has its vblanks closer). With
 // no interval known (0) the nearest multiple of the vblank to the median interval, the old guess. `perf_below_cadence`: the median interval is over the cadence by more than 5 %.
-double perf_cadence_ms(u32 present_interval, double median_interval_ms, u32 time_scale_milli);
+double perf_cadence_ms(u32 present_interval, double median_interval_ms, u32 time_scale_milli, u32 passes = 1);
 bool perf_below_cadence(double median_interval_ms, double cadence_ms);
 void perf_selftest(const std::function<void(std::string_view, bool)>& check);
 // Called by the graphics layer at every present (the presenting thread, under the submit lock): starts, records and ends the window.

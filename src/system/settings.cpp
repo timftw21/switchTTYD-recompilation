@@ -7,6 +7,7 @@
 #include <set>
 
 #include "common/json_read.h"
+#include "graphics/frame_rate.h"
 #include "install/install.h"
 #include "system/boot.h"
 #include "system/platform_config.h"
@@ -61,11 +62,18 @@ bool enhancement_enabled(const Settings& settings, std::string_view name) {
     return it != settings.enhancements.enabled.end() && it->second;
 }
 
+const std::vector<u32>& enhancement_frame_rates() {
+    static const std::vector<u32> rates{kFrameRateBase, 60, 120};
+    return rates;
+}
+
+u32 enhancement_frame_rate(const Settings& settings) { return settings.enhancements.original ? kFrameRateBase : settings.enhancements.frame_rate; }
+
 bool Settings::operator==(const Settings& o) const {
     return game.game_dir == o.game.game_dir && game.keys_dir == o.game.keys_dir && display.window_width == o.display.window_width && display.window_height == o.display.window_height &&
            display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
            platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.device == o.audio.device &&
-           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled &&
+           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate &&
            advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
 }
 
@@ -166,6 +174,11 @@ void settings_validate(Settings& s, u32 supported_languages, std::vector<Setting
     text(s.audio.device, d.audio.device, "audio.device");
     validate_bindings(s.input.keyboard, d.input.keyboard, "input.keyboard", notes);
     validate_bindings(s.input.gamepad, d.input.gamepad, "input.gamepad", notes);
+    const std::vector<u32>& rates = enhancement_frame_rates();
+    if (std::find(rates.begin(), rates.end(), s.enhancements.frame_rate) == rates.end()) {
+        note(notes, "enhancements.frame_rate", std::format("{} is not 30, 60 or 120: the default {} is used", s.enhancements.frame_rate, d.enhancements.frame_rate));
+        s.enhancements.frame_rate = d.enhancements.frame_rate;
+    }
     const std::vector<std::string>& known = enhancement_names();
     for (auto it = s.enhancements.enabled.begin(); it != s.enhancements.enabled.end();) {
         if (std::find(known.begin(), known.end(), it->first) == known.end()) {
@@ -198,7 +211,7 @@ std::string settings_to_json(const Settings& s) {
     json.end_object();
     json.key("enhancements").begin_object().field("original", s.enhancements.original).key("enabled").begin_object();
     for (const auto& [name, on] : s.enhancements.enabled) json.field(name, on);
-    json.end_object().end_object();
+    json.end_object().field("frame_rate", s.enhancements.frame_rate).end_object();
     json.key("advanced").begin_object().field("show_overlay", s.advanced.show_overlay).field("vk_validation", s.advanced.vk_validation).field("robust_images", s.advanced.robust_images).end_object();
     json.end_object();
     return json.text() + "\n";
@@ -330,6 +343,7 @@ bool settings_from_json(std::string_view text, u32 supported_languages, Settings
     if (const JsonValue* o = section("enhancements")) {
         Reader r{notes, "enhancements"};
         r.boolean(*o, "original", s.enhancements.original);
+        r.whole(*o, "frame_rate", s.enhancements.frame_rate);
         if (const JsonValue* list = r.member(*o, "enabled")) {
             if (!list->is_object()) {
                 note(notes, "enhancements.enabled", "is not an object of name: true|false: the default (none) is used");
@@ -385,6 +399,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.handheld = !settings.platform.docked;   // -> PlatformConfig::docked: the operation mode nn::oe reports and the controller style the input core feeds
     options.vk_validation = settings.advanced.vk_validation;
     options.robust_images = settings.advanced.robust_images;
+    options.frame_rate = enhancement_frame_rate(settings);  // -> frame_rate_install (graphics/frame_rate.h): read at start
 }
 
 // ---- the self-test ------------------------------------------------------------------------------------------------------------------------------------
@@ -422,7 +437,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
     check("settings: the defaults are docked, en-US, windowed 1280x720 with vsync, full volume, the Original switch on and no enhancement on",
           defaults.platform.docked && defaults.platform.language == "en-US" && defaults.display.window_width == 1280 && defaults.display.window_height == 720 && !defaults.display.fullscreen &&
               defaults.display.vsync && defaults.audio.volume == 1.0f && !defaults.audio.mute && defaults.enhancements.original && defaults.enhancements.enabled.empty() && enhancement_names().empty() &&
-              !enhancement_enabled(defaults, "anything") && !defaults.advanced.show_overlay && !defaults.advanced.vk_validation && defaults.advanced.robust_images);
+              defaults.enhancements.frame_rate == 30 && enhancement_frame_rate(defaults) == 30 && !enhancement_enabled(defaults, "anything") && !defaults.advanced.show_overlay && !defaults.advanced.vk_validation && defaults.advanced.robust_images);
     check("settings: the default controls are input.h's keyboard and gamepad lists", defaults.input.is_default() && defaults.input.keyboard.size() == default_keyboard_bindings().size() && defaults.input.gamepad.size() == default_gamepad_bindings().size());
     check("settings: a game without en-US starts in its first language", settings_defaults(kJapaneseOnly).platform.language == "ja");
     {
@@ -448,6 +463,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.input.keyboard.push_back({"key:P", "A"});
         s.input.gamepad.erase(s.input.gamepad.begin());
         s.enhancements.original = false;
+        s.enhancements.frame_rate = 120;
         s.advanced = {true, true, false};
         const std::string a = settings_to_json(s);
         Settings back;
@@ -465,18 +481,18 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         const char* bad = R"({"display":{"window_width":-5,"window_height":"tall","fullscreen":3,"scaling":"zoom","filter":"cubic","vsync":false},
             "audio":{"volume":7,"mute":"yes","device":5},"platform":{"language":"xx","docked":false},
             "input":{"keyboard":[{"source":"key:W","target":"nonsense"},{"source":"pad:zzz","target":"A"},{"source":"key:P","target":"A"},{"source":"key:P","target":"A"},{"x":1}],"gamepad":"none"},
-            "enhancements":{"original":false,"enabled":{"nothing_yet":true}},"advanced":{"show_overlay":1,"extra":true},"game":[],"bogus":1})";
+            "enhancements":{"original":false,"enabled":{"nothing_yet":true},"frame_rate":45},"advanced":{"show_overlay":1,"extra":true},"game":[],"bogus":1})";
         Settings s;
         notes.clear();
         const bool parsed = settings_from_json(bad, kAll, s, notes);
         check("settings: out-of-range and wrong-type values fall back to their defaults and say so, and the valid ones next to them are kept",
               parsed && s.display.window_width == 1280 && s.display.window_height == 720 && !s.display.fullscreen && s.display.scaling == "fit" && s.display.filter == "linear" && !s.display.vsync &&
-                  s.audio.volume == 1.0f && !s.audio.mute && s.audio.device.empty() && s.platform.language == "en-US" && !s.platform.docked && !s.enhancements.original && s.enhancements.enabled.empty() &&
+                  s.audio.volume == 1.0f && !s.audio.mute && s.audio.device.empty() && s.platform.language == "en-US" && !s.platform.docked && !s.enhancements.original && s.enhancements.enabled.empty() && s.enhancements.frame_rate == 30 &&
                   !s.advanced.show_overlay);
         check("settings: each of them has a note naming the field",
               has_note(notes, "display.window_width") && has_note(notes, "display.window_height") && has_note(notes, "display.fullscreen") && has_note(notes, "display.scaling") && has_note(notes, "display.filter") &&
                   has_note(notes, "audio.volume") && has_note(notes, "audio.mute") && has_note(notes, "audio.device") && has_note(notes, "platform.language") && has_note(notes, "input.keyboard") &&
-                  has_note(notes, "input.gamepad") && has_note(notes, "enhancements.enabled.nothing_yet") && has_note(notes, "advanced.show_overlay") && has_note(notes, "advanced.extra") && has_note(notes, "game") &&
+                  has_note(notes, "input.gamepad") && has_note(notes, "enhancements.enabled.nothing_yet") && has_note(notes, "enhancements.frame_rate") && has_note(notes, "advanced.show_overlay") && has_note(notes, "advanced.extra") && has_note(notes, "game") &&
                   has_note(notes, "bogus"));
         check("settings: of a remapped list the bad bindings are dropped and the good one stays (once)",
               std::count(s.input.keyboard.begin(), s.input.keyboard.end(), BindingEntry{"key:P", "A"}) == 1 && std::none_of(s.input.keyboard.begin(), s.input.keyboard.end(), [](const BindingEntry& b) { return b.target == "nonsense"; }) &&
@@ -526,6 +542,21 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.enhancements.enabled["x"] = true;
         s.enhancements.original = false;
         check("settings: with the Original switch off an enhancement that is on is in effect; with it on, none is", enhancement_enabled(s, "x") && !enhancement_enabled(s, "y") && (s.enhancements.original = true, !enhancement_enabled(s, "x")));
+        Settings f = defaults;
+        f.enhancements.frame_rate = 120;
+        const u32 while_original = enhancement_frame_rate(f);
+        f.enhancements.original = false;
+        const u32 while_changed = enhancement_frame_rate(f);
+        f.enhancements.frame_rate = 60;
+        check("settings: the frame rate is 30 while the Original switch is on, whatever its value, and the value (60 or 120) once it is off",
+              while_original == 30 && while_changed == 120 && enhancement_frame_rate(f) == 60 && enhancement_frame_rates() == std::vector<u32>{30, 60, 120});
+        Settings wrong_type;
+        notes.clear();
+        settings_from_json(R"({"enhancements":{"original":false,"frame_rate":"fast"}})", kAll, wrong_type, notes);
+        check("settings: a frame rate that is not a number is the default, with a note", wrong_type.enhancements.frame_rate == 30 && has_note(notes, "enhancements.frame_rate"));
+        Settings restored = f;
+        settings_restore_defaults(restored, "enhancements", kAll);
+        check("settings: restoring the enhancements puts the Original switch on and the frame rate back to 30", restored.enhancements.original && restored.enhancements.frame_rate == 30);
     }
 
     // where it reaches the game
@@ -534,6 +565,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.game.game_dir = "games/ttyd";
         s.platform = {false, "ja"};
         s.advanced.vk_validation = true;
+        s.enhancements.frame_rate = 120;
         s.advanced.robust_images = false;
         InstallPaths paths{"unset", "unset", "data/local", "knowledge"};
         RunOptions options;
@@ -544,6 +576,10 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.platform.docked = true;
         settings_apply(s, paths, options);
         check("settings: a keys folder of its own is used, and docked is the platform's default", paths.keys == fs::path("keys") && !options.handheld);
+        const u32 original_rate = options.frame_rate;
+        s.enhancements.original = false;
+        settings_apply(s, paths, options);
+        check("settings: the frame rate reaches the run only with the Original switch off", original_rate == 30 && options.frame_rate == 120);
     }
 
     // a remapped control reaches the input core

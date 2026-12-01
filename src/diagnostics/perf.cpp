@@ -212,7 +212,8 @@ struct Capture {
     VkVramUse vram0, vram1;
     u64 peak_private = 0, peak_vram = 0;
     u32 presenting_thread = ~0u;
-    u32 present_interval = 0;  // the window's present interval at the last present of the window (0: not known): the game's cadence is that many 60 Hz vblanks
+    u32 present_interval = 0;  // the window's present interval at the last present of the window (0: not known): the game's cadence is that many vblanks of the virtual clock (60 Hz times `passes`)
+    u32 passes = 1;            // the frame-rate enhancement's render passes per game step (frame_rate.h): 1 when off
     std::vector<FrameRec> frames;
     std::vector<ZoneDelta> zones;
     std::vector<CycleDelta> cycles;
@@ -239,7 +240,7 @@ Clock::time_point g_status_until{};
 std::vector<std::string> g_bundles;
 std::unique_ptr<Capture> g_cap;  // the presenting thread's while recording
 std::atomic<bool> g_stop_requested{false};
-std::atomic<u32> g_present_interval{0};  // perf_note_present_interval
+std::atomic<u32> g_present_interval{0}, g_present_passes{1};  // perf_note_present_interval
 std::mutex g_cap_lock;  // g_cap: the presenting thread's, and the run's end (perf_finish)
 
 void set_status(std::string text, double seconds = 0) {
@@ -772,7 +773,7 @@ void analyse(std::unique_ptr<Capture> owned) {
             }
         }
         const double median_interval = percentile(intervals, 0.5);
-        const double target = perf_cadence_ms(cap.present_interval, median_interval, time_scale_milli());  // the game's own cadence (perf.h)
+        const double target = perf_cadence_ms(cap.present_interval, median_interval, time_scale_milli(), cap.passes);  // the game's own cadence (perf.h)
         // GPU
         std::map<u64, VkGpuFrameTime> gpu;
         for (const VkGpuFrameTime& g : vk_gpu_timing_frames())
@@ -894,6 +895,7 @@ void analyse(std::unique_ptr<Capture> owned) {
         const double fps = mean_of(intervals) > 0 ? 1000.0 / mean_of(intervals) : 0;
         verdict.push_back(std::format("{:.2f} fps over {} frames (median interval {:.2f} ms, p95 {:.2f}, p99 {:.2f}, max {:.2f}); the game's cadence is {:.1f} fps ({:.2f} ms)", fps, nframes, median_interval,
                                       percentile(intervals, 0.95), percentile(intervals, 0.99), intervals.empty() ? 0.0 : *std::max_element(intervals.begin(), intervals.end()), 1000.0 / target, target));
+        if (cap.passes > 1) verdict.push_back(std::format("The frame-rate enhancement is on: {} presents per game step (the game updates every {}th present; a frame here is one present, and the update frames cost the most).", cap.passes, cap.passes));
         if (perf_below_cadence(median_interval, target)) {
             std::string why;
             if (gpu_median > median_interval * 0.85) why = std::format("the GPU: {:.2f} ms of GPU work per frame", gpu_median);
@@ -957,7 +959,7 @@ void analyse(std::unique_ptr<Capture> owned) {
         // perf.json
         JsonWriter j;
         j.begin_object().field("format", "ttyd perf capture 1").field("first_present", cap.first_present).field("frames", nframes).field("started_at", cap.started_at).field("trigger", cap.request.trigger);
-        j.field("window_ms", window_ms).field("cadence_ms", target).field("present_interval", cap.present_interval).field("tsc_ticks_per_ms", tpm);
+        j.field("window_ms", window_ms).field("cadence_ms", target).field("present_interval", cap.present_interval).field("passes_per_step", cap.passes).field("tsc_ticks_per_ms", tpm);
         j.key("context").begin_array();
         {
             size_t at = 0;
@@ -1324,8 +1326,8 @@ bool perf_request(const PerfRequest& request, std::string& why) {
     return true;
 }
 
-double perf_cadence_ms(u32 present_interval, double median_interval_ms, u32 time_scale) {
-    const double vblank_ms = 1000.0 / 60.0 * 1000.0 / std::max<u32>(time_scale, 1);
+double perf_cadence_ms(u32 present_interval, double median_interval_ms, u32 time_scale, u32 passes) {
+    const double vblank_ms = 1000.0 / 60.0 * 1000.0 / (std::max<u32>(time_scale, 1) * static_cast<double>(std::max<u32>(passes, 1)));  // 60 R Hz with the frame-rate enhancement
     if (present_interval) return static_cast<double>(present_interval) * vblank_ms;
     return std::max(vblank_ms, std::round(median_interval_ms / vblank_ms) * vblank_ms);
 }
@@ -1341,9 +1343,15 @@ void perf_selftest(const std::function<void(std::string_view, bool)>& check) {
                                                                                                         !perf_below_cadence(34.5, perf_cadence_ms(2, 34.5, 1000)));
     check("perf cadence: interval 1 is 60 fps, and a --time-scale 2 run has its vblanks twice as close", about(perf_cadence_ms(1, 16.7, 1000), 16.6667) && about(perf_cadence_ms(2, 16.7, 2000), 16.6667));
     check("perf cadence: without an interval the nearest multiple of the vblank is what is left", about(perf_cadence_ms(0, 41.8, 1000), 50.0) && about(perf_cadence_ms(0, 34.0, 1000), 33.3333) && about(perf_cadence_ms(0, 5.0, 1000), 16.6667));
+    check("perf cadence: with 2 and 4 render passes per game step the game's interval 2 is 60 and 120 fps (16.67 and 8.33 ms), and a time scale of 2 halves them",
+          about(perf_cadence_ms(2, 16.7, 1000, 2), 16.6667) && about(perf_cadence_ms(2, 8.3, 1000, 4), 8.3333) && about(perf_cadence_ms(2, 8.3, 2000, 4), 4.1667) && perf_below_cadence(10.0, perf_cadence_ms(2, 10.0, 1000, 4)) &&
+              !perf_below_cadence(8.4, perf_cadence_ms(2, 8.4, 1000, 4)));
 }
 
-void perf_note_present_interval(u32 interval) { g_present_interval.store(interval, std::memory_order_relaxed); }
+void perf_note_present_interval(u32 interval, u32 passes) {
+    g_present_interval.store(interval, std::memory_order_relaxed);
+    g_present_passes.store(std::max<u32>(passes, 1), std::memory_order_relaxed);
+}
 
 void perf_present(u64 frame) {
     const State state = g_state.load(std::memory_order_acquire);
@@ -1353,6 +1361,7 @@ void perf_present(u64 frame) {
         if (g_cap->request.start_present && frame + 1 < g_cap->request.start_present) return;
         begin_window(*g_cap, frame);
         g_cap->present_interval = g_present_interval.load(std::memory_order_relaxed);
+        g_cap->passes = g_present_passes.load(std::memory_order_relaxed);
         g_state = State::Recording;
         set_status("recording");
         return;
@@ -1363,6 +1372,7 @@ void perf_present(u64 frame) {
     PerfScope zone(PerfZone::CaptureWork);
     record_frame(*g_cap, frame);
     g_cap->present_interval = g_present_interval.load(std::memory_order_relaxed);
+    g_cap->passes = g_present_passes.load(std::memory_order_relaxed);
     if (g_cap->frames.size() >= g_cap->request.frames || g_stop_requested.load()) {
         end_window();
         return;

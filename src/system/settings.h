@@ -4,7 +4,7 @@
 //
 // What it holds: where the game files and keys are, the display (window size, fullscreen, vsync, scaling and filter), the console's mode (docked or handheld) and language, the audio
 // (volume, mute, device), the remapped controls (a binding list for the keyboard and one for the gamepad, in the names of input.h), the enhancements behind one Original switch
-// (all off by default; the list is empty until a native source change adds one) and the advanced diagnostics.
+// (all off by default: the frame rate is the first) and the advanced diagnostics.
 //
 // Rules the file follows (settings_load):
 //   - a missing file is the defaults; a file that is not JSON is the defaults and a note, and is left alone until something is saved;
@@ -70,15 +70,20 @@ struct InputSettings {
     bool is_default() const;
 };
 
-// An enhancement is a native source change, off by default, switched on only when `original` is off. The list of names is empty until one exists.
+// An enhancement is a native source change, off by default, switched on only when `original` is off. The on/off ones are named in enhancement_names() (none yet); the frame rate has a
+// value of its own.
 struct EnhancementSettings {
     bool original = true;                 // the one switch: on, every enhancement is off whatever its own setting
     std::map<std::string, bool> enabled;  // by name, only names in enhancement_names()
+    u32 frame_rate = 30;                  // the frame-rate enhancement (graphics/frame_rate.h): 30 is the game as it shipped (off), else one of enhancement_frame_rates()
 };
 const std::vector<std::string>& enhancement_names();
+const std::vector<u32>& enhancement_frame_rates();  // the values the setting takes: 30 (off), 60, 120
 struct Settings;
 // Whether the named enhancement is in effect: the Original switch is off and the enhancement is on. What a native source change asks.
 bool enhancement_enabled(const Settings& settings, std::string_view name);
+// The frame rate in effect: 30 (the game's own) while the Original switch is on, else the setting. Read at start (ttyd): a change applies after a restart.
+u32 enhancement_frame_rate(const Settings& settings);
 
 struct AdvancedSettings {
     bool show_overlay = false;     // frame times, queue and audio statistics over the picture

@@ -919,3 +919,25 @@ Addresses are sdk offsets unless they name main.
   a followed character would judder on screen against the smooth camera; the
   set must be located by its pointer path. The experiment code is in
   data/local/debug/camera-hunt-2026-12-01.patch (local, not committed).
+
+## The frame-rate framework (2026-12-01)
+
+- **What it is.** `run --frame-rate <hz>` (a multiple of 30; 30 installs nothing) and the settings' Enhancements page (Original off, 60 or 120, read at start) make
+  R = hz / 30 render passes per game step (src/graphics/frame_rate.cpp). The hook on the main loop's task call (main 0x2e6e54) runs every task in the first pass of a step
+  and only the render task in the other R-1; the others answer "still running". The window's virtual vblank is 60 R Hz and the game's own present interval (2) is kept, so
+  a present follows every 1/(30 R) s, and every interval the game might set keeps its proportion. `--present-interval` forces an interval in the
+  vblanks of that clock; `--render-twice` is `--frame-rate 60 --interpolation off`. The back end asks `frame_rate_passes()`, `frame_rate_interpolating()`,
+  `frame_rate_pass_number()` (one per present, counted from 0) and `frame_rate_pass_index()` (0 for the pass that ran the update); `nvn.frame_rate` in the run report
+  counts steps, render-only passes and skipped task runs. `nn::vi` is never asked for a vsync (the game makes four calls only), so the 60 Hz clock is the window's alone;
+  the performance capture's cadence is the interval times that clock.
+- **The game keeps its speed.** The no-input boot (paced, whole run with its start-up), 490 steps: 24.2 s at 30 Hz, 24.7 s at 60 Hz (980 presents) and 25.4 s at 120 Hz (1960 presents). The windows at
+  steps 100, 243 and 244 (the book of the opening, then the transition) are bit-identical to the 30 Hz run's, in the update pass and in the last render-only pass, at R = 2
+  and 4 (the opening movie is clocked by the audio, so a later step of it differs by the wall time: step 300 is a few frames further).
+- **Render-only frames are nearly, not exactly, the frame before.** In the Rogueport walk (the user's save) the update pass and the next pass of R = 2 differ in a handful
+  of pixels (PSNR 79 to 83 dB, at most 21 levels in a channel), the save block's animated shading among them: some effects read the system tick. The same scene
+  at 30 Hz is not reproducible from run to run either (two runs differ by 38 to 46 dB at the same step), so pixel identity across runs holds only in the movie scenes.
+- **Speed limit of the renderer.** Headless, 120 Hz holds in the Rogueport pan but with an every fourth pass of 13 to 14 ms (the update pass) against the 8.33 ms
+  cadence (perf capture: median interval 8.60 ms, p95 13.2, p99 14.2; main thread 4.95 ms and GPU 4.0 ms at the median). In play (a window, FIFO or mailbox, the same
+  result) 60 Hz holds (60.1 fps shown, none dropped, 17 late flips in 1,504 presents) and 120 Hz does not through the boot: about 81 fps, 23 game steps per second,
+  1,326 late flips of 2,324 (the average pass takes 12 ms there). The display thread draws every flip it is given (frames received equal images
+  presented, none dropped, in both modes); the game is the limit.

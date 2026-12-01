@@ -509,7 +509,10 @@ void Display::adopt(const PresentedFrame& frame) {
     ++fps_frames_;
     if (now - fps_since_ >= std::chrono::seconds(1)) {
         std::lock_guard lock(stats_lock_);
-        stats_.game_fps = static_cast<double>(fps_frames_) / std::chrono::duration<double>(now - fps_since_).count();
+        const double seconds = std::chrono::duration<double>(now - fps_since_).count();
+        stats_.game_fps = static_cast<double>(stats_.frames_received - fps_received_) / seconds;  // the game's flips, the ones the monitor could not show too
+        stats_.shown_fps = static_cast<double>(fps_frames_) / seconds;
+        fps_received_ = stats_.frames_received;
         fps_frames_ = 0;
         fps_since_ = now;
     }
@@ -769,7 +772,7 @@ void Display::report(JsonWriter& json) const {
     const DisplayStats s = stats();
     json.key("display").begin_object().field("present_mode", s.present_mode).field("width", s.width).field("height", s.height).field("frames_received", s.frames_received);
     json.field("frames_dropped", s.frames_dropped).field("images_presented", s.images_presented).field("swapchains_created", s.swapchains_created).field("out_of_date", s.out_of_date);
-    json.field("minimised_skips", s.minimised_skips).field("redraws_skipped", s.redraws_skipped).field("pass_ms_mean", s.pass_ms_mean).field("pass_ms_max", s.pass_ms_max).field("game_fps", s.game_fps).end_object();
+    json.field("minimised_skips", s.minimised_skips).field("redraws_skipped", s.redraws_skipped).field("pass_ms_mean", s.pass_ms_mean).field("pass_ms_max", s.pass_ms_max).field("game_fps", s.game_fps).field("shown_fps", s.shown_fps).end_object();
 }
 
 }  // namespace ttyd

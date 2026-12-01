@@ -45,8 +45,9 @@ struct RunOptions {
     bool random = false;     // --random: host cryptographic random instead of the fixed seed
     std::string save;        // --save <dir>: a console save to copy into the run's save directory first
     u32 frames = 1;          // --frames <n>: stop after n presents (exit 0, reason frames_done); --until first-present is --frames 1
-    bool render_twice = false;  // --render-twice: every other pass of the game's main loop runs only the render task (an experiment for higher frame rates)
-    u32 present_interval = 0;  // --present-interval <n>: the window flips every n vblanks whatever the game set (an experiment; 0: the game's own)
+    u32 frame_rate = 30;       // --frame-rate <hz> (or the settings' enhancement): the frame-rate enhancement, a multiple of 30; 30 is the game as it shipped (graphics/frame_rate.h)
+    bool frame_interpolation = true;  // --interpolation on|off: with a frame rate above 30, whether the back end draws the steps between the game's states
+    u32 present_interval = 0;  // --present-interval <n>: the window flips every n vblanks of its virtual clock whatever the game set (an experiment; 0: the game's own)
     bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references
     bool capture_off = false;   // --capture off: no frame summaries and no per-command counting (play, which has a host, is always off)
     bool zero_counters = false; // --counters zero: a report of a counter that counts rendering (samples passed, ...) writes 0 instead of stopping the run.

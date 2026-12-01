@@ -18,6 +18,7 @@
 #include "diagnostics/crash_ring.h"
 #include "diagnostics/perf.h"
 #include "graphics/astc.h"
+#include "graphics/frame_rate.h"
 #include "graphics/maxwell_decode.h"
 #include "graphics/shader_census.h"
 #include "graphics/vk_diag.h"
@@ -114,10 +115,14 @@ commands:
                --random         host cryptographic random for the console's CSRNG (default: a fixed seed, so runs repeat)
                --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
-               --present-interval <n>  an experiment for higher frame rates, never in accuracy runs: the window flips every n vblanks of 60 Hz (1 to 4)
-                                whatever interval the game set (it still reads back its own)
-               --render-twice   an experiment with --present-interval 1: every other pass of the game's main loop runs only its render task, so the
-                                game updates at 30 Hz and draws at 60 (the same state twice; the report's nvn.render_twice counts the passes)
+               --frame-rate <hz>  the frame-rate enhancement (never in accuracy runs): a multiple of 30 from 30 to 360, 30 (the default) being the game as it shipped. The game
+                                still steps at 30 Hz; each step is drawn hz/30 times: the first pass runs every task of the main loop, the others only its render task, and
+                                the window's virtual vblank is 60*hz/30 Hz (the game's present interval is kept). The report's nvn.frame_rate counts steps and passes
+               --interpolation on|off  with --frame-rate: whether the back end may draw the steps between the game's states (default on; off: the extra passes
+                                draw the same state again; the back end does not interpolate yet)
+               --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its virtual clock (60 Hz, or 60*hz/30 Hz with
+                                --frame-rate; 1 to 4) whatever interval the game set (it still reads back its own)
+               --render-twice   the first experiment of --frame-rate: the same as --frame-rate 60 --interpolation off (it ignores --present-interval)
                --capture <m>    summary (default): one JSON summary per presented frame in data/local/captures/latest;
                                 full: also each submitted command stream and the memory it references (src/graphics/capture.h);
                                 off: no summaries and no per-command counting (what ttyd does in play: the presents are only counted)
@@ -388,6 +393,7 @@ int main(int argc, char** argv) {
     GenerateSettings generate_settings;
     CpuOptions cpu_options;
     RunOptions run_options;
+    bool render_twice = false;  // --render-twice, folded into --frame-rate 60 --interpolation off after the options are read
     BootOptions boot_options;
     ShaderOptions shader_options;
     CompareCommand compare_command;
@@ -423,8 +429,8 @@ int main(int argc, char** argv) {
             run_options.unpaced = true;
             continue;
         }
-        if (arg == "--render-twice") {
-            run_options.render_twice = true;
+        if (arg == "--render-twice") {  // the experiment before --frame-rate: 60 Hz with the extra passes drawing the same state again
+            render_twice = true;
             continue;
         }
         if (arg == "--vk-validation") {  // optional mode: core (the default), sync or gpu-av
@@ -531,6 +537,15 @@ int main(int argc, char** argv) {
         else if (arg == "--save") run_options.save = display(value);
         else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--present-interval") run_options.present_interval = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 4));
+        else if (arg == "--frame-rate") {
+            const long hz = std::atol(display(value).c_str());
+            if (!frame_rate_valid(static_cast<u32>(std::clamp(hz, 0l, 100000l)))) {
+                std::print(stderr, "--frame-rate takes a multiple of 30 from 30 to {} (30 is the game as it is; got {})\n{}", kFrameRateBase * kFrameRateMaxPasses, display(value), kUsage);
+                return 2;
+            }
+            run_options.frame_rate = static_cast<u32>(hz);
+        }
+        else if (arg == "--interpolation" && (display(value) == "on" || display(value) == "off")) run_options.frame_interpolation = display(value) == "on";
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full" || display(value) == "off")) {
             run_options.capture_full = display(value) == "full";
@@ -647,6 +662,12 @@ int main(int argc, char** argv) {
             std::print(stderr, "unknown option {}\n{}", arg, kUsage);
             return 2;
         }
+    }
+    if (render_twice) {  // the old experiment: 60 Hz, the extra pass drawing the state again. It sets the cadence itself (the window's clock is 60 R Hz), so a forced interval of the old recipe would be wrong
+        run_options.frame_rate = 60;
+        run_options.frame_interpolation = false;
+        if (run_options.present_interval) std::println(stderr, "run: --render-twice is --frame-rate 60 --interpolation off and sets the cadence itself: --present-interval {} is ignored", run_options.present_interval);
+        run_options.present_interval = 0;
     }
     const bool inspect_shader_mode = command == "inspect" && !inspect_shader.empty();
     if (command == "crash-test" && !crash_child_mode.empty()) {  // the child of the crash ring's self-test: it dies by design

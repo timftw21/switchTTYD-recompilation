@@ -57,7 +57,7 @@ bool combo_of(const char* id, std::string& value, const char* const* items, size
 }  // namespace
 
 SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes)
-    : working_(initial), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
+    : working_(initial), started_frame_rate_(enhancement_frame_rate(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     pending_width_ = static_cast<int>(working_.display.window_width);
     pending_height_ = static_cast<int>(working_.display.window_height);
 }
@@ -268,8 +268,17 @@ void SettingsUi::page_enhancements() {
     ImGui::TextWrapped("Enhancements are changes to the game's own code. They are off by default and every one of them stays off while Original is on.");
     if (ImGui::Checkbox("Original (the game as it shipped)", &working_.enhancements.original)) mark_changed();
     const std::vector<std::string>& names = enhancement_names();
-    if (names.empty()) ImGui::TextDisabled("There are no enhancements in this version yet.");
     ImGui::BeginDisabled(working_.enhancements.original);
+    ImGui::SeparatorText("Frame rate");
+    ImGui::TextWrapped("The game still runs at its own 30 steps per second; each step is drawn 2 (60) or 4 (120) times. 30 is the game as it shipped. It is read when the game starts.");
+    for (const u32 rate : enhancement_frame_rates()) {
+        const std::string label = rate == 30 ? "30 (the game's own)" : std::to_string(rate);
+        if (ImGui::RadioButton(label.c_str(), working_.enhancements.frame_rate == rate)) {
+            working_.enhancements.frame_rate = rate;
+            mark_changed();
+        }
+    }
+    if (enhancement_frame_rate(working_) != started_frame_rate_) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Close the game and start it again to apply this frame rate.");
     for (const std::string& name : names) {
         bool on = working_.enhancements.enabled.contains(name) && working_.enhancements.enabled[name];
         if (ImGui::Checkbox(name.c_str(), &on)) {

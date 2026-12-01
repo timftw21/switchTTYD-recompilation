@@ -4,7 +4,7 @@
 // fullscreen, volume, display options) and saves the file. Keyboard, mouse and gamepad navigation come from ImGui's own (arrow keys and Tab, the mouse, the D-pad and face buttons);
 // the overlay is opened and closed with F1 or the gamepad's Guide button (the host's event loop), and while it is open the game's controller is released.
 //
-// Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch) and Advanced (diagnostics, the file's notes, the
+// Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch, the frame rate) and Advanced (diagnostics, the file's notes, the
 // live statistics). Each page has Restore defaults, and the footer has Restore all defaults. A setting that the running game reads only at start (game files, console mode and
 // language, the validation layer) says so beside it.
 //
@@ -63,6 +63,7 @@ private:
 
     mutable std::mutex lock_;
     Settings working_;
+    u32 started_frame_rate_;  // the frame rate in effect when the game started (the setting is read at start: a different one needs a restart)
     u32 supported_languages_;
     std::vector<std::string> languages_, devices_;
     std::vector<SettingsNote> notes_;

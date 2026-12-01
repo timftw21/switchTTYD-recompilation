@@ -446,7 +446,7 @@ void PlayHostImpl::update_diagnostics() {
     if (!ui_ || !display_) return;
     const DisplayStats d = display_->stats();
     std::vector<std::string> lines;
-    lines.push_back(std::format("game {:.1f} fps | display pass {:.2f} ms (max {:.2f}) | {}x{} {} | presented {}, dropped {}", d.game_fps, d.pass_ms_mean, d.pass_ms_max, d.width, d.height, d.present_mode,
+    lines.push_back(std::format("game {:.1f} fps (shown {:.1f}) | display pass {:.2f} ms (max {:.2f}) | {}x{} {} | presented {}, dropped {}", d.game_fps, d.shown_fps, d.pass_ms_mean, d.pass_ms_max, d.width, d.height, d.present_mode,
                                 d.images_presented, d.frames_dropped));
     if (audio_ && audio_->is_open()) {
         const AudioOutputStats a = audio_->stats();
@@ -532,7 +532,7 @@ std::string PlayHostImpl::capture_context() const {
     text += std::format("play: {} controller, language {}, settings window {}\n", docked_ ? "docked" : "handheld", settings_.platform.language, ui_ && ui_->is_open() ? "open" : "closed");
     if (display_) {
         const DisplayStats d = display_->stats();
-        text += std::format("play: game {:.1f} fps, display pass {:.2f} ms (max {:.2f}), swap chain {}x{} {}, {} presented, {} dropped\n", d.game_fps, d.pass_ms_mean, d.pass_ms_max, d.width, d.height, d.present_mode, d.images_presented,
+        text += std::format("play: game {:.1f} fps (shown {:.1f}), display pass {:.2f} ms (max {:.2f}), swap chain {}x{} {}, {} presented, {} dropped\n", d.game_fps, d.shown_fps, d.pass_ms_mean, d.pass_ms_max, d.width, d.height, d.present_mode, d.images_presented,
                             d.frames_dropped);
     }
     if (audio_ && audio_->is_open()) {

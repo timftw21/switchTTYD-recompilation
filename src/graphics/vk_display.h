@@ -25,7 +25,7 @@ struct PresentedFrame {
     u32 width = 0, height = 0;           // the image
     u32 crop[4] = {};                    // x, y, width, height of the picture inside it
     bool flip_y = false;                 // the window's origin is the lower left: row 0 of the image is the bottom of the picture
-    u32 interval = 1;                    // the game's present interval, in vblanks of 60 Hz
+    u32 interval = 1;                    // the game's present interval, in vblanks of the virtual clock (60 Hz, or 60 R Hz with the frame-rate enhancement, frame_rate.h)
     NvnWindow* window = nullptr;
     u32 index = 0;                       // the texture's place in the window: what vk_display_release takes
 };
