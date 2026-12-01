@@ -47,6 +47,7 @@ struct DisplayStats {
     u64 swapchains_created = 0;
     u64 out_of_date = 0;         // presents or acquires that said the swap chain no longer fits the window
     u64 minimised_skips = 0;     // passes skipped because the window had no area
+    u64 redraws_skipped = 0;     // overlay redraws (no new game frame) skipped because the swap chain was busy: they never wait
     double pass_ms_mean = 0, pass_ms_max = 0;  // CPU time of a pass of the display thread (not counting its waits)
     double game_fps = 0;         // flips per second over the last second
     u32 width = 0, height = 0;   // the swap chain
@@ -97,7 +98,7 @@ private:
     void shutdown_imgui();
     bool create_swapchain(std::string& error);
     void destroy_swapchain();
-    void pass(bool new_frame);
+    void pass(bool new_frame, bool may_skip);
     void adopt(const PresentedFrame& frame);
     void process_releases();
     VkImageView source_view(const PresentedFrame& frame);

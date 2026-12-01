@@ -461,13 +461,17 @@ void Display::shutdown_imgui() {
 
 void Display::run() {
     perf_thread_register("display");
+    bool overlay_was_active = false;
     while (!stop_.load()) {
         std::optional<PresentedFrame> fresh;
         std::vector<SDL_Event> events;
         bool redraw = false;
         {
             std::unique_lock lock(mail_lock_);
-            const auto wait = overlay_active_.load(std::memory_order_relaxed) ? std::chrono::milliseconds(8) : std::chrono::milliseconds(50);
+            // A texture waiting for its release is looked at again within a millisecond: the game may be waiting in nvnWindowAcquireTexture for it.
+            const auto wait = !releases_.empty()                                  ? std::chrono::milliseconds(1)
+                              : overlay_active_.load(std::memory_order_relaxed) ? std::chrono::milliseconds(8)
+                                                                                 : std::chrono::milliseconds(50);
             PerfScope zone(PerfZone::DisplayWait);
             mail_cv_.wait_for(lock, wait, [&] { return stop_.load() || mail_.has_value() || !events_.empty() || redraw_; });
             fresh = std::move(mail_);
@@ -479,7 +483,14 @@ void Display::run() {
         for (const SDL_Event& e : events) ImGui_ImplSDL3_ProcessEvent(&e);
         if (fresh) adopt(*fresh);
         process_releases();
-        if (fresh || redraw || !events.empty() || overlay_active_.load(std::memory_order_relaxed) || config_dirty_.exchange(false)) pass(fresh.has_value());
+        // An input event alone draws nothing: the overlay's ImGui has seen it, and the next pass shows what it changed. (Every event used to be a pass of its own: a moving stick or
+        // mouse made about four presents per game frame, which with vsync (FIFO) queued up behind the vertical blank, held this thread for up to 40 ms and with it the release of
+        // the texture the game was waiting for.) Passes without a new frame (the overlay's) never wait for the swap chain: they are skipped when it is busy (pass).
+        const bool overlay = overlay_active_.load(std::memory_order_relaxed);
+        const bool forced = redraw || config_dirty_.exchange(false) || overlay != overlay_was_active;  // a resize, a setting, the overlay opening or closing
+        overlay_was_active = overlay;
+        if (fresh || forced || overlay) pass(fresh.has_value(), !fresh && !forced);
+        process_releases();
     }
     // the thread ends: whatever the game was kept from is released, and the GPU work this thread submitted is done before the overlay goes
     {
@@ -560,11 +571,24 @@ void Display::rectangle(const PresentedFrame& frame, s32 position[2], s32 size[2
     position[1] = (static_cast<s32>(extent_.height) - size[1]) / 2;
 }
 
-void Display::pass(bool new_frame) {
+// `may_skip`: a redraw of the overlay over the same game frame. It never waits: when the slot's last submit has not completed or no swap chain image is free yet (with vsync, the
+// presents before it are still queued for their vertical blanks) it is skipped, and the overlay is drawn again at the thread's next turn. A pass with a new game frame, or one asked for
+// by a resize or a setting, waits as long as it has to.
+void Display::pass(bool new_frame, bool may_skip) {
     (void)new_frame;
+    VkContext& v = vk();
+    if (may_skip && !swapchain_stale_ && swapchain_ != VK_NULL_HANDLE) {
+        const Slot& next = slots_[slot_next_];
+        u64 done = 0;
+        if (next.value) vkGetSemaphoreCounterValue(v.device, timeline_, &done);
+        if (done < next.value) {
+            std::lock_guard lock(stats_lock_);
+            ++stats_.redraws_skipped;
+            return;
+        }
+    }
     PerfScope pass_zone(PerfZone::DisplayPass);
     const auto began = std::chrono::steady_clock::now();
-    VkContext& v = vk();
     if (swapchain_stale_ || swapchain_ == VK_NULL_HANDLE) {
         std::string error;
         if (!create_swapchain(error)) vk_stop("display", error);
@@ -595,7 +619,12 @@ void Display::pass(bool new_frame) {
     VkResult acquired;
     {
         PerfScope zone(PerfZone::DisplayAcquire);
-        acquired = vkAcquireNextImageKHR(v.device, swapchain_, 200'000'000ull, slot.acquire, VK_NULL_HANDLE, &image_index);
+        acquired = vkAcquireNextImageKHR(v.device, swapchain_, may_skip ? 0 : 200'000'000ull, slot.acquire, VK_NULL_HANDLE, &image_index);
+    }
+    if (may_skip && (acquired == VK_TIMEOUT || acquired == VK_NOT_READY)) {
+        std::lock_guard lock(stats_lock_);
+        ++stats_.redraws_skipped;
+        return;
     }
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
         swapchain_stale_ = true;
@@ -740,7 +769,7 @@ void Display::report(JsonWriter& json) const {
     const DisplayStats s = stats();
     json.key("display").begin_object().field("present_mode", s.present_mode).field("width", s.width).field("height", s.height).field("frames_received", s.frames_received);
     json.field("frames_dropped", s.frames_dropped).field("images_presented", s.images_presented).field("swapchains_created", s.swapchains_created).field("out_of_date", s.out_of_date);
-    json.field("minimised_skips", s.minimised_skips).field("pass_ms_mean", s.pass_ms_mean).field("pass_ms_max", s.pass_ms_max).field("game_fps", s.game_fps).end_object();
+    json.field("minimised_skips", s.minimised_skips).field("redraws_skipped", s.redraws_skipped).field("pass_ms_mean", s.pass_ms_mean).field("pass_ms_max", s.pass_ms_max).field("game_fps", s.game_fps).end_object();
 }
 
 }  // namespace ttyd
