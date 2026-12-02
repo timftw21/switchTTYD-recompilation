@@ -92,6 +92,11 @@ commands:
                                 presents, except with --frame-rate above 30: then they count game steps (the game's own 30 per second), so one script plays at every rate
                --unpaced        benchmark: the window does not wait for the 60 Hz virtual vblank (the report's frame_timing then shows what the renderer can do)
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
+               --breadcrumbs    the GPU breadcrumbs (VK_AMD_buffer_marker: two marker writes a draw, what a crash report names the unfinished command by) in a headless run, as in play, where
+                                they are always on: to measure what play pays for them
+               --check-recording  a diagnostic: each shortcut of the recording (the driver banks' bytes kept by what they were made from, the dynamic state a draw skips because the command
+                                buffer holds it, the kept texture and sampler resolutions, the bindless walk's kept pointers, the texture views decoded without the driver) is checked against the
+                                work it replaces, at every draw, and a difference stops the run naming it; the report counts the agreements (vulkan_backend.draws.recording_check). Slow
                --shader-guard <n>  a diagnostic, never in accuracy runs: the stages are the ones translated with a hang guard
                                 (shader --translate --hang-guard <n>, in data/local/shaders-guard): an invocation that has run n blocks ends and flags
                                 its stage, and the run stops naming it, instead of the GPU hanging
@@ -447,6 +452,14 @@ int main(int argc, char** argv) {
         if (arg == "--lifetime-check") {  // optional mode: stop (the default) or count
             run_options.lifetime_check = 1;
             if (i + 1 < argc && (std::string_view(argv[i + 1]) == "stop" || std::string_view(argv[i + 1]) == "count")) run_options.lifetime_check = std::string_view(argv[++i]) == "count" ? 2 : 1;
+            continue;
+        }
+        if (arg == "--breadcrumbs") {
+            run_options.breadcrumbs = true;
+            continue;
+        }
+        if (arg == "--check-recording") {
+            run_options.check_recording = true;
             continue;
         }
         if (arg == "--nv-diagnostics") {

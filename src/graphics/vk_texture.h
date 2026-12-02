@@ -138,6 +138,8 @@ u32 vk_texture_view_class(NvnTexture& texture, const VkViewInfo& view);
 // "no" is remembered and answered again without looking at the image, the pool or its page versions until a prepare changes an image's state or a GPU write lands in a pool (see the
 // comment at the definition); a texture in a CPU-visible pool is looked at every time, because the CPU can write it at any moment and only the OS's write watch says so.
 bool vk_texture_needs_prepare(NvnTexture& texture, VkTexUse use);
+// For a caller that answered `n` asks of vk_texture_needs_prepare itself, from the remembered verdict (a texture's VkTexData::clean_epoch is the epoch now): the report's counts.
+void vk_texture_needs_prepare_answered(u64 n);
 
 void vk_texture_report(JsonWriter& json);
 // A measurement the self-test took (the cost of a write-watch check, VRAM in use), kept for the run report: a passed check prints no detail.

@@ -1049,3 +1049,63 @@ section stands).
 - **Open.** (1) The two errors above. (2) Render-only passes cost 8 ms and wait half a slot: only 2.5 to 3 passes a step in the busy walk at 120 to 165 Hz. (3) The 4/5-slot
   update jitter is invisible to the camera but other clock-readers were not checked. (4) The windowed `ttyd` was not run: Match display is checked in the settings self-test and
   the resolution only compiled.
+
+## The recording path's CPU cost (P1, 2026-12-01)
+
+- **What was measured.** The game's main thread records everything (`nvnQueueSubmitCommands`: walk, translate, Vulkan calls). Scene A of the headless walk (the user's save, `--frame-rate 144`, presents 1110 to 1260: the
+  first scene after the load, 847 draws a pass, 0.5 s of steady state) is the nearest the headless runs come to the user's capture of Rogueport (979 draws, 8.4 ms of recording in a render-only pass); the pan of the walk
+  has 470 draws and is lighter. Two measures: `--perf-capture 1110:150` (the sampler's own cost is in it, about a fifth) and the submit timed with one `rdtsc` pair a pass, the baseline binary (HEAD plus that one timer)
+  and the new one in alternating runs (run to run the machine moves by 10 to 20%: only alternating pairs are compared). The baseline binary is the build of commit 9bfb6a4. The command: `ttyd-tool run --headless --save data\user\save --inputs <walk> --frame-rate 144 --frames 1300 --perf-capture 1110:150` (the walk script presses A every 18
+  steps from step 300 to 1056, then the stick right from step 1150 for 120 steps and left from 1300 for 120; the present of a step varies from run to run by a few dozen, and the capture window is checked by its
+  draw counts: 847 a pass, the pan 470), with `--capture off --breadcrumbs` for the play-like figures and `--frames 4300 --perf-capture 4040:150` for the pan.
+- **Results (scene A, 847 draws, medians of three captures).** Render-only pass, main thread CPU: 10.87 ms to 8.20 with the default capture (recording 7.06 to 4.49); play-like (`--capture off --breadcrumbs`, no
+  frame summaries, the GPU breadcrumbs of play on): 8.38 to 5.65 (recording 6.50 to 3.97). Update pass: 13.75 to 10.56 (recording 7.39 to 4.52) with the default capture, 11.10 to 8.20 play-like (6.82 to 4.28). Pure
+  submit time a pass (the rdtsc timer, breadcrumbs on, taken with the build that still had the timers: the clean-up that followed changed no logic): the baseline 5.88 ms (5.81 to 5.89 in four alternating series),
+  the new build 4.52, 4.42, 4.30 and, after the last change, 4.15 (-23 to -29%). The pan (483 draws): render-only recording 5.45 to 2.75 ms, main thread 8.85 to 5.36, and the render-only passes now come every
+  7.3 ms (138 a second: 109 of 149 captured presents were render-only, 82 before). Per draw, the recording of a render-only pass went from 8.3 to 5.3 us in the default capture and from 7.7 to 4.7 play-like, and in
+  the submit timer from 6.9 to 4.9. **The brief's target (render-only main thread 4.5 ms, recording 3.5 ms for about 1,000 draws) is not reached here**: scaled to 980 draws the play-like recording is 4.6 ms and the
+  main thread 6.5.
+- **What a draw cost (rdtsc zones of scene A, ms a pass of 847 draws, breadcrumbs on; the zones' own timers add about 15%).** Before, in play-like order: build_stage_set 2.16 (the bank loop 1.2 of it: the interpolation
+  layer 0.68, the pool lookups 0.2; filling the ring 0.35, vkAllocateDescriptorSets 0.21, vkUpdateDescriptorSets 0.24), bind_handles 0.97 (the bindless walk 0.3), emit_state 0.52, the diagnostic note and mark 0.67
+  (formatting the crash record's text 0.34, the two breadcrumb writes 0.2), the layer's draw begin 0.24, the render scopes 0.24, vkCmdBindDescriptorSets 0.18, shaders 0.17, the 12,000 state commands 0.24, the
+  275 other commands 0.57: 6.75 ms. After: 1.16, 0.53 (bindless 0.19), 0.29, 0.43 (text 0.06, breadcrumbs 0.18), 0.11, 0.18, 0.20, 0.14, 0.17, 0.34: 4.26 ms. The driver calls themselves are small (an allocate
+  or an update 80 to 130 ns, a descriptor bind 120 ns); the cost was our own logic around them, spread over thirty places, none above a quarter.
+- **What changed.**
+  - *Descriptor sets* (vk_draw.cpp, StagePlan): what a stage reads of c0 and c2 is worked out once per row (ShaderRow::draw_plan); a draw writes only those words (no 3 KiB zero fill: the stage reads nothing else),
+    keeps the ring bytes of an earlier draw of the command buffer with the same inputs (the vertex stage's repeat 74% in a row and nearly always in a pass, the pixel stage's 37% in a pass), writes only the banks the
+    stage reads (the layout's bindings are partially bound; the null descriptors for the others went), and takes its set from a slot's persistent chunks (no allocate, no pool reset; the pools are 2.2 times larger,
+    4,608 sets a slot). The type masks of c2 come from the handles bind_handles resolved (they were resolved again). Push descriptors would give about one call in place of an update and a bind (0.35 ms a pass), and
+    change the layouts the shader objects are made with (the binary pack would be made again): not done.
+  - *Resolution* (bind_handles): a texture id's resolution (view, key, sampled format) is kept by the entry's sequence number, the finalize count and the storage's pointer; a sampler slot remembers the entry it was written
+    from; the hash is eight bytes a step (the FNV took 100 ns for a sampler); the sampled format is made once. The bindless walk (every registered texture, once a command buffer) keeps a pointer to each texture's
+    verdict and use (the loop was memory bound), asks the operating system about a CPU-visible pool once a walk (18 textures cost 8.6 us each, a GetWriteWatch over the whole pool) and answers `written since` from a
+    per-pool latest version.
+  - *Dynamic state* (emit_state): the render block of the draw state (one run of memory, vk_state.h) is compared with the copy of the last full pass; the same block, primitive and targets records nothing (the 14
+    state commands a draw have change it for 18%); the vertex input is an entry (formats, call arguments, counts) kept by program and block (64 a queue), so a draw that repeats it skips the call too. What the
+    skipped passes would have counted (state_values) is replayed. Push constants that repeat are not pushed again (a dispatch always pushes), unless one of the back end's own compute passes (a texture upload, the masked clear, the frame capture's diff) pushed its own in between: Vulkan does not keep push constants across a push with an incompatible layout (`g_vk_foreign_pushes`, added in review).
+  - *Diagnostics*: the note of a command is made in its place in the ring (no 1.3 KiB zero and copy), the crash forensics record is written in a compact form and turned into the same text when the file is read
+    (`ttyd-tool crash-report` shows it as before; the self-test compares the two forms), the counters of the recording thread are a load and a store (about 25 locked adds a draw), the 12,000 state commands go
+    straight to the state switch, texture views are decoded from the 16 bytes (three driver getters a view), the interpolation layer's three std::unordered_maps are flat tables (about 250 ns for a buffer not in the
+    pass's cache became about 130), a barrier that follows the one a scope end records is not recorded.
+- **`run --check-recording`.** Every shortcut above is checked against the work it replaces, at every draw, and a difference stops the run naming it (the ring bytes the stage can read against the old algorithm's, the
+  dynamic state calls of a skipped part, the kept resolutions, sampler slots and bindless pointers, the views against the driver's getters); the report counts the agreements (`vulkan_backend.draws.
+  recording_check`; one 144 Hz walk of 4,400 presents: 2.6 million stage byte comparisons, 1.0 million render-state skips, 0.7 million vertex-input skips, 8.2 million resolutions, 0.7 million views). It is slow
+  and for the next change to this path. `run --breadcrumbs` turns the GPU breadcrumbs on in a headless run (play always has them: two marker writes and the textures noted per draw, 0.35 ms a pass, which the
+  headless runs did not pay).
+- **The `_intrinsic_setjmpex` of the profile.** It is the nearest export of VCRUNTIME140 below the CRT's memcmp, memcpy and memset (nothing in vk_interp_bank sets a jump): the layer compares and processes the whole
+  bound range of each buffer, and the game binds 12,288, 24,576 and 49,152 bytes for the vertex stage's banks c12 and c13 (a pass: 6 of each from the cache at 0.3, 0.7 and 1.3 us, 110 more of 12,288 bytes from the memo) where
+  a shader reads a part. In headless that is 0.08 ms a pass; in play, with those lines cold in another core's cache, more. The translator's bank metadata has only which banks a stage reads, not up to which byte:
+  to bound the compare it must record the highest offset read per bank (a change to the translator and the index, so the shader files would be translated again): not done.
+- **The main thread's "kernel: blocked" (1.3 ms in a render-only pass, 2.1 in an update pass)** is not ours: it matches the busy time of the three gfx::ParallelManager workers (0.75 and 1.9 ms) the render task waits
+  for. Waits in the guest are not sampled; this is inferred from the two thread tables, not traced.
+- **Checks (all headless, the final build).** selftest 0, `run --selftest graphics` and `vulkan` 0, `cpu --smoke --unicorn --unicorn-functions` 0; runs of 1,500 presents at 30 and 144 Hz 0, the same with
+  `--check-recording` (30 Hz 1,500, 144 Hz 4,400) 0; `--vk-validation core`: 30 Hz 3,300 presents, 144 Hz 3,600 and 4,800 (through the pan): 0 errors, 0 warnings, the loader's one message id as before. Boot presents
+  60, 100 and 243 at 30 Hz are bit-identical to the old build's; presents 150 and 200 are the opening movie, which the audio clocks: the old build's frames 150 and 200 are this build's 149 and 199, bit for bit
+  (every hash from presents 148 to 152 and 198 to 202 listed). The frames of the walk are not repeatable run to run at 30 Hz even with one binary (the game reads the clock: two runs of the old build differ by
+  62 dB in eight of the ten frames compared, 83 in one and 32.7 at present 400), and the faster recording moves the game's phases (the curtain of the Rogueport arrival, the mouse's place), so the new build's
+  differ from the old build's by 18.6 to 40.6 dB (66 dB at 400); looked at side by side they show the same scene with the same shading and no wrong texture. `--check-recording` is the exact check. At 144 Hz consecutive presents of the pan move evenly.
+- **What is left, and why.** The recording is still 4.0 ms (play-like, 847 draws) and the per-draw floor is the Vulkan calls (about ten a draw, 1 us) plus our logic (about 3.5 us): the interpolation layer 0.5 ms
+  (five buffers a draw, one flat-table lookup and a compare each), the bindless walk 0.2 ms (6,000 textures a command buffer), the render scopes 0.5 ms (100 a pass: begin, end, two barriers, the targets decode),
+  stage set bookkeeping 0.6. What would change the order of magnitude is structural: recording on a thread of its own (the game's main thread would only copy the stream: NVN's own semantics allow it, the
+  fences and the window's acquire would have to follow the recording thread, which is P2's ground), or secondary command buffers recorded by workers; below that, push descriptors, a lazy stamp of the bindless
+  set (the lifetime logic reads the per-texture stamps), and the translator's per-bank read extent. Memory: 45 to 90 MiB more private (the larger pools, the resolution cache of 65,536 entries, the 64-entry caches).

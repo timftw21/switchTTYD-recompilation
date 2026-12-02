@@ -342,7 +342,8 @@ NvnTexture* texture_at(const u32* words) {
 u64 u64_at(const u32* words) { return u64{words[0]} | (u64{words[1]} << 32); }
 
 // A texture view recorded in the stream (16 bytes of the driver's own layout): the driver's getters say what it sets.
-VkViewInfo decode_view(Context& c, const u32* words, bool present) {
+// The driver's own getters (three calls into the translated SDK a view: 100 ns each, and a render-target command has four views). What they read is decode_view's: kept for the check.
+VkViewInfo decode_view_with_driver(Context& c, const u32* words, bool present) {
     VkViewInfo view;
     if (!present) return view;
     const u64 ptr = reinterpret_cast<u64>(words);
@@ -356,6 +357,34 @@ VkViewInfo decode_view(Context& c, const u32* words, bool present) {
         view.layer_count = static_cast<u32>(count);
     }
     if (nvn_driver_value(c, "TextureViewGetFormat", {ptr, reinterpret_cast<u64>(&value)}) & 1) view.format = static_cast<u32>(value);
+    return view;
+}
+
+// What the getters (sdk 0x45ebc0 to 0x45ec84) read of the 16 bytes of an NVNtextureView: a 64-bit word of flags and fields (bit 56 the levels are set, 57 the layers, 58 the format), the
+// first level in byte 4, the number of levels in bits 40 to 47 of the word, the first layer and the layer count as signed 16-bit fields in its low 32 bits, and the format word at byte 8
+// (vk_draw.cpp decode_view_state has the same layout for the views of the texture pool). run --check-recording compares the two on every view.
+VkViewInfo decode_view(Context& c, const u32* words, bool present) {
+    VkViewInfo view;
+    if (!present) return view;
+    const u8* state = reinterpret_cast<const u8*>(words);
+    u64 word;
+    std::memcpy(&word, state, 8);
+    if ((word >> 56) & 1) {
+        view.base_level = state[4];
+        view.level_count = static_cast<u32>((word >> 40) & 0xFF);
+    }
+    if ((word >> 57) & 1) {
+        view.base_layer = static_cast<u32>(static_cast<s32>(static_cast<s16>(word & 0xFFFF)));
+        view.layer_count = static_cast<u32>(static_cast<s32>(static_cast<s16>((word >> 16) & 0xFFFF)));
+    }
+    if ((word >> 58) & 1) std::memcpy(&view.format, state + 8, 4);
+    if (vk_recording_check()) {
+        const VkViewInfo driver = decode_view_with_driver(c, words, present);
+        const bool same = driver.base_level == view.base_level && driver.level_count == view.level_count && driver.base_layer == view.base_layer && driver.layer_count == view.layer_count && driver.format == view.format;
+        ++g_vk_view_checks;
+        if (!same) vk_stop("recording check", std::format("a texture view decodes to levels {}+{} layers {}+{} format {} here and {}+{} {}+{} {} by the driver's getters", view.base_level, view.level_count, view.base_layer, view.layer_count, view.format,
+                                                    driver.base_level, driver.level_count, driver.base_layer, driver.layer_count, driver.format));
+    }
     return view;
 }
 
@@ -456,6 +485,8 @@ Cmd classify(std::string_view name) {
 
 // The kind of each opcode: the table is made from the command names once (static initialisation is thread safe), and a command costs one load. It took a mutex and, the first time an
 // opcode was seen, the string comparisons of classify, for every command. An opcode past the table is no command (name "?": Unknown).
+u64 g_state_commands_pending = 0;  // the state commands since the last submit ended (the recording thread's: counted once a submit, not with a locked add each)
+
 Cmd kind_of(u32 opcode) {
     static const std::vector<Cmd> table = nvn_opcode_table<Cmd>(classify);
     return opcode < table.size() ? table[opcode] : Cmd::Unknown;
@@ -537,6 +568,7 @@ void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* v
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.pipeline);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cb, m.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
         vkCmdDispatch(cb, (rect.rect.extent.width + 7) / 8, (rect.rect.extent.height + 7) / 8, rect.layerCount);
         barrier_all(cb);
     });
@@ -798,6 +830,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
 void set_render_targets(VkQueueData& q, const u32* at, Context& c) {
     RecordState& r = *q.record;
     end_rendering(q);
+    ++r.target_epoch;
     r.colors.clear();
     const u32 count = at[1];
     u32 index = 2;
@@ -1118,11 +1151,14 @@ void vk_queue_finish(VkQueueData& q, u64 timeout_ns) {
     }
 }
 
+u64 g_vk_view_checks = 0;
+
 // ---- called by the front end ----------------------------------------------------------------------------------------------------------------
 
 void vk_submit_begin(Context&, NvnQueue& nq) {
     VkQueueData& q = *nq.vk;
     RecordState& r = *q.record;
+    ++r.target_epoch;
     r.colors.clear();
     r.depth = Target{};
     r.rendering = false;
@@ -1135,6 +1171,8 @@ void vk_submit_begin(Context&, NvnQueue& nq) {
 
 void vk_submit_end(Context&, NvnQueue& nq) {
     VkQueueData& q = *nq.vk;
+    vk_count(kVcStateCommands, g_state_commands_pending);
+    g_state_commands_pending = 0;
     vk_queue_flush(q);
     vk_count(kVcSubmits);
 }
@@ -1142,6 +1180,11 @@ void vk_submit_end(Context&, NvnQueue& nq) {
 void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, const u32* at, u32 words) {
     VkQueueData& q = *nq.vk;
     const Cmd kind = kind_of(opcode);
+    if (kind == Cmd::State && !vk_dump_recording()) {  // the commonest command (14 a draw) does nothing of what the rest of this function checks for the commands that do GPU work
+        ++g_state_commands_pending;
+        vk_state_command(c, q, opcode, name, at, words);
+        return;
+    }
     // run --gpu-sync before-dispatch (and command): the work recorded so far is finished before a dispatch is recorded
     if (kind == Cmd::Dispatch && vk_diag_gpu_sync_before_dispatch() && q.cb) vk_queue_flush(q);
     // One submit of the game's can hold more draws than one command buffer has descriptor sets and bank memory for (a submit of more than 1,024 draws in the prologue stopped the
@@ -1178,7 +1221,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
     switch (kind) {
         case Cmd::Unknown: vk_stop("command", std::format("nvnCommandBuffer{} has no Vulkan translation (and is not state a draw would use)", name));
         case Cmd::State:
-            vk_count(kVcStateCommands);
+            ++g_state_commands_pending;
             vk_state_command(c, q, opcode, name, at, words);
             break;
         case Cmd::Call: break;
@@ -1191,8 +1234,9 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         case Cmd::Draw: vk_draw_command(c, q, opcode, name, at, words); break;
         case Cmd::Dispatch: vk_dispatch_command(c, q, at); break;
         case Cmd::Barrier:
-            end_rendering(q);
-            barrier_all(vk_queue_cb(q));
+            // Ending a rendering scope records the same barrier (end_rendering): a second one right behind it orders nothing more.
+            if (q.record->rendering) end_rendering(q);
+            else barrier_all(vk_queue_cb(q));
             break;
         case Cmd::ClearColor:
         case Cmd::ClearColori:

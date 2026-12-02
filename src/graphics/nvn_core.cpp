@@ -15,6 +15,7 @@
 #include "graphics/vk_dump.h"
 #include "graphics/vk_framecap.h"
 #include "graphics/vk_lifetime.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
 #include "graphics/vk_shaders.h"
@@ -81,6 +82,7 @@ void nvn_start(const NvnOptions& options) {
     vk_framecap_init();
     vk_diag_gpu_sync_start(options);  // run --gpu-sync (off by default)
     vk_lifetime_start(options);       // run --lifetime-check (off by default)
+    vk_draw_start(options);           // run --check-recording (off by default)
     if (!options.selftest && !options.shader_dir.empty()) {  // the game's translated stages: what `ttyd-tool shader --translate` wrote (a self-test has no game shaders)
         std::string why;
         // --shader-guard: the stages translated with the hang guard (`shader --translate --hang-guard <n>`), and the flag buffer their push constants point at

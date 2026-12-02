@@ -2,6 +2,7 @@
 // Draws, dispatches and the state they are made from (DESIGN.txt section 4, step 4 M4): the state commands a queue's submit walks (Bind*, Set*) are recorded into the queue's
 // DrawState (vk_state.h), and a draw or a dispatch turns it into shader objects, descriptors, dynamic state and one Vulkan draw.
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -9,6 +10,8 @@
 #include "graphics/vk_queue.h"
 
 namespace ttyd {
+
+struct NvnOptions;
 
 // Records what a state command sets (BindProgram, BindUniformBuffer, BindTexture, SetViewport, BindBlendState and the rest).
 void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words);
@@ -27,6 +30,16 @@ void vk_draw_state_invalidate(VkQueueData& q);
 // buffer): the caller submits it first, and the command goes into a new one.
 bool vk_draw_slot_full(VkQueueData& q);
 void vk_draw_queue_destroy(VkQueueData& q);
+// run --check-recording (a diagnostic): the shortcuts of the recording (the driver banks' bytes kept by what they were made from, the dynamic state a draw skips because the command buffer holds it,
+// the texture and sampler resolutions kept by the entry's sequence number, the bindless walk's kept pointers, the texture views decoded without the driver's getters) are each checked against the
+// work they replace, at every draw, and a difference stops the run naming it. The report's vulkan_backend.draws.recording_check counts the agreements.
+extern bool g_vk_recording_check;
+inline bool vk_recording_check() { return g_vk_recording_check; }
+void vk_draw_start(const NvnOptions& options);
+// The back end's own compute passes (texture uploads, the masked clear, the frame capture's diff) push constants with layouts of their own into the game's command buffer, and Vulkan
+// does not keep the draws' push constants across a push with a layout that is not compatible: the next draw pushes its own again even when they are what it pushed last.
+extern std::atomic<u64> g_vk_foreign_pushes;
+inline void vk_draw_foreign_push() { g_vk_foreign_pushes.fetch_add(1, std::memory_order_relaxed); }
 void vk_draw_report(JsonWriter& json);
 // For gpu-hang.txt (any thread, at a hang): every entry of the global texture and image arrays that is not null, one line each: the texture whose view it holds, and whether
 // that texture is still alive (when not, its image may be destroyed, and a bindless read of the id reaches freed memory).

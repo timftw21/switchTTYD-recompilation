@@ -550,7 +550,7 @@ void vk_init(const NvnOptions& options) {
         v.checkpoints = names.contains(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         // The breadcrumbs (vk_diag.cpp) cost about a tenth of the frame time unpaced (two marker writes per command: 1.58 against 1.76 ms median at the title screen), so they are
         // on where a hang cannot be run again: play, through the window. A headless run that hangs is rerun with --gpu-sync instead.
-        v.buffer_marker = options.present && names.contains(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+        v.buffer_marker = (options.present || options.breadcrumbs) && names.contains(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);  // run --breadcrumbs turns them on in a headless run too
         if (names.contains(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
             VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             ask.pNext = &fault;

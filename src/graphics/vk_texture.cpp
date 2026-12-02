@@ -15,6 +15,7 @@
 #include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_lifetime.h"
 
 namespace ttyd {
@@ -606,6 +607,7 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         push.source_layer_words = static_cast<u32>(img.layout.layer_stride / 4);
         push.destination_layer_words = g.pitch_words * g.height_blocks * g.depth;
         vkCmdPushConstants(cb, g_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
         const u32 per_layer = push.destination_layer_words;
         vkCmdDispatch(cb, (per_layer + 63) / 64, img.layout.layers, 1);
         VkBufferImageCopy2 region{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
@@ -647,6 +649,7 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
             push.layer_blocks = g.width_blocks * g.height_blocks;
             push.layer_texels = g.width * g.height;
             vkCmdPushConstants(cb, g_astc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+            vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
             const u32 slices = img.layout.layers * g.depth;
             vkCmdDispatch(cb, push.layer_blocks, slices, 1);
             blocks_decoded += u64{push.layer_blocks} * slices;
@@ -733,6 +736,7 @@ void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& img, VkDeviceAddress gues
         const u32 nx = std::min(groups, 65535u);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_depth_stencil_pipeline);
         vkCmdPushConstants(cb, g_depth_stencil_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
         vkCmdDispatch(cb, nx, (groups + nx - 1) / nx, 1);
     };
     VkBufferImageCopy2 copies[2]{region, region};
@@ -920,19 +924,25 @@ static std::atomic<u64> g_needs_prepare_asked{0}, g_needs_prepare_remembered{0},
 bool vk_texture_needs_prepare(NvnTexture& t, VkTexUse use) {
     VkTexData& cache = *t.vk;
     const u64 epoch = vk_texture_state_epoch();
-    g_needs_prepare_asked.fetch_add(1, std::memory_order_relaxed);
+    // (the statistics are the recording thread's: a load and a store each, not a locked add (the bindless walk asks about every texture, 6,000 of them, every command buffer))
+    g_needs_prepare_asked.store(g_needs_prepare_asked.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     if (cache.clean_epoch.load(std::memory_order_relaxed) == epoch) {
-        g_needs_prepare_remembered.fetch_add(1, std::memory_order_relaxed);
+        g_needs_prepare_remembered.store(g_needs_prepare_remembered.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         return false;
     }
     VkImageRec& img = *ensure(t);
     if (!img.initialized) return true;
     VkPoolData& pool = vk_pool_data(*t.pool);
     u64 version = 0;
-    if (pool.host_visible) g_needs_prepare_cpu_visible.fetch_add(1, std::memory_order_relaxed);
+    if (pool.host_visible) g_needs_prepare_cpu_visible.store(g_needs_prepare_cpu_visible.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     const bool needs = needs_upload(img, t, use, false, pool, &version, false);
     if (!needs && use != VkTexUse::RenderTarget && !pool.host_visible) cache.clean_epoch.store(epoch, std::memory_order_relaxed);
     return needs;
+}
+
+void vk_texture_needs_prepare_answered(u64 n) {
+    g_needs_prepare_asked.store(g_needs_prepare_asked.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+    g_needs_prepare_remembered.store(g_needs_prepare_remembered.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
 }
 
 VkImageSubresourceRange vk_texture_range(NvnTexture& t, const VkViewInfo& view) {

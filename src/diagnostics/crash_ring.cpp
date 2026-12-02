@@ -210,6 +210,16 @@ void crash_ring_record(u64 seq, const char* text) {
     number.store(seq, std::memory_order_release);
 }
 
+void crash_ring_record_binary(u64 seq, const void* bytes, size_t size) {
+    if (!g_map || seq == 0 || size > kCrashRingRecordBytes - 8) return;
+    u8* slot = g_map + kRecordsAt + kCrashRingRecordBytes * (seq % kCrashRingRecords);
+    std::atomic_ref<u64> number(*reinterpret_cast<u64*>(slot));
+    number.store(0, std::memory_order_relaxed);  // the slot is being rewritten: not whole until its number is back
+    std::atomic_thread_fence(std::memory_order_release);
+    std::memcpy(slot + 8, bytes, size);
+    number.store(seq, std::memory_order_release);
+}
+
 void crash_ring_pool(u64 base, u64 size, bool added) {
     static std::mutex lock;
     if (!g_map || size == 0) return;
@@ -293,6 +303,18 @@ bool parse_file(const fs::path& file, CrashFile& out, std::string& why) {
         u64 seq;
         std::memcpy(&seq, slot, 8);
         if (seq == 0 || seq % kCrashRingRecords != i) continue;  // an empty or half-written slot
+        if (slot[8] == VkDiagCrashRecord::kTag) {  // a compact record: its text is made now
+            VkDiagCrashRecord record;
+            std::memcpy(&record, slot + 8, sizeof record);
+            record.kind[sizeof record.kind - 1] = 0;
+            record.storage_count = std::min<u8>(record.storage_count, 4);
+            record.uniform_count = std::min<u8>(record.uniform_count, 3);
+            for (auto& hash : record.hash) hash[sizeof hash - 1] = 0;
+            char text[kCrashRingRecordBytes];
+            vk_diag_format_crash_record(text, sizeof text, seq, record);
+            out.records.emplace_back(seq, std::string(text));
+            continue;
+        }
         out.records.emplace_back(seq, std::string(reinterpret_cast<const char*>(slot + 8), strnlen(reinterpret_cast<const char*>(slot + 8), kCrashRingRecordBytes - 8)));
     }
     std::sort(out.records.begin(), out.records.end());

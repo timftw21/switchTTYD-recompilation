@@ -30,6 +30,9 @@ bool crash_ring_start(const fs::path& file);
 bool crash_ring_active();
 // Command `seq` (from 1): its text, up to 247 characters.
 void crash_ring_record(u64 seq, const char* text);
+// The same for a record in a compact binary form (vk_diag.h's VkDiagCrashRecord: the first byte is its tag, never '#'): up to 248 bytes, turned into the text when the file is read. The
+// hot path writes this form (the text of a record took 400 ns to make).
+void crash_ring_record_binary(u64 seq, const void* bytes, size_t size);
 // The live memory pools (the GPU addresses a shader may reach): added when a pool is created, removed when its memory is freed. The file keeps the table, so that the address a
 // fault names can be placed (in a pool, past the end of one, in none) after the process is gone. Not for the hot path: a lock and a store, at pool creation.
 void crash_ring_pool(u64 base, u64 size, bool added);

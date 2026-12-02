@@ -53,6 +53,7 @@ struct VkPoolData {
     GpuUse use;
     // Most recent observed CPU or recorded GPU buffer write to each 4 KiB page.
     std::vector<u64> page_version;
+    u64 latest_version = 0;  // the highest of page_version (under g_pool_lock): vk_pool_written_since answers a version at or past it without looking at the pages
 #ifdef _WIN32
     bool write_watch = false;
     std::vector<u64> initial_page_hashes;  // device-local copy diagnostics when shared pages lack write-watch
@@ -84,6 +85,16 @@ void vk_pool_gpu_write(const VkBufferRange& range, u64 size);
 // changes only with one) and every change vk_texture_prepare makes to an image's state (vk_texture.cpp) counts one. A verdict taken at one epoch holds while the epoch is the same.
 extern std::atomic<u64> g_vk_texture_state_epoch;
 inline u64 vk_texture_state_epoch() { return g_vk_texture_state_epoch.load(std::memory_order_acquire); }
+// While one is alive, the second vk_pool_sync_writes of a pool that this thread synced since the scope began answers with the first one's version and asks the operating system nothing:
+// the walk over every registered texture (vk_draw.cpp bind_pools) asks about the 18 textures in CPU-visible pools one by one, and each ask is a GetWriteWatch over its whole pool (8.6 us).
+// A write the game makes between the two asks is seen by the next one (a draw that binds the texture, or the next command buffer).
+class VkPoolSyncCoalesce {
+public:
+    VkPoolSyncCoalesce();
+    ~VkPoolSyncCoalesce();
+    VkPoolSyncCoalesce(const VkPoolSyncCoalesce&) = delete;
+    VkPoolSyncCoalesce& operator=(const VkPoolSyncCoalesce&) = delete;
+};
 // True when any page of [offset, offset + size) of the pool was written after `version`.
 bool vk_pool_written_since(const VkPoolData& data, u64 offset, u64 size, u64 version);
 u64 vk_write_version();

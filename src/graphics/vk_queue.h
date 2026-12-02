@@ -104,6 +104,8 @@ void vk_submit_begin(Context& c, NvnQueue& queue);
 void vk_submit_end(Context& c, NvnQueue& queue);
 // One recorded command, during the walk: `name` is the NVN function's name without "nvnCommandBuffer", `at` its words.
 void vk_command(Context& c, NvnQueue& queue, u32 opcode, std::string_view name, const u32* at, u32 words);
+// run --check-recording: the texture views decoded from the command words and compared with what the driver's own getters say (the report counts them).
+extern u64 g_vk_view_checks;
 // nvnQueueFenceSync: the sync signals when everything submitted so far has completed.
 void vk_queue_fence_sync(NvnQueue& queue, NvnSync& sync);
 void vk_queue_wait_sync(Context& c, NvnQueue& queue, NvnSync& sync);  // nvnQueueWaitSync

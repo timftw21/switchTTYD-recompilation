@@ -606,6 +606,8 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.lifetime_check = options.lifetime_check;
         nvn.nv_diagnostics = options.nv_diagnostics;
         nvn.robust_images = options.robust_images;
+        nvn.breadcrumbs = options.breadcrumbs;
+        nvn.check_recording = options.check_recording;
         nvn.paced = !options.unpaced;
         nvn.present_interval = options.present_interval;
         // the passes of the frame-rate enhancement (graphics/frame_rate.h): the hook on the game's main loop, before guest code runs; 30 installs nothing. The exact rate wins when the

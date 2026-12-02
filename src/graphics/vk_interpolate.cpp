@@ -10,8 +10,8 @@
 #include <atomic>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -90,9 +90,6 @@ struct CacheKey {
     u64 generation;
     bool operator==(const CacheKey& o) const { return address == o.address && bytes == o.bytes && slot == o.slot && generation == o.generation; }
 };
-struct CacheKeyHash {
-    size_t operator()(const CacheKey& k) const { return static_cast<size_t>(mix(mix(k.address, k.bytes), mix(reinterpret_cast<u64>(k.slot), k.generation))); }
-};
 struct CacheValue {
     Entry* entry = nullptr;
     bool blended = false;
@@ -105,10 +102,162 @@ struct Memo {  // the last buffer a stage's bank was asked for in this pass: a r
     CacheValue value;
 };
 
+// ---- the tables ----------------------------------------------------------------------------------------------------------------------------
+// Open addressing, linear probing, a power-of-two size. They replace three std::unordered_maps whose nodes were allocated and chased for every draw's buffers (about 5,000 a pass in the
+// walk; 150 to 350 ns a buffer that was not in the pass's cache, against about 30 ns for one that was).
+
+inline u64 table_hash(u64 a, u64 b) {
+    u64 h = (a ^ (b * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+    return h ^ (h >> 29);
+}
+
+// The history: draw key -> Entry (a stable address: the pass's cache and memos hold it). A key of 0 is the empty slot (a drawn key of 0 is stored as another number).
+struct HistoryTable {
+    struct Slot {
+        u64 key = 0;
+        std::unique_ptr<Entry> entry;
+    };
+    std::vector<Slot> slots = std::vector<Slot>(1u << 13);
+    size_t count = 0;
+    static u64 fix(u64 key) { return key ? key : 0x9E3779B97F4A7C15ull; }
+    Entry& get(u64 key) {
+        key = fix(key);
+        for (size_t at = table_hash(key, 1) & (slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
+            Slot& slot = slots[at];
+            if (slot.key == key) return *slot.entry;
+            if (slot.key == 0) {
+                if ((count + 1) * 2 > slots.size()) {
+                    grow();
+                    return get(key);
+                }
+                slot.key = key;
+                slot.entry = std::make_unique<Entry>();
+                ++count;
+                return *slot.entry;
+            }
+        }
+    }
+    void grow() { rebuild(slots.size() * 2, [](const Entry&) { return true; }); }
+    // Keeps the entries `keep` says (the others are destroyed), in a table of `size` slots.
+    template <class Keep>
+    size_t rebuild(size_t size, Keep&& keep) {
+        std::vector<Slot> old(size);
+        old.swap(slots);
+        count = 0;
+        size_t dropped = 0;
+        for (Slot& s : old) {
+            if (!s.key) continue;
+            if (!keep(*s.entry)) {
+                ++dropped;
+                continue;
+            }
+            for (size_t at = table_hash(s.key, 1) & (size - 1);; at = (at + 1) & (size - 1))
+                if (!slots[at].key) {
+                    slots[at] = std::move(s);
+                    ++count;
+                    break;
+                }
+        }
+        return dropped;
+    }
+};
+
 // How many draws of one key a pass had, and the pass before: a draw is the same draw as in the pass before when that had more draws of its key than this draw's place among them.
 struct Ordinal {
     u64 pass = ~u64{0}, previous_pass = ~u64{0};
     u32 count = 0, previous_count = 0;
+};
+struct OrdinalTable {
+    struct Slot {
+        u64 key = 0;
+        Ordinal ordinal;
+    };
+    std::vector<Slot> slots = std::vector<Slot>(1u << 12);
+    size_t count = 0;
+    Ordinal& get(u64 key) {
+        key = HistoryTable::fix(key);
+        for (size_t at = table_hash(key, 2) & (slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
+            Slot& slot = slots[at];
+            if (slot.key == key) return slot.ordinal;
+            if (slot.key == 0) {
+                if ((count + 1) * 2 > slots.size()) {
+                    rebuild(slots.size() * 2, [](const Ordinal&) { return true; });
+                    return get(key);
+                }
+                slot.key = key;
+                ++count;
+                return slot.ordinal;
+            }
+        }
+    }
+    template <class Keep>
+    void rebuild(size_t size, Keep&& keep) {
+        std::vector<Slot> old(size);
+        old.swap(slots);
+        count = 0;
+        for (Slot& s : old) {
+            if (!s.key || !keep(s.ordinal)) continue;
+            for (size_t at = table_hash(s.key, 2) & (size - 1);; at = (at + 1) & (size - 1))
+                if (!slots[at].key) {
+                    slots[at] = s;
+                    ++count;
+                    break;
+                }
+        }
+    }
+};
+
+// The pass's cache: the buffers already asked for in this pass. A slot belongs to the pass its tag names, so the table is never cleared.
+struct CacheTable {
+    struct Slot {
+        CacheKey key{};
+        CacheValue value;
+        u64 tag = 0;
+    };
+    std::vector<Slot> slots = std::vector<Slot>(1u << 13);
+    u64 tag = 0;
+    size_t used = 0;
+    void new_pass() {
+        ++tag;
+        used = 0;
+    }
+    static size_t index(const CacheKey& k, size_t mask) { return table_hash(table_hash(k.address, k.bytes), table_hash(reinterpret_cast<u64>(k.slot), k.generation)) & mask; }
+    const CacheValue* find(const CacheKey& key) const {
+        for (size_t at = index(key, slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
+            const Slot& slot = slots[at];
+            if (slot.tag != tag) return nullptr;
+            if (slot.key == key) return &slot.value;
+        }
+    }
+    void put(const CacheKey& key, const CacheValue& value) {
+        if ((used + 1) * 2 > slots.size()) grow();
+        for (size_t at = index(key, slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
+            Slot& slot = slots[at];
+            if (slot.tag != tag) {
+                slot = {key, value, tag};
+                ++used;
+                return;
+            }
+            if (slot.key == key) {
+                slot.value = value;
+                return;
+            }
+        }
+    }
+    void grow() {
+        std::vector<Slot> old(slots.size() * 2);
+        old.swap(slots);
+        used = 0;
+        for (const Slot& s : old)
+            if (s.tag == tag) {
+                for (size_t at = index(s.key, slots.size() - 1);; at = (at + 1) & (slots.size() - 1))
+                    if (slots[at].tag != tag) {
+                        slots[at] = s;
+                        ++used;
+                        break;
+                    }
+            }
+    }
 };
 
 struct Counters {
@@ -138,10 +287,10 @@ struct State {
     std::vector<u64> pass_cost;  // the layer's time of each finished pass, in clock ticks
     std::vector<u64> pass_cost_kind[2];  // the same, of the update passes (0) and of the render-only passes (1) alone
     std::atomic<u64> history_size{0};
-    std::unordered_map<u64, Entry> history;
-    std::unordered_map<CacheKey, CacheValue, CacheKeyHash> cache;
+    HistoryTable history;
+    CacheTable cache;
     Memo memo[kStageCount][kBankCount];
-    std::unordered_map<u64, Ordinal> ordinals;
+    OrdinalTable ordinals;
     // the draw begun last
     u64 draw_key = 0;
     u32 draw_ordinal = 0;
@@ -160,9 +309,6 @@ u64 steady_ns() { return static_cast<u64>(std::chrono::duration_cast<std::chrono
 State& state() {
     static State* s = [] {
         State* made = new State();
-        made->history.reserve(1 << 14);
-        made->cache.reserve(1 << 11);
-        made->ordinals.reserve(1 << 11);
         made->pass_cost.reserve(1 << 16);
         made->start_ns = steady_ns();
         made->start_ticks = ticks();
@@ -204,20 +350,14 @@ inline bool motion_over(const State& s, u64 since, double& x) {
 
 void evict(State& s) {
     const double limit = kEvictSteps * s.step_slots + 0.5;
-    for (auto it = s.history.begin(); it != s.history.end();) {
-        const double ago = slots_since(s, it->second.last_seen);
-        if (ago < 0.0 || ago > limit) {
-            it = s.history.erase(it);
-            ++s.counters.evictions;
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = s.ordinals.begin(); it != s.ordinals.end();) {
-        const double ago = slots_since(s, it->second.pass);
-        if (ago < 0.0 || ago > limit) it = s.ordinals.erase(it);
-        else ++it;
-    }
+    s.counters.evictions += s.history.rebuild(s.history.slots.size(), [&](const Entry& e) {
+        const double ago = slots_since(s, e.last_seen);
+        return !(ago < 0.0 || ago > limit);
+    });
+    s.ordinals.rebuild(s.ordinals.slots.size(), [&](const Ordinal& o) {
+        const double ago = slots_since(s, o.pass);
+        return !(ago < 0.0 || ago > limit);
+    });
 }
 
 void begin_pass(State& s, u64 pass) {
@@ -233,15 +373,15 @@ void begin_pass(State& s, u64 pass) {
     s.times[pass % kTimeRing] = {pass, s.pass_slot, frame_rate_pass_anchor()};
     s.pass_index = frame_rate_pass_index();
     ++s.counters.passes;
-    s.cache.clear();
+    s.cache.new_pass();
     s.pools.clear();
     nvn_pools_for_each([&](const NvnPool& pool) {
         if (!pool.virtual_pool) s.pools.emplace_back(pool.gpu_base, pool.gpu_base + pool.size);
     });
     std::sort(s.pools.begin(), s.pools.end());
     if (s.pass_index == 0) evict(s);
-    s.counters.entries_peak = std::max<u64>(s.counters.entries_peak, s.history.size());
-    s.history_size.store(s.history.size(), std::memory_order_relaxed);
+    s.counters.entries_peak = std::max<u64>(s.counters.entries_peak, s.history.count);
+    s.history_size.store(s.history.count, std::memory_order_relaxed);
 }
 
 // Whether the two words are a GPU address inside a live memory pool (a pointer the shaders load through: it must never be moved a fraction of the way toward another).
@@ -412,7 +552,7 @@ void vk_interp_draw_begin(u64 key, u64 key_ticks) {
     if (pass != s.pass) begin_pass(s, pass);
     Counters& c = s.counters;
     ++c.draws;
-    Ordinal& o = s.ordinals[key];
+    Ordinal& o = s.ordinals.get(key);
     if (o.pass != pass) {
         o.previous_pass = o.pass;
         o.previous_count = o.count;
@@ -451,8 +591,8 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
     const CacheValue* hit = nullptr;
     if (memo.pass == s.pass && memo.key == cache_key) {
         hit = &memo.value;
-    } else if (const auto it = s.cache.find(cache_key); it != s.cache.end()) {
-        hit = &it->second;
+    } else {
+        hit = s.cache.find(cache_key);
     }
     if (hit && std::memcmp(host, hit->entry->cur(), size_t{n} * 4) == 0) {
         ++c.buffers_cached;
@@ -462,7 +602,7 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
         return finish();
     }
     const u64 key = mix(mix(s.draw_key, s.draw_ordinal), (u64{nvn_stage} << 8) | bank);
-    Entry& entry = s.history[key];
+    Entry& entry = s.history.get(key);
     s.scratch.resize(n);
     const bool differs = process(s, entry, host, n, static_cast<u32>(s.pass), s.scratch.data());
     CacheValue value;
@@ -484,7 +624,7 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
             c.bytes_written += bytes;
         }
     }
-    s.cache[cache_key] = value;
+    s.cache.put(cache_key, value);
     memo = {s.pass, cache_key, value};
     result = {value.blended, value.offset};
     s.shown[nvn_stage][bank] = value.shown;

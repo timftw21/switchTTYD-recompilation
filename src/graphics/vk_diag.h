@@ -29,18 +29,19 @@ struct VkDiagCommand {
     u32 queue = 0;
     // The buffers the stage reads through the driver's banks, as the command bound them (up to four storage buffers by slot, up to three uniform buffers by bank): what a fault's
     // address can be traced to after the process is gone (crash forensics file).
+    // (No member initializers in Bound and Texture: a command is made on the hot path, and the arrays of them are never read past their counts, so they are not zeroed.)
     struct Bound {
-        u32 index = 0;
-        u64 address = 0, size = 0;
-        u64 shown = 0;  // the host address of the words the draw binds instead of the buffer's own memory (the frame-rate enhancement's blended copy, vk_interpolate.h), or 0
+        u32 index;
+        u64 address, size;
+        u64 shown;  // the host address of the words the draw binds instead of the buffer's own memory (the frame-rate enhancement's blended copy, vk_interpolate.h), or 0
     };
     Bound storage[4], uniform[3];
     u32 storage_count = 0, uniform_count = 0;
     // For the report of a command the GPU did not finish (the breadcrumbs name it): the textures its stages bind at the slots they read, and the pixel stage's uniform buffers
     // (`uniform` holds the first stage's). A hung pixel stage's loop can take its bound from a texture's size (the hang of 2026-11-29: change_layer's ray march).
     struct Texture {
-        u8 stage = 0, slot = 0, levels = 0, base_level = 0;  // NVN stage (0 vertex, 1 pixel, 4 tessellation evaluation, 5 compute) and the handle slot (bank 2 byte 0x20 + 8 slot)
-        u32 id = 0, format = 0, width = 0, height = 0, depth = 0;
+        u8 stage, slot, levels, base_level;  // NVN stage (0 vertex, 1 pixel, 4 tessellation evaluation, 5 compute) and the handle slot (bank 2 byte 0x20 + 8 slot)
+        u32 id, format, width, height, depth;
     };
     Texture textures[16];
     u32 texture_count = 0;
@@ -54,6 +55,28 @@ struct VkDiagCommand {
 // Notes a command about to be recorded into `cb` (in the ring of notes, in the crash forensics file, and as the GPU breadcrumbs), and sets the driver's checkpoint that follows it when the run asked
 // for checkpoints (run --nv-diagnostics or --gpu-sync: a driver call per command); returns its number (1 on).
 u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command);
+// The same without the copy of a command that is about to be thrown away: begin returns the note's own place in the ring (its numbers and counts are reset, nothing else is: fill it,
+// then end), end does what vk_diag_mark does after the copy. Nothing may be noted between the two (the draw's path notes nothing else).
+VkDiagCommand& vk_diag_note_begin(u32 queue);
+u64 vk_diag_note_end(VkCommandBuffer cb, VkDiagCommand& command);
+// A command's record in the crash forensics file in its compact form (what the hot path writes: the text of a record cost 400 ns to make), and its text.
+#pragma pack(push, 1)
+struct VkDiagCrashRecord {
+    static constexpr u8 kTag = 1;  // the first byte of a compact record (a text record starts with '#')
+    u8 tag = kTag, storage_count = 0, uniform_count = 0, pad = 0;
+    u32 queue = 0, a = 0, b = 0, c = 0, d = 0;
+    u64 present = 0;
+    char kind[32] = {};
+    char hash[3][13] = {};  // the first 12 characters of each stage's hash (the whole hash when shorter), "-" for none
+    struct Bound {
+        u32 index;
+        u64 address, size;
+    } storage[4], uniform[3];
+};
+#pragma pack(pop)
+static_assert(sizeof(VkDiagCrashRecord) <= 248);
+size_t vk_diag_format_crash_record(char* out, size_t size, u64 seq, const VkDiagCrashRecord& record);
+VkDiagCrashRecord vk_diag_crash_record_of(const VkDiagCommand& command, u64 present);
 // The text of a command's record in the crash forensics file (`#12 present=3 queue=0 kind=draw vertex=... storage=3:0x...+0x...`, what ttyd-tool crash-report prints), made without snprintf (which
 // allocates) into `out` of `size` bytes, cut at the end like snprintf's. Returns its length. vk_diag_selftest compares it with the snprintf version it replaced.
 size_t vk_diag_format_record(char* out, size_t size, u64 seq, u64 present, const VkDiagCommand& command);

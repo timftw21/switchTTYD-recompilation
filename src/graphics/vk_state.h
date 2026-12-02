@@ -54,6 +54,17 @@ struct VertexStreamState {
 // say what is in them); they are decoded when a draw needs them.
 struct DrawState {
     StageBinding stage[kNvnStages];
+    BufferRange vertex_buffer[32];
+    // what the draw's push constants and the shader objects take, and the bindings that are not part of the render block below
+    float alpha_ref = 0.0f;
+    float point_size = 1.0f;
+    float tess_inner[2] = {1.0f, 1.0f}, tess_outer[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    u64 texture_pool = 0, sampler_pool = 0;  // the NVNtexturePool and NVNsamplerPool objects (guest storage addresses)
+    const struct ShaderRow* program[kNvnStages] = {};  // the stages bound by BindProgram, by NVN stage
+    bool viewport_set = false, scissor_set = false;
+    // ---- the render block: every field emit_state (vk_draw.cpp) reads that is not a binding, in one run of memory, from `blend` to `patch_size`. emit_state keeps a copy of the block
+    // it last recorded the dynamic state for, and a draw whose block is the same, with the same programs, primitive and targets, records none of it again. Nothing else may be put
+    // between the two (the run is compared as bytes).
     // state objects
     u32 blend[8][2] = {};      // by blend target: the two words of the BlendState bound for it
     bool blend_set[8] = {};
@@ -63,23 +74,15 @@ struct DrawState {
     u32 polygon = 0x14;
     u32 multisample[6] = {};
     bool multisample_set = false;
-    // vertex
-    VertexAttribState attrib[32];
-    u32 attrib_count = 0;
-    VertexStreamState stream[32];
-    u32 stream_count = 0;
-    BufferRange vertex_buffer[32];
     // viewports, scissors, depth range
     float viewport[16][4] = {};    // x, y, width, height
     DrawState() { for (auto& range : depth_range) range[1] = 1.0f; }
     float depth_range[16][2] = {};  // near, far
     s32 scissor[16][4] = {};
     u32 viewport_count = 1;
-    bool viewport_set = false, scissor_set = false;
     // the rest of the dynamic state
     float blend_color[4] = {};
-    float alpha_ref = 0.0f;
-    float line_width = 1.0f, point_size = 1.0f;
+    float line_width = 1.0f;
     float polygon_offset_factor = 0.0f, polygon_offset_units = 0.0f, polygon_offset_clamp = 0.0f;
     u32 stencil_ref[2] = {}, stencil_value_mask[2] = {0xFF, 0xFF}, stencil_write_mask[2] = {0xFF, 0xFF};  // front, back
     bool depth_bounds_enable = false;
@@ -88,12 +91,13 @@ struct DrawState {
     bool primitive_restart = false;
     u32 primitive_restart_index = 0;
     u32 sample_mask = 0xFFFFFFFFu;
-    float tess_inner[2] = {1.0f, 1.0f}, tess_outer[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    u32 patch_size = 3;
-    u64 texture_pool = 0, sampler_pool = 0;  // the NVNtexturePool and NVNsamplerPool objects (guest storage addresses)
-    const struct ShaderRow* program[kNvnStages] = {};  // the stages bound by BindProgram, by NVN stage
+    u32 patch_size = 3;  // the last member of the render block
+    // ---- the vertex input block, from `attrib` to `stream_count` (emit_state compares it on its own, with the vertex program)
+    VertexAttribState attrib[32];
+    u32 attrib_count = 0;
+    VertexStreamState stream[32];
+    u32 stream_count = 0;
 };
-
 struct RecordState {
     std::vector<Target> colors;
     Target depth;
@@ -106,6 +110,7 @@ struct RecordState {
     bool scissor_set = false;
     s32 viewport[4] = {0, 0, 0, 0};
     u64 deepest_seen = 0;
+    u64 target_epoch = 0;  // counts the changes of the render targets (set_render_targets, the start of a submit): emit_state's samples and attachment count follow them
     DrawState draw;
 };
 

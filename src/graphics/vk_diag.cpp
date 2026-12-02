@@ -307,44 +307,48 @@ void vk_diag_stall_seen(u32 queue, u64 completed, u64 submitted, u64 since_progr
     hang_evidence(when);
 }
 
-size_t vk_diag_format_record(char* out, size_t size, u64 seq, u64 present, const VkDiagCommand& command) {
-    auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
+namespace {
+
+// The text of a command's record, from its parts: the stages' hash texts ("-" for none), the counts and the buffers the stage read (any type with index, address and size).
+template <class Bound>
+size_t format_record_text(char* out, size_t size, u64 seq, u64 present, u32 queue, const char* kind, const char* const hash[3], u32 a, u32 b, u32 c, u32 d, const Bound* storage, u32 storage_count,
+                          const Bound* uniform, u32 uniform_count) {
     RecordText text(out, size);
     text.put('#');
     text.put_dec(seq);
     text.put(" present=");
     text.put_dec(present);
     text.put(" queue=");
-    text.put_dec(command.queue);
-    if (std::string_view(command.kind) == "dispatch") {
+    text.put_dec(queue);
+    if (std::string_view(kind) == "dispatch") {
         text.put(" kind=dispatch compute=");
-        text.put_most(hash(command.stages[0]), 12);
+        text.put_most(hash[0], 12);
         text.put(" groups=");
-        text.put_dec(command.a);
+        text.put_dec(a);
         text.put('x');
-        text.put_dec(command.b);
+        text.put_dec(b);
         text.put('x');
-        text.put_dec(command.c);
+        text.put_dec(c);
     } else {
         text.put(" kind=");
-        text.put(command.kind);
+        text.put(kind);
         text.put(" vertex=");
-        text.put_most(hash(command.stages[0]), 12);
+        text.put_most(hash[0], 12);
         text.put(" fragment=");
-        text.put_most(hash(command.stages[1]), 12);
+        text.put_most(hash[1], 12);
         text.put(" other=");
-        text.put_most(hash(command.stages[2]), 12);
+        text.put_most(hash[2], 12);
         text.put(" count=");
-        text.put_dec(command.a);
+        text.put_dec(a);
         text.put(" instances=");
-        text.put_dec(command.b);
+        text.put_dec(b);
         text.put(" base_vertex=");
-        text.put_signed(static_cast<s32>(command.c));
+        text.put_signed(static_cast<s32>(c));
         text.put(" topology=");
-        text.put_dec(command.d);
+        text.put_dec(d);
     }
     // the buffers the stage reads through c0 (storage, by slot) and c3 and up (uniform, by bank): "storage=3:0x<address>+0x<size> uniform=3:..."; an entry is only started with 48 bytes left
-    auto bounds = [&](const VkDiagCommand::Bound* list, u32 count, const char* first) {
+    auto bounds = [&](const Bound* list, u32 count, const char* first) {
         for (u32 i = 0; i < count && text.length() + 48 < size; ++i) {
             if (i == 0) text.put(first);
             else text.put(',');
@@ -355,11 +359,75 @@ size_t vk_diag_format_record(char* out, size_t size, u64 seq, u64 present, const
             text.put_hex(list[i].size);
         }
     };
-    bounds(command.storage, command.storage_count, " storage=");
-    bounds(command.uniform, command.uniform_count, " uniform=");
+    bounds(storage, storage_count, " storage=");
+    bounds(uniform, uniform_count, " uniform=");
     text.finish();
     return text.length();
 }
+
+}  // namespace
+
+size_t vk_diag_format_record(char* out, size_t size, u64 seq, u64 present, const VkDiagCommand& command) {
+    auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
+    const char* const hashes[3] = {hash(command.stages[0]), hash(command.stages[1]), hash(command.stages[2])};
+    return format_record_text(out, size, seq, present, command.queue, command.kind, hashes, command.a, command.b, command.c, command.d, command.storage, command.storage_count, command.uniform, command.uniform_count);
+}
+
+size_t vk_diag_format_crash_record(char* out, size_t size, u64 seq, const VkDiagCrashRecord& r) {
+    const char* const hashes[3] = {r.hash[0], r.hash[1], r.hash[2]};
+    return format_record_text(out, size, seq, r.present, r.queue, r.kind, hashes, r.a, r.b, r.c, r.d, r.storage, r.storage_count, r.uniform, r.uniform_count);
+}
+
+namespace {
+
+thread_local Note* t_pending_note = nullptr;  // the note vk_diag_note_begin handed out on this thread, until vk_diag_note_end
+
+}  // namespace
+
+VkDiagCrashRecord vk_diag_crash_record_of(const VkDiagCommand& command, u64 present) {
+    VkDiagCrashRecord r;
+    r.queue = command.queue;
+    r.a = command.a;
+    r.b = command.b;
+    r.c = command.c;
+    r.d = command.d;
+    r.present = present;
+    std::memcpy(r.kind, command.kind, strnlen(command.kind, sizeof r.kind - 1));
+    for (u32 i = 0; i < 3; ++i) {
+        if (const ShaderRow* row = command.stages[i]) std::memcpy(r.hash[i], row->hash.data(), std::min<size_t>(row->hash.size(), 12));
+        else r.hash[i][0] = '-';
+    }
+    r.storage_count = static_cast<u8>(std::min<u32>(command.storage_count, 4));
+    r.uniform_count = static_cast<u8>(std::min<u32>(command.uniform_count, 3));
+    for (u32 i = 0; i < r.storage_count; ++i) r.storage[i] = {command.storage[i].index, command.storage[i].address, command.storage[i].size};
+    for (u32 i = 0; i < r.uniform_count; ++i) r.uniform[i] = {command.uniform[i].index, command.uniform[i].address, command.uniform[i].size};
+    return r;
+}
+
+namespace {
+
+// What a note needs once its command is in the ring: the label for the validation layer, the crash forensics record, the driver's checkpoint and the GPU breadcrumbs.
+void note_finish(VkCommandBuffer cb, Note& n, u64 seq) {
+    const VkDiagCommand& command = n.command;
+    if (vk().validation && vkCmdInsertDebugUtilsLabelEXT) {  // the layer names the command in a message that carries the command buffer's labels (--vk-validation)
+        const std::string name = std::format("command #{} {} present {} vs={} fs={}", seq, command.kind, n.present, stage_name(command.stages[0]), stage_name(command.stages[1]));
+        VkDebugUtilsLabelEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
+        label.pLabelName = name.c_str();
+        vkCmdInsertDebugUtilsLabelEXT(cb, &label);
+    }
+    if (crash_ring_active()) {  // the crash forensics file keeps the last 256: the fields, as they are (the text is made when the file is read), and one store into the slot, no allocation
+        const VkDiagCrashRecord r = vk_diag_crash_record_of(command, n.present);
+        crash_ring_record_binary(seq, &r, sizeof r);
+    }
+    if (g_checkpoint_commands && vk().checkpoints && vkCmdSetCheckpointNV) vkCmdSetCheckpointNV(cb, reinterpret_cast<const void*>(static_cast<uintptr_t>(seq)));
+    if (crumbs_ready()) {  // the breadcrumbs (above): reached, and everything before it finished
+        const VkDeviceSize at = (command.queue % kCrumbQueues) * 8;
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_crumbs.buffer, at, static_cast<u32>(seq));
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_crumbs.buffer, at + 4, static_cast<u32>(seq));
+    }
+}
+
+}  // namespace
 
 u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
     if (g_stalled.load(std::memory_order_relaxed)) wait_while_stalled();
@@ -368,26 +436,34 @@ u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command) {
     n.seq = seq;
     n.command = command;
     n.present = g_present.load(std::memory_order_relaxed);
-    if (vk().validation && vkCmdInsertDebugUtilsLabelEXT) {  // the layer names the command in a message that carries the command buffer's labels (--vk-validation)
-        const std::string name = std::format("command #{} {} present {} vs={} fs={}", seq, command.kind, n.present, stage_name(command.stages[0]), stage_name(command.stages[1]));
-        VkDebugUtilsLabelEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
-        label.pLabelName = name.c_str();
-        vkCmdInsertDebugUtilsLabelEXT(cb, &label);
-    }
-    if (crash_ring_active()) {  // the crash forensics file keeps the last 256: the text made by hand into a buffer on the stack and one store into the slot, no allocation
-        char text[kCrashRingRecordBytes];
-        vk_diag_format_record(text, sizeof text, seq, n.present, command);
-        crash_ring_record(seq, text);
-    }
-    if (g_checkpoint_commands && vk().checkpoints && vkCmdSetCheckpointNV) vkCmdSetCheckpointNV(cb, reinterpret_cast<const void*>(static_cast<uintptr_t>(seq)));
-    if (crumbs_ready()) {  // the breadcrumbs (above): reached, and everything before it finished
-        const VkDeviceSize at = (command.queue % kCrumbQueues) * 8;
-        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_crumbs.buffer, at, static_cast<u32>(seq));
-        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_crumbs.buffer, at + 4, static_cast<u32>(seq));
-    }
+    note_finish(cb, n, seq);
     return seq;
 }
 
+VkDiagCommand& vk_diag_note_begin(u32 queue) {
+    if (g_stalled.load(std::memory_order_relaxed)) wait_while_stalled();
+    const u64 seq = g_seq.fetch_add(1) + 1;
+    Note& n = g_ring[seq % kRing];
+    n.seq = seq;
+    VkDiagCommand& c = n.command;
+    c.kind = "";
+    c.stages[0] = c.stages[1] = c.stages[2] = nullptr;
+    c.a = c.b = c.c = c.d = 0;
+    c.queue = queue;
+    c.storage_count = c.uniform_count = c.texture_count = 0;
+    c.stage_uniform_count[0] = c.stage_uniform_count[1] = 0;
+    c.stage_storage_count[0] = c.stage_storage_count[1] = 0;
+    t_pending_note = &n;
+    return c;
+}
+
+u64 vk_diag_note_end(VkCommandBuffer cb, VkDiagCommand& command) {
+    Note& n = *t_pending_note;
+    if (&n.command != &command) vk_stop("diagnostics", "vk_diag_note_end was given a command that vk_diag_note_begin did not hand out last");
+    n.present = g_present.load(std::memory_order_relaxed);
+    note_finish(cb, n, n.seq);
+    return n.seq;
+}
 u64 vk_diag_commands_noted() { return g_seq.load(std::memory_order_relaxed); }
 
 // ---- naming a command, and --gpu-sync ---------------------------------------------------------------------------------------------------------------------
@@ -845,8 +921,8 @@ void vk_diag_selftest(const std::function<void(std::string_view, bool)>& check) 
         return state;
     };
     auto wide = [&](u64 r) -> u64 { return (r & 3) == 0 ? ~u64{0} : (r & 3) == 1 ? r >> 33 : r; };  // a mix of small, large and the largest values
-    u32 cases = 0, mismatches = 0, cut = 0;
-    std::string first_difference;
+    u32 cases = 0, mismatches = 0, cut = 0, compact_cases = 0, compact_mismatches = 0;
+    std::string first_difference, compact_difference;
     for (u32 i = 0; i < 4000; ++i) {
         VkDiagCommand command;
         command.kind = kinds[next() % std::size(kinds)];
@@ -865,6 +941,16 @@ void vk_diag_selftest(const std::function<void(std::string_view, bool)>& check) 
         const size_t length = vk_diag_format_record(text, sizeof text, seq, present, command);
         const std::string want = reference_record(seq, present, command);
         ++cases;
+        if (std::strlen(command.kind) < 32) {  // the compact form (the hot path's) says the same
+            char compact_text[kCrashRingRecordBytes];
+            const VkDiagCrashRecord compact = vk_diag_crash_record_of(command, present);
+            vk_diag_format_crash_record(compact_text, sizeof compact_text, seq, compact);
+            ++compact_cases;
+            if (want != compact_text) {
+                ++compact_mismatches;
+                if (compact_difference.empty()) compact_difference = std::format("wanted \"{}\", got \"{}\"", want, compact_text);
+            }
+        }
         cut += want.size() >= kCrashRingRecordBytes - 1;
         if (want != text || length != want.size()) {
             ++mismatches;
@@ -874,6 +960,8 @@ void vk_diag_selftest(const std::function<void(std::string_view, bool)>& check) 
     check(std::format("crash ring: the allocation-free record formatter writes the text of the snprintf version ({} commands of every kind, {} of them cut at the end of the record){}", cases, cut,
                       mismatches ? std::format(": {} differ, the first {}", mismatches, first_difference) : std::string()),
           mismatches == 0 && cut > 0);
+    check(std::format("crash ring: the compact record the hot path writes reads as the same text ({} commands){}", compact_cases, compact_mismatches ? std::format(": {} differ, the first {}", compact_mismatches, compact_difference) : std::string()),
+          compact_mismatches == 0 && compact_cases > 0);
     // a record of a draw as the crash report knows it: the fields, in order, and the buffers
     VkDiagCommand draw;
     draw.kind = "draw indexed";

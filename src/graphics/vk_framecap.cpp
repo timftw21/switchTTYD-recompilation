@@ -817,6 +817,7 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
         push.mask = info.format == VK_FORMAT_D24_UNORM_S8_UINT || info.format == VK_FORMAT_X8_D24_UNORM_PACK32 ? 0x00FFFFFFu : ~0u;  // a depth copy's top byte is undefined
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_diff_pipeline);
         vkCmdPushConstants(cb, g_diff_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
         VkDiagCommand note{};
         note.kind = "capture diff";
         note.queue = q.index;

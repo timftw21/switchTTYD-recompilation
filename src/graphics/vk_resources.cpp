@@ -391,7 +391,33 @@ void vk_pools_write_report(JsonWriter& json) {
     json.end_array().end_object();
 }
 
-u64 vk_pool_sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unused]] u64 size) {
+namespace {
+struct SyncCoalesce {
+    u32 depth = 0;
+    u32 count = 0;
+    std::array<std::pair<const VkPoolData*, u64>, 16> done{};  // the pools synced since the outermost scope began, and the version each answered
+};
+thread_local SyncCoalesce t_coalesce;
+u64 sync_writes(VkPoolData& d, u64 offset, u64 size);
+}  // namespace
+
+VkPoolSyncCoalesce::VkPoolSyncCoalesce() {
+    if (t_coalesce.depth++ == 0) t_coalesce.count = 0;
+}
+VkPoolSyncCoalesce::~VkPoolSyncCoalesce() { --t_coalesce.depth; }
+
+u64 vk_pool_sync_writes(VkPoolData& d, u64 offset, u64 size) {
+    if (!d.host_visible) return vk_write_version();
+    if (t_coalesce.depth == 0) return sync_writes(d, offset, size);
+    for (u32 i = 0; i < t_coalesce.count; ++i)
+        if (t_coalesce.done[i].first == &d) return t_coalesce.done[i].second;
+    const u64 version = sync_writes(d, offset, size);
+    if (t_coalesce.count < t_coalesce.done.size()) t_coalesce.done[t_coalesce.count++] = {&d, version};
+    return version;
+}
+
+namespace {
+u64 sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unused]] u64 size) {
     if (!d.host_visible) return vk_write_version();
     std::lock_guard lock(g_pool_lock);
     const auto started = std::chrono::steady_clock::now();
@@ -413,6 +439,7 @@ u64 vk_pool_sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unus
             break;
         }
         for (ULONG_PTR i = 0; i < count; ++i) d.page_version[(reinterpret_cast<u64>(addresses[i]) - base) / kPage] = version;
+        if (count) d.latest_version = version;
         vk_count(kVcWriteWatchDirtyPages, count);
         if (count < 1024) return version;
         start = reinterpret_cast<u64>(addresses[count - 1]) + kPage;
@@ -428,11 +455,13 @@ u64 vk_pool_sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unus
             if (!first && std::memcmp(it->second.data(), data, bytes) == 0) continue;
             std::memcpy(it->second.data(), data, bytes);
             d.page_version[page] = version;
+            d.latest_version = version;
             vk_count(kVcWriteWatchDirtyPages);
         }
     }
     return version;
 }
+}  // namespace
 
 void vk_pool_gpu_write(const VkBufferRange& range, u64 size) {
     if (!size) return;
@@ -441,12 +470,14 @@ void vk_pool_gpu_write(const VkBufferRange& range, u64 size) {
     const u64 version = g_write_version.fetch_add(1, std::memory_order_acq_rel) + 1;
     const u64 last = (range.offset + size - 1) / kPage;  // vk_resolve checked the entire range
     std::fill(d.page_version.begin() + range.offset / kPage, d.page_version.begin() + last + 1, version);
+    d.latest_version = version;
     g_vk_texture_state_epoch.fetch_add(1, std::memory_order_release);  // after the page versions: a reader of the new epoch sees them (vk_texture_needs_prepare)
 }
 
 bool vk_pool_written_since(const VkPoolData& d, u64 offset, u64 size, u64 version) {
     if (!size || offset >= d.size) return false;
     std::lock_guard lock(g_pool_lock);
+    if (d.latest_version <= version) return false;  // no page of the pool was written after `version`
     const u64 last = (offset + std::min(size, d.size - offset) - 1) / kPage;
     for (u64 page = offset / kPage; page <= last; ++page)
         if (d.page_version[page] > version) return true;
