@@ -5,6 +5,7 @@
 
 #include "recompiler/disasm.h"
 #include "recompiler/emit_internal.h"
+#include "cpu/patch_points.h"
 
 namespace ttyd::emit {
 
@@ -389,6 +390,16 @@ bool FunctionEmitter::is_getpc(const Inst& in) const {
     return in.insn.op == Op::Bl && in.insn.imm == 8 && !a64::decode(program_.word(module_, in.off + 4)).valid() && is_block_start(in.off + 8);
 }
 
+// A patch point (cpu/patch_points.h) at this instruction: the registers go to the context, the native handler may read and change them, and they come back, as around a call.
+void FunctionEmitter::emit_patch_point(const Inst& in) {
+    if (test_mode_) return;
+    for (u32 i = 0; i < kPatchPointCount; ++i) {
+        if (kPatchPoints[i].offset != in.off || program_.module_name(module_) != kPatchPoints[i].module) continue;
+        line(std::format("G_SAVE; guest_patch_point(c, {}u); G_LOAD;  // patch point {}", i, kPatchPoints[i].name));
+        patch_points_.push_back(i);
+    }
+}
+
 void FunctionEmitter::emit_blocks() {
     for (size_t b = 0; b < blocks_.size(); ++b) {
         const Blk& blk = blocks_[b];
@@ -400,6 +411,7 @@ void FunctionEmitter::emit_blocks() {
                 const std::string text = in.trap_word ? std::format(".word 0x{:08x} (trap)", in.insn.word) : a64::to_string(in.insn);
                 body_ += std::format("    // {:08x} {}\n", in.off, text);
             }
+            emit_patch_point(in);
             emit_insn(in);
         }
         emit_block_end(b);
@@ -712,6 +724,7 @@ FunctionOut FunctionEmitter::run() {
     out.text = assemble();
     out.externs = std::move(externs_);
     out.instructions = insts_.size();
+    out.patch_points = std::move(patch_points_);
     ++stats_.functions;
     return out;
 }

@@ -23,6 +23,7 @@
 #include "common/file.h"
 #include "common/json.h"
 #include "system/input.h"
+#include "system/text_speed.h"
 
 namespace ttyd {
 
@@ -76,6 +77,7 @@ struct EnhancementSettings {
     bool original = true;                 // the one switch: on, every enhancement is off whatever its own setting
     std::map<std::string, bool> enabled;  // by name, only names in enhancement_names()
     u32 frame_rate = 30;                  // the frame-rate enhancement (graphics/frame_rate.h): 30 is the game as it shipped (off), 0 is "Match display" (the refresh rate of the display the window is on, resolved when the game starts), else one of enhancement_frame_rates()
+    std::string text_speed = "default";   // the text-speed enhancement (system/text_speed.h): default (the game's own, off), fast (2x), faster (4x) or instant
 };
 const std::vector<std::string>& enhancement_names();
 const std::vector<u32>& enhancement_frame_rates();  // the values the setting takes: 30 (off), 60, 120, 144, 165, 240, and 0 (Match display)
@@ -86,6 +88,8 @@ bool enhancement_enabled(const Settings& settings, std::string_view name);
 // The frame rate in effect: 30 (the game's own) while the Original switch is on, else the setting (0: match the display, which ttyd resolves when the window exists, frame_rate.h).
 // Read at start (ttyd): a change applies after a restart.
 u32 enhancement_frame_rate(const Settings& settings);
+// The text speed in effect: Default while the Original switch is on, else the setting. Applies at once (ttyd's play host sets it when the settings change).
+TextSpeed enhancement_text_speed(const Settings& settings);
 
 struct AdvancedSettings {
     bool show_overlay = false;     // frame times, queue and audio statistics over the picture

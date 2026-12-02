@@ -136,6 +136,8 @@ commands:
                                 game's present interval, 2); the pass that follows the render task is the step's update (every task of the main loop runs) when its planned
                                 flip is at or past the due time, else a render-only pass (only the render task runs), so a pass the machine cannot fit is the first thing
                                 dropped (--unpaced: a fixed round(hz/30) passes per step). The report's nvn.frame_rate has steps and presents per second, passes per step and drops
+               --text-speed default|fast|faster|instant  the text-speed enhancement (never in accuracy runs): message text appears 2x, 4x as fast, or a page at once
+                                (src/system/text_speed.h); default is the game as it shipped. The report's text_speed counts the characters revealed
                --interpolation on|off  with --frame-rate: whether the back end may draw the steps between the game's states (default on; off: the extra passes
                                 draw the same state again; on: the Vulkan back end draws the state between the game's last two steps, src/graphics/vk_interpolate.h)
                --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its 60 Hz virtual clock (1 to 4) whatever interval the
@@ -581,6 +583,12 @@ int main(int argc, char** argv) {
             run_options.frame_rate = static_cast<u32>(hz);
         }
         else if (arg == "--interpolation" && (display(value) == "on" || display(value) == "off")) run_options.frame_interpolation = display(value) == "on";
+        else if (arg == "--text-speed") {
+            if (!text_speed_parse(display(value), run_options.text_speed)) {
+                std::print(stderr, "--text-speed takes default, fast, faster or instant (got {})\n{}", display(value), kUsage);
+                return 2;
+            }
+        }
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full" || display(value) == "off")) {
             run_options.capture_full = display(value) == "full";

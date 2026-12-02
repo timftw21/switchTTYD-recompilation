@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <utility>
 
 namespace ttyd {
 
@@ -279,6 +280,17 @@ void SettingsUi::page_enhancements() {
         }
     }
     if (enhancement_frame_rate(working_) != started_frame_rate_) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Close the game and start it again to apply this frame rate.");
+    ImGui::SeparatorText("Text speed");
+    ImGui::TextWrapped("How fast message text appears. Pauses written into the text (timed waits) keep their length. Applies at once.");
+    {
+        static constexpr std::pair<const char*, const char*> kSpeeds[] = {{"default", "Default (the game's own)"}, {"fast", "Fast (2x)"}, {"faster", "Faster (4x)"}, {"instant", "Instant"}};
+        for (const auto& [value, label] : kSpeeds) {
+            if (ImGui::RadioButton(label, working_.enhancements.text_speed == value)) {
+                working_.enhancements.text_speed = value;
+                mark_changed();
+            }
+        }
+    }
     for (const std::string& name : names) {
         bool on = working_.enhancements.enabled.contains(name) && working_.enhancements.enabled[name];
         if (ImGui::Checkbox(name.c_str(), &on)) {

@@ -110,6 +110,7 @@ private:
 struct FunctionOut {
     std::string text;
     std::set<std::string> externs;  // function names the text calls
+    std::vector<u32> patch_points;  // the cpu/patch_points.h points the text calls (their indexes)
     u64 instructions = 0;
 };
 
@@ -163,6 +164,7 @@ private:
     void classify_flow();
     void compute_liveness();
     void emit_blocks();
+    void emit_patch_point(const Inst& in);
     void emit_block_end(size_t b);
     std::string assemble();
     u64 abs(u64 off) const { return base_ + off; }
@@ -240,6 +242,7 @@ private:
     std::set<u64> labels_;
     std::string body_;
     std::set<std::string> externs_;
+    std::vector<u32> patch_points_;  // the patch points emitted (cpu/patch_points.h)
 
     // Registers: bit n for xn / vn.
     u32 x_read_ = 0, x_written_ = 0, v_read_ = 0, v_written_ = 0;

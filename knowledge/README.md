@@ -1201,3 +1201,28 @@ section stands).
   scene and 1 point of one-slot flips for another frame: not worth it. (3) The ring is 62 MB more device memory, made at the first present on the game thread. (4) A mode change that makes the game's window
   textures different remakes the ring (`nvn_window_flip_reset`, the old images left when the display thread runs): not exercised, the game never did it. (5) Both limits above (main thread and GPU at the slot in the heavy
   scene) remain.
+
+## Text speed and patch points (2026-12-01)
+
+- **Patch points** (`src/cpu/patch_points.h`). A list of guest instructions where native code runs first, with the registers in the Context: the generator emits
+  `G_SAVE; guest_patch_point(c, <index>); G_LOAD;` before each listed instruction and declares the function in the shards that have one, and `generate` fails unless every point
+  is exactly one instruction of the generated functions. Changing the list rewrites only the shards that hold the addresses (one, here: a 30-second rebuild). A point with no handler
+  returns at once; a handler runs under the host's floating-point mode (FpScope). This is the general way an enhancement changes the game's code below the function level.
+- **The typewriter** (main 0x296604, msg::Message's text update, called each frame while a message prints; the class's RTTI is `msg::Message`, vtable 0xebde18, and slot 3,
+  0x2a2c40, is the script binding IsTextEnd: state +9244 == 10). Per frame: an increment from the message's speed value +9944 (24: a global float, [*0xf0c3b0]+176; less than 24:
+  24 / speed; 0 or more than 24: 1.0) is added to an accumulator +9948 when it is below the increment; then for each character, at 0x296ca8, the cost -2 / max(X, 1) is added
+  (X = [*0xf0bea0]+104, a global time factor), the accumulator is clamped at 0, and the reveal stops for the frame when it falls below 1 (0x296cd4). About two characters a frame at
+  30 Hz. The per-character talk sound is 0x2a36a4; at a full stop, U+2026 and U+30FB, 0x2a348c stops the talk animation.
+- **Stops written into the text.** Wall-clock waits are checked at the top of each frame: +9268 (set by a wait tag: control group type 0 at 0x2974c4, its parameter, times 1.3 in
+  one mode; or a pause with no length at 0x2971a4, from +9832) and +9264. Control type 16 (0x29798c) clears the printing flag +10464 and ends the frame: the text stops until the
+  event script resumes it. That is the beat after many sentences in partners' lines (Goombella's chatter in Rogueport: the speaker gestures, then the next sentence comes).
+  Control type 3 (0x296e38) is the speed tag (+9944, negative: 24). The control-tag jump tables are at 0xd18552 (types 0 to 17) and 0xd18576 (types 5 to 18).
+- **The enhancement** (`src/system/text_speed.cpp`, setting `enhancements.text_speed`: default, fast, faster, instant; Default while Original is on; `run --text-speed`). One patch
+  point, 0x296cc4 (`fadd s0, s1, s0`, s0 the cost): Fast multiplies the cost by 1/2, Faster by 1/4, Instant by 0; Default returns before touching anything. Stops written into the
+  text are not shortened: timed waits keep cutscene and auto-advancing text as written, and the script stops are the script's. Measured on Goombella's chatter (X in Rogueport,
+  30 Hz, frames 1168 to 1186 after the press at 1150): Default about 2 characters a frame (the first sentence complete at about frame 1186), Fast about 4, Faster about 8 (complete
+  at 1174), Instant the whole sentence at the first frame (1170); the second sentence follows the script stop at about 1184 at every speed. The run report's `text_speed` gives the
+  speed and the characters revealed (each passes the point once).
+- **Not done.** An in-game settings row (the Settings tab is `ui/menu/MainMenu_Setting.bfres`, a 3D UI model whose buttons are `Btn_Common_Setting` parts on the bones `Lct_Vibe`,
+  `Lct_Bright`, `Lct_TitleBack` listed in `data_ui.elf`'s `s_uiModelPropertyData_MainMenu_Setting`; the box and the value boxes are painted into its 1780x930 BC3 texture; the tab's
+  update is main 0x995750 with three entries hard-coded): left for later, by the user's choice.

@@ -69,11 +69,17 @@ const std::vector<u32>& enhancement_frame_rates() {
 
 u32 enhancement_frame_rate(const Settings& settings) { return settings.enhancements.original ? kFrameRateBase : settings.enhancements.frame_rate; }
 
+TextSpeed enhancement_text_speed(const Settings& settings) {
+    TextSpeed speed = TextSpeed::Default;
+    if (!settings.enhancements.original) text_speed_parse(settings.enhancements.text_speed, speed);
+    return speed;
+}
+
 bool Settings::operator==(const Settings& o) const {
     return game.game_dir == o.game.game_dir && game.keys_dir == o.game.keys_dir && display.window_width == o.display.window_width && display.window_height == o.display.window_height &&
            display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
            platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.device == o.audio.device &&
-           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate &&
+           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed &&
            advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
 }
 
@@ -179,6 +185,10 @@ void settings_validate(Settings& s, u32 supported_languages, std::vector<Setting
         note(notes, "enhancements.frame_rate", std::format("{} is not 30, 60, 120, 144, 165, 240 or 0 (match the display): the default {} is used", s.enhancements.frame_rate, d.enhancements.frame_rate));
         s.enhancements.frame_rate = d.enhancements.frame_rate;
     }
+    if (TextSpeed speed; !text_speed_parse(s.enhancements.text_speed, speed)) {
+        note(notes, "enhancements.text_speed", std::format("\"{}\" is not default, fast, faster or instant: the default \"{}\" is used", s.enhancements.text_speed, d.enhancements.text_speed));
+        s.enhancements.text_speed = d.enhancements.text_speed;
+    }
     const std::vector<std::string>& known = enhancement_names();
     for (auto it = s.enhancements.enabled.begin(); it != s.enhancements.enabled.end();) {
         if (std::find(known.begin(), known.end(), it->first) == known.end()) {
@@ -211,7 +221,7 @@ std::string settings_to_json(const Settings& s) {
     json.end_object();
     json.key("enhancements").begin_object().field("original", s.enhancements.original).key("enabled").begin_object();
     for (const auto& [name, on] : s.enhancements.enabled) json.field(name, on);
-    json.end_object().field("frame_rate", s.enhancements.frame_rate).end_object();
+    json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).end_object();
     json.key("advanced").begin_object().field("show_overlay", s.advanced.show_overlay).field("vk_validation", s.advanced.vk_validation).field("robust_images", s.advanced.robust_images).end_object();
     json.end_object();
     return json.text() + "\n";
@@ -344,6 +354,7 @@ bool settings_from_json(std::string_view text, u32 supported_languages, Settings
         Reader r{notes, "enhancements"};
         r.boolean(*o, "original", s.enhancements.original);
         r.whole(*o, "frame_rate", s.enhancements.frame_rate);
+        r.text(*o, "text_speed", s.enhancements.text_speed);
         if (const JsonValue* list = r.member(*o, "enabled")) {
             if (!list->is_object()) {
                 note(notes, "enhancements.enabled", "is not an object of name: true|false: the default (none) is used");
@@ -400,6 +411,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.vk_validation = settings.advanced.vk_validation;
     options.robust_images = settings.advanced.robust_images;
     options.frame_rate = enhancement_frame_rate(settings);  // -> frame_rate_install (graphics/frame_rate.h): read at start
+    options.text_speed = enhancement_text_speed(settings);  // -> text_speed_set (system/text_speed.h): ttyd also applies a change at once (play_host.cpp)
 }
 
 // ---- the self-test ------------------------------------------------------------------------------------------------------------------------------------
@@ -585,6 +597,31 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         notes.clear();
         settings_from_json(R"({"enhancements":{"original":false,"frame_rate":"fast"}})", kAll, wrong_type, notes);
         check("settings: a frame rate that is not a number is the default, with a note", wrong_type.enhancements.frame_rate == 30 && has_note(notes, "enhancements.frame_rate"));
+        {  // the text speed: Default while the Original switch is on; each name round-trips; an unknown name or a number is the default with a note
+            Settings t = defaults;
+            t.enhancements.text_speed = "instant";
+            const TextSpeed while_original = enhancement_text_speed(t);
+            t.enhancements.original = false;
+            std::string loaded;
+            for (const char* name : {"default", "fast", "faster", "instant"}) {
+                Settings one = t;
+                one.enhancements.text_speed = name;
+                Settings back;
+                std::vector<SettingsNote> n2;
+                settings_from_json(settings_to_json(one), kAll, back, n2);
+                loaded += std::format("{}{}:{} ", n2.empty() && back == one ? "" : "!", back.enhancements.text_speed, static_cast<u32>(enhancement_text_speed(back)));
+            }
+            Settings odd, number;
+            std::vector<SettingsNote> odd_notes, number_notes;
+            settings_from_json(R"({"enhancements":{"original":false,"text_speed":"ludicrous"}})", kAll, odd, odd_notes);
+            settings_from_json(R"({"enhancements":{"original":false,"text_speed":2}})", kAll, number, number_notes);
+            check(std::format("settings: the text speed is Default while the Original switch is on and the setting once it is off; default, fast, faster and instant round-trip ({}); an unknown "
+                              "name or a number is the default with a note",
+                              loaded),
+                  defaults.enhancements.text_speed == "default" && while_original == TextSpeed::Default && enhancement_text_speed(t) == TextSpeed::Instant &&
+                      loaded == "default:0 fast:1 faster:2 instant:3 " && odd.enhancements.text_speed == "default" && has_note(odd_notes, "enhancements.text_speed") &&
+                      number.enhancements.text_speed == "default" && has_note(number_notes, "enhancements.text_speed"));
+        }
         Settings restored = f;
         settings_restore_defaults(restored, "enhancements", kAll);
         check("settings: restoring the enhancements puts the Original switch on and the frame rate back to 30", restored.enhancements.original && restored.enhancements.frame_rate == 30);

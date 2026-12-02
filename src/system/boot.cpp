@@ -31,6 +31,7 @@
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
 #include "common/time_scale.h"
+#include "cpu/patch_points.h"
 #include "cpu/report_watchdog.h"
 #include "cpu/stop.h"
 #include "diagnostics/perf.h"
@@ -404,6 +405,9 @@ struct Ending {
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu).field("time_scale", g_run.options.time_scale_milli / 1000.0);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
+    // the text-speed enhancement (system/text_speed.h): the speed at the end and the characters the game revealed (each passes its patch point once)
+    if (const u64 characters = patch_point_hits(patch_point_index("text_speed_character_cost")))
+        json.key("text_speed").begin_object().field("speed", text_speed_name(text_speed_get())).field("characters_revealed", characters).end_object();
 
     report_watchdog_phase("the guest log");
     log_flush();
@@ -616,6 +620,9 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         // the passes of the frame-rate enhancement (graphics/frame_rate.h): the hook on the game's main loop, before guest code runs; 30 installs nothing. The exact rate wins when the
         // window resolved one ("Match display"); 0 means the display's rate is not known: 60.
         frame_rate_install(options.frame_rate_exact > 0 ? options.frame_rate_exact : options.frame_rate == 0 ? frame_rate_match_display(0.0) : static_cast<double>(options.frame_rate), options.frame_interpolation, !options.unpaced);
+        // the text-speed enhancement (system/text_speed.h): its patch point's handler, before guest code runs; at Default it changes nothing
+        text_speed_install();
+        text_speed_set(options.text_speed);
         nvn.shader_guard = options.shader_guard;
         nvn.shader_guard_dir = paths.local / "shaders-guard";
         nvn.screenshots = options.screenshots;

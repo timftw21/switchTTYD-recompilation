@@ -10,6 +10,7 @@
 #include "diagnostics/perf.h"
 #include "graphics/vk_framecap.h"
 #include "system/platform_state.h"
+#include "system/text_speed.h"
 
 namespace ttyd {
 
@@ -446,6 +447,7 @@ void PlayHostImpl::apply_settings(const Settings& s) {
         audio_->set_volume(s.audio.volume);
         audio_->set_mute(s.audio.mute);
     }
+    text_speed_set(enhancement_text_speed(s));  // the text-speed enhancement applies at once (Default while the Original switch is on)
     const bool rebind = s.input.keyboard != settings_.input.keyboard || s.input.gamepad != settings_.input.gamepad;
     settings_ = s;
     if (rebind) rebuild_bindings();

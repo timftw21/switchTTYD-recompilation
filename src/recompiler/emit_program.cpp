@@ -5,6 +5,7 @@
 
 #include "common/sha256.h"
 #include "recompiler/emit_internal.h"
+#include "cpu/patch_points.h"
 #include "system/bindings.h"
 
 namespace ttyd {
@@ -75,6 +76,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     std::vector<Entry> dispatch;
     std::vector<Entry> symbols;
     std::vector<std::string> shard_files;
+    u32 patch_points_emitted[kPatchPointCount] = {};  // by point: how many times the text calls it (exactly once each, checked below)
 
     for (size_t m = 0; m < analysis.modules.size(); ++m) {
         const ModuleAnalysis& ma = analysis.modules[m];
@@ -82,10 +84,12 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
         std::string text;
         std::set<std::string> externs;
         u64 window_key = ~u64{0};
+        bool shard_patch_points = false;  // a function of the shard calls guest_patch_point (cpu/patch_points.h): the shard declares it
         auto flush = [&] {
             if (text.empty()) return;
             std::string file = kHeader;
             for (const std::string& name : externs) file += std::format("void {}(Context& c);\n", name);
+            if (shard_patch_points) file += "void guest_patch_point(Context& c, u32 index);\n";
             file += "\n" + text;
             const std::string name = std::format("{}_{:04x}.cpp", mname, window_key);
             out.put(name, file);
@@ -94,6 +98,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
             counts[m].bytes += file.size();
             text.clear();
             externs.clear();
+            shard_patch_points = false;
         };
         for (const Function& f : ma.functions) {
             const u64 key = f.start / options.shard_window;
@@ -122,6 +127,10 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
             }
             text += fo.text;
             externs.insert(fo.externs.begin(), fo.externs.end());
+            for (const u32 point : fo.patch_points) {
+                shard_patch_points = true;
+                ++patch_points_emitted[point];
+            }
             counts[m].instructions += fo.instructions;
             counts[m].analysis_words += f.code_words;
             ++counts[m].functions;
@@ -134,6 +143,10 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
         }
         flush();
     }
+    // Every patch point is an instruction of exactly one generated function (a point that matched nothing would leave its enhancement without effect, silently).
+    for (u32 i = 0; i < kPatchPointCount; ++i)
+        if (patch_points_emitted[i] != 1)
+            fail("patch point {} ({} 0x{:x}, cpu/patch_points.h) is at {} instructions of the generated functions, not exactly one", kPatchPoints[i].name, kPatchPoints[i].module, kPatchPoints[i].offset, patch_points_emitted[i]);
 
     // ---- bindings ----------------------------------------------------------------------------------------------
     const LinkedProgram& linked = *analysis.program;

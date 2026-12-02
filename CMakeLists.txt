@@ -105,6 +105,7 @@ add_library(ttyd_core STATIC
     src/common/sha256.cpp
     src/cpu/arena.cpp
     src/cpu/dispatch.cpp
+    src/cpu/patch_points.cpp
     src/cpu/report_watchdog.cpp
     src/cpu/runtime.cpp
     src/cpu/runtime_crypto.cpp
@@ -224,6 +225,7 @@ add_library(ttyd_core STATIC
     src/system/save_tree.cpp
     src/system/selftest.cpp
     src/system/settings.cpp
+    src/system/text_speed.cpp
     src/system/sync.cpp
     src/system/threads.cpp
 )
