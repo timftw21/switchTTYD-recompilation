@@ -94,6 +94,14 @@ commands:
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
                --breadcrumbs    the GPU breadcrumbs (VK_AMD_buffer_marker: two marker writes a draw, what a crash report names the unfinished command by) in a headless run, as in play, where
                                 they are always on: to measure what play pays for them
+               --flip-queue <n>  with --frame-rate above 30 (1 to 4, default 2): how many presents the game may have queued and not yet flipped when it starts a pass. The window copies each
+                                finished frame into an image of a ring of its own (src/graphics/vk_queue.h) and flips that, so the game's two textures no longer set the pace; 1 is the
+                                pacing the two textures gave (a pass waits for the flip of the pass before), 2 one frame of latency more, and so on
+               --fake-display <ms>  headless: stands in for ttyd's display thread (which cannot run without a window): the display hook is set and a thread holds each flipped frame until the
+                                next flip and <ms> more, and until its GPU work is done, then releases it, so the window's rules for the images the display holds run in a headless run; the last frame
+                                is held for ever. The report's nvn.fake_display counts the frames (bad: a frame with no image, timeline or value)
+               --gpu-frame-timing  the GPU's time per frame from two timestamps around each command buffer (no timestamps around every command, whose barriers the performance
+                                capture's per-command timing adds): the report's vulkan_backend.gpu_frames
                --check-recording  a diagnostic: each shortcut of the recording (the driver banks' bytes kept by what they were made from, the dynamic state a draw skips because the command
                                 buffer holds it, the kept texture and sampler resolutions, the bindless walk's kept pointers, the texture views decoded without the driver) is checked against the
                                 work it replaces, at every draw, and a difference stops the run naming it; the report counts the agreements (vulkan_backend.draws.recording_check). Slow
@@ -458,6 +466,10 @@ int main(int argc, char** argv) {
             run_options.breadcrumbs = true;
             continue;
         }
+        if (arg == "--gpu-frame-timing") {
+            run_options.gpu_frame_timing = true;
+            continue;
+        }
         if (arg == "--check-recording") {
             run_options.check_recording = true;
             continue;
@@ -556,6 +568,8 @@ int main(int argc, char** argv) {
         else if (arg == "--save") run_options.save = display(value);
         else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--present-interval") run_options.present_interval = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 4));
+        else if (arg == "--flip-queue") run_options.flip_queue = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 4));
+        else if (arg == "--fake-display") run_options.fake_display_ms = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 0, 1000));
         else if (arg == "--frame-rate") {
             const std::string text = display(value);
             char* end = nullptr;

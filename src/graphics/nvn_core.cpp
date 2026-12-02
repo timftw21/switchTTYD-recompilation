@@ -14,6 +14,7 @@
 #include "graphics/vk_diag.h"
 #include "graphics/vk_dump.h"
 #include "graphics/vk_framecap.h"
+#include "graphics/vk_gpu_timing.h"
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_png.h"
@@ -83,6 +84,11 @@ void nvn_start(const NvnOptions& options) {
     vk_diag_gpu_sync_start(options);  // run --gpu-sync (off by default)
     vk_lifetime_start(options);       // run --lifetime-check (off by default)
     vk_draw_start(options);           // run --check-recording (off by default)
+    if (options.fake_display_ms) nvn_fake_display_start(options.fake_display_ms);  // run --fake-display (off by default): after the display clock started
+    if (options.gpu_frame_timing) {   // run --gpu-frame-timing (off by default)
+        vk_gpu_frame_timing_enable(true);
+        if (!vk_gpu_timing_supported()) std::fprintf(stderr, "run: --gpu-frame-timing needs timestamps and host query reset on the queue family; going on without it\n");
+    }
     if (!options.selftest && !options.shader_dir.empty()) {  // the game's translated stages: what `ttyd-tool shader --translate` wrote (a self-test has no game shaders)
         std::string why;
         // --shader-guard: the stages translated with the hang guard (`shader --translate --hang-guard <n>`), and the flag buffer their push constants point at

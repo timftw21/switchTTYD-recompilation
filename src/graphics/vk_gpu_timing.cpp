@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "graphics/vk_device.h"
 #include "graphics/vk_shaders.h"
@@ -247,6 +248,128 @@ void vk_gpu_timing_report(JsonWriter& json, u32 frames, u32 top) {
     list("kinds", g_kinds, 32);
     json.key("slowest_commands").begin_array();
     for (const Slow& s : g_slowest) json.begin_object().field("frame", s.frame).field("kind", s.kind).field("program", s.program).field("us", ms_of(s.ticks) * 1000.0).end_object();
+    json.end_array().end_object();
+}
+
+
+// ---- the GPU's time per frame without the per-command barriers --------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr u32 kFramePairs = 1024;  // command buffers in flight at once (the command ring has 16 per queue)
+constexpr u32 kFrameKept = 16384;  // frames whose busy time the report lists in order
+
+struct FrameBuf {
+    u32 pair = ~0u;  // the open command buffer's slot (the recording thread's; one open buffer per queue)
+    u64 frame = 0;
+};
+struct FrameGpuSum {
+    u32 buffers = 0;
+    u64 busy = 0, first = ~u64{0}, last = 0;
+};
+
+std::atomic<bool> g_frame_on{false};
+VkQueryPool g_frame_pool = VK_NULL_HANDLE;
+std::atomic<u8> g_frame_busy[kFramePairs];
+u32 g_frame_next = 0;  // the recording thread's
+FrameBuf g_frame_open[kMaxVkQueues];
+std::mutex g_frame_lock;
+std::map<u64, FrameGpuSum> g_frame_sums;
+std::atomic<u64> g_frame_dropped{0}, g_frame_unavailable{0};
+
+void frame_settle(u32 pair, u64 frame) {
+    const VkContext& v = vk();
+    const u64 mask = v.timestamp_bits >= 64 ? ~u64{0} : (u64{1} << v.timestamp_bits) - 1;
+    u64 ts[2] = {};
+    const VkResult result = vkGetQueryPoolResults(v.device, g_frame_pool, pair * 2, 2, sizeof ts, ts, sizeof(u64), VK_QUERY_RESULT_64_BIT);
+    vkResetQueryPool(v.device, g_frame_pool, pair * 2, 2);
+    g_frame_busy[pair].store(0, std::memory_order_release);
+    if (result != VK_SUCCESS) {
+        g_frame_unavailable.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const u64 begin = ts[0] & mask, end = ts[1] & mask;
+    std::lock_guard lock(g_frame_lock);
+    FrameGpuSum& f = g_frame_sums[frame];
+    ++f.buffers;
+    f.busy += (end - begin) & mask;
+    f.first = std::min(f.first, begin);
+    f.last = std::max(f.last, end);
+}
+
+}  // namespace
+
+void vk_gpu_frame_timing_enable(bool on) {
+    if (on && !vk_gpu_timing_supported()) return;
+    g_frame_on.store(on, std::memory_order_release);
+}
+
+void vk_gpu_frame_begin(VkQueueData& q) {
+    if (!g_frame_on.load(std::memory_order_relaxed)) return;
+    const VkContext& v = vk();
+    if (g_frame_pool == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = kFramePairs * 2;
+        if (vkCreateQueryPool(v.device, &info, nullptr, &g_frame_pool) != VK_SUCCESS) {
+            g_frame_on = false;
+            return;
+        }
+        vkResetQueryPool(v.device, g_frame_pool, 0, kFramePairs * 2);
+    }
+    FrameBuf& open = g_frame_open[q.index % kMaxVkQueues];
+    const u32 pair = g_frame_next;
+    if (g_frame_busy[pair].load(std::memory_order_acquire)) {
+        g_frame_dropped.fetch_add(1, std::memory_order_relaxed);
+        open.pair = ~0u;
+        return;
+    }
+    g_frame_next = (pair + 1) % kFramePairs;
+    g_frame_busy[pair].store(1, std::memory_order_relaxed);
+    open.pair = pair;
+    open.frame = g_frame.load(std::memory_order_relaxed);
+    vkCmdWriteTimestamp2(q.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_frame_pool, pair * 2);
+}
+
+void vk_gpu_frame_end(VkQueueData& q) {
+    FrameBuf& open = g_frame_open[q.index % kMaxVkQueues];
+    if (open.pair == ~0u) return;
+    const u32 pair = std::exchange(open.pair, ~0u);
+    const u64 frame = open.frame;
+    vkCmdWriteTimestamp2(q.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_frame_pool, pair * 2 + 1);
+    vk_queue_after(q, q.open_value, [pair, frame] { frame_settle(pair, frame); });
+}
+
+void vk_gpu_frame_report(JsonWriter& json) {
+    if (!g_frame_on.load(std::memory_order_acquire)) return;
+    std::vector<double> busy, span;
+    std::vector<std::pair<u64, double>> ordered;
+    {
+        std::lock_guard lock(g_frame_lock);
+        for (const auto& [frame, f] : g_frame_sums) {
+            busy.push_back(ms_of(f.busy));
+            span.push_back(f.last >= f.first ? ms_of(f.last - f.first) : 0.0);
+            if (ordered.size() < kFrameKept) ordered.emplace_back(frame, ms_of(f.busy));
+        }
+    }
+    auto distribution = [&](const char* name, std::vector<double> values) {
+        json.key(name).begin_object().field("frames", static_cast<u64>(values.size()));
+        if (!values.empty()) {
+            std::sort(values.begin(), values.end());
+            auto at = [&](double q) { return values[std::min(values.size() - 1, static_cast<size_t>(q * static_cast<double>(values.size())))]; };
+            double sum = 0;
+            for (const double x : values) sum += x;
+            json.field("median_ms", at(0.5)).field("p95_ms", at(0.95)).field("p99_ms", at(0.99)).field("mean_ms", sum / static_cast<double>(values.size())).field("max_ms", values.back());
+        }
+        json.end_object();
+    };
+    json.key("gpu_frames").begin_object();
+    json.field("method", "two timestamps (all commands) around each command buffer: busy is the buffers' own time (one per frame, plus the flip copy's), span the first start to the last end; no timestamps or barriers inside");
+    json.field("dropped_ring_full", g_frame_dropped.load()).field("results_unavailable", g_frame_unavailable.load()).field("timestamp_period_ns", static_cast<double>(vk().timestamp_period));
+    distribution("busy", busy);
+    distribution("span", span);
+    json.key("busy_ms_by_frame").begin_array();  // [frame, ms] (the frame is the present that shows the work: the same number as run --perf-capture's)
+    for (const auto& [frame, ms] : ordered) json.begin_array().value(frame).value(ms).end_array();
     json.end_array().end_object();
 }
 

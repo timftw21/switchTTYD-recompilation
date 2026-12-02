@@ -113,6 +113,30 @@ void vk_queue_wait_sync(Context& c, NvnQueue& queue, NvnSync& sync);  // nvnQueu
 void vk_present(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u64 frame);
 void vk_window_acquire(NvnWindow& window, u32 index, NvnSync* available);
 
+// ---- the flip ring (the frame-rate enhancement only: nothing below is called without it) --------------------------------------------------------
+// The game's window has two textures, so with the flips on the game's own textures a pass could not start drawing before the pass before it had flipped (a pass that overruns its slot
+// costs two, and no queue absorbs an update pass). With the enhancement on, vk_flip_copy records a GPU copy of the finished window texture into an image of the window's ring, on the
+// game's queue right behind the frame's work and submitted at once; the window's flips, the display thread (vk_display.h) and the pacing of the acquire then work on the ring images, and
+// the game's texture is free for its next frame as soon as the present is recorded (the next draws into it are on the same queue, behind the copy).
+inline constexpr u32 kMaxFlipImages = 8;
+struct VkFlipRing {
+    VkFormat format = VK_FORMAT_UNDEFINED;  // the window texture's format
+    u32 width = 0, height = 0, count = 0;
+    VkImage image[kMaxFlipImages] = {};
+    VmaAllocation allocation[kMaxFlipImages] = {};
+    bool laid_out[kMaxFlipImages] = {};     // the image has been given its layout (VK_IMAGE_LAYOUT_GENERAL) by the first copy into it
+    u64 bytes_each = 0;
+    u64 copies = 0;
+};
+// Makes the window's ring of `images` images (kMaxFlipImages at most) from the texture `index` it is about to present, or checks that the ring it has still fits that texture (a window
+// whose textures changed gets a new ring: the old images go when no queue uses them and the display thread does not read them, else they are left to the end of the run). True when it
+// replaced a ring the window had (the window's queue of flips then names images that are gone: nvn_window_flip_reset).
+bool vk_flip_ring_ensure(NvnWindow& window, u32 index, u32 images);
+// The copy of texture `index` into ring image `flip`, recorded on the queue and submitted (the caller holds the submit lock); sets window.flip_queue/flip_value[flip].
+void vk_flip_copy(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u32 flip);
+// The window is finalized: the ring is destroyed when nothing can read it (no display thread), after the queue's work on it completed.
+void vk_flip_ring_free(NvnWindow& window);
+
 // Signals a sync, now or when `queue`'s timeline reaches `value`; the sync counts as fenced there (a wait on it is a GPU wait).
 void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value);
 

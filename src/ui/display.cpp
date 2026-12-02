@@ -354,7 +354,7 @@ void Display::hook(void* self, const PresentedFrame& frame) {
     Display& d = *static_cast<Display*>(self);
     {
         std::lock_guard lock(d.mail_lock_);
-        if (d.mail_) {  // never drawn: drop it, and let the game have its texture back (the hold is an atomic: no lock to take, our caller holds the display lock)
+        if (d.mail_) {  // never drawn: drop it, and let the game have its texture (a flip ring image with the frame-rate enhancement) back (the hold is an atomic: no lock to take, our caller holds the display lock)
             d.mail_->window->display_hold.fetch_and(~(1u << d.mail_->index));
             std::lock_guard stats(d.stats_lock_);
             ++d.stats_.frames_dropped;

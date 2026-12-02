@@ -25,6 +25,7 @@ struct KEvent;  // system/kernel.h: the kernel's event, which a guest thread can
 struct VkPoolData;
 struct VkTexData;
 struct VkQueueData;
+struct VkFlipRing;  // vk_queue.h: the images a window's flips are made of with the frame-rate enhancement
 struct ShaderRow;
 
 // The object kinds the report counts.
@@ -114,17 +115,26 @@ struct NvnWindow : NvnHeader {
     u64 texture_storage[4] = {};  // the game's NVNtexture storages, in swap-chain order
     NvnTexture* textures[4] = {};
     u32 crop[4] = {};
-    // Swap chain state (nvn_window.cpp): the texture on screen, the textures queued for the next flips, the last one handed out.
+    // Swap chain state (nvn_window.cpp): the image on screen, the images queued for the next flips, the last texture handed out. The images are the game's textures, except with the
+    // frame-rate enhancement (frame_rate.h), where a flip is of an image of the window's flip ring (below): `front`, `queued_mask` and `display_hold` then count ring images, and
+    // the game's textures are only handed out (`acquired_mask`).
     s32 front = -1, last_acquired = -1;
-    u32 queued_mask = 0;    // bit i: texture i is presented and waiting for its flip
+    u32 queued_mask = 0;    // bit i: image i (texture i; ring image i with the enhancement) is presented and waiting for its flip
     u32 acquired_mask = 0;  // bit i: texture i is handed out and not yet presented
-    // bit i: texture i is on its way to the screen (ttyd's display thread still reads it): the game is not given it again until vk_display_release. Atomic so that releasing it needs no
+    // bit i: image i is on its way to the screen (ttyd's display thread still reads it): the game is not given it again until vk_display_release. Atomic so that releasing it needs no
     // lock: a run can end (a stop on a thread that holds the display lock) while the display thread is releasing, and neither may wait for the other (nvn_window.cpp).
     std::atomic<u32> display_hold{0};
     u64 presents = 0;
     // The GPU work that drew into texture i: the texture is free to draw into again once that queue's timeline reaches the value (vk_queue.cpp).
     VkQueueData* ready_queue[4] = {};
     u64 ready_value[4] = {};
+    // The flip ring (frame-rate enhancement only; null otherwise, and then nothing below is touched): vk_present copies the finished texture into a ring image and the flips, the display
+    // thread and the acquire's pacing work on the ring images, so a game texture is free for the game as soon as its present is recorded (vk_queue.cpp, nvn_window.cpp).
+    VkFlipRing* flip_ring = nullptr;
+    u32 flip_count = 0;                 // the ring's images (0 until the first present)
+    s32 flip_last = -1;                 // the ring image the last present took
+    VkQueueData* flip_queue[8] = {};    // the GPU work that made ring image i (its copy): the display thread waits for the queue's timeline to reach the value
+    u64 flip_value[8] = {};
 };
 
 // ---- descriptor pools, programs, queues, command buffers ---------------------------------------------------------------------------

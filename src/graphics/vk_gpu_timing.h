@@ -48,4 +48,15 @@ struct VkGpuProgramTime {
 };
 std::vector<VkGpuProgramTime> vk_gpu_timing_programs();
 
+// ---- the GPU's time per frame without the per-command barriers (run --gpu-frame-timing) -------------------------------------------------------------------------------------
+// Two timestamps around every command buffer the queue submits (stage: all commands, so each is written when everything before it in the queue has finished): the first when the
+// buffer's own work starts to run, the second when it has all finished. The game makes one command buffer per frame (and the frame-rate enhancement's flip copy is a tiny one
+// of its own), so a frame's busy time is the sum of its buffers' intervals and holds no idle time of the GPU waiting for the CPU. It adds no timestamp and no barrier around the
+// commands inside: that is what the performance capture's per-command timing adds, and the reason its figure is larger. Off, it costs one relaxed load per command buffer.
+void vk_gpu_frame_timing_enable(bool on);
+void vk_gpu_frame_begin(VkQueueData& queue);  // a command buffer was just opened (the recording thread)
+void vk_gpu_frame_end(VkQueueData& queue);    // the open command buffer is about to be ended
+// vulkan_backend.gpu_frames: the distribution of the busy time and span of every frame (median, p95, p99, max) and the busy time of the first 16,384 frames in order.
+void vk_gpu_frame_report(JsonWriter& json);
+
 }  // namespace ttyd

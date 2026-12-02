@@ -8,6 +8,11 @@
 // thread of ttyd keeps the newest frame, waits for it on the GPU, blits it into the swap chain image with the overlay on top and presents it. Until it calls vk_display_release the
 // game is not given that texture again to draw into.
 //
+// With the frame-rate enhancement (frame_rate.h) the image a flip reports is not the game's window texture but an image of the window's flip ring (vk_queue.h): the GPU copy of the
+// finished texture that vk_flip_copy records on the game's queue right behind the frame's work, and the timeline value is the copy's. The game's textures are then free for its next
+// frame at once; what the display thread holds, and vk_display_release gives back, is a ring image (`index` is the ring's, and bit `index` of the window's display_hold). The rules
+// for the display thread are the same: the image is in VK_IMAGE_LAYOUT_GENERAL once the timeline reaches the value, and nothing writes to it before it is released.
+//
 // The hook runs under the display's lock on the thread that processes the flip (a game thread waiting in nvnWindowAcquireTexture or presenting): it must do no more than copy the
 // frame into a mailbox.
 
@@ -20,14 +25,14 @@ struct PresentedFrame {
     u64 number = 0;                      // the window's present count: the game's own frame number
     VkSemaphore timeline = VK_NULL_HANDLE;  // the game queue's timeline semaphore (null when nothing was drawn: the texture is ready)
     u64 value = 0;                       // the drawing is complete when the timeline reaches this value
-    VkImage image = VK_NULL_HANDLE;      // the window texture, in VK_IMAGE_LAYOUT_GENERAL
+    VkImage image = VK_NULL_HANDLE;      // the window texture (a flip ring image with the frame-rate enhancement), in VK_IMAGE_LAYOUT_GENERAL
     VkFormat format = VK_FORMAT_UNDEFINED;
     u32 width = 0, height = 0;           // the image
     u32 crop[4] = {};                    // x, y, width, height of the picture inside it
     bool flip_y = false;                 // the window's origin is the lower left: row 0 of the image is the bottom of the picture
     u32 interval = 1;                    // the present interval, in vblanks of the virtual clock (the game's own on the 60 Hz clock; 1 on the H Hz clock of the frame-rate enhancement, frame_rate.h)
     NvnWindow* window = nullptr;
-    u32 index = 0;                       // the texture's place in the window: what vk_display_release takes
+    u32 index = 0;                       // the texture's (the ring image's) place in the window: what vk_display_release takes
 };
 
 using DisplayHook = void (*)(void* user, const PresentedFrame& frame);

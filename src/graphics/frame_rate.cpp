@@ -86,6 +86,8 @@ std::atomic<bool> g_render_only{false};               // the pass being run is a
 // counters (relaxed: the guest's main thread writes them, the report reads them at the end)
 std::atomic<u64> g_steps{0}, g_render_only_passes{0}, g_tasks_skipped{0}, g_render_task_changes{0}, g_recoveries{0}, g_restarts{0}, g_dropped{0}, g_late_passes{0};
 std::atomic<u64> g_slots_without_frame{0}, g_runs_without_present{0}, g_extra_presents{0};
+constexpr u32 kGapBuckets = 34;                       // the slots between a flip and the one before it: 1 (a frame in every slot) to 32, and more in the last
+std::atomic<u64> g_gap_histogram[kGapBuckets] = {};
 std::atomic<u64> g_pass_histogram[kPassHistogram] = {};
 std::atomic<u64> g_pass_sum{0}, g_pass_steps{0};
 std::atomic<u32> g_pass_min{~0u}, g_pass_max{0};
@@ -277,6 +279,7 @@ void frame_rate_note_present(u64 slot, u32 game_interval) {
     if (number > 0) {
         if (slot > g_pass_slot.load(std::memory_order_relaxed)) g_late_passes.fetch_add(1, std::memory_order_relaxed);  // the planned slot had passed when the pass presented
         if (slot > g_previous_flip_slot + 1) g_slots_without_frame.fetch_add(slot - g_previous_flip_slot - 1, std::memory_order_relaxed);
+        if (slot > g_previous_flip_slot) g_gap_histogram[std::min<u64>(slot - g_previous_flip_slot, kGapBuckets - 1)].fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -298,6 +301,27 @@ void frame_rate_report(JsonWriter& json) {
     for (u32 i = 0; i < kPassHistogram; ++i) json.value(g_pass_histogram[i].load());
     json.end_array().end_object();
     json.field("render_only_dropped", g_dropped.load()).field("due_restarts", g_restarts.load()).field("late_passes", g_late_passes.load()).field("slots_without_a_new_frame", g_slots_without_frame.load());
+    {  // what the screen sees: the slots between consecutive flips (1: a frame in every slot; 2: one slot without a new frame, ...), whole run, loads included
+        u64 gaps = 0;
+        for (u32 i = 0; i < kGapBuckets; ++i) gaps += g_gap_histogram[i].load();
+        auto percentile = [&](double q) {
+            u64 seen = 0;
+            for (u32 i = 1; i < kGapBuckets; ++i) {
+                seen += g_gap_histogram[i].load();
+                if (static_cast<double>(seen) > q * static_cast<double>(gaps)) return i;
+            }
+            return kGapBuckets - 1;
+        };
+        u32 largest = 0;
+        for (u32 i = 1; i < kGapBuckets; ++i)
+            if (g_gap_histogram[i].load()) largest = i;
+        json.key("flip_gaps").begin_object().field("flips", gaps).field("median_slots", percentile(0.5)).field("p95_slots", percentile(0.95)).field("p99_slots", percentile(0.99)).field("max_slots", largest);
+        json.field("median_ms", percentile(0.5) * display_ms).field("p95_ms", percentile(0.95) * display_ms).field("p99_ms", percentile(0.99) * display_ms).field("max_ms", largest * display_ms);
+        json.field("share_in_one_slot", gaps ? static_cast<double>(g_gap_histogram[1].load()) / static_cast<double>(gaps) : 0.0);
+        json.key("histogram").begin_array();  // [i]: flips i slots after the one before (the last: that many or more)
+        for (u32 i = 1; i < kGapBuckets; ++i) json.value(g_gap_histogram[i].load());
+        json.end_array().end_object();
+    }
     json.field("task_runs_skipped", g_tasks_skipped.load()).field("render_task_changes", g_render_task_changes.load()).field("recoveries", g_recoveries.load());
     json.field("render_runs_without_a_present", g_runs_without_present.load()).field("presents_beyond_one_per_render_run", g_extra_presents.load());
     json.key("present_of_every_50th_step").begin_array();  // [step, the present (counted from 1) its update pass makes]
@@ -318,8 +342,9 @@ void frame_rate_report(JsonWriter& json) {
 
 namespace {
 
-// A model of the pipeline the scheduler runs in: the game presents a pass at `now`, the window flips it at max(the slot after now, the slot after the last flip), the game waits for a free
-// texture before it renders (two flips may be in the queue), and a pass takes `update_ms` before it asks for the texture (the update tasks: only update passes) and `render_ms` after.
+// A model of the pipeline the scheduler runs in: the game presents a pass at `now`, the window flips it at max(the slot after now, the slot after the last flip), the game waits before it
+// renders until fewer than `depth` presents are queued and not yet flipped (the flip ring's queue, nvn_window.cpp: 2 by default; the game's own two textures were a depth of 1), and a
+// pass takes `update_ms` before it asks for the texture (the update tasks: only update passes) and `render_ms` after.
 struct SimPhase {
     double seconds, update_ms, render_ms;
 };
@@ -331,7 +356,7 @@ struct SimResult {
     double elapsed = 0;
 };
 
-SimResult simulate(double hz, u32 game_interval, const std::vector<SimPhase>& phases) {
+SimResult simulate(double hz, u32 game_interval, const std::vector<SimPhase>& phases, u32 depth = 2) {
     const double period_ms = 1000.0 / hz, step_slots = static_cast<double>(game_interval) * hz / 60.0;
     FrameStepClock clock;
     SimResult out;
@@ -350,7 +375,7 @@ SimResult simulate(double hz, u32 game_interval, const std::vector<SimPhase>& ph
         const double jitter = (static_cast<double>((seed >> 16) & 0x7fff) / 32767.0 - 0.5) * 0.1;  // +-5% on every pass
         double asks = now + (update ? phases[phase].update_ms : 0.0);
         const size_t k = flip_ms.size();
-        if (k >= 2) asks = std::max(asks, flip_ms[k - 2]);  // a texture is free when the flip two presents ago has happened
+        if (k >= depth) asks = std::max(asks, flip_ms[k - depth]);  // the flip `depth` presents ago has happened: fewer than `depth` are queued
         now = asks + phases[phase].render_ms * (1.0 + jitter);
         const u64 now_slot = static_cast<u64>(std::floor(now / period_ms));
         last_slot = std::max(now_slot + 1, last_slot + 1);
@@ -446,6 +471,23 @@ void frame_rate_selftest(const std::function<void(std::string_view, bool)>& chec
             if (std::fabs(steps - 30.0) > 0.1 || r.restarts != 0 || (hz > 60.0 && !(mean < hz / 30.0 - 0.3)) || mean < 1.0) failures += std::format(" {} Hz, passes of {}+{} ms: {:.3f} steps/s, {:.2f} passes per step, {} restarts;", hz, update_ms, render_ms, steps, mean, r.restarts);
         }
         check(std::format("frame rate scheduler: passes too slow for the display (12 ms at 120 and 144 Hz, 4+9 ms) keep the game at 30.0 steps per second with fewer passes per step and no restarts{}", failures), failures.empty());
+    }
+    // the flip ring's queue (nvn_window.cpp): a deeper queue changes nothing the rule decides on (the planned slot is the slot after the last queued flip), the game still steps 30 times a
+    // second, and passes that the machine can make in a slot but not in the update pass's longer time are dropped less often the deeper the queue is
+    {
+        std::string failures;
+        double mean[4] = {};
+        for (const u32 depth : {1u, 2u, 3u}) {
+            for (const double hz : {120.0, 144.0, 165.0}) {
+                const SimResult fast = simulate(hz, 2, {{40, 0.5, 0.5}}, depth);
+                if (std::fabs(steps_per_second(fast, 2, 38) - 30.0) > 0.05 || std::fabs(mean_of(fast.passes_per_step) - hz / 30.0) > 0.01 || fast.restarts != 0) failures += std::format(" depth {} at {} Hz with fast passes: {:.3f} steps/s, {:.3f} passes per step;", depth, hz, steps_per_second(fast, 2, 38), mean_of(fast.passes_per_step));
+            }
+            const SimResult busy = simulate(144.0, 2, {{40, 5.0, 5.5}}, depth);  // an update pass of 10.5 ms among render-only passes of 5.5 (the slot is 6.94)
+            mean[depth] = mean_of(busy.passes_per_step);
+            if (std::fabs(steps_per_second(busy, 2, 38) - 30.0) > 0.1 || busy.restarts != 0) failures += std::format(" depth {} with update passes of 10.5 ms: {:.3f} steps/s, {} restarts;", depth, steps_per_second(busy, 2, 38), busy.restarts);
+        }
+        check(std::format("frame rate scheduler: with the flip ring's queue 1, 2 and 3 deep the game keeps 30.0 steps per second at 120, 144 and 165 Hz (fast passes: hz/30 passes per step, no restarts), and an update pass longer than a slot loses fewer passes the deeper the queue (passes per step {:.2f}, {:.2f}, {:.2f} of 4.8){}", mean[1], mean[2], mean[3], failures),
+              failures.empty() && mean[2] >= mean[1] && mean[3] >= mean[2]);
     }
     // an update and its render longer than a step: the game slows (to one step per update + render), the due time restarts, and a return to fast passes makes no burst of steps
     {

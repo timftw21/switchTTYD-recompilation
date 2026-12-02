@@ -13,6 +13,7 @@
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_display.h"
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_dump.h"
@@ -1095,6 +1096,7 @@ VkCommandBuffer vk_queue_cb(VkQueueData& q) {
     vk_check(vkBeginCommandBuffer(slot.cb, &begin), "vkBeginCommandBuffer");
     q.open_value = ++q.last_value;
     q.cb = slot.cb;
+    vk_gpu_frame_begin(q);  // run --gpu-frame-timing: the first timestamp (one relaxed load when off)
     return q.cb;
 }
 
@@ -1108,6 +1110,7 @@ u64 vk_queue_flush(VkQueueData& q) {
     end_rendering(q);
     PerfScope zone(PerfZone::VkQueueSubmit);
     occlusion_retire_recorded(q);  // the results of this command buffer's scopes are read when it is done
+    vk_gpu_frame_end(q);           // run --gpu-frame-timing: the second timestamp
     vk_check(vkEndCommandBuffer(q.cb), "vkEndCommandBuffer");
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = q.timeline;
@@ -1445,7 +1448,9 @@ void write_distribution(JsonWriter& json, const char* name, std::vector<double> 
         auto at = [&](double q) { return values[std::min(values.size() - 1, static_cast<size_t>(q * static_cast<double>(values.size())))]; };
         double sum = 0;
         for (const double v : values) sum += v;
-        json.field("median_ms", at(0.5)).field("p99_ms", at(0.99)).field("mean_ms", sum / static_cast<double>(values.size())).field("max_ms", values.back());
+        json.field("median_ms", at(0.5));
+        if (frame_rate_on()) json.field("p95_ms", at(0.95));  // (the 30 Hz report keeps the shape it had)
+        json.field("p99_ms", at(0.99)).field("mean_ms", sum / static_cast<double>(values.size())).field("max_ms", values.back());
     }
     json.end_object();
 }
@@ -1548,6 +1553,137 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     });
 }
 
+// ---- the flip ring (vk_queue.h) ------------------------------------------------------------------------------------------------------------------
+
+namespace {
+// Rings whose window went away (or whose textures changed) while the display thread may still read their images or hold views of them: left to the end of the run.
+std::vector<VkFlipRing*> g_flip_rings_left;
+static_assert(sizeof(NvnWindow::flip_value) / sizeof(u64) == kMaxFlipImages, "the window's flip arrays and the ring have the same size");
+
+void flip_ring_destroy(VkFlipRing* ring) {
+    for (u32 i = 0; i < ring->count; ++i)
+        if (ring->image[i]) vmaDestroyImage(vk().vma, ring->image[i], ring->allocation[i]);
+    delete ring;
+}
+}  // namespace
+
+void vk_flip_ring_free(NvnWindow& window) {
+    VkFlipRing* ring = window.flip_ring;
+    if (!ring) return;
+    window.flip_ring = nullptr;
+    window.flip_count = 0;
+    window.flip_last = -1;
+    if (vk_display_active()) {  // the display thread's blits and its views of them (display.cpp keeps a view per image): not destroyed while it runs
+        g_flip_rings_left.push_back(ring);
+        return;
+    }
+    for (u32 i = 0; i < kMaxFlipImages; ++i)  // the copies that wrote the images are done before they go
+        if (window.flip_queue[i] && window.flip_value[i]) vk_queue_wait(*window.flip_queue[i], window.flip_value[i]);
+    for (u32 i = 0; i < kMaxFlipImages; ++i) {
+        window.flip_queue[i] = nullptr;
+        window.flip_value[i] = 0;
+    }
+    flip_ring_destroy(ring);
+}
+
+bool vk_flip_ring_ensure(NvnWindow& window, u32 index, u32 images) {
+    NvnTexture* texture = window.textures[index];
+    if (!texture) vk_stop("flip ring", std::format("window texture {} is not an NVN texture (the flip ring copies it)", index));
+    const VkImageRec& img = vk_texture_image(*texture);
+    if (window.flip_ring && window.flip_ring->format == img.format && window.flip_ring->width == img.width && window.flip_ring->height == img.height) return false;
+    const bool replaced = window.flip_ring != nullptr;
+    if (replaced) vk_flip_ring_free(window);  // the window's textures changed: a ring that fits them
+    VkContext& v = vk();
+    auto* ring = new VkFlipRing();
+    ring->format = img.format;
+    ring->width = img.width;
+    ring->height = img.height;
+    ring->count = std::clamp<u32>(images, 2, kMaxFlipImages);
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;  // the display thread reads the raw bytes of an sRGB image through its UNORM format
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = img.format;
+    ci.extent = {img.width, img.height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageFormatProperties limits;
+    if (vkGetPhysicalDeviceImageFormatProperties(v.physical, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &limits) != VK_SUCCESS) {
+        delete ring;
+        vk_stop("flip ring", std::format("the device cannot make a sampled, copy-destination image of the window texture's format ({}) for the flip ring", static_cast<int>(img.format)));
+    }
+    VmaAllocationCreateInfo alloc{};
+    alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    alloc.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    for (u32 i = 0; i < ring->count; ++i) {
+        VmaAllocationInfo info{};
+        vk_check(vmaCreateImage(v.vma, &ci, &alloc, &ring->image[i], &ring->allocation[i], &info), "vmaCreateImage (flip ring)");
+        ring->bytes_each = info.size;
+    }
+    window.flip_ring = ring;
+    window.flip_count = ring->count;
+    window.flip_last = -1;
+    return replaced;
+}
+
+void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 flip) {
+    VkQueueData& q = *nq.vk;
+    VkFlipRing* ring = window.flip_ring;
+    NvnTexture* texture = window.textures[index];
+    if (!ring || flip >= ring->count || !texture) vk_stop("flip ring", std::format("a copy of window texture {} into ring image {} with no ring or texture to do it with", index, flip));
+    end_rendering(q);
+    vk_texture_prepare(c, q, *texture, VkTexUse::Source, false);  // (as the screenshot's: a texture nothing drew into is given its layout and zero contents)
+    VkImageRec& img = vk_texture_image(*texture);
+    if (img.format != ring->format || img.width != ring->width || img.height != ring->height) vk_stop("flip ring", std::format("window texture {} is {}x{} (format {}), the ring's images {}x{} (format {})", index, img.width, img.height, static_cast<int>(img.format), ring->width, ring->height, static_cast<int>(ring->format)));
+    VkCommandBuffer cb = vk_queue_cb(q);
+    gpu_use_note(img.use, q, q.open_value);
+    {
+        VkDiagCommand note;
+        note.kind = "copy window texture to flip image";
+        note.queue = q.index;
+        note.a = index;
+        note.b = flip;
+        vk_diag_mark(cb, note);
+    }
+    if (!ring->laid_out[flip]) {  // the first copy into the image gives it its layout (its contents are not wanted)
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = ring->image[flip];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cb, &dep);
+        ring->laid_out[flip] = true;
+    }
+    VkImageCopy2 region{VK_STRUCTURE_TYPE_IMAGE_COPY_2};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {ring->width, ring->height, 1};
+    VkCopyImageInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
+    info.srcImage = img.image;
+    info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    info.dstImage = ring->image[flip];
+    info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    info.regionCount = 1;
+    info.pRegions = &region;
+    barrier_all(cb);  // the frame's drawing is complete before the copy reads it
+    vkCmdCopyImage2(cb, &info);
+    barrier_all(cb);  // and the copy has read the texture before the next frame's drawing into it
+    ++ring->copies;
+    window.flip_queue[flip] = &q;
+    window.flip_value[flip] = vk_queue_flush(q);  // at once: the display's frame is ready when this completes, and the next frame's first submit is not what carries it
+}
+
 void vk_drain() {
     if (vk_diag_gpu_hung()) return;  // --gpu-sync found a command that does not finish: nothing is waited for any more
     for (u32 i = 0; i < vk_queue_count(); ++i)
@@ -1596,6 +1732,7 @@ void vk_queue_report(JsonWriter& json) {
     json.key("samples_passed_counter").begin_object().field("served_by", nvn_options().zero_counters ? "run --counters zero (reports say 0)" : "occlusion queries, one per rendering scope after the first reset");
     json.field("precise_queries", vk().occlusion_precise).field("ring_slots", kOcclusionSlots).end_object();
     vk_timing_report(json);
+    vk_gpu_frame_report(json);  // (run --gpu-frame-timing only)
     vk_dump_report(json);
     vk_framecap_report(json);
     json.key("not_rendered").begin_object().field("draws_not_rendered", vk_counter(kVcDrawsNotRendered)).field("dispatches_not_rendered", vk_counter(kVcDispatchesNotRendered));

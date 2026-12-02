@@ -1109,3 +1109,95 @@ section stands).
   stage set bookkeeping 0.6. What would change the order of magnitude is structural: recording on a thread of its own (the game's main thread would only copy the stream: NVN's own semantics allow it, the
   fences and the window's acquire would have to follow the recording thread, which is P2's ground), or secondary command buffers recorded by workers; below that, push descriptors, a lazy stamp of the bindless
   set (the lifetime logic reads the per-texture stamps), and the translator's per-bank read extent. Memory: 45 to 90 MiB more private (the larger pools, the resolution cache of 65,536 entries, the 64-entry caches).
+
+## The flip ring: the game's two textures no longer set the pace (P2, 2026-12-01)
+
+- **The problem, measured.** The game's window has 2 textures (1920x1080, RGBA8). With the flips on those textures a pass could not start drawing before the pass before it had flipped (the acquire needed a
+  texture that was not queued, not on screen, not held), so a pass that overran its slot by any amount cost two. Scene A of the headless walk at 144 Hz (the P1 build, play-like, 847 draws; the windows come from
+  a calibration run of each build and rate: the present of game step 255, and of step 1170 for the pan, 494 draws): render-only pass 5.6 ms of main thread and 6.4 ms waiting in the acquire, update pass 8.2 and
+  4.1, a present every 13.4 ms on average (75 a second, 144 wanted); in the pan 3.7 + 3.6 and 9.5, 8.8 ms (114 a second).
+- **What was built (only with the enhancement on; `frame_rate_on()` gates every new path).** (1) *Copy at present.* `nvnQueuePresentTexture` takes a free image of the window's flip ring, records a GPU copy
+  of the finished window texture into it on the game's queue right behind the frame's work and submits it at once (`vk_flip_copy`, vk_queue.cpp: two full barriers around `vkCmdCopyImage2`, its own tiny command buffer, so the
+  display's frame is ready when the copy completes and does not wait for the next frame's first submit). The ring is made at the first present from the presented texture (`vk_flip_ring_ensure`: 7 images of the texture's format
+  and size, 8.85 MB each, device-local, usage transfer-dst and sampled, mutable format for the display thread's UNORM view of an sRGB image; remade if the texture's format or size ever differs from the ring's, the
+  old images then going when nothing can read them). (2) *Flips of ring images.* The pending flips, `front`, `queued_mask`, the hold (`display_hold`) and the display hook (`vk_display_flip`, `PresentedFrame`,
+  `vk_display_release`) are indexed by ring image: the hook reports the ring image, the game queue's timeline and the value of the copy; the display thread holds a ring image and never a game texture. (3) *Acquire.*
+  A game texture is free once its present is recorded (`acquired_mask` only: the next draws into it are on the same queue behind the copy and its two barriers); the acquire waits while `--flip-queue` (D = 2)
+  presents are queued and not yet flipped, or while no ring image is free (not queued, not on screen, not held by the display thread). The sync of `nvnWindowAcquireTexture` is armed with the value of the present's
+  last submit (the copy), as before (`vk_window_acquire`); it is a GPU wait on the same queue, so it costs nothing. (4) *Scheduler.* `frame_schedule_next` is unchanged: it already plans a pass at max(the slot after the
+  last queued flip, the slot after now), and `nvn_display_clock`'s last slot is the last queued flip, so a deeper queue plans further ahead and the interpolation's planned and expected slots (the display time of the pass)
+  stay what the window will give the present; the self-test's pipeline model has the depth (`simulate(.., depth)`: 1, 2, 3 keep 30.0 steps a second at 120, 144 and 165 Hz and 4.8 passes a step with fast passes,
+  and an update pass of 10.5 ms among render-only passes of 5.5 loses 1.0, 0.0 and 0.0 passes a step at depth 1, 2 and 3 in the model). No new threads.
+- **Ring size.** K = D + 5 (7 at D = 2, 62 MB of device memory; the brief said about 5): D queued flips, and what ttyd's display thread can hold at once: the frame on screen (`current_`), the one in its mailbox
+  (`mail_`) and the two it has finished with whose blits are still running (`releases_`, two display slots), 4, and one spare so that a slow release does not stop the copy at once. Evidence from `run --fake-display <ms>`
+  (below): with 6 images and a display that releases a frame 2 ms after the next one arrives, the fewest free images at an acquire was 1 and 4 images were held at once; at 15 ms the ring ran out once in 1,600 presents;
+  with 7 images the fewest free was 3 (2 ms) and 1 (15 ms, no acquire waited for an image), and at 40 ms (a display 5.5 slots slow) the ring is the limit (92 presents a second): that is the display's own pace.
+- **Report.** `nvn.windows[].flip_ring` (images, size, depth, copies, `queued_flips_at_each_present`: the histogram of the flips queued and not yet flipped when each present was made, and `acquire`: calls, the ones that
+  waited, the mean and the largest wait, what the first wait was for (the queue, a ring image, the game's texture), the fewest free ring images); `nvn.frame_rate.flip_gaps` (the slots between consecutive flips: histogram,
+  median/p95/p99/max in slots and ms, the share that is one slot); `frame_timing` gains p95 (only with the enhancement: the 30 Hz report keeps its shape). `run --flip-queue <1..4>` sets D (1 is the pacing the two
+  textures gave); `run --gpu-frame-timing` and `run --fake-display <ms>` are diagnostics (below).
+- **Results (headless, play-like: `--capture off --breadcrumbs`, medians of two runs; each pair is the P1 build and this one in a run of its own; the capture window is 150 presents).**
+  Capture-window presents a second (1000 / mean interval), median / p95 / p99 / max of the interval in ms, and the main thread of a render-only pass (busy + waiting in the acquire) and of an update pass:
+
+  | scene, rate | P1 build | flip ring (D = 2) |
+  |---|---|---|
+  | A 120 Hz | 75 a s; 14.8 / 17.8 / 18.7 / 18.8; render 6.0 + 5.4, update 8.6 + 4.0 | 118 a s; 8.3 / 10.9 / 11.7 / 12.1; render 6.1 + 0.5, update 8.5 + 0 |
+  | A 144 Hz | 75 a s; 13.7 / 15.4 / 15.9 / 16.2; render 5.6 + 6.4, update 8.2 + 4.1 | 130 a s; 7.0 / 10.8 / 11.6 / 12.6; render 5.8 + 0.0, update 8.4 + 0 |
+  | A 165 Hz | 82 a s; 12.4 / 14.6 / 16.3 / 16.8; render 6.3 + 4.7, update 8.9 + 1.6 | 135 a s; 6.9 / 10.3 / 10.9 / 11.3; render 5.5 + 0.0, update 8.0 + 0 |
+  | pan 120 Hz | 92 a s; 11.7 / 14.2 / 14.9 / 15.1; render 4.2 + 5.6 | 120 a s; 8.0 / 12.4 / 13.1 / 14.0; render 4.0 + 2.4 |
+  | pan 144 Hz | 114 a s; 8.5 / 11.8 / 12.1 / 12.3; render 3.7 + 3.6 | 143 a s; 6.2 / 12.2 / 13.0 / 13.1; render 3.8 + 1.3 |
+  | pan 165 Hz | 122 a s; 7.1 / 11.9 / 12.7 / 13.4; render 3.7 + 2.9 | 164 a s; 4.7 / 11.6 / 12.4 / 12.6; render 3.7 + 0.5 |
+
+  The update pass is the interval's upper tail (8 to 12 ms of CPU, then 1.8 ms more blocked on the three worker threads): its present-to-present time is the same in both builds; what changed is that the queue
+  absorbs it: the screen's view is the flips, whole run, loads included (the walk's loads, gaps of over 6 slots, are 490 of the 144 Hz pan's slots and show in both builds): the **share of flips one slot after the
+  one before**: 96.5 % and 98.5 % (scene A run, pan run) at 144 Hz, 98.3 % and 99.0 % at 120 Hz, 95.3 % and 97.3 % at 165 Hz (p99 gap 2 slots in the pan runs, median 1 everywhere); outside the loads the slots
+  without a new frame fell from about 1,000 of 6,500 (15 %: the P1 build's 1,487 `slots_without_a_new_frame` less the same loads) to about 95 (1.6 %, gaps of 2 to 6 slots) in the 144 Hz pan; the `late_passes` of the
+  whole pan run fell from 750 to 84 (120 Hz: 465 to 48; 165 Hz: 1,041 to 170). Presents a second in the seconds of the pan run after the first 8 (loads included): median 116 to 144 at 144 Hz (22 and 21 of 35
+  seconds at 142 or more against 7 and 7), 107 to 120 at 120 Hz, 125 to 163 at 165 Hz. Steps a second stay 30 (median of the seconds in both builds; at 144 Hz 30 and 31 of 35 seconds at 30 for the P1 build, 28 and
+  30 for this one, the rest the loads), passes per step 4.09 to 4.63 (144 Hz pan; 4.8 is nominal), 3.58 to 3.90 (120 Hz), 4.47 to 5.23 (165 Hz). Depth, scene A and pan at 144 Hz (two runs each): D = 1 gives the
+  P1 build back within noise (75 and 113 presents a second, 84.6 % and 85.2 % of flips in one slot: the copy costs nothing measurable), D = 2 130 and 143 (96.7 % and 98.5 %), D = 3 135 and 144 (97.5 % and
+  99.0 %, one more frame of latency): D = 2 stays the default.
+- **GPU (`run --gpu-frame-timing`, the new measure).** Two timestamps (all commands) around each command buffer, so none inside it: the frame is one command buffer plus the flip copy's. Scene A: **6.5 ms a frame**
+  (update 6.49 and 6.47, render-only 6.51 and 6.47, p95 6.6; two runs), 94 % of the 6.94 ms slot; the pan 4.1 (update) and 3.9 (render-only). The capture's per-command timing says 6.2 and 3.7: its barriers do not
+  inflate it (the 0.3 ms between them is presumably the work between commands that it does not time: the rendering scopes' begin and end and their barriers). Turning the new timing on changed no throughput
+  (7.4 against 7.7 ms mean interval). What costs the most on the GPU in
+  scene A (the capture's per-command times, ms a frame of 6.2): draws 5.5 (847; mean 6.5 us), of which the two programs of the objects and sprites (vs 21a9d529 ps 39ddf22f, 214 draws, and vs b8df2909 ps 5122d3cb, 220
+  draws, 4.5 us each) 1.94 ms, five draws of vs c0b76f06 ps de6afcc6 (92 us each) 0.46, vs c5b371c4 ps a912871e (4 draws, 81 us) 0.32, vs d65c6758 ps bb22b11b (2 draws, 146 us) 0.29, vs 5339eb02 ps
+  c3aa59ff 0.27; 52 clears 0.26; 7 copies 0.21; 1 dispatch (cs 3b07dd70, 175 us) 0.23. A frame is 101 rendering scopes. The user's 980-draw Rogueport capture measured 6.0 ms per command and 6.6 ms span (the
+  span is what the per-buffer figure matches here: 6.48 against 6.5): about 6.6 ms, 95 % of the slot: **the GPU is as much a limit at 144 Hz in that scene as the CPU** (an estimate from the user's capture, not
+  a measurement of it).
+- **What limits it now (numbers).** A step is 33.3 ms (144 Hz: 4.8 slots) and must hold one update pass and 3.8 render-only passes. Scene A: update pass 10.0 to 10.4 ms between the flips it makes (8.3 busy + 1.9 blocked
+  on the gfx workers), render-only 6.7 to 6.9 (5.7 busy + 1.1 blocked): 10.4 + 3.4 x 6.9 fills the step, so 4.5 passes a step happen (not 4.8) and 130 presents a second; the main thread is at the slot and the GPU
+  at 94 % of it. The pan (494 draws): update 11.2 to 11.7 (9.5 busy), render-only 5.7 (3.8 busy, 1.3 waiting for the slot): fits, 143 of 144 a second. A render-only pass of the user's scene (980 draws) would be, scaling
+  P1's figures (main thread 6.5 ms play-like for 980 draws, 1.1 blocked, update about 5 ms more), about 7.6 ms and the update pass 13 (an extrapolation, not a run): **recording on a thread of its own (P3)** is what takes the
+  4 ms of recording off the main thread, and then the GPU's 6.5 to 6.6 ms becomes the limit; what P3 must keep
+  from this design: the pacing is the queue of flips and the ring's free images, both settled at the present (the recording thread would make the copy and queue the flip; the game thread's acquire would wait on the
+  same two counts), nothing reads a game texture after its present is recorded, and the sync of `nvnWindowAcquireTexture` is already a same-queue wait.
+- **`run --fake-display <ms>`.** ttyd's display thread cannot run headless, so a stand-in runs its rules: the hook is set (every flip is reported as a `PresentedFrame` of the ring image), a thread holds the frame a flip
+  replaces until `ms` after the replacing flip and until its GPU work completed (a `vkWaitSemaphores` on the frame's timeline value, the wait the display's blit makes), then releases it with `vk_display_release`; the last frame
+  is held for ever. The report's `nvn.fake_display` counts frames (0 bad: every frame had an image, a timeline, a value and a hold bit; 0 GPU waits timed out) and the most images held at once.
+- **The display thread (src/ui/display.cpp), read against the new rules (not run).** `Display::hook` (under the display lock, on the game thread) replaces `mail_` and releases the frame it drops with an atomic AND on
+  `display_hold` of the window by the frame's `index`, which is now the ring image's: the same bit the flip set. `adopt` moves `current_` to `releases_` with the display's timeline value, `process_releases` releases
+  it once the display's own submit (the blit that read the image) completed; every wait of the display is on the game queue's timeline value of the copy (`frame.value`), which signals after the whole frame and the
+  copy, and the image is in GENERAL layout with the copy's writes visible by the semaphore. No game texture is ever named, so the game's drawing into a texture does not touch what the display reads; a ring image is
+  written only after `vk_display_release` cleared its bit, which is after the display's GPU work on it completed (the host saw the timeline value), so the next copy into it is ordered after the blit. `source_views_`
+  has one view per image (the ring has 7, under its limit of 8 before it clears), and the image handles live as long as the ring (a ring that a finalized window leaves while the display runs is never destroyed). A
+  stalled display holds at most 4 images (above), which the ring's 7 minus the 2 queued covers. `ttyd --selftest-ui` (exit 0) does not exercise the display.
+- **The 30 Hz game is untouched.** Every new path is behind `frame_rate_on()` or a null `flip_ring` (nvn_window.cpp's acquire has the old loop as the `else` branch, `vk_display_flip` the old statements in its `else`,
+  `QueuePresentTexture` calls nothing new, the window report prints `flip_ring` only when a ring exists, `frame_timing` gains p95 only with the enhancement, and the two timestamps of `--gpu-frame-timing` are
+  behind an option); a 30 Hz run has no `flip_ring` and no `frame_rate` block in its report, which is the evidence that the ring never existed. Boot presents 60, 100 and 243 are bit-identical to the P1 build's in six
+  runs (two P1, two of the 6-image build, two of the final one; 150, 200 and 280 are the movie that the audio clocks and come in two variants in either build: one P1 run and one final run show the other at 150, 200 and
+  280 or at 280 alone, as the P1 notes found), the walk's frames are the same scenes side by side (looked at side by side at presents 400, 1100, 1250 and 1360; the 30 Hz walk is not
+  repeatable run to run: two P1 runs differ as much as a P1 run from a new one; presents 1100 of P1 and new: 42.9 dB), and the 30 Hz report's flips and late flips are 1,449 and 26 to 29 for both builds (1,450 presents).
+- **Checks (final binary, all headless).** `ttyd-tool selftest` exit 0 (240 tests, the new depth model among them); `run --headless --selftest graphics` 0 and `vulkan` 0; `cpu --smoke --unicorn --unicorn-functions` 0;
+  runs of 1,600 presents at 30, 60, 144 and 165 Hz exit 0 (`frames_done`); also exit 0: 900 presents `--unpaced` at 144 Hz, 1,500 at `--flip-queue 4`, at 240 and at 360 Hz. `--vk-validation core`: 30 Hz 3,300
+  presents, 144 Hz 3,700 and 5,000 (through the pan), 144 Hz at `--flip-queue 1` and `3` 1,500, 61 Hz 1,500, 144 Hz with `--fake-display 5` 1,500: 0 errors, 0 warnings, the loader's one message id (38 infos), as the
+  P1 build; `--vk-validation sync` at 144 Hz 1,500 presents (and with the fake display): 0 and 0 and the same id, as the P1 build's own run. `ttyd --selftest-ui` exit 0. The final binary repeats the matrix at 144 Hz
+  (scene A 132 presents a second, 97.2 % of flips in one slot, render-only 5.6 + 0.0 and update 8.1 + 0; the pan 143 and 98.7 %, 3.7 + 1.4 and 9.6): the same as the 6-image build above, whose runs the tables show.
+  `--screenshot-steps 1160-1163` at 144 Hz (steps of the pan; 18 presents, 5389 to 5406 in the last run): PSNR between neighbours 23.6 to 34.0 dB (the P1 build's pan: 22.7 to 33.7), against the first one falling
+  monotonically 25.2 to 17.5 dB and the mean difference rising 6.0 to 21.5: the camera moves evenly and in one direction, no stale, repeated, torn or out-of-order frame, and a contact sheet of every second one shows
+  the same picture with the pan.
+- **Open.** (1) The display thread was read, not run; `--fake-display` covers its hold rules but not its Vulkan. (2) D = 2 adds a frame of latency (6.9 ms at 144 Hz) over D = 1; D = 3 gained 4 % of presents in the heavy
+  scene and 1 point of one-slot flips for another frame: not worth it. (3) The ring is 62 MB more device memory, made at the first present on the game thread. (4) A mode change that makes the game's window
+  textures different remakes the ring (`nvn_window_flip_reset`, the old images left when the display thread runs): not exercised, the game never did it. (5) Both limits above (main thread and GPU at the slot in the heavy
+  scene) remain.

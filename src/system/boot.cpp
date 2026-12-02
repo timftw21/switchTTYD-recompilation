@@ -607,6 +607,9 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.nv_diagnostics = options.nv_diagnostics;
         nvn.robust_images = options.robust_images;
         nvn.breadcrumbs = options.breadcrumbs;
+        nvn.flip_queue = options.flip_queue;
+        nvn.fake_display_ms = options.fake_display_ms;
+        nvn.gpu_frame_timing = options.gpu_frame_timing;
         nvn.check_recording = options.check_recording;
         nvn.paced = !options.unpaced;
         nvn.present_interval = options.present_interval;

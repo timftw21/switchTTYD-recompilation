@@ -68,6 +68,9 @@ struct RunOptions {
     std::string inputs;         // --inputs <file>: a scripted controller timeline (system/input.h)
     bool robust_images = true;  // --robust-images on|off
     bool breadcrumbs = false;       // --breadcrumbs
+    u32 flip_queue = 2;             // --flip-queue <n>: the flips the game may have queued (the frame-rate enhancement's flip ring, nvn.h)
+    u32 fake_display_ms = 0;        // --fake-display <ms>
+    bool gpu_frame_timing = false;  // --gpu-frame-timing
     bool check_recording = false;   // --check-recording
     bool unpaced = false;       // --unpaced: the window does not wait for the 60 Hz virtual vblank (a benchmark: the game runs as fast as it renders; never in accuracy runs)
     u32 shader_guard = 0;       // --shader-guard <blocks>: the stages translated with a hang guard, a diagnostic (nvn.h)
