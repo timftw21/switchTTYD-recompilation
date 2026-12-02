@@ -281,6 +281,7 @@ u32 SpvModule::begin_function(u32 result_type, u32 function_type, std::vector<u3
     const u32 label_id = new_id();
     emit_to(fn_head_, spv::Op::OpLabel, {label_id});
     if (entry_label) *entry_label = label_id;
+    current_label_ = label_id;
     in_function_ = true;
     block_open_ = true;
     return id;
@@ -306,6 +307,7 @@ u32 SpvModule::local_variable(u32 pointer_type, u32 initializer) {
 void SpvModule::label(u32 id) {
     emit_to(fn_body_, spv::Op::OpLabel, {id});
     block_open_ = true;
+    current_label_ = id;
 }
 
 u32 SpvModule::op(spv::Op opcode, u32 result_type, std::initializer_list<u32> operands) { return op(opcode, result_type, std::vector<u32>(operands)); }

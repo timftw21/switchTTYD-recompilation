@@ -35,6 +35,7 @@
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
 #include "graphics/vk_state.h"
+#include "graphics/vk_survey.h"
 #include "graphics/vk_texture.h"
 
 namespace ttyd {
@@ -747,6 +748,10 @@ void write_texture_slot(Globals& g, VkQueueData& q, TexSlot& slot, u32 id, const
     }
     const u32 cls = vk_texture_view_class(*r.texture, r.view);
     const VkImageView view = vk_texture_view(*r.texture, r.view);
+    // Bit 8 of the id's word of the type table says its image is scaled (internal resolution, shader_translate.h): the translated code multiplies its texel coordinates by the scale and
+    // divides its size queries by it. The scale is a property of the image, fixed when it is made, so it is written wherever the word is (a texture made again at an id, a view class
+    // that changed, the bindless walk, all of which come through here).
+    const u32 scaled = vk_texture_image(*r.texture).scale > 1 ? kTypeTableScaled : 0u;
     if (slot.view && slot.texture == r.texture && slot.serial != r.texture->id) bump(stats().slots_of_recreated_textures);  // a texture made again at the address of the one this slot held (the M4h key bug)
     if (slot.view) settle_entry(q, slot.used_value, slot.used_queue);  // another texture goes under an id (see settle_entry)
     // An id's descriptor is in the array of its view's class only. When the class changes, the old class's entry would keep the old view, whose image can be destroyed after
@@ -759,11 +764,11 @@ void write_texture_slot(Globals& g, VkQueueData& q, TexSlot& slot, u32 id, const
         if (cls >= 4) vk_stop("texture", "a cube map bound as an image is not implemented");
         if (class_changed) write_image_descriptor(g, 7 + old_cls, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE);
         write_image_descriptor(g, 7 + cls, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, view);
-        g.type_table_mapped[kSampledCount + id] = cls;  // the image half of the type table: the TXQ of an image handle (shader_translate.h, M4l)
+        g.type_table_mapped[kSampledCount + id] = cls | scaled;  // the image half of the type table: the TXQ of an image handle (shader_translate.h, M4l); bit 8: the image is scaled
     } else {
         if (class_changed) write_image_descriptor(g, old_cls, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_NULL_HANDLE);
         write_image_descriptor(g, cls, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, view);
-        g.type_table_mapped[id] = cls;
+        g.type_table_mapped[id] = cls | scaled;
     }
     if (class_changed) bump(stats().descriptor_class_changes);
     slot.used_value = vk_queue_open_value(q);
@@ -1786,9 +1791,11 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
         log_note(log, StateField::PolygonOffsetEnables, enables);
         const VkBool32 bias_enable = (enables & want) ? VK_TRUE : VK_FALSE;
         set_if_changed(tally, shadow.depth_bias_enable, bias_enable, [&] { vkCmdSetDepthBiasEnable(cb, bias_enable); });
-        const std::array<float, 3> bias = {d.polygon_offset_units, d.polygon_offset_clamp, d.polygon_offset_factor};
+        // (internal resolution: the slope factor multiplies the depth slope per pixel, which is 1 / N of the game's in a pass N times as large: times N keeps the offset the same)
+        const std::array<float, 3> bias = {d.polygon_offset_units, d.polygon_offset_clamp, d.polygon_offset_factor * static_cast<float>(std::max(r.pass_scale, 1u))};
         set_if_changed(tally, shadow.depth_bias, bias, [&] { vkCmdSetDepthBias(cb, bias[0], bias[1], bias[2]); });
     }
+    // (The line width is not scaled by the internal resolution: the game draws no lines (every draw is a triangle list or strip), and a width other than 1 needs the wideLines feature.)
     set_if_changed(tally, shadow.line_width, d.line_width, [&] { vkCmdSetLineWidth(cb, d.line_width); });
     // the samples are the targets' (the multisample state's own counts say the same when the game is right)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1885,11 +1892,22 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
     const u32 count = std::max(d.viewport_count, 1u);
     std::array<VkViewport, 16> viewports;  // the first `count` are set below; the rest are never read
     std::array<VkRect2D, 16> scissors;
+    // Internal resolution: the game's viewports and scissors are in its own texels, and the pass's attachments are `pass` times larger, so both are multiplied by it (a pass at 1x: by 1).
+    const u32 pass = std::max(r.pass_scale, 1u);
+    const float pass_f = static_cast<float>(pass);
     for (u32 i = 0; i < count && i < 16; ++i) {
         const float near_depth = d.depth_range[i][0], far_depth = d.depth_range[i][1];
-        viewports[i] = {d.viewport[i][0], d.viewport[i][1], d.viewport[i][2], d.viewport[i][3], near_depth, far_depth};
+        viewports[i] = {d.viewport[i][0] * pass_f, d.viewport[i][1] * pass_f, d.viewport[i][2] * pass_f, d.viewport[i][3] * pass_f, near_depth, far_depth};
         const s32 x = std::max(d.scissor[i][0], 0), y = std::max(d.scissor[i][1], 0);
-        scissors[i] = {{x, y}, {static_cast<u32>(std::max(d.scissor[i][2] - (x - d.scissor[i][0]), 0)), static_cast<u32>(std::max(d.scissor[i][3] - (y - d.scissor[i][1]), 0))}};
+        const u32 w = static_cast<u32>(std::max(d.scissor[i][2] - (x - d.scissor[i][0]), 0)), h = static_cast<u32>(std::max(d.scissor[i][3] - (y - d.scissor[i][1]), 0));
+        if (pass == 1) {
+            scissors[i] = {{x, y}, {w, h}};
+        } else {
+            // The game's "no scissor" is 0, 0, 2147483647, 2147483647: times the scale it overflows, and Vulkan wants offset + extent to fit a signed 32-bit integer. So the extent is computed in 64 bits and
+            // kept at what fits (a scissor that wide is wider than any image).
+            const s64 ox = s64{x} * pass, oy = s64{y} * pass;
+            scissors[i] = {{static_cast<s32>(ox), static_cast<s32>(oy)}, {static_cast<u32>(std::min<s64>(s64{w} * pass, INT32_MAX - ox)), static_cast<u32>(std::min<s64>(s64{h} * pass, INT32_MAX - oy))}};
+        }
     }
     set_array_if_changed(tally, shadow.viewports, viewports.data(), std::min(count, 16u), [&] { vkCmdSetViewportWithCount(cb, count, viewports.data()); });
     set_array_if_changed(tally, shadow.scissors, scissors.data(), std::min(count, 16u), [&] { vkCmdSetScissorWithCount(cb, count, scissors.data()); });
@@ -2198,8 +2216,8 @@ void vk_draw_render_targets_set(VkQueueData& q) {
     auto fit = [&](const Target& t) {
         if (!t.texture) return;
         const VkImageRec& img = vk_texture_image(*t.texture);
-        width = std::min(width, std::max(img.width >> t.view.base_level, 1u));
-        height = std::min(height, std::max(img.height >> t.view.base_level, 1u));
+        width = std::min(width, std::max(img.nvn_width >> t.view.base_level, 1u));  // the game's texels: the viewport and the scissor are the game's state, scaled where they meet the image (emit_render_state)
+        height = std::min(height, std::max(img.nvn_height >> t.view.base_level, 1u));
     };
     for (const Target& t : r.colors) fit(t);
     fit(r.depth);
@@ -2296,19 +2314,26 @@ const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {
 }
 
 // `repeat_skipped`: a draw does not push what the command buffer holds already; a dispatch always does (the back end's own compute passes between commands push with layouts of their own).
-void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, DrawState& d, s32 base_vertex, u32 base_instance, bool repeat_skipped) {
+// `pass_scale` (word 7) is the internal resolution factor of the render pass a draw is in (RecordState::pass_scale; 1 for a dispatch) and `sub_offset` (word 10) the sub-texel offset of a
+// compute sub-dispatch (x in bits 0 to 15, y in bits 16 to 31); word 6 is the run's factor (shader_translate.h, RESOLUTION SCALING).
+void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, DrawState& d, s32 base_vertex, u32 base_instance, bool repeat_skipped, u32 pass_scale, u32 sub_offset) {
     std::array<u32, 32> push = {};
     std::memcpy(&push[16], d.tess_outer, 16);  // the tessellation levels the pass-through control stage sets (shader_passthrough_tess_control: bytes 64 to 83)
     std::memcpy(&push[20], d.tess_inner, 8);
     const u32 alpha = bits(d.color_state, 24, 4);
     push[0] = alpha == 0 ? 7 : alpha - 1;  // NVN's compare enum minus one (shader_translate.h)
     std::memcpy(&push[1], &d.alpha_ref, 4);
-    const float height = static_cast<float>(q.record->area.extent.height);
+    // The render target's height in the game's units (the render area is the image's: N times that in a scaled pass): the shader's FragCoord y flip, if a flip of -1 is ever pushed, works on
+    // FragCoord already divided by the pass scale.
+    const float height = static_cast<float>(q.record->area.extent.height / std::max(pass_scale, 1u));
     std::memcpy(&push[2], &height, 4);
     const float flip = 1.0f;  // FragCoord's y is the row of the target's memory in the lower-left mode too (see emit_state), as in Vulkan
     std::memcpy(&push[3], &flip, 4);
     push[4] = static_cast<u32>(base_vertex);
     push[5] = base_instance;
+    push[6] = vk_resolution_scale();
+    push[7] = pass_scale;
+    push[10] = sub_offset;
     const u64 guard = vk_diag_guard_address();  // the shader guard's flag buffer (a diagnostic: 0 when off)
     push[8] = static_cast<u32>(guard);
     push[9] = static_cast<u32>(guard >> 32);
@@ -2317,6 +2342,71 @@ void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, 
     shadow.foreign_pushes = foreign;
     const bool changed = shadow.push_constants.changed(push);
     if (changed || disturbed || !repeat_skipped) vkCmdPushConstants(cb, globals().layout, VK_SHADER_STAGE_ALL, 0, sizeof push, push.data());  // (the command buffer keeps them until the next push)
+}
+
+// ---- run --texture-survey (vk_survey.h) ---------------------------------------------------------------------------------------------------
+
+// What a draw or a dispatch names, by stage and slot: the textures a stage's code reads through the bound handles (bank 2 byte 0x20 + 8 slot below 0x120) and the images it writes
+// (0x120 + 8 slot), taken from the same offsets handles_used reads. A stage that reads bank 2 with a register offset may use any bound handle (c2_indirect: every one is listed), and a
+// bindless stage takes its handles from registers (nothing can be said here: SurveyStage::bindless). `draw` is null for a dispatch, whose group counts are `groups`.
+void survey_command(VkQueueData& q, DrawState& d, const DrawInfo* draw, const u32* groups, std::span<const StageBinding* const> stages, std::span<const ShaderRow* const> rows) {
+    SurveyCommand cmd;
+    cmd.dispatch = draw == nullptr;
+    if (groups) std::copy(groups, groups + 3, cmd.groups);
+    for (size_t s = 0; s < rows.size(); ++s) {
+        const ShaderRow& row = *rows[s];
+        const StageBinding& binding = *stages[s];
+        cmd.stages.push_back({row.kind, row.hash, row.bindless, row.c2_indirect});
+        for (const bool image : {false, true}) {
+            const u32* handles = image ? binding.image : binding.texture;
+            const u64 bound = image ? binding.image_bound : binding.texture_bound;
+            const u32 base = image ? 0x120 : 0x20, end = image ? 0x320 : 0x120;
+            u64 seen = 0;
+            auto take = [&](u32 slot) {
+                if (slot >= 64 || !(bound & (u64{1} << slot)) || (seen & (u64{1} << slot))) return;
+                seen |= u64{1} << slot;
+                const u32 id = handles[slot] & 0xFFFFF;
+                const Registered r = registered_texture(d, id, "a texture the survey lists");
+                SurveyBinding b;
+                b.stage = row.kind;
+                b.slot = slot;
+                b.image = image;
+                b.descriptor = id;
+                b.texture = r.texture;
+                b.view = r.view;
+                cmd.bindings.push_back(b);
+            };
+            if (row.c2_indirect) {
+                for (u32 slot = 0; slot < (image ? 64u : 32u); ++slot) take(slot);
+            } else {
+                for (const u32 offset : row.c2)
+                    if (offset >= base && offset < end && (offset - base) % 8 == 0) take((offset - base) / 8);
+            }
+        }
+    }
+    if (draw) {
+        cmd.mode = draw->mode;
+        cmd.count = draw->count;
+        cmd.instances = draw->instance_count;
+        cmd.indexed = draw->indexed;
+        std::copy(d.viewport[0], d.viewport[0] + 4, cmd.viewport);
+        std::copy(d.depth_range[0], d.depth_range[0] + 2, cmd.depth_range);
+        std::copy(d.scissor[0], d.scissor[0] + 4, cmd.scissor);
+        cmd.viewport_set = d.viewport_set;
+        cmd.scissor_set = d.scissor_set;
+        cmd.viewport_count = d.viewport_count;
+        cmd.line_width = d.line_width;
+        cmd.point_size = d.point_size;
+        cmd.polygon_offset_factor = d.polygon_offset_factor;
+        cmd.polygon_offset_units = d.polygon_offset_units;
+        cmd.polygon_offset_clamp = d.polygon_offset_clamp;
+        cmd.polygon_word = d.polygon;
+        cmd.depth_stencil0 = d.depth_stencil[0];
+        cmd.multisample_set = d.multisample_set;
+        cmd.blend_enables = bits(d.color_state, 8, 8);
+        cmd.primitive_restart = d.primitive_restart;
+    }
+    vk_survey_command(q, cmd);
 }
 
 // ---- the frame capture's record of a draw or dispatch (vk_framecap.h) ------------------------------------------------------------------
@@ -2669,6 +2759,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     if (interpolating) {
         vk_interp_draw_begin(key.value, key_ticks);
     }
+    if (vk_survey_on()) survey_command(q, d, &draw, nullptr, bindings, rows);  // run --texture-survey: the targets, stages and bindings of this draw
     if (vk_framecap_recording()) {
         std::vector<FcUniform> uniforms;
         std::string detail = capture_detail(q, d, &draw, nullptr, bindings, rows, uniforms);  // before the move: argument order is unspecified (right to left here)
@@ -2697,7 +2788,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         const VkDescriptorSet set = build_stage_set(c, q, d, stage, *rows[s], masks[s], nullptr, rows[s] == &vertex ? &formats : nullptr);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
     }
-    push_parameters(cb, q, shadow, d, draw.base_vertex, draw.base_instance, true);
+    push_parameters(cb, q, shadow, d, draw.base_vertex, draw.base_instance, true, q.record->pass_scale, 0);
     emit_state(c, q, cb, shadow, tally, d, draw, vin);
     if (tess_eval) {
         set_if_changed(tally, shadow.patch_control_points, d.patch_size, [&] { vkCmdSetPatchControlPointsEXT(cb, d.patch_size); });
@@ -2761,6 +2852,7 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
         PerfScope zone(PerfZone::VkDescriptors);
         bind_handles(c, q, d, bindings, rows, masks);
     }
+    if (vk_survey_on()) survey_command(q, d, nullptr, at + 1, bindings, rows);  // run --texture-survey
     if (vk_framecap_recording()) {  // the frame capture: the state, and the images the stage can write (read back after it)
         std::vector<FcUniform> uniforms;
         std::string detail = capture_detail(q, d, nullptr, at + 1, bindings, rows, uniforms);
@@ -2781,14 +2873,38 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     vkCmdBindShadersEXT(cb, 1, &stage, &object);  // the compute stage only: the graphics stages stay bound, so DynamicShadow's record of them stays true (no invalidation)
     const VkDescriptorSet set = build_stage_set(c, q, d, 5, compute, masks[0], at + 1);
     vkCmdBindDescriptorSets(cb, point, g.layout, 1 + static_cast<u32>(ShaderKind::Compute), 1, &set, 0, nullptr);
-    push_parameters(cb, q, dynamic_shadow(q, value), d, 0, 0, false);
+    // Internal resolution: a stage that writes scaled images runs N * N times, each over the game's own grid, with the sub-texel offset (ox, oy) of push word 10 (the translated code stores to
+    // texel (invocation * N + offset) and fetches the same way), so every texel of the N times larger image is written once. A stage that writes images of two scales has no one answer.
+    u32 sub_dispatches = 1, dispatch_scale = 1;
+    if (vk_resolution_scale() > 1) {
+        const NvnTexture* first = nullptr;
+        u32 seen = 0;
+        for (const u32 h : handles_used(d.stage[5], compute).images) {
+            const Registered r = registered_texture(d, h & 0xFFFFF, "an image handle");
+            const u32 s = vk_texture_image(*r.texture).scale;
+            if (!seen) {
+                seen = s;
+                first = r.texture;
+            } else if (s != seen) {
+                vk_stop("dispatch", std::format("compute stage {} writes images of two scales: texture {} ({}x{}) is {}x the game's size and texture {} ({}x{}) is {}x", compute.hash.substr(0, 12), first->id, first->width, first->height, seen, r.texture->id, r.texture->width, r.texture->height, s));
+            }
+        }
+        if (seen > 1) {
+            dispatch_scale = seen;
+            sub_dispatches = seen * seen;
+            vk_scale_stats().scaled_dispatches.fetch_add(1, std::memory_order_relaxed);
+            vk_scale_stats().sub_dispatches.fetch_add(sub_dispatches, std::memory_order_relaxed);
+        }
+    }
+    push_parameters(cb, q, dynamic_shadow(q, value), d, 0, 0, false, 1, 0);
     {
-        VkDiagCommand& note = vk_diag_note_begin(q.index);
+        VkDiagCommand& note = vk_diag_note_begin(q.index);  // one note for the whole group of sub-dispatches: the cost of the diagnostics does not grow with N * N
         note.kind = "dispatch";
         note.stages[0] = &compute;
         note.a = at[1];
         note.b = at[2];
         note.c = at[3];
+        note.d = sub_dispatches;
         note_bindings(note, d, 5, compute);
         note_textures(note, d, 5, compute);
         const u64 seq = vk_diag_note_end(cb, note);
@@ -2796,7 +2912,13 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
         vk_diag_trace(seq);
     }
     vk_framecap_query_begin(cb);
-    vkCmdDispatch(cb, at[1], at[2], at[3]);
+    for (u32 sub = 0; sub < sub_dispatches; ++sub) {
+        if (sub) {  // the next repetition reads and writes what the last one did (a per-tile flag and list that the last repetition leaves as its own): after a barrier, with its own offset
+            vk_barrier_all(cb);
+            push_parameters(cb, q, dynamic_shadow(q, value), d, 0, 0, false, 1, (sub % dispatch_scale) | ((sub / dispatch_scale) << 16));
+        }
+        vkCmdDispatch(cb, at[1], at[2], at[3]);
+    }
     vk_framecap_query_end(cb);
     vk_barrier_all(cb);
     if (vk_dump_recording()) {  // the images the stage can write, after it ran

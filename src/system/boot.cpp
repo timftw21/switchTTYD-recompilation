@@ -39,6 +39,7 @@
 #include "graphics/nvn.h"
 #include "graphics/nvn_window.h"
 #include "graphics/vk_framecap.h"
+#include "graphics/vk_survey.h"
 #include "system/bindings.h"
 #include "system/input.h"
 #include "system/kernel.h"
@@ -90,6 +91,9 @@ u64 private_memory_limit() { return g_run.options.selftest == "memory" ? kSelfte
 // The limit is on HOST memory: the process's private bytes minus its device-local memory (on Windows, VRAM allocations count toward private bytes). VRAM has a
 // budget of its own, with a named stop (reason vram_limit).
 constexpr u64 kVramLimit = u64{8} << 30;
+// The internal-resolution enhancement (graphics/vk_texture.h) makes the game's screen-sized targets N times larger in each direction: its images add N * N times their 1x size to the VRAM use.
+// The limit is for the game as it is, so it is raised by what those images hold (measured, not estimated), not turned off: a leak in anything else still stops the run at 8 GiB past them.
+u64 vram_limit() { return kVramLimit + nvn_scaled_vram_bytes(); }
 std::atomic<u64> g_peak_host{0}, g_peak_vram{0};
 // The host bytes now (and the VRAM they were measured with); keeps the peaks for the report.
 u64 host_memory_now(u64* vram_out = nullptr) {
@@ -401,7 +405,8 @@ struct Ending {
     const u64 host_final = host_memory_now(&vram_final);
     json.field("host_bytes", host_final).field("peak_host_bytes", g_peak_host.load()).field("vram_bytes", vram_final).field("peak_vram_bytes", g_peak_vram.load());
     json.field("limit_bytes", private_memory_limit()).field("limit_is_on", "host_bytes (private minus vram, plus committed shared guest pages)").field("within_limit", g_peak_host.load() <= private_memory_limit());
-    json.field("vram_limit_bytes", kVramLimit).field("vram_within_limit", g_peak_vram.load() <= kVramLimit);
+    json.field("vram_limit_bytes", kVramLimit).field("vram_within_limit", g_peak_vram.load() <= kVramLimit + nvn_scaled_vram_bytes());
+    json.field("vram_scaled_images_bytes", nvn_scaled_vram_bytes()).field("vram_limit_with_scaled_images_bytes", vram_limit());
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu).field("time_scale", g_run.options.time_scale_milli / 1000.0);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
@@ -612,6 +617,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.robust_images = options.robust_images;
         nvn.breadcrumbs = options.breadcrumbs;
         nvn.flip_queue = options.flip_queue;
+        nvn.resolution_scale = std::clamp<u32>(options.resolution_scale, 1, 4);
         nvn.fake_display_ms = options.fake_display_ms;
         nvn.gpu_frame_timing = options.gpu_frame_timing;
         nvn.check_recording = options.check_recording;
@@ -645,6 +651,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             const u64 limit = private_memory_limit();
             return limit - std::min(limit, host_memory_now());
         };
+        if (!options.texture_survey.empty()) vk_survey_start(options.texture_survey, paths.local / "runs" / "latest" / "texture-survey.json");  // run --texture-survey (off by default)
         nvn_start(nvn);
         if (options.host) options.host->graphics_ready();
         // run --frame-capture and --perf-capture: the debug captures ttyd takes with F9 and F10, armed for a present (data/local/debug)
@@ -734,9 +741,9 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             end.message = limit % (u64{1} << 30) == 0 ? std::format("the run's host memory passed {} GiB", limit >> 30) : std::format("the run's host memory passed {} MiB", limit >> 20);
             finish(end);
         }
-        if (vram_now > kVramLimit) {
+        if (vram_now > vram_limit()) {
             end.reason = "vram_limit";
-            end.message = std::format("the run's VRAM use passed {} GiB", kVramLimit >> 30);
+            end.message = nvn_scaled_vram_bytes() ? std::format("the run's VRAM use passed {} GiB plus the {} MiB its scaled images (internal resolution) hold", kVramLimit >> 30, nvn_scaled_vram_bytes() >> 20) : std::format("the run's VRAM use passed {} GiB", kVramLimit >> 30);
             finish(end);
         }
         if (now - cpu_before_time >= std::chrono::seconds(1)) {

@@ -87,6 +87,8 @@ public:
     void ret() { op_void(spv::Op::OpReturn, {}); }
     void unreachable() { op_void(spv::Op::OpUnreachable, {}); }
     bool in_block() const { return block_open_; }
+    // The label of the block being built (what an OpPhi names as the incoming block when the code before it ended in a branch to the merge).
+    u32 current_label() const { return current_label_; }
 
     // The finished module: header, then capabilities, extensions, imports, memory model, entry points, execution modes, annotations, types and
     // globals, function bodies.
@@ -108,6 +110,7 @@ private:
     // The function being built.
     std::vector<u32> fn_head_, fn_vars_, fn_body_;
     bool in_function_ = false, block_open_ = false;
+    u32 current_label_ = 0;
 };
 
 }  // namespace ttyd

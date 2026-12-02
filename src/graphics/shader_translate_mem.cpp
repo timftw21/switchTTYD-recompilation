@@ -629,6 +629,14 @@ void op_sust(Tx& t, const MxInst& i) {
     const u32 image = t.storage_image_of(dim, handle);
     std::vector<u32> parts;
     for (u32 k = 0; k < count; ++k) parts.push_back(t.as_s(t.ld_reg(i.ra() == kMxRZ ? kMxRZ : i.ra() + k)));
+    if (dim == D2 || dim == D2A) {
+        // A scaled image (internal resolution, shader_translate.h) has N by N texels where the game's has one. The store goes to the texel the invocation covers: (game coordinate * N + the
+        // sub-texel offset), which is the sub-dispatch's offset in a compute stage (the dispatch runs N * N times) and the pixel's own position inside its game texel in a pixel stage. The scale
+        // is the image half of the type table's, by image id (1 and offset 0 at 1x: the coordinate as before).
+        const Tx::TexScale s = t.texture_scale(handle, true, true);
+        parts[0] = t.as_s(t.iadd(t.imul(t.as_u(parts[0]), s.scale), s.sub_x));
+        parts[1] = t.as_s(t.iadd(t.imul(t.as_u(parts[1]), s.scale), s.sub_y));
+    }
     const u32 coord = count == 1 ? parts[0] : t.m.op(spv::Op::OpCompositeConstruct, count == 2 ? t.t_v2s32 : t.t_v3s32, parts);
     const u32 texel = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32,
                              {t.ld_reg_f(i.rd()), t.ld_reg_f(i.rd() == kMxRZ ? kMxRZ : i.rd() + 1), t.ld_reg_f(i.rd() == kMxRZ ? kMxRZ : i.rd() + 2), t.ld_reg_f(i.rd() == kMxRZ ? kMxRZ : i.rd() + 3)});

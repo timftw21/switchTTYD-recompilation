@@ -100,9 +100,10 @@ private:
     mutable std::mutex lock_;
     Settings working_;
     u32 started_frame_rate_;  // the frame rate in effect when the game started (the setting is read at start: a different one needs a restart)
+    u32 started_resolution_scale_;  // the same for the internal resolution (also read at start)
     u32 supported_languages_;
     std::vector<std::string> languages_, devices_;
-    std::vector<std::string> language_labels_, device_labels_, frame_rate_labels_;
+    std::vector<std::string> language_labels_, device_labels_, frame_rate_labels_, resolution_scale_labels_;
     std::vector<SettingsNote> notes_;
     std::vector<std::string> diagnostics_;
     std::vector<std::string> toasts_;

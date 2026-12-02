@@ -85,6 +85,9 @@ commands:
                --trace-commands <from>[-<to>]  a diagnostic: every draw and dispatch of those presents (only the stages whose hash starts with --trace-stage <prefix>, when given)
                                 is written to data/local/reports/command-trace.txt with its stages, group or vertex counts, the buffers it binds (pool, offset), the textures and images
                                 of its stages and the first 128 bytes of each uniform buffer it reads (the guest memory behind the buffer: for a GPU-only pool that is its first contents)
+               --texture-survey <from>[-<to>][,...]  a diagnostic: which textures the GPU writes and how each texture is used, over the whole run and, for each window of presents
+                                (a present's work is what is recorded after the one before, as for --dump-targets), every distinct draw, dispatch, clear, copy and upload with the textures
+                                its stages bind by slot; data/local/runs/latest/texture-survey.json (src/graphics/vk_survey.h; `shader --usage` joins it with the stages' code)
                --trace-steps <from>[-<to>]  --trace-commands for the presents of those game steps (with --frame-rate above 30 a step has several presents; at 30 Hz it is the present)
                --screenshot-steps <list>  --screenshots of every present of those game steps (100,1150-1166: a step's presents are what the pan of a script looks like at any rate)
                --nv-diagnostics  an evaluation: VK_NV_device_diagnostics_config with automatic checkpoints, resource tracking and shader debug info (no Aftermath library)
@@ -138,6 +141,9 @@ commands:
                                 dropped (--unpaced: a fixed round(hz/30) passes per step). The report's nvn.frame_rate has steps and presents per second, passes per step and drops
                --text-speed default|fast|faster|instant  the text-speed enhancement (never in accuracy runs): message text appears 2x, 4x as fast, or a page at once
                                 (src/system/text_speed.h); default is the game as it shipped. The report's text_speed counts the characters revealed
+               --resolution-scale <n>  the internal-resolution enhancement (never in accuracy runs): 1 (the game as it shipped), 2, 3 or 4 times the width and height of the screen-sized
+                                render targets, the window's textures included (docked 2x presents 3840x2160); the cost in GPU time and video memory grows with n squared. The report's
+                                vulkan_backend.resolution_scale says what was scaled (src/graphics/vk_texture.h, shader_translate.h)
                --interpolation on|off  with --frame-rate: whether the back end may draw the steps between the game's states (default on; off: the extra passes
                                 draw the same state again; on: the Vulkan back end draws the state between the game's last two steps, src/graphics/vk_interpolate.h)
                --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its 60 Hz virtual clock (1 to 4) whatever interval the
@@ -186,6 +192,9 @@ commands:
              --check-enc: the encoding audit (D1 item 3): instruction words built from envytools' bit positions by an encoder of its own, compared on the GPU with models of the
                instruction's intent; the decoder's opcode patterns against envytools'; words the translator must decline; and the programs in which some invocations leave early (a
                guarded EXIT) before BAR.SYNC and the rest must still finish and compute right (--only <family>, "opcodes", "declines", "barrier" or "barrier:<text>")
+             --usage: what stages do with textures, images and memory, as static facts: each texture and surface instruction by the bank 2 handle it reads, the fragment coordinate
+               components a pixel stage reads, the global, shared and atomic operations (src/graphics/shader_usage.h). --only <hash prefixes, comma separated>, or --only @<file> with a
+               `run --texture-survey` file: every stage it saw, joined with its commands (per texture, the instruction kinds that read it); data/local/runs/latest/shader-usage.json
              --survey: which instruction bits the game's shaders use (development report, local only; --only a,b: the forms whose name contains a or b;
                --only "form@lo-hi,lo-hi": the values of those bit ranges of the form; --only imap: the pixel program header's input map against the IPA modes;
                --only control: the words of the control sections and stage records that differ between stages, and the compute stages' record words against their code)
@@ -520,7 +529,7 @@ int main(int argc, char** argv) {
             shader_options.legacy_writes = true;
             continue;
         }
-        if (arg == "--prepare" || arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--check-enc" || arg == "--survey") {
+        if (arg == "--prepare" || arg == "--translate" || arg == "--create" || arg == "--check-alu" || arg == "--check-flow" || arg == "--check-mem" || arg == "--check-tex" || arg == "--check-enc" || arg == "--survey" || arg == "--usage") {
             (arg == "--prepare"      ? shader_options.prepare
              : arg == "--translate"  ? shader_options.translate
              : arg == "--create"     ? shader_options.create
@@ -529,7 +538,8 @@ int main(int argc, char** argv) {
              : arg == "--check-mem"  ? shader_options.check_mem
              : arg == "--check-tex"  ? shader_options.check_tex
              : arg == "--check-enc"  ? shader_options.check_enc
-                                     : shader_options.survey) = true;
+                                     : arg == "--survey"     ? shader_options.survey
+                                                             : shader_options.usage) = true;
             continue;
         }
         if (arg == "--catalogue") {
@@ -588,6 +598,16 @@ int main(int argc, char** argv) {
                 std::print(stderr, "--text-speed takes default, fast, faster or instant (got {})\n{}", display(value), kUsage);
                 return 2;
             }
+        }
+        else if (arg == "--resolution-scale") {
+            const std::string text = display(value);
+            char* end = nullptr;
+            const long n = std::strtol(text.c_str(), &end, 10);
+            if (text.empty() || *end != '\0' || n < 1 || n > 4) {
+                std::print(stderr, "--resolution-scale takes 1, 2, 3 or 4 (1 is the game as it is; got {})\n{}", text, kUsage);
+                return 2;
+            }
+            run_options.resolution_scale = static_cast<u32>(n);
         }
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full" || display(value) == "off")) {
@@ -683,6 +703,19 @@ int main(int argc, char** argv) {
         else if (arg == "--bundle") capture_tool.bundle = value;
         else if (arg == "--baseline") capture_tool.baseline = value;
         else if (arg == "--command") capture_tool.command = std::atoi(display(value).c_str());
+        else if (arg == "--texture-survey") {  // <from>[-<to>][,<from>[-<to>]]...: windows of presents
+            const std::string list = display(value);
+            for (size_t at = 0; at < list.size();) {
+                size_t end = list.find(',', at);
+                if (end == std::string::npos) end = list.size();
+                const std::string item = list.substr(at, end - at);
+                const size_t dash = item.find('-');
+                const u32 from = static_cast<u32>(std::max(1l, std::atol(item.c_str())));
+                const u32 to = dash == std::string::npos ? from : static_cast<u32>(std::max<long>(from, std::atol(item.c_str() + dash + 1)));
+                run_options.texture_survey.push_back({from, to});
+                at = end + 1;
+            }
+        }
         else if (arg == "--dump-targets") run_options.dump_targets = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--screenshot-every") run_options.screenshot_every = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
         else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
@@ -749,7 +782,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (command == "shader" && !shader_options.prepare && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex && !shader_options.check_enc &&
-        !shader_options.survey) {
+        !shader_options.survey && !shader_options.usage) {
         std::print(stderr, "shader needs a mode: --census, --prepare, --translate, --check-alu, --check-flow, --check-mem, --check-tex, --check-enc or --survey\n{}", kUsage);
         return 2;
     }

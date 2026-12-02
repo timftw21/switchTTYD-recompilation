@@ -78,9 +78,11 @@ struct EnhancementSettings {
     std::map<std::string, bool> enabled;  // by name, only names in enhancement_names()
     u32 frame_rate = 30;                  // the frame-rate enhancement (graphics/frame_rate.h): 30 is the game as it shipped (off), 0 is "Match display" (the refresh rate of the display the window is on, resolved when the game starts), else one of enhancement_frame_rates()
     std::string text_speed = "default";   // the text-speed enhancement (system/text_speed.h): default (the game's own, off), fast (2x), faster (4x) or instant
+    u32 resolution_scale = 1;             // the internal-resolution enhancement (graphics/vk_texture.h): the screen-sized render targets are drawn N times larger, N one of enhancement_resolution_scales(); 1 is the game as it shipped (off). Read when the game starts
 };
 const std::vector<std::string>& enhancement_names();
 const std::vector<u32>& enhancement_frame_rates();  // the values the setting takes: 30 (off), 60, 120, 144, 165, 240, and 0 (Match display)
+const std::vector<u32>& enhancement_resolution_scales();  // the values the resolution setting takes: 1 (off), 2, 3, 4
 constexpr u32 kFrameRateMatchDisplay = 0;           // the setting's value for "Match display"
 struct Settings;
 // Whether the named enhancement is in effect: the Original switch is off and the enhancement is on. What a native source change asks.
@@ -88,6 +90,9 @@ bool enhancement_enabled(const Settings& settings, std::string_view name);
 // The frame rate in effect: 30 (the game's own) while the Original switch is on, else the setting (0: match the display, which ttyd resolves when the window exists, frame_rate.h).
 // Read at start (ttyd): a change applies after a restart.
 u32 enhancement_frame_rate(const Settings& settings);
+// The internal resolution factor in effect: 1 (the game as it shipped) while the Original switch is on, else the setting (1, 2, 3 or 4). Read at start: a change applies after a restart,
+// as the frame rate does.
+u32 enhancement_resolution_scale(const Settings& settings);
 // The text speed in effect: Default while the Original switch is on, else the setting. Applies at once (ttyd's play host sets it when the settings change).
 TextSpeed enhancement_text_speed(const Settings& settings);
 

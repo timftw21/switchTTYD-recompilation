@@ -136,12 +136,14 @@ constexpr PageInfo kPages[SettingsUi::kPageCount] = {
 }  // namespace
 
 SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes)
-    : working_(initial), started_frame_rate_(enhancement_frame_rate(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
+    : working_(initial), started_frame_rate_(enhancement_frame_rate(initial)), started_resolution_scale_(enhancement_resolution_scale(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     for (const std::string& code : languages_) language_labels_.push_back(language_label(code));
     device_labels_.push_back("Default device");
     device_labels_.insert(device_labels_.end(), devices_.begin(), devices_.end());
     for (const u32 rate : enhancement_frame_rates())
         frame_rate_labels_.push_back(rate == 30 ? "30 (the game's own)" : rate == kFrameRateMatchDisplay ? "Match display" : std::format("{} per second", rate));
+    for (const u32 scale : enhancement_resolution_scales())
+        resolution_scale_labels_.push_back(scale == 1 ? "1x (the game's own)" : std::format("{}x", scale));
 }
 
 void SettingsUi::setup_fonts() {
@@ -733,6 +735,14 @@ void SettingsUi::page_enhancements() {
                    "The game still runs 30 steps per second; the pictures between are interpolated. Match display follows the refresh rate of the window's display. Read when the game starts.",
                    rate, frame_rate_labels_))
         e.frame_rate = rates[static_cast<size_t>(rate)];
+    const std::vector<u32>& scales = enhancement_resolution_scales();
+    int scale = 0;
+    for (size_t i = 0; i < scales.size(); ++i)
+        if (scales[i] == e.resolution_scale) scale = static_cast<int>(i);
+    if (row_choice("resolution_scale", "Resolution",
+                   "Draws the game's picture 2, 3 or 4 times as large each way (2x docked is 3840 by 2160): sharper edges and textures. GPU time and video memory grow with the factor squared. Read when the game starts.",
+                   scale, resolution_scale_labels_))
+        e.resolution_scale = scales[static_cast<size_t>(scale)];
     int speed = index_of(kTextSpeeds, e.text_speed);
     if (row_choice("text_speed", "Text speed", "How fast message text appears. Pauses written into the text keep their length. Applies at once.", speed, kTextSpeedLabels))
         e.text_speed = kTextSpeeds[speed];
@@ -889,6 +899,7 @@ void SettingsUi::draw_help(ImDrawList* dl) {
     float size = kTextHelp * s;
     std::string warning;
     if (page_ == 5 && enhancement_frame_rate(working_) != started_frame_rate_) warning = "Close the game and start it again to apply this frame rate.";
+    if (page_ == 5 && enhancement_resolution_scale(working_) != started_resolution_scale_) warning += std::string(warning.empty() ? "" : " ") + "Close the game and start it again to apply this resolution.";
     // the text shrinks a little rather than leave the box
     for (int i = 0; i < 4; ++i) {
         const float h = theme::text_size(f_, size, about, wrap).y + (warning.empty() ? 0.0f : theme::text_size(f_, size, warning, wrap).y + 6 * s);

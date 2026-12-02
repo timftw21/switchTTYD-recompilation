@@ -4,6 +4,7 @@
 // loads the registers from and stores them to (TranslateOptions::alu_test). A compute module of 32 invocations per workgroup is made into a shader object (subgroup size 32 required), bound, dispatched and
 // waited for. Single-threaded; nothing here is used by the game.
 
+#include <array>
 #include <functional>
 #include <string>
 #include <vector>
@@ -31,6 +32,9 @@ public:
     void destroy(Buffer& buffer);
 
     u32* test_words() { return static_cast<u32*>(test_.mapped); }
+    // The push constants of the interface (128 bytes, shader_translate.h): all zero unless a check sets words, and pushed before every dispatch (a module that reads a word nothing pushed would
+    // read whatever the last command left). The internal-resolution words are 6 (the run's scale N), 7 (the pass scale) and 10 (the sub-dispatch offset): 0 in a word that was never set means 1x.
+    void set_push_word(u32 index, u32 value) { push_[index] = value; }
     u32* bank_words(u32 bank) { return static_cast<u32*>(banks_[bank].mapped); }  // 16384 words; banks 0 and 2 to 17
     static constexpr u64 kTestWords = 1u << 20;
 
@@ -64,6 +68,7 @@ private:
     VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     double compile_seconds_ = 0;
+    std::array<u32, 32> push_{};
 };
 
 }  // namespace ttyd

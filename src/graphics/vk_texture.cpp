@@ -17,8 +17,11 @@
 #include "graphics/vk_diag.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_lifetime.h"
+#include "graphics/vk_survey.h"
 
 namespace ttyd {
+
+u32 vk_resolution_scale() { return std::clamp<u32>(nvn_options().resolution_scale, 1, 4); }
 
 namespace {
 
@@ -415,14 +418,19 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     img->nvn_format = t.format;
     img->info = info;
     img->format = info.format;
-    img->width = std::max(t.width, 1u);
-    img->height = (t.target == 0 || t.target == 3) ? 1 : std::max(t.height, 1u);
+    // The internal-resolution enhancement (vk_scaled_texture_scale): a scaled image is `scale` times the NVN size, but has the game's number of levels (the level count is the 1x one: it is
+    // clamped by the NVN size below) and the game's own layout in memory (img->layout, measured in NVN texels).
+    img->scale = vk_scaled_texture_scale(t, info, vk_resolution_scale());
+    img->nvn_width = std::max(t.width, 1u);
+    img->nvn_height = (t.target == 0 || t.target == 3) ? 1 : std::max(t.height, 1u);
+    img->width = img->nvn_width * img->scale;
+    img->height = img->nvn_height * img->scale;
     img->depth = t.target == 2 ? std::max(t.depth, 1u) : 1;
     img->type = (t.target == 0 || t.target == 3) ? VK_IMAGE_TYPE_1D : t.target == 2 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     img->layers = vk_target_layers(t.target, t.depth);
     img->cube = t.target == 8 || t.target == 9;
     img->samples = sample_count(t.samples);
-    const u32 max_dim = std::max({img->width, img->height, img->depth});
+    const u32 max_dim = std::max({img->nvn_width, img->nvn_height, img->depth});
     img->levels = std::clamp(t.levels, 1u, static_cast<u32>(std::bit_width(max_dim)));
     const VkImageUsageFlags usage = usage_for(img->format, info);
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) texture_stop(t, std::format("the Vulkan format {} cannot be a transfer destination", static_cast<int>(img->format)));
@@ -453,12 +461,27 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
         delete img;
         texture_stop(t, "the shape exceeds the device's limits for this format");
     }
+    if (ci.extent.width > limits.maxExtent.width || ci.extent.height > limits.maxExtent.height || ci.extent.depth > limits.maxExtent.depth) {
+        const u32 scale = img->scale;
+        delete img;
+        texture_stop(t, std::format("the image would be {}x{}x{} (the NVN size times the internal resolution scale {}) and the device's limit for this format is {}x{}x{}", ci.extent.width, ci.extent.height, ci.extent.depth, scale, limits.maxExtent.width, limits.maxExtent.height, limits.maxExtent.depth));
+    }
     VmaAllocationCreateInfo allocation{};
     allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    const u64 rough = info.astc ? u64{img->width} * img->height * img->depth * img->layers * 4 : u64{img->width} * img->height * img->depth * img->layers * info.bytes / std::max(info.block_width * info.block_height, 1u);
+    const u64 rough = info.astc ? u64{img->width} * img->height * img->depth * img->layers * 4 : u64{img->width} * img->height * img->depth * img->layers * info.bytes / std::max(info.block_width * info.block_height, 1u);  // (the scaled size: a scaled image is made dedicated, which the compressible flag does already)
     if ((t.flags & kFlagCompressible) || rough >= (4u << 20)) allocation.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-    vk_check(vmaCreateImage(v.vma, &ci, &allocation, &img->image, &img->allocation, nullptr), "vmaCreateImage");
+    VmaAllocationInfo allocated{};
+    vk_check(vmaCreateImage(v.vma, &ci, &allocation, &img->image, &img->allocation, &allocated), "vmaCreateImage");
     img->usage = ci.usage;
+    img->bytes = allocated.size;
+    if (img->scale > 1) {  // the report's resolution_scale: how many images are scaled and the video memory they hold
+        VkScaleStats& stats = vk_scale_stats();
+        stats.images_created.fetch_add(1, std::memory_order_relaxed);
+        stats.images_live.fetch_add(1, std::memory_order_relaxed);
+        const u64 now = stats.bytes_live.fetch_add(img->bytes, std::memory_order_relaxed) + img->bytes;
+        u64 peak = stats.bytes_peak.load(std::memory_order_relaxed);
+        while (now > peak && !stats.bytes_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+    }
     img->users.push_back(&t);
     vk_lifetime_image_created(img, t);  // run --lifetime-check
     vk_count(kVcImagesCreated);
@@ -505,6 +528,10 @@ VkImageRec* ensure(NvnTexture& t) {
 
 void destroy_image(VkImageRec* img) {
     VkContext& v = vk();
+    if (img->scale > 1) {
+        vk_scale_stats().images_live.fetch_sub(1, std::memory_order_relaxed);
+        vk_scale_stats().bytes_live.fetch_sub(img->bytes, std::memory_order_relaxed);
+    }
     for (auto& [k, view] : img->views) vkDestroyImageView(v.device, view, nullptr);
     vmaDestroyImage(v.vma, img->image, img->allocation);
     delete img;
@@ -555,7 +582,8 @@ void clear_zero(VkCommandBuffer cb, VkImageRec& img) {
     barrier_all(cb);
 }
 
-void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& img, NvnTexture& t, VkPoolData& pool) {
+// `target`: the image the texels go into: the texture's own image, or for a scaled one its 1x scratch image (record_upload_scaled), which has the game's size, layout and levels.
+void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& img, NvnTexture& t, VkPoolData& pool, VkImage target) {
     VkContext& v = vk();
     const u32 bytes = img.info.bytes, block_width = img.info.block_width, block_height = img.info.block_height;
     if (t.flags & kFlagLinear) {
@@ -568,10 +596,10 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         region.bufferOffset = t.offset;
         region.bufferRowLength = static_cast<u32>(stride / bytes * block_width);
         region.imageSubresource = {img.info.aspect, 0, 0, 1};
-        region.imageExtent = {img.width, img.height, 1};
+        region.imageExtent = {img.nvn_width, img.nvn_height, 1};
         VkCopyBufferToImageInfo2 copy{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
         copy.srcBuffer = pool.buffer;
-        copy.dstImage = img.image;
+        copy.dstImage = target;
         copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         copy.regionCount = 1;
         copy.pRegions = &region;
@@ -579,7 +607,7 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         if (img.info.depth && img.info.stencil) vk_copy_depth_stencil(q, img, pool.address + region.bufferOffset, region, true);
         else vkCmdCopyBufferToImage2(cb, &copy);
         barrier_all(cb);
-        vk_count(kVcUploadBytes, stride * img.height / block_height);
+        vk_count(kVcUploadBytes, stride * img.nvn_height / block_height);
         return;
     }
     if (img.layout.levels.empty()) texture_stop(t, "no block-linear layout for the texture");
@@ -667,7 +695,7 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
     }
     VkCopyBufferToImageInfo2 copy{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
     copy.srcBuffer = copy_source;
-    copy.dstImage = img.image;
+    copy.dstImage = target;
     copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     copy.regionCount = static_cast<u32>(regions.size());
     copy.pRegions = regions.data();
@@ -677,6 +705,19 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
     barrier_all(cb);
     vk_count(kVcUploadBytes, img.layout.staging_bytes);
     (void)v;
+}
+
+// An upload from the pool's memory into a scaled image (internal resolution): the memory is the game's, at its size, so it is uploaded into the 1x scratch image of the same shape and every
+// level is blitted up into the scaled image. (No texture the enhancement scales takes this path today: a texture with the compressible flag takes no upload from memory. It is here so that
+// the rule's set is not a promise about the flags.) A depth or stencil image stops the run by name: vk_copy_depth_stencil is not built for a target other than the texture's own.
+void record_upload_scaled(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& img, NvnTexture& t, VkPoolData& pool) {
+    if (img.info.depth || img.info.stencil) texture_stop(t, "an upload from memory into a scaled depth or stencil image (the packed depth-stencil conversion is not built for a scratch image)");
+    const VkImage scratch = vk_scaled_scratch(cb, &q, img);
+    record_upload(q, cb, value, img, t, pool, scratch);
+    for (u32 level = 0; level < img.levels; ++level)
+        vk_scaled_transfer_blit(cb, img, scratch, {img.info.aspect, level, 0, img.layers}, {0, 0, 0}, {std::max(img.nvn_width >> level, 1u), std::max(img.nvn_height >> level, 1u), 1}, true);
+    barrier_all(cb);
+    vk_scale_stats().transfers_up.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overwrites_all, VkPoolData& pool, u64* version, bool count = true) {
@@ -695,8 +736,137 @@ bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overw
 
 }  // namespace
 
+u32 vk_scaled_texture_scale(const NvnTexture& t, const VkFormatInfo& info, u32 n) {
+    constexpr u32 kFlagDisplay = 0x1, kTarget2D = 1;
+    if (n <= 1) return 1;
+    if (!(t.flags & (kFlagCompressible | kFlagDisplay)) || t.target != kTarget2D || t.samples > 1 || (t.flags & kFlagLinear)) return 1;
+    if (info.compressed || info.astc || vk_format_is_integer(info.format)) return 1;
+    if (t.width < 64) return 1;
+    const s64 skew = 16 * s64{t.height} - 9 * s64{t.width};  // 16:9 within a texel
+    return skew >= -16 && skew <= 16 ? n : 1;
+}
+
+VkScaleStats& vk_scale_stats() {
+    static VkScaleStats stats;
+    return stats;
+}
+
+namespace {
+
+// ---- the 1x scratch images of the transfers (vk_texture.h) -----------------------------------------------------------------------------------------------
+struct Scratch {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    bool laid_out = false;
+};
+using ScratchKey = std::tuple<const VkQueueData*, u32, u32, u32, u32, u32>;  // queue, VkFormat, NVN width, NVN height, levels, layers
+std::mutex g_scratch_lock;
+std::map<ScratchKey, Scratch> g_scratch;
+
+[[noreturn]] void scaled_transfer_stop(const VkImageRec& img, const std::string& why) {
+    vk_stop("scaled transfer", std::format("a transfer between memory and a scaled image of Vulkan format {} ({}x{}, scale {}): {}", static_cast<int>(img.format), img.width, img.height, img.scale, why));
+}
+
+}  // namespace
+
+VkImage vk_scaled_scratch(VkCommandBuffer cb, VkQueueData* queue, const VkImageRec& img) {
+    if (img.info.depth || img.info.stencil) scaled_transfer_stop(img, "a depth or stencil image has no scratch path (vk_copy_depth_stencil works on the image it is given)");
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(vk().physical, img.format, &props);
+    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) scaled_transfer_stop(img, "the device cannot blit this format");
+    std::lock_guard lock(g_scratch_lock);
+    const ScratchKey key{queue, static_cast<u32>(img.format), img.nvn_width, img.nvn_height, img.levels, img.layers};
+    auto it = g_scratch.find(key);
+    if (it == g_scratch.end()) {
+        Scratch made;
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = img.format;
+        ci.extent = {img.nvn_width, img.nvn_height, 1};
+        ci.mipLevels = img.levels;
+        ci.arrayLayers = img.layers;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        VmaAllocationInfo info{};
+        vk_check(vmaCreateImage(vk().vma, &ci, &allocation, &made.image, &made.allocation, &info), "vmaCreateImage (scaled transfer scratch)");
+        VkScaleStats& stats = vk_scale_stats();
+        stats.scratch_images.fetch_add(1, std::memory_order_relaxed);
+        stats.scratch_bytes.fetch_add(info.size, std::memory_order_relaxed);
+        it = g_scratch.emplace(key, made).first;
+    } else {
+        vk_scale_stats().scratch_reused.fetch_add(1, std::memory_order_relaxed);
+    }
+    Scratch& scratch = it->second;
+    if (!scratch.laid_out) {  // the first use in this queue's stream gives the image its layout (its contents are never wanted: every use writes before it reads)
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = scratch.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cb, &dep);
+        scratch.laid_out = true;
+    }
+    return scratch.image;
+}
+
+void vk_scaled_transfer_blit(VkCommandBuffer cb, const VkImageRec& img, VkImage scratch, const VkImageSubresourceLayers& layers, VkOffset3D offset, VkExtent3D extent, bool up) {
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(vk().physical, img.format, &props);
+    const bool linear = (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;  // (the scaled set has no integer format)
+    const s32 n = static_cast<s32>(img.scale);
+    VkImageBlit2 region{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+    region.srcSubresource = layers;
+    region.dstSubresource = layers;
+    const VkOffset3D small[2] = {offset, {offset.x + static_cast<s32>(extent.width), offset.y + static_cast<s32>(extent.height), 1}};
+    const VkOffset3D big[2] = {{offset.x * n, offset.y * n, 0}, {(offset.x + static_cast<s32>(extent.width)) * n, (offset.y + static_cast<s32>(extent.height)) * n, 1}};
+    region.srcOffsets[0] = up ? small[0] : big[0];
+    region.srcOffsets[1] = up ? small[1] : big[1];
+    region.dstOffsets[0] = up ? big[0] : small[0];
+    region.dstOffsets[1] = up ? big[1] : small[1];
+    VkBlitImageInfo2 info{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+    info.srcImage = up ? scratch : img.image;
+    info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    info.dstImage = up ? img.image : scratch;
+    info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    info.regionCount = 1;
+    info.pRegions = &region;
+    info.filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    vkCmdBlitImage2(cb, &info);
+}
+
+void vk_resolution_scale_report(JsonWriter& json) {
+    VkScaleStats& s = vk_scale_stats();
+    const auto n = [](const std::atomic<u64>& a) { return a.load(std::memory_order_relaxed); };
+    const VkPhysicalDeviceLimits& limits = vk().properties.limits;
+    json.key("resolution_scale").begin_object();
+    json.field("scale", vk_resolution_scale()).field("enabled", vk_resolution_scale() > 1);
+    json.field("images_scaled_created", n(s.images_created)).field("images_scaled_live", n(s.images_live)).field("scaled_image_bytes_live", n(s.bytes_live)).field("scaled_image_bytes_peak", n(s.bytes_peak));
+    json.field("scaled_image_mib_peak", static_cast<double>(n(s.bytes_peak)) / 1048576.0);
+    json.field("rendering_scopes_into_scaled_attachments", n(s.scaled_passes));
+    json.field("dispatches_that_wrote_scaled_images", n(s.scaled_dispatches)).field("sub_dispatches", n(s.sub_dispatches));
+    json.field("transfers_through_1x_images_up", n(s.transfers_up)).field("transfers_through_1x_images_down", n(s.transfers_down));
+    json.field("scratch_images", n(s.scratch_images)).field("scratch_image_bytes", n(s.scratch_bytes)).field("scratch_image_reuses", n(s.scratch_reused));
+    json.field("mixed_passes", 0).field("mixed_dispatches", 0).field("note", "a rendering scope or a dispatch that mixes scaled and unscaled attachments or images stops the run by name, so these are 0 in a run that ended");
+    // The device's range for a gather's texel offsets: the translated TLD4 with per-texel offsets multiplies the game's offsets (the game's stages use -4 to 4) by the scale, and an offset outside the range is undefined.
+    json.key("gather_offset_limits").begin_object().field("min", limits.minTexelGatherOffset).field("max", limits.maxTexelGatherOffset).field("scale", vk_resolution_scale()).field("game_largest_offset_scaled", 4 * static_cast<s32>(vk_resolution_scale())).end_object();
+    json.end_object();
+}
+
 void vk_texture_init() {
-    auto make_pipeline = [](const auto& code, u32 push_size, VkPipelineLayout& layout, VkPipeline& pipeline) {
+    auto make_pipeline
+ = [](const auto& code, u32 push_size, VkPipelineLayout& layout, VkPipeline& pipeline) {
         VkDevice device = vk().device;
         VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         module_info.codeSize = sizeof code;
@@ -818,7 +988,7 @@ bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32
     const bool three_d = texture.target == 2;  // NVN target 3D: the depth is a dimension, not layers
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, three_d ? 0 : z, three_d ? 1 : d};
     copy.imageOffset = {static_cast<s32>(x * bw), static_cast<s32>(y * bh), static_cast<s32>(three_d ? z : 0)};
-    copy.imageExtent = {std::min(w * bw, img.width - x * bw), std::min(h * bh, img.height - y * bh), three_d ? d : 1};
+    copy.imageExtent = {std::min(w * bw, img.nvn_width - x * bw), std::min(h * bh, img.nvn_height - y * bh), three_d ? d : 1};  // (the game's texels: a scaled image goes through its 1x scratch image below)
     VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
     info.srcImage = img.image;
     info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -826,8 +996,18 @@ bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32
     info.regionCount = 1;
     info.pRegions = &copy;
     // after everything submitted so far (the queue's order); the CPU waits, as the game's read does
+    static std::mutex read_lock;  // the scratch image of the immediate path is one: a scaled read holds it for the whole command
+    std::unique_lock scaled_hold(read_lock, std::defer_lock);
+    if (img.scale > 1) scaled_hold.lock();
     vk_immediate([&](VkCommandBuffer cb) {
         barrier_all(cb);
+        if (img.scale > 1) {  // internal resolution: the region (times the scale) is filtered down into the 1x scratch image and read from there
+            const VkImage scratch = vk_scaled_scratch(cb, nullptr, img);
+            vk_scaled_transfer_blit(cb, img, scratch, copy.imageSubresource, copy.imageOffset, copy.imageExtent, false);
+            barrier_all(cb);
+            info.srcImage = scratch;
+            vk_scale_stats().transfers_down.fetch_add(1, std::memory_order_relaxed);
+        }
         vkCmdCopyImageToBuffer2(cb, &info);
         VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -885,7 +1065,9 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
     u64 version = 0;
     const bool upload = needs_upload(img, t, use, overwrites_all, pool, &version);
     if (upload) {
-        record_upload(q, cb, value, img, t, pool);
+        if (img.scale > 1) record_upload_scaled(q, cb, value, img, t, pool);
+        else record_upload(q, cb, value, img, t, pool, img.image);
+        if (vk_survey_on()) vk_survey_use(t, SurveyUse::MemoryUpload, std::format("level 0..{} layers {} pool {} cpu_visible {} rendered_before {}", img.levels, img.layers, t.pool ? t.pool->id : 0, pool.host_visible, img.rendered));
         note_transfer(q, cb, "texture upload", t, img, pool.address + t.offset, img.layout.staging_bytes);  // a marker after the upload: after a device loss the checkpoints say whether it was reached
         vk_count(kVcUploads);
     } else if (fresh) {

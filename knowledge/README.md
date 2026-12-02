@@ -1226,3 +1226,32 @@ section stands).
 - **Not done.** An in-game settings row (the Settings tab is `ui/menu/MainMenu_Setting.bfres`, a 3D UI model whose buttons are `Btn_Common_Setting` parts on the bones `Lct_Vibe`,
   `Lct_Bright`, `Lct_TitleBack` listed in `data_ui.elf`'s `s_uiModelPropertyData_MainMenu_Setting`; the box and the value boxes are painted into its 1780x930 BC3 texture; the tab's
   update is main 0x995750 with three entries hard-coded): left for later, by the user's choice.
+
+## Internal resolution scaling (2026-12-02)
+
+- **What the game renders (survey: `run --texture-survey`, `shader --usage`; docked and handheld walks of 1,300 presents and the user's Rogueport capture).** 129 textures are
+  GPU-written; every one has NVN flags 0xc (COMPRESSIBLE|IMAGE; the two window textures 0xd, with DISPLAY), and of the 7,425 textures the GPU never writes only five do (four
+  CPU-filled transition masks, one linear). The flags therefore separate targets from assets but not screen targets from shadow maps, probes and blur chains (all 0xc); their shape
+  does: the screen family is 16:9 within a texel (1920x1080 UI and window, 1600x900 G-buffer and lighting, the 800x450 to 100x56 bloom chain; handheld 1280x720, 1152x648, 576x324
+  to 72x40), everything else is square (256, 128, 64, 32, 448x448x4) or tiny. Handheld keeps 1920x1080 window textures and draws a 1280x720 picture in their lower-left corner
+  (crop 1280x720). The screen-transition targets stay 1600x900 in both modes. No multisampling, resolves, ClearColor, line width, points, polygon offset, SULD or global atomics.
+- **What depends on texel units.** 85 % of draws into screen targets sample by normalized coordinates only. FragCoord x/y is read by six pixel stages, all in one group of passes that
+  draw at one third resolution (viewport 534x300 inside 1600x900) and pair it with TLDS fetches; TLDS/TLDB fetches of the G-buffer are in 11 pixel stages; TXQ of a screen target in
+  three; one TLD4 with per-texel offsets reads the depth (AO); register-handle reads (TEXB/TLDB) of the G-buffer come from `c14`, so a scale flag must be per texture id. The
+  lighting compute stages (3b07dd70f145 and five variants, 16x16 groups over 1600x912) fetch the G-buffer at the invocation's (x, y), store t9/t10 with SUST at (x, y), turn the
+  texel into NDC through a uniform holding 1600.0 and 900.0, have no bounds test (the image's end drops rows 900-911), and STG a per-tile flag or light list indexed by workgroup id.
+- **The enhancement** (setting `enhancements.resolution_scale` 1 to 4, `run --resolution-scale n`; 1 while Original is on; read at start). A texture is scaled when it is COMPRESSIBLE
+  or DISPLAY, 2D, one sample, not linear, not integer or compressed, at least 64 wide and 16:9 within a texel (`vk_scaled_texture_scale`); its VkImage is N times its NVN size, all
+  NVN state and regions stay in the game's units and are converted where they meet an image. Shaders (translator aot.3, the ABI in shader_translate.h RESOLUTION SCALING): bit 8 of
+  the type-table word marks a scaled id; push words 6 (N), 7 (pass scale) and 10 (sub-dispatch offset); fetches and SUST use coordinate * N + the sub-texel offset (the pixel's
+  position in its game texel, from raw FragCoord, or the sub-dispatch's), TXQ divides by N, gather offsets multiply by N, FragCoord x/y divides by the pass scale; at N = 1 a
+  uniform branch skips all of it. A dispatch that writes scaled images runs N*N times with a barrier between, so the per-tile buffers stay in the game's tile grid. Viewports,
+  scissors, clears and the depth-bias slope scale with the pass; copies scale both regions (a plain copy when they then match, else a filtered blit: the thumbnail readback is a
+  downscale); memory transfers into or out of a scaled image go through a reused 1x scratch image; occlusion samples of scaled scopes are divided by N*N; the window crop is scaled
+  at present, screenshot and frame capture, and the display's integer mode counts multiples of the game's size.
+- **Measured (title 3D scene, GPU busy per present, RTX 5060 Ti):** 1x 6.35 ms, 2x 10.96, 3x 20.03, 4x 36.40 (below the 30 fps cadence); main thread about 7.1 ms at every scale.
+  Peak VRAM over the walk 3.53 GiB at 1x, 4.06 at 2x, 4.93 at 3x, 6.13 at 4x; the VRAM stop limit is 8 GiB plus the live scaled images. Validation core: 0 messages at 2x and 3x.
+  The 2x pictures resampled to 1x match the 1x ones within animation phase (38 to 57 dB PSNR); 1x is unchanged.
+- **Approximations.** A compute sub-dispatch reconstructs positions at the game texel's centre (under half a game pixel); the tile light lists are the last repetition's; TEX/TEXS
+  constant offsets on a scaled texture stay in image texels (none seen); passes at one third resolution fetch one image texel per game texel of their input.
+- **Pre-existing, unrelated:** `run --unpaced` renders black from present 300 on (seen with the build before this work too).

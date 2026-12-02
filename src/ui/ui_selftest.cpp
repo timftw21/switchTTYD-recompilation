@@ -6,6 +6,7 @@
 #include <format>
 #include <string>
 
+#include "ui/display.h"
 #include "ui/game_font.h"
 #include "ui/settings_ui.h"
 
@@ -29,7 +30,28 @@ int ui_selftest(JsonWriter& result) {
         check("the game's font format decodes, and a damaged header is refused", decoded && decode_nintendo_font(file).empty() && decode_nintendo_font(sfnt).empty());
     }
 
+    {  // where the picture goes in the window (display.h picture_rectangle): fit and stretch follow the frame's crop, integer the game's own size (crop / the frame's resolution scale)
+        auto place = [](u32 crop_w, u32 crop_h, u32 scale, const char* scaling, u32 window_w, u32 window_h) {
+            PresentedFrame frame;
+            frame.crop[2] = crop_w;
+            frame.crop[3] = crop_h;
+            frame.scale = scale;
+            DisplayConfig config;
+            config.scaling = scaling;
+            s32 position[2] = {}, size[2] = {};
+            picture_rectangle(frame, config, window_w, window_h, position, size);
+            return std::format("{}x{} at {},{}", size[0], size[1], position[0], position[1]);
+        };
+        const std::string a = place(1920, 1080, 1, "integer", 2560, 1440), b = place(3840, 2160, 2, "integer", 2560, 1440), c = place(3840, 2160, 2, "fit", 2560, 1440), d = place(3840, 2160, 2, "stretch", 2560, 1440);
+        const std::string e = place(3840, 2160, 2, "integer", 3840, 2160), f = place(2560, 1440, 2, "integer", 1920, 1080), g = place(7680, 4320, 4, "integer", 1280, 720), h = place(1920, 1080, 1, "integer", 3840, 2160);
+        check(std::format("the picture's rectangle: a 1x frame in 2560x1440 by whole multiples is {}; a 2x frame (3840x2160) in the same window is {} (the game's size, not 0.67 of the image), by fit {} and by stretch {}", a, b, c, d),
+              a == "1920x1080 at 320,180" && b == "1920x1080 at 320,180" && c == "2560x1440 at 0,0" && d == "2560x1440 at 0,0");
+        check(std::format("a 2x frame in a 3840x2160 window is {} by whole multiples (two of the game's), a handheld 2x frame (2560x1440, the game's 1280x720) in 1920x1080 is {}, a 4x frame in a 1280x720 window falls back to fit: {}, a 1x frame in 3840x2160 is {}", e, f, g, h),
+              e == "3840x2160 at 0,0" && f == "1280x720 at 320,180" && g == "1280x720 at 0,0" && h == "3840x2160 at 0,0");
+    }
+
     IMGUI_CHECKVERSION();
+
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;

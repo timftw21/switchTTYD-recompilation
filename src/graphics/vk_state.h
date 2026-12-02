@@ -102,6 +102,7 @@ struct RecordState {
     std::vector<Target> colors;
     Target depth;
     bool rendering = false;
+    u32 pass_scale = 1;       // the internal resolution factor of the rendering scope's attachments (all attachments of a scope have one): N when they are scaled images, else 1; push constant word 7
     bool query_open = false;  // an occlusion query is active in the rendering scope (the samples-passed counter, vk_queue.cpp)
     u32 query_slot = 0;
     VkRect2D area{};

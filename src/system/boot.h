@@ -49,6 +49,7 @@ struct RunOptions {
     u32 frame_rate = 30;       // --frame-rate <hz> (or the settings' enhancement): the frame-rate enhancement, a whole number of Hz from 30 to 360; 30 is the game as it shipped; 0 (the settings' "Match display") is resolved by the window to frame_rate_exact before the run starts (graphics/frame_rate.h)
     double frame_rate_exact = 0;  // the exact display rate (143.98) that "Match display" resolved to: when above 0 it is the rate, and frame_rate is its rounding
     TextSpeed text_speed = TextSpeed::Default;  // --text-speed default|fast|faster|instant (or the settings' enhancement): system/text_speed.h
+    u32 resolution_scale = 1;  // --resolution-scale <n> (or the settings' enhancement): the internal-resolution enhancement, 1 to 4 times the game's screen-sized render targets; 1 is the game as it shipped (graphics/vk_texture.h)
     bool frame_interpolation = true;  // --interpolation on|off: with a frame rate above 30, whether the back end draws the steps between the game's states
     u32 present_interval = 0;  // --present-interval <n>: the window flips every n vblanks of its virtual clock whatever the game set (an experiment; 0: the game's own)
     bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references
@@ -89,6 +90,7 @@ struct RunOptions {
     bool frame_capture_deep = false;  // --frame-capture-deep: also a preview of each command's changed region
     double frame_probe_u = -1, frame_probe_v = -1;  // --frame-probe <u>,<v>: the pixel followed through the frame, as fractions of the picture (default: the centre)
     u32 perf_capture = 0, perf_capture_frames = 150;  // --perf-capture <present>[:<frames>]: the performance capture F10 takes (diagnostics/perf.h), from that present
+    std::vector<std::pair<u32, u32>> texture_survey;  // --texture-survey 1180-1183,1500: windows of presents (inclusive) the texture survey records commands for (graphics/vk_survey.h)
 };
 
 struct BootOptions {

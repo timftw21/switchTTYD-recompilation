@@ -177,6 +177,7 @@ add_library(ttyd_core STATIC
     src/graphics/shader_translate_alu.cpp
     src/graphics/shader_translate_flow.cpp
     src/graphics/shader_translate_tess.cpp
+    src/graphics/shader_usage.cpp
     src/graphics/spirv_builder.cpp
     src/graphics/spirv_tools.cpp
     src/graphics/texel.cpp
@@ -193,6 +194,7 @@ add_library(ttyd_core STATIC
     src/graphics/vk_queue.cpp
     src/graphics/vk_resources.cpp
     src/graphics/vk_shaders.cpp
+    src/graphics/vk_survey.cpp
     src/graphics/vk_texture.cpp
     src/graphics/vk_vma.cpp
     src/recompiler/recompile.cpp

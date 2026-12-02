@@ -51,6 +51,7 @@ struct ImageInfo {
     u32 width = 1, height = 1, slices = 1;  // the level; slices of a 3D level are stacked as rows
     u32 bpt = 0;                            // bytes per texel of the copy
     u32 texture_width = 0, texture_height = 0, texture_depth = 0, levels = 1, layers = 1, target = 0;
+    u32 scale = 1;                          // the internal-resolution factor of the image (VkImageRec::scale): width and height are the image's, texture_width and texture_height the NVN texture's
     bool tracked = false;                   // read back (not compressed, not multisampled, a format the copy gives in whole texels)
     std::string why_not;
     u32 rows() const { return height * slices; }
@@ -670,6 +671,7 @@ ImageInfo info_of(NvnTexture& t, const VkViewInfo& view) {
     info.levels = img.levels;
     info.layers = img.layers;
     info.target = t.target;
+    info.scale = img.scale;
     info.aspect = img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : img.info.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     texel::Desc desc;
     if (img.samples != VK_SAMPLE_COUNT_1_BIT) info.why_not = "multisampled: not read back";
@@ -854,7 +856,8 @@ void throttle(VkQueueData& q) {
 void record_sampled(VkQueueData& q, NvnTexture& t) {
     Recording& rec = *g_rec;
     VkImageRec& img = vk_texture_image(t);
-    if (!img.initialized || img.samples != VK_SAMPLE_COUNT_1_BIT || img.width > 4096 || img.height > 4096) {
+    // (8192, not 4096: a 4x internal resolution makes the game's 1600 by 900 targets 6400 by 3600)
+    if (!img.initialized || img.samples != VK_SAMPLE_COUNT_1_BIT || img.width > 8192 || img.height > 8192) {
         ++rec.sampled_skipped;
         return;
     }
@@ -871,6 +874,7 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
     info.levels = img.levels;
     info.layers = img.layers;
     info.target = t.target;
+    info.scale = img.scale;
     info.aspect = img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : img.info.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     Job job;
     job.type = JobType::Sampled;
@@ -1054,13 +1058,15 @@ void end_recording(Context& c, VkQueueData& q, NvnWindow& window, u32 index) {
         rec.window_known = true;
         texel::Desc desc;
         if (texel::describe(img.format, desc) && desc.bytes == 4 && img.samples == VK_SAMPLE_COUNT_1_BIT) {
-            const u32 x = std::min(window.crop[0], img.width), y = std::min(window.crop[1], img.height);
-            const u32 w = std::min(window.crop[2] ? window.crop[2] : img.width, img.width - x), h = std::min(window.crop[3] ? window.crop[3] : img.height, img.height - y);
+            // the crop is the game's (NVN texels); the window image is `img.scale` times larger (internal resolution)
+            const u32 x = std::min(window.crop[0] * img.scale, img.width), y = std::min(window.crop[1] * img.scale, img.height);
+            const u32 w = std::min(window.crop[2] ? window.crop[2] * img.scale : img.width, img.width - x), h = std::min(window.crop[3] ? window.crop[3] * img.scale : img.height, img.height - y);
             ImageInfo info;
             info.key = rec.window_key;
             info.format = img.format;
             info.width = img.width;
             info.height = img.height;
+            info.scale = img.scale;
             info.bpt = 4;
             info.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
             Job job;
@@ -1434,6 +1440,7 @@ void write_finish(Recording& rec) {
         j.field("vk_format", static_cast<u32>(s.info.format));
         j.field("width", s.info.width).field("height", s.info.height).field("slices", s.info.slices).field("bytes_per_texel", s.info.bpt);
         j.field("texture_size", std::format("{}x{}x{}, {} levels, {} layers, NVN target {}", s.info.texture_width, s.info.texture_height, s.info.texture_depth, s.info.levels, s.info.layers, s.info.target));
+        j.field("scale", s.info.scale);  // the internal-resolution factor: width and height above are the image's, texture_size the NVN texture's
         j.field("initial", s.initial_defined ? "read before the frame's first write" : "undefined (the image had no contents before this frame)");
         if (!o.initial_png.empty()) j.field("initial_png", o.initial_png);
         if (!o.png.empty()) j.field("png", o.png);
@@ -1454,6 +1461,7 @@ void write_finish(Recording& rec) {
     for (const SampledOut& s : g_w.sampled) {
         j.begin_object().field("texture", s.texture).field("format", texel::format_name(s.info.format)).field("nvn_format", s.info.nvn_format).field("width", s.info.width).field("height", s.info.height);
         j.field("texture_size", std::format("{}x{}x{}, {} levels, {} layers, NVN target {}", s.info.texture_width, s.info.texture_height, s.info.texture_depth, s.info.levels, s.info.layers, s.info.target));
+        j.field("scale", s.info.scale);  // the internal-resolution factor: width and height above are the image's, texture_size the NVN texture's
         if (!s.png.empty()) j.field("png", s.png);
         if (!s.problem.empty()) j.field("problem", s.problem);
         if (s.all_zero) j.field("all_zero", true);
@@ -1640,15 +1648,24 @@ void vk_framecap_command_begin(VkQueueData& q, FcCommand kind, const char* name,
         const DrawState& d = r.draw;
         // the region the command can change: the scissor and the viewport (widened by a few texels), or a clear's rectangle
         Region limit{0, 0, 1u << 30, 1u << 30};
+        // the game's scissor and viewport are in its own texels; the images are `scale` times larger with the internal-resolution enhancement (all the targets of a scope share one scale)
+        s64 scale = 1;
+        for (const Target& t : r.colors)
+            if (t.texture) {
+                scale = vk_texture_image(*t.texture).scale;
+                break;
+            }
+        if (scale == 1 && r.depth.texture) scale = vk_texture_image(*r.depth.texture).scale;
         if (kind == FcCommand::Draw) {
             const s32* sc = d.scissor[0];
-            limit = intersect(limit, sc[0], sc[1], s64{sc[0]} + sc[2], s64{sc[1]} + sc[3]);
+            limit = intersect(limit, sc[0] * scale, sc[1] * scale, (s64{sc[0]} + sc[2]) * scale, (s64{sc[1]} + sc[3]) * scale);
             if (d.viewport_count <= 1 && d.viewport[0][2] > 0 && d.viewport[0][3] > 0) {
                 const float* vp = d.viewport[0];
-                limit = intersect(limit, static_cast<s64>(std::floor(vp[0])) - 4, static_cast<s64>(std::floor(vp[1])) - 4, static_cast<s64>(std::ceil(vp[0] + vp[2])) + 4, static_cast<s64>(std::ceil(vp[1] + vp[3])) + 4);
+                const float k = static_cast<float>(scale);
+                limit = intersect(limit, static_cast<s64>(std::floor(vp[0] * k)) - 4, static_cast<s64>(std::floor(vp[1] * k)) - 4, static_cast<s64>(std::ceil((vp[0] + vp[2]) * k)) + 4, static_cast<s64>(std::ceil((vp[1] + vp[3]) * k)) + 4);
             }
         } else if (r.scissor_set) {
-            limit = intersect(limit, r.scissor[0], r.scissor[1], s64{r.scissor[0]} + r.scissor[2], s64{r.scissor[1]} + r.scissor[3]);
+            limit = intersect(limit, r.scissor[0] * scale, r.scissor[1] * scale, (s64{r.scissor[0]} + r.scissor[2]) * scale, (s64{r.scissor[1]} + r.scissor[3]) * scale);
         }
         auto bits = [](u32 word, u32 low, u32 count) { return (word >> low) & ((1u << count) - 1u); };
         for (size_t i = 0; i < r.colors.size(); ++i) {

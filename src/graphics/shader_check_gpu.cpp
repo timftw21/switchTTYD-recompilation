@@ -246,6 +246,8 @@ bool CheckGpu::dispatch(VkShaderEXT shader, u32 groups, std::string& error) {
     const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
     vkCmdBindShadersEXT(command_buffer_, 1, &stage, &shader);
     vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &global_set_, 0, nullptr);
+    const VkPushConstantRange push = creator_.push_range();
+    vkCmdPushConstants(command_buffer_, pipeline_layout_, push.stageFlags, 0, sizeof push_, push_.data());
     const VkDescriptorSet upper[2] = {bank_set_, test_set_};
     vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 6, 2, upper, 0, nullptr);
     vkCmdDispatch(command_buffer_, groups, 1, 1);

@@ -1,6 +1,7 @@
 // The shader census and shader inspection (shader_census.h).
 
 #include "graphics/shader_census.h"
+#include "graphics/shader_usage.h"
 #include "graphics/vk_shaders.h"
 #include "graphics/shader_check_enc.h"
 
@@ -740,12 +741,13 @@ int command_shader(const InstallPaths& paths, const ShaderOptions& options, Json
     }
     if (options.translate) return command_shader_translate(paths, options, result);
     if (options.survey) return command_shader_survey(paths, options, result);
+    if (options.usage) return command_shader_usage(paths, options.only, result);
     if (options.check_alu) return command_shader_check_alu(paths, options, result);
     if (options.check_flow) return command_shader_check_flow(paths, options, result);
     if (options.check_mem) return command_shader_check_mem(paths, options, result);
     if (options.check_tex) return command_shader_check_tex(paths, options, result);
     if (options.check_enc) return command_shader_check_enc(paths, options, result);
-    if (!options.census) fail("shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex, --check-enc or --survey");
+    if (!options.census) fail("shader needs a mode: --census, --translate, --check-alu, --check-flow, --check-mem, --check-tex, --check-enc, --survey or --usage");
     std::println(stderr, "shader census: reading the shader files");
     Census census;
     run_census(paths, census);

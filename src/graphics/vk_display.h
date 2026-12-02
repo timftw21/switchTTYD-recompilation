@@ -28,7 +28,8 @@ struct PresentedFrame {
     VkImage image = VK_NULL_HANDLE;      // the window texture (a flip ring image with the frame-rate enhancement), in VK_IMAGE_LAYOUT_GENERAL
     VkFormat format = VK_FORMAT_UNDEFINED;
     u32 width = 0, height = 0;           // the image
-    u32 crop[4] = {};                    // x, y, width, height of the picture inside it
+    u32 crop[4] = {};                    // x, y, width, height of the picture inside it, in the image's texels (the game's crop times `scale`)
+    u32 scale = 1;                       // the internal-resolution factor of the image (1 to 4): the image is this many times the game's window texture; the game's own picture size is crop / scale
     bool flip_y = false;                 // the window's origin is the lower left: row 0 of the image is the bottom of the picture
     u32 interval = 1;                    // the present interval, in vblanks of the virtual clock (the game's own on the 60 Hz clock; 1 on the H Hz clock of the frame-rate enhancement, frame_rate.h)
     NvnWindow* window = nullptr;

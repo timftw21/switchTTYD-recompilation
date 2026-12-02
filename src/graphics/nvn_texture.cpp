@@ -27,6 +27,7 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_lifetime.h"
+#include "graphics/vk_survey.h"
 #include "graphics/vk_texture.h"
 #include "system/bindings.h"
 
@@ -356,6 +357,7 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
     if (!pool || !pool->cpu_visible || pool->virtual_pool) nvn_unsupported(c, function, "texel access to a texture in memory the CPU cannot see");
     // A texture the GPU has rendered or copied into lives in its image; the memory still holds what was there before. A read of it is read back from the image (below).
     const bool from_image = !write && texture->vk && texture->vk->image && texture->vk->image->rendered;
+    if (vk_survey_on()) vk_survey_use(*texture, write ? SurveyUse::CpuWriteTexels : SurveyUse::CpuReadTexels, std::format("region {},{},{} {}x{}x{}{}", region->x, region->y, region->z, region->width, region->height, region->depth, from_image ? " read from the image the GPU rendered or copied into" : ""));
     const FormatBlock format = format_block(texture->format);
     if (format.bytes == 0 || format.width == 0 || format.height == 0) nvn_unsupported(c, function, "texel access to a format without a texel size in the driver's table");
     const BlockLinear layout(texture->target, texture->width, texture->height, texture->depth, format);

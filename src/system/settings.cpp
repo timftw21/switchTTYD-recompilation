@@ -69,6 +69,13 @@ const std::vector<u32>& enhancement_frame_rates() {
 
 u32 enhancement_frame_rate(const Settings& settings) { return settings.enhancements.original ? kFrameRateBase : settings.enhancements.frame_rate; }
 
+const std::vector<u32>& enhancement_resolution_scales() {
+    static const std::vector<u32> scales{1, 2, 3, 4};
+    return scales;
+}
+
+u32 enhancement_resolution_scale(const Settings& settings) { return settings.enhancements.original ? 1u : settings.enhancements.resolution_scale; }
+
 TextSpeed enhancement_text_speed(const Settings& settings) {
     TextSpeed speed = TextSpeed::Default;
     if (!settings.enhancements.original) text_speed_parse(settings.enhancements.text_speed, speed);
@@ -79,7 +86,7 @@ bool Settings::operator==(const Settings& o) const {
     return game.game_dir == o.game.game_dir && game.keys_dir == o.game.keys_dir && display.window_width == o.display.window_width && display.window_height == o.display.window_height &&
            display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
            platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.device == o.audio.device &&
-           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed &&
+           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed && enhancements.resolution_scale == o.enhancements.resolution_scale &&
            advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
 }
 
@@ -185,6 +192,11 @@ void settings_validate(Settings& s, u32 supported_languages, std::vector<Setting
         note(notes, "enhancements.frame_rate", std::format("{} is not 30, 60, 120, 144, 165, 240 or 0 (match the display): the default {} is used", s.enhancements.frame_rate, d.enhancements.frame_rate));
         s.enhancements.frame_rate = d.enhancements.frame_rate;
     }
+    const std::vector<u32>& scales = enhancement_resolution_scales();
+    if (std::find(scales.begin(), scales.end(), s.enhancements.resolution_scale) == scales.end()) {
+        note(notes, "enhancements.resolution_scale", std::format("{} is not 1, 2, 3 or 4: the default {} is used", s.enhancements.resolution_scale, d.enhancements.resolution_scale));
+        s.enhancements.resolution_scale = d.enhancements.resolution_scale;
+    }
     if (TextSpeed speed; !text_speed_parse(s.enhancements.text_speed, speed)) {
         note(notes, "enhancements.text_speed", std::format("\"{}\" is not default, fast, faster or instant: the default \"{}\" is used", s.enhancements.text_speed, d.enhancements.text_speed));
         s.enhancements.text_speed = d.enhancements.text_speed;
@@ -221,7 +233,7 @@ std::string settings_to_json(const Settings& s) {
     json.end_object();
     json.key("enhancements").begin_object().field("original", s.enhancements.original).key("enabled").begin_object();
     for (const auto& [name, on] : s.enhancements.enabled) json.field(name, on);
-    json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).end_object();
+    json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).field("resolution_scale", s.enhancements.resolution_scale).end_object();
     json.key("advanced").begin_object().field("show_overlay", s.advanced.show_overlay).field("vk_validation", s.advanced.vk_validation).field("robust_images", s.advanced.robust_images).end_object();
     json.end_object();
     return json.text() + "\n";
@@ -355,6 +367,7 @@ bool settings_from_json(std::string_view text, u32 supported_languages, Settings
         r.boolean(*o, "original", s.enhancements.original);
         r.whole(*o, "frame_rate", s.enhancements.frame_rate);
         r.text(*o, "text_speed", s.enhancements.text_speed);
+        r.whole(*o, "resolution_scale", s.enhancements.resolution_scale);
         if (const JsonValue* list = r.member(*o, "enabled")) {
             if (!list->is_object()) {
                 note(notes, "enhancements.enabled", "is not an object of name: true|false: the default (none) is used");
@@ -412,6 +425,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.robust_images = settings.advanced.robust_images;
     options.frame_rate = enhancement_frame_rate(settings);  // -> frame_rate_install (graphics/frame_rate.h): read at start
     options.text_speed = enhancement_text_speed(settings);  // -> text_speed_set (system/text_speed.h): ttyd also applies a change at once (play_host.cpp)
+    options.resolution_scale = enhancement_resolution_scale(settings);  // -> NvnOptions::resolution_scale (graphics/nvn.h): read at start, like the frame rate
 }
 
 // ---- the self-test ------------------------------------------------------------------------------------------------------------------------------------
@@ -476,6 +490,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.input.gamepad.erase(s.input.gamepad.begin());
         s.enhancements.original = false;
         s.enhancements.frame_rate = 120;
+        s.enhancements.resolution_scale = 3;
         s.advanced = {true, true, false};
         const std::string a = settings_to_json(s);
         Settings back;
@@ -622,9 +637,41 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
                       loaded == "default:0 fast:1 faster:2 instant:3 " && odd.enhancements.text_speed == "default" && has_note(odd_notes, "enhancements.text_speed") &&
                       number.enhancements.text_speed == "default" && has_note(number_notes, "enhancements.text_speed"));
         }
+        {  // the resolution scale: 1 while the Original switch is on, the setting once it is off; 1 to 4 round-trip; a number outside the list, a negative, a fraction and a wrong type are 1 with a note
+            Settings r = defaults;
+            r.enhancements.resolution_scale = 3;
+            const u32 while_original = enhancement_resolution_scale(r);
+            r.enhancements.original = false;
+            std::string loaded;
+            for (const u32 n : {1u, 2u, 3u, 4u}) {
+                Settings one = r;
+                one.enhancements.resolution_scale = n;
+                Settings back;
+                std::vector<SettingsNote> n2;
+                settings_from_json(settings_to_json(one), kAll, back, n2);
+                loaded += std::format("{}{}:{} ", n2.empty() && back == one ? "" : "!", back.enhancements.resolution_scale, enhancement_resolution_scale(back));
+            }
+            std::string refused;
+            for (const char* text : {R"({"enhancements":{"original":false,"resolution_scale":0}})", R"({"enhancements":{"original":false,"resolution_scale":5}})", R"({"enhancements":{"original":false,"resolution_scale":-2}})",
+                                     R"({"enhancements":{"original":false,"resolution_scale":2.5}})", R"({"enhancements":{"original":false,"resolution_scale":"2x"}})"}) {
+                Settings odd;
+                std::vector<SettingsNote> odd_notes;
+                settings_from_json(text, kAll, odd, odd_notes);
+                refused += std::format("{}{} ", has_note(odd_notes, "enhancements.resolution_scale") ? "" : "!", odd.enhancements.resolution_scale);
+            }
+            Settings old_file;
+            std::vector<SettingsNote> old_notes;
+            settings_from_json(R"({"enhancements":{"original":false,"frame_rate":60}})", kAll, old_file, old_notes);
+            check(std::format("settings: the resolution scale is 1 while the Original switch is on and the setting (1 to 4) once it is off; 1, 2, 3 and 4 round-trip ({}); 0, 5, -2, 2.5 and \"2x\" are 1 with a note naming the field ({}); a file "
+                              "without the member is 1 with no note",
+                              loaded, refused),
+                  defaults.enhancements.resolution_scale == 1 && enhancement_resolution_scale(defaults) == 1 && while_original == 1 && enhancement_resolution_scale(r) == 3 && enhancement_resolution_scales() == std::vector<u32>{1, 2, 3, 4} &&
+                      loaded == "1:1 2:2 3:3 4:4 " && refused == "1 1 1 1 1 " && old_file.enhancements.resolution_scale == 1 && old_notes.empty());
+        }
+        f.enhancements.resolution_scale = 4;
         Settings restored = f;
         settings_restore_defaults(restored, "enhancements", kAll);
-        check("settings: restoring the enhancements puts the Original switch on and the frame rate back to 30", restored.enhancements.original && restored.enhancements.frame_rate == 30);
+        check("settings: restoring the enhancements puts the Original switch on, the frame rate back to 30 and the resolution scale back to 1", restored.enhancements.original && restored.enhancements.frame_rate == 30 && restored.enhancements.resolution_scale == 1);
     }
 
     // where it reaches the game
@@ -634,6 +681,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.platform = {false, "ja"};
         s.advanced.vk_validation = true;
         s.enhancements.frame_rate = 120;
+        s.enhancements.resolution_scale = 3;
         s.advanced.robust_images = false;
         InstallPaths paths{"unset", "unset", "data/local", "knowledge"};
         RunOptions options;
@@ -644,10 +692,10 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.platform.docked = true;
         settings_apply(s, paths, options);
         check("settings: a keys folder of its own is used, and docked is the platform's default", paths.keys == fs::path("keys") && !options.handheld);
-        const u32 original_rate = options.frame_rate;
+        const u32 original_rate = options.frame_rate, original_scale = options.resolution_scale;
         s.enhancements.original = false;
         settings_apply(s, paths, options);
-        check("settings: the frame rate reaches the run only with the Original switch off", original_rate == 30 && options.frame_rate == 120);
+        check("settings: the frame rate and the resolution scale reach the run only with the Original switch off", original_rate == 30 && options.frame_rate == 120 && original_scale == 1 && options.resolution_scale == 3);
     }
 
     // a remapped control reaches the input core

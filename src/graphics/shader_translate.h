@@ -21,7 +21,9 @@
 //                                              binding 12 the type table: a storage buffer of one u32 per NVN texture id, the id's view type (0 1D, 1 2D, 2 2D array, 3 3D,
 //                                                         4 cube, 5 cube array); TXQ has no dimension field of its own and reads the table to say which array holds the image.
 //                                                         Then one u32 per image id (at kSampledArrayCount + id): the storage array (0 to 4) its image view is in, for
-//                                                         the TXQ of an image handle (M4l)
+//                                                         the TXQ of an image handle (M4l).
+//                                                         Bit 8 (0x100) of either kind of word says the id's image is SCALED (see RESOLUTION SCALING below); the low byte is the type: every use of a word
+//                                                         that switches on the type masks it with 0xFF first
 //     A texture or surface instruction names its object by a handle word: for an immediate form the word at byte (13-bit index) * 4 of constant bank 2, for a bindless form a
 //     register. Bits 0 to 19 are the NVN texture id (the image array of the instruction's dimension, indexed non-uniformly), bits 20 and up the sampler id (binding 6); a
 //     surface instruction uses the low 20 bits as the NVN image id in storage arrays 7 to 11. The sampled image arrays have a float sampled type and are declared with the
@@ -36,7 +38,9 @@
 //       not bound (null descriptor) or an offset past 64 KiB reads 0, as Maxwell does (VK_EXT_robustness2: robustBufferAccess2, nullDescriptor).
 //   Push constants (RenderParameters, 128 bytes, visible to every stage): offset 0 alpha test function (0 never, 1 less, 2 equal, 3 lequal, 4 greater,
 //       5 notequal, 6 gequal, 7 always: NVN's compare enum minus 1 is what M4 writes), 4 alpha reference (float bits), 8 render target height (float
-//       bits), 12 y flip (float bits, 1.0 or -1.0), 16 to 127 free for M4 (the draw's base vertex and base instance are the first of them: see below).
+//       bits), 12 y flip (float bits, 1.0 or -1.0), then word 6 (byte 24) the resolution scale of the run N, word 7 (byte 28) the scale of the current pass, word 10 (byte 40) the sub-texel
+//       offset of a compute sub-dispatch (all three: RESOLUTION SCALING below), words 8 and 9 the hang guard's buffer address, words 16 to 20 the tessellation levels; the rest is free for M4
+//       (the draw's base vertex and base instance, words 4 and 5, are the first of them: see below).
 //   Vertex inputs: location = NVN generic attribute index, declared vec4 float (assumption recorded per stage; M4 handles integer attribute formats when
 //       the game binds any). Outputs: location = generic slot, vec4 float. Fragment inputs and outputs the same way; outputs location = render target. A fragment
 //       input's interpolation is the program header's own word (the SPH's imap: perspective, screen-linear or constant per component; the IPA modes of the code agree).
@@ -63,6 +67,36 @@
 //   nvnBufferGetAddress and nvnTextureGetTextureAddress are native, and the pool's gpu_base comes from the allocator, not from Vulkan). M4 makes them equal: a pool's GPU
 //   address is the device address of the buffer that holds the pool (vk_pool_create already gets it), taken before the pool is entered in the address map.
 //
+// RESOLUTION SCALING (the internal-resolution enhancement, `ttyd-tool run --resolution-scale n`, settings enhancements.resolution_scale; shader translator "aot.3"). With the enhancement
+//   on the runtime makes some of the game's textures N times as large in each direction, N = 2, 3 or 4 (the screen-sized render targets, the window's included; vk_texture.cpp
+//   scaled_texture_rule decides which): the image holds N by N texels where the game's texture has one. The game's shaders and state are all in the game's own units (texel
+//   coordinates in fetches and surface stores, sizes of TXQ, FragCoord, the texel offsets of gathers); the translated code converts at the places that meet an image. The ABI:
+//     Type table (binding 12): bit 8 (0x100) of a texture id's word, and of an image id's word (at kSampledArrayCount + id), is set when the id's image is scaled. The runtime writes it
+//       wherever it writes the word (a descriptor written, a texture registered again, the bindless walk). Both kinds of handle name the id the same way (the low 20 bits), so a
+//       bindless handle (TEXB, TLDB, a surface handle in a register) is scaled exactly as a handle of bank 2 is.
+//     Push constants: word 6 = N, the run's resolution scale (1 when the enhancement is off); word 7 = the pass scale: N when the attachments of the current render pass are scaled, else 1,
+//       and 1 for a dispatch; word 10 = the sub-texel offset of a compute sub-dispatch: x in bits 0 to 15, y in bits 16 to 31 (0 outside a sub-dispatch).
+//     s, the scale of a texture or image handle: 1 when word 6 is 1 (a uniform branch: at 1x the type table is not read for it, FragCoord is not read and nothing is divided), else N when the
+//       id's word has bit 8 set, else 1.
+//     sub, the invocation's position inside the block of N by N image texels that one texel of the game's texture is: in a pixel stage, when word 7 == s and s != 1, the raw FragCoord x and
+//       y (Vulkan's own, before the division below; with the y flip of +1 that the runtime always pushes, raw y is the row of the target's memory) as integers, each modulo s; in a compute
+//       stage when s != 1, word 10; otherwise 0 (a stage of another kind, and a texture whose scale is not the pass's, have no block to pick a texel of).
+//     TLD, TLDS, TLDB (OpImageFetch) of a 2D or 2D-array view: a constant texel offset is first folded into the coordinate (coordinate + offset, no ConstOffset operand: the same texel,
+//       by definition), then x and y become (coordinate + offset) * s + sub; the layer, the level and the other dimensions are as they were.
+//     TXQ of a texture handle or an image handle (the image half of the table): of a 2D or 2D-array view the width and height become max(size / s, 1) (an integer division of the level's size,
+//       which is the game's level size: both are floor(size / 2^level)); the depth or layers and the number of levels are as they were (the image has the game's level count). A size
+//       of 0 (a null descriptor) stays 0.
+//     SUST (the only surface instruction built; SULD, SURED and SUATOM are not): a 2D or 2D-array image's x and y become coordinate * s + sub, s from the image half of the table.
+//     TLD4 with per-texel offsets (the PTP form): the offsets are multiplied by s (the ImageGatherExtended dynamic offset). N times the game's offset must lie in the device's range for
+//       a gather offset (minTexelGatherOffset to maxTexelGatherOffset: -32 to 31 on the reference GPU, and the game's stages use -4 to 4); an offset outside it is undefined, and nothing checks it:
+//       the run report's resolution_scale.gather_offset_limits records the device's range next to N. TLD4S has no offsets here.
+//     FragCoord x and y in a pixel stage (the IPA of the position attributes): divided by word 7 as a float before the y flip arithmetic, when word 7 is above 1 (selected, not divided, at 1x:
+//       bit-identical); z and w are as they were.
+//     NOT handled (a known approximation): constant texel offsets of TEX and TEXS (sampled with normalized coordinates) on a scaled texture are still in image texels, so an offset of 1 is
+//       1/N of the game's texel; the survey found no such instruction on a scaled texture. Implicit derivatives of TEX in a scaled pass are N times smaller (the level of an unscaled
+//       texture sampled there is lower: sharper, intended).
+//   At N = 1 every result is the one of before (the fetch coordinate is (c + 0) * 1 + 0, a size is divided by nothing, FragCoord is selected as it was).
+//
 // Vertex id and instance id. Maxwell's ALD of attribute 0x2fc (the vertex id) and 0x2f8 (the instance id) are the values the hardware counts from the draw's
 // first vertex and first instance. The translator reads Vulkan's VertexIndex and InstanceIndex for them, which agree with Maxwell for a draw without a base
 // vertex and a base instance of 0. What a base vertex or base instance does to Maxwell's values is not settled here (the translator does not subtract
@@ -80,11 +114,13 @@ namespace ttyd {
 // The translator's version, in the key of the records of work done on its modules (shader_record.h) and in the key of the runtime's cache of driver binaries (vk_shaders.cpp
 // cache_key). That cache names a binary by the game's stage hash, not by the module's content, so change the version with EVERY change of what a module contains, not only
 // with a change of meaning no module shows: under an old version a run keeps using the binaries of the old modules (M4l's fix ran in no game run until m4m.1 for that reason).
-inline constexpr const char* kShaderTranslatorVersion = "aot.2";  // aot.2: initialize vertex output components to (0, 0, 0, 1). aot.1: draw formats are data in the installed modules. m4n.3: Maxwell ALU and surface instruction encodings; m4n.2: predicate texture accesses as well as their results; m4n.1: preserve loop exit arms and post-loop joins in structured control flow; m4m.1: (M4m) an invocation that leaves through a conditional EXIT with barriers ahead stays, marked dead, and executes the stage's own barriers with the others in uniform control flow (structured form; no barrier copies in divergent control flow); (M4l) a TXQ of an image handle (bank 2 at 0x120 + 8 i) queries the storage image through the image half of the type table, not the sampled arrays, which hold nothing under an image id (every such size was 0); m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
+inline constexpr const char* kShaderTranslatorVersion = "aot.3";  // aot.3: internal resolution scaling (RESOLUTION SCALING in the header comment): texel fetches, size queries, surface stores, gather offsets and FragCoord convert between the game's units and the images of a scaled run through the type table's bit 8 and push constant words 6, 7 and 10, which every module's push constant block now declares (11 words); a constant texel offset of TLD, TLDS and TLDB is folded into the coordinate, no longer an operand; the results are the same at a scale of 1. aot.2: initialize vertex output components to (0, 0, 0, 1). aot.1: draw formats are data in the installed modules. m4n.3: Maxwell ALU and surface instruction encodings; m4n.2: predicate texture accesses as well as their results; m4n.1: preserve loop exit arms and post-loop joins in structured control flow; m4m.1: (M4m) an invocation that leaves through a conditional EXIT with barriers ahead stays, marked dead, and executes the stage's own barriers with the others in uniform control flow (structured form; no barrier copies in divergent control flow); (M4l) a TXQ of an image handle (bank 2 at 0x120 + 8 i) queries the storage image through the image half of the type table, not the sampled arrays, which hold nothing under an image id (every such size was 0); m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
 
 // The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
 // an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
 inline constexpr u32 kSampledArrayCount = 65536, kSamplerArrayCount = 4096, kStorageArrayCount = 65536;  // M4g: storage images 4096 -> 65536 (the game binds an image under texture-pool id 4504)
+// Bit 8 of a word of the type table (set 0 binding 12): the id's image is scaled by the run's internal resolution factor (RESOLUTION SCALING above). The low byte is the view type.
+inline constexpr u32 kTypeTableScaled = 0x100;
 // The layouts of the descriptor sets the shader objects are made with (shader_create.cpp), in the keys of the binary cache (vk_shaders.cpp) and of the records of creation and flow tests
 // (shader_tool.cpp, shader_check_flow.cpp): change it with any change of those layouts, so that nothing made under the old ones is taken for current.
 inline constexpr const char* kShaderSetLayoutTag = "set layouts 2";  // 2: 65,536 storage images per array (M4g)

@@ -171,7 +171,27 @@ u32 emit_typed(Tx& t, const Request& r) {
     return t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {result, result, result, result});
 }
 
+// A fetch of a 2D or 2D-array view (TLD, TLDS, TLDB). The coordinate is a texel of the game's own texture; when the texture is scaled (internal resolution, shader_translate.h) the image
+// holds N by N texels where the game has one, and the fetch reads the one at (coordinate * N + the invocation's sub-texel offset): the texel the invocation covers (the sub-texel offset is
+// the position of the pixel of a scaled pass inside its game texel, or of the sub-dispatch of a compute stage). A constant texel offset is folded into the coordinate first (the same texel
+// as ConstOffset reads, by definition; and an offset of 1 game texel is N texels of the image). At N = 1 the scale is 1 and the offset 0: the same texel as before.
+Request scaled_fetch(Tx& t, const Request& r) {
+    Request out = r;
+    const Tx::TexScale s = t.texture_scale(r.handle, false, true);
+    for (u32 k = 0; k < 2; ++k) {
+        u32 coordinate = out.coords[k];
+        if (k < out.const_offsets.size() && out.const_offsets[k] != 0) coordinate = t.iadd(coordinate, t.cu(static_cast<u32>(out.const_offsets[k])));
+        out.coords[k] = t.iadd(t.imul(coordinate, s.scale), k == 0 ? s.sub_x : s.sub_y);
+    }
+    out.const_offsets.clear();
+    return out;
+}
+
 u32 emit(Tx& t, const Request& r) {
+    if (r.fetch && (r.dim == D2 || r.dim == D2A) && r.offsets.empty()) {
+        const Request scaled = scaled_fetch(t, r);  // once, before the typed variants: the scale does not depend on the numeric type of the view
+        return typed_access(t, r.handle, t.t_v4f32, [&] { return emit_typed(t, scaled); });
+    }
     if (r.dref) {
         const auto at = t.c2_static_offsets.find(r.handle);
         if (at != t.c2_static_offsets.end() && at->second >= 0x20 && at->second < 0x120 && (at->second - 0x20) % 8 == 0)
@@ -401,6 +421,9 @@ void op_tld4(Tx& t, const MxInst& i) {
     const u32 component = field(i, 56, 2);
     const u32 x = t.ld_reg_f(i.ra()), y = t.ld_reg_f(i.ra() == kMxRZ ? kMxRZ : i.ra() + 1);
     const u32 coord = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2f32, {x, y});
+    // A scaled texture (internal resolution) has N by N texels where the game's has one: the per-texel offsets are in the game's texels, so they are multiplied by N (the four texels the
+    // gather reads at each offset are then at the same distances in the picture as they were; each reads the four scaled texels at its corner). Only the PTP form has offsets here.
+    const u32 offset_scale = offset_mode == 0 ? 0 : t.texture_scale(r.handle, false, false).scale;
     const u32 bits = typed_access(t, r.handle, t.t_v4f32, [&] {
         const u32 combined = t.sampled_image_of(D2, r.handle);
         // an integer texture (TranslateOptions::unsigned_textures): gathered as its sampled type, kept as the same bits
@@ -419,7 +442,7 @@ void op_tld4(Tx& t, const MxInst& i) {
             for (u32 j = 0; j < 4; ++j) {
                 // the signed byte of the offset (x for even, y for odd entries 2j and 2j + 1), six bits wide
                 const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
-                const u32 ox = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6))), oy = t.as_s(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)));
+                const u32 ox = t.as_s(t.imul(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6)), offset_scale)), oy = t.as_s(t.imul(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)), offset_scale));
                 const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
                 const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
                 texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, j});
@@ -473,21 +496,24 @@ void op_tld4s(Tx& t, const MxInst& i) {
 
 // The view type of every texture id (0 1D, 1 2D, 2 2D array, 3 3D, 4 cube, 5 cube array) as set 0 binding 12 holds it: a size query has no dimension field, and the descriptor
 // arrays are by dimension.
-u32 type_of_texture(Tx& t, u32 texture_id) {
-    if (!t.type_table_var) {
-        const u32 array = t.m.type_runtime_array(t.t_u32);
-        t.m.decorate(array, spv::Decoration::ArrayStride, {4});
-        const u32 block = t.m.type_struct({array});
-        t.m.decorate(block, spv::Decoration::Block);
-        t.m.member_decorate(block, 0, spv::Decoration::Offset, {0});
-        t.m.member_decorate(block, 0, spv::Decoration::NonWritable);
-        t.type_table_var = t.m.global_variable(t.m.type_pointer(spv::StorageClass::StorageBuffer, block), spv::StorageClass::StorageBuffer);
-        t.m.decorate(t.type_table_var, spv::Decoration::DescriptorSet, {0});
-        t.m.decorate(t.type_table_var, spv::Decoration::Binding, {12});
-        t.interface_ids.push_back(t.type_table_var);
+// (Tx::type_table_word reads the word; its bit 8 is the scaled flag of internal resolution scaling, so the view type is the low byte: every switch on the word masks it with 0xFF.)
+
+// The width and height of a size query of a scaled image, as the game's own texture has them: the level's size in the image divided by the scale (the level's size at 1x is the image's
+// divided by N, rounded down, because both are floor(size / 2^level), never below 1). `outputs` are the query's four result variables, `applies` says the view is 2D or a 2D array (a 3D
+// image, a cube and a 1D image are never scaled) and `scale` is s (1: nothing to do, and the branch is not taken). A zero size (a null descriptor) stays zero.
+void scale_size_down(Tx& t, const u32 (&outputs)[4], u32 scale, u32 applies) {
+    const u32 fix = t.m.new_id(), merge = t.m.new_id();
+    const u32 needed = t.band(t.ine(scale, t.c1), applies);  // (computed first: OpSelectionMerge must be the instruction before the branch)
+    t.m.selection_merge(merge);
+    t.m.branch_conditional(needed, fix, merge);
+    t.m.label(fix);
+    for (u32 c = 0; c < 2; ++c) {
+        const u32 size = t.m.op(spv::Op::OpLoad, t.t_u32, {outputs[c]});
+        const u32 divided = t.ext(41, t.t_u32, {t.m.op(spv::Op::OpUDiv, t.t_u32, {size, scale}), t.c1});  // UMax
+        t.m.op_void(spv::Op::OpStore, {outputs[c], t.sel(t.ine(size, t.c0), divided, t.c0)});
     }
-    const u32 chain = t.m.op(spv::Op::OpAccessChain, t.m.type_pointer(spv::StorageClass::StorageBuffer, t.t_u32), {t.type_table_var, t.c0, texture_id});
-    return t.m.op(spv::Op::OpLoad, t.t_u32, {chain});
+    t.m.branch(merge);
+    t.m.label(merge);
 }
 
 void op_txq(Tx& t, const MxInst& i) {
@@ -513,7 +539,9 @@ void op_txq(Tx& t, const MxInst& i) {
     // stage 01f7b49eaaee then wrote none of its levels).
     if (!bindless && offset >= 0x120 && offset < 0x320 && (offset - 0x120) % 8 == 0) {
         ++t.result.iface.image_size_query_sites;
-        const u32 image_type = type_of_texture(t, t.m.op(spv::Op::OpIAdd, t.t_u32, {t.and_(handle, t.cu(0xFFFFF)), t.cu(kSampledArrayCount)}));
+        const u32 image_word = t.type_table_word(t.m.op(spv::Op::OpIAdd, t.t_u32, {t.and_(handle, t.cu(0xFFFFF)), t.cu(kSampledArrayCount)}));
+        const u32 image_type = t.and_(image_word, t.cu(0xFF));
+        const u32 image_scale = t.scale_from_word(image_word);
         const u32 merge = t.m.new_id(), fallback = t.m.new_id();
         u32 labels[5];
         for (u32& l : labels) l = t.m.new_id();
@@ -543,6 +571,7 @@ void op_txq(Tx& t, const MxInst& i) {
         t.m.label(fallback);
         t.m.branch(merge);
         t.m.label(merge);
+        scale_size_down(t, outputs, image_scale, t.band(t.ine(image_type, t.c0), t.ult(image_type, t.cu(3))));  // storage arrays 1 (2D) and 2 (2D array)
         u32 rd = i.rd();
         for (u32 k = 0; k < 4; ++k) {
             if (!(mask & (1u << k))) continue;
@@ -551,7 +580,9 @@ void op_txq(Tx& t, const MxInst& i) {
         }
         return;
     }
-    const u32 type = type_of_texture(t, t.and_(handle, t.cu(0xFFFFF)));
+    const u32 word = t.type_table_word(t.and_(handle, t.cu(0xFFFFF)));
+    const u32 type = t.and_(word, t.cu(0xFF));
+    const u32 scale = t.scale_from_word(word);
     const u32 merge = t.m.new_id();
     std::vector<u32> labels(6);
     for (u32& l : labels) l = t.m.new_id();
@@ -583,6 +614,7 @@ void op_txq(Tx& t, const MxInst& i) {
     t.m.label(fallback);
     t.m.branch(merge);
     t.m.label(merge);
+    scale_size_down(t, outputs, scale, t.bor(t.ieq(type, t.c1), t.ieq(type, t.c2)));  // view types 1 (2D) and 2 (2D array)
     u32 rd = i.rd();
     for (u32 k = 0; k < 4; ++k) {
         if (!(mask & (1u << k))) continue;
@@ -632,6 +664,65 @@ void op_tmml(Tx& t, const MxInst& i) {
 }
 
 }  // namespace
+
+// ---- internal resolution scaling (shader_translate.h, RESOLUTION SCALING) ------------------------------------------------------------------------------------
+
+u32 Tx::type_table_word(u32 index) {
+    if (!type_table_var) {
+        const u32 array = m.type_runtime_array(t_u32);
+        m.decorate(array, spv::Decoration::ArrayStride, {4});
+        const u32 block = m.type_struct({array});
+        m.decorate(block, spv::Decoration::Block);
+        m.member_decorate(block, 0, spv::Decoration::Offset, {0});
+        m.member_decorate(block, 0, spv::Decoration::NonWritable);
+        type_table_var = m.global_variable(m.type_pointer(spv::StorageClass::StorageBuffer, block), spv::StorageClass::StorageBuffer);
+        m.decorate(type_table_var, spv::Decoration::DescriptorSet, {0});
+        m.decorate(type_table_var, spv::Decoration::Binding, {12});
+        interface_ids.push_back(type_table_var);
+    }
+    const u32 chain = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::StorageBuffer, t_u32), {type_table_var, c0, index});
+    return m.op(spv::Op::OpLoad, t_u32, {chain});
+}
+
+u32 Tx::scale_from_word(u32 word) {
+    const u32 n = render_param(6);
+    return sel(band(ult(c1, n), ine(and_(word, cu(kTypeTableScaled)), c0)), n, c1);
+}
+
+Tx::TexScale Tx::texture_scale(u32 handle, bool image, bool want_sub) {
+    // At 1x (push word 6 is 1; 0, a word nothing wrote, counts as 1 as well) the branch is not taken: no read of the type table, no read of FragCoord, no division. The condition is one
+    // push constant, the same in every invocation of the draw.
+    const u32 n = render_param(6);
+    const u32 header = m.current_label(), scaled_label = m.new_id(), merge = m.new_id(), is_scaled = ult(c1, n);
+    m.selection_merge(merge);
+    m.branch_conditional(is_scaled, scaled_label, merge);
+    m.label(scaled_label);
+    const u32 id = and_(handle, cu(0xFFFFF));  // the texture id of a sampled handle, the image id of an image handle (a surface instruction)
+    const u32 word = type_table_word(image ? iadd(id, cu(kSampledArrayCount)) : id);
+    const u32 s = sel(ine(and_(word, cu(kTypeTableScaled)), c0), n, c1);
+    u32 sub_x = c0, sub_y = c0;
+    if (want_sub && stage.kind == ShaderKind::Pixel) {
+        // A pixel of a pass of scale `pass` (push word 7) is the (x mod s, y mod s)-th texel of its game texel: this is where the fetch reads inside the block, when the texture has the pass's scale
+        // (a scaled pass reading an unscaled texture, or the reverse, has no block to pick the texel of: offset 0). FragCoord is Vulkan's, raw: its y is the row of the target's memory.
+        const u32 same = ieq(render_param(7), s);
+        sub_x = sel(same, m.op(spv::Op::OpUMod, t_u32, {m.op(spv::Op::OpConvertFToU, t_u32, {frag_coord_raw(0)}), s}), c0);
+        sub_y = sel(same, m.op(spv::Op::OpUMod, t_u32, {m.op(spv::Op::OpConvertFToU, t_u32, {frag_coord_raw(1)}), s}), c0);
+    } else if (want_sub && stage.kind == ShaderKind::Compute) {
+        // The sub-dispatch's offset (push word 10: x in bits 0 to 15, y in bits 16 to 31): the dispatch runs N * N times, each over the game's grid, and each repetition writes and reads the texel
+        // at (invocation * N + its offset). A texture that is not scaled has no sub-texels.
+        const u32 w10 = render_param(10), scaled = ine(s, c1);
+        sub_x = sel(scaled, and_(w10, cu(0xFFFF)), c0);
+        sub_y = sel(scaled, shr(w10, cu(16)), c0);
+    }
+    const u32 scaled_end = m.current_label();
+    m.branch(merge);
+    m.label(merge);
+    TexScale out;
+    out.scale = m.op(spv::Op::OpPhi, t_u32, {s, scaled_end, c1, header});
+    out.sub_x = m.op(spv::Op::OpPhi, t_u32, {sub_x, scaled_end, c0, header});
+    out.sub_y = m.op(spv::Op::OpPhi, t_u32, {sub_y, scaled_end, c0, header});
+    return out;
+}
 
 bool translate_texture(Tx& t, const MxInst& i) {
     // The handle register may hold unrelated data in lanes where the predicate is false.

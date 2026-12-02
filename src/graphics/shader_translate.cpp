@@ -397,16 +397,27 @@ u32 Tx::imap_value(u32 location, u32 component) const {
     return (stage.sph.words[at / 32] >> (at % 32)) & 3u;
 }
 
-// The component of FragCoord, with y following the window origin as the render parameters say.
-u32 Tx::frag_coord_component(u32 component) {
-    result.iface.reads_frag_coord = true;
+// Vulkan's FragCoord component, as it is: the pixel's centre in the render target's own texels (the target of a scaled pass is N times larger than the game's), y counted as Vulkan does.
+u32 Tx::frag_coord_raw(u32 component) {
     if (!frag_coord_in) {
         frag_coord_in = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_v4f32), spv::StorageClass::Input);
         m.decorate(frag_coord_in, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::FragCoord)});
         interface_ids.push_back(frag_coord_in);
     }
     const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Input, t_f32), {frag_coord_in, cu(component)});
-    u32 value = m.op(spv::Op::OpLoad, t_f32, {ptr});
+    return m.op(spv::Op::OpLoad, t_f32, {ptr});
+}
+
+// The component of FragCoord, with y following the window origin as the render parameters say. In a pass whose targets are N times the game's size (push word 7 = N, above 1: the internal
+// resolution enhancement) x and y are divided by N first, so the shader sees the position in the game's own texels (the pixel's centre in the game's units: a position k + 0.5 of the game's
+// grid becomes k + (j + 0.5) / N for the pass's j-th pixel of that texel), before the y flip below, which is in the game's units too. At N = 1 the value is selected, not divided: bit-identical.
+u32 Tx::frag_coord_component(u32 component) {
+    result.iface.reads_frag_coord = true;
+    u32 value = frag_coord_raw(component);
+    if (component < 2) {
+        const u32 pass = render_param(7);
+        value = selb_f(ult(c1, pass), m.op(spv::Op::OpFDiv, t_f32, {value, m.op(spv::Op::OpConvertUToF, t_f32, {pass})}), value);
+    }
     if (component == 1) {
         // y origin: the window's origin may be the upper left (Vulkan's) or the lower left; the render parameters say which (y flip -1 means lower left).
         const u32 height = bits_to_f(render_param(2)), flip = bits_to_f(render_param(3));
@@ -585,11 +596,12 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
 
 // ---- the push constant block (render parameters) -----------------------------------------------------------------------------------------------
 
-// RenderParameters word `index` (0 alpha function, 1 alpha reference bits, 2 render target height bits, 3 y flip bits) as a uint.
+// RenderParameters word `index` (0 alpha function, 1 alpha reference bits, 2 render target height bits, 3 y flip bits, 6 the run's resolution scale, 7 the pass scale, 10 the sub-dispatch offset) as a uint.
 u32 Tx::render_param(u32 index) {
     if (!render_params) {
-        // With the hang guard the block also covers words 8 and 9, the address of the guard's buffer.
-        const u32 words = options.hang_guard ? 10 : 4;
+        // The block covers words 0 to 10: the alpha test (0, 1), the render target height and y flip (2, 3), the resolution scale of the run and of the pass (6, 7), the hang guard's buffer
+        // address (8, 9: only with the hang guard) and the sub-dispatch offset (10). Words 4 and 5 (the draw's base vertex and instance) and the tessellation levels are read by no module.
+        const u32 words = 11;
         const u32 block = m.type_struct(std::vector<u32>(words, t_u32));
         m.decorate(block, spv::Decoration::Block);
         for (u32 i = 0; i < words; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});

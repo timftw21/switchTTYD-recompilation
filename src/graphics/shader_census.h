@@ -33,6 +33,7 @@ struct ShaderOptions {
     bool check_tex = false;  // shader --check-tex: the texture instructions on a synthetic texture (shader_check_tex.cpp)
     bool check_enc = false;  // shader --check-enc: instruction words built from envytools' bit positions against models of the instruction's intent, and the barrier-after-exit programs (shader_check_enc.cpp)
     bool survey = false;     // shader --survey: which instruction bits the game's shaders use (a development report, local only)
+    bool usage = false;      // shader --usage: how stages use textures, images and memory, joined with a texture survey's commands (shader_usage.h)
     bool every_stage = false;  // shader --check-flow --every-stage: every stage, not one per control-flow shape
     bool full = false;         // --full: ignore the records of modules already validated, created or flow-tested (shader_record.h), and write them again
     u32 threads = 3;           // --threads <n> (1 to 3): the threads that compile modules in --create and --check-flow (translation, validation and everything else stay on one)

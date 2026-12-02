@@ -55,6 +55,10 @@ struct DisplayStats {
     std::string present_mode;
 };
 
+// Where the game's picture goes in a window of `window_width` by `window_height`, by the scaling setting (Display::rectangle's rule): `fit` and `stretch` work from the frame's crop (already the
+// scaled image's), `integer` from the game's own size (crop / frame.scale), so a 3840 by 2160 frame (2x) in a 2560 by 1440 window shows at 1920 by 1080.
+void picture_rectangle(const PresentedFrame& frame, const DisplayConfig& config, u32 window_width, u32 window_height, s32 position[2], s32 size[2]);
+
 class Display {
 public:
     using Overlay = std::function<void()>;  // runs on the display thread between ImGui's NewFrame and Render

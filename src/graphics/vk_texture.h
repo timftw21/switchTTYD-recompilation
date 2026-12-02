@@ -95,7 +95,13 @@ struct VkImageRec {
     VkImageUsageFlags usage = 0;
     u32 nvn_format = 0;
     VkImageType type = VK_IMAGE_TYPE_2D;
+    // The size of the VkImage: with the internal-resolution enhancement (vk_resolution_scale) a texture the game uses as a screen-sized render target is `scale` times its NVN size in each
+    // direction (scaled_texture_scale decides: 1 to 4; always 1 with the enhancement off). Everything of the game's, the NVN texture's size, its regions, its block-linear `layout` and its
+    // level sizes, stays in the game's units.
     u32 width = 1, height = 1, depth = 1, levels = 1, layers = 1;
+    u32 scale = 1;                  // the image is `scale` times the NVN size in x and y (1 to 4)
+    u32 nvn_width = 1, nvn_height = 1;  // the NVN texture's size (width = nvn_width * scale): what the game's regions, viewports, scissors and clears are measured in; level l is max(nvn_width >> l, 1)
+    u64 bytes = 0;                  // the allocation's size (a scaled image's share of the video memory)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     bool cube = false;
     bool initialized = false;       // layout set and contents defined (cleared or uploaded)
@@ -117,7 +123,38 @@ struct VkTexData {
 };
 
 void vk_texture_init();
+// The run's internal resolution factor N (1 to 4; NvnOptions::resolution_scale): 1 is the game as it shipped.
+u32 vk_resolution_scale();
+
+// Which textures the internal-resolution enhancement scales, decided once when an image is made, from the texture's own fields only (a pure function of them). It is the rule (d) of the
+// texture survey (scratchpad r1/survey.md section 3.3) without its first-use condition: a texture the GPU draws into or computes (flags COMPRESSIBLE 0x8, which no asset has, or DISPLAY
+// 0x1, the window's), 2D (target 1), one sample, not pitch-linear, a float, normalized or depth format (no integer, block-compressed or ASTC), at least 64 wide and 16:9 within a texel
+// (|16 h - 9 w| <= 16): the screen-sized render targets, the G-buffer, the lighting images, the half-resolution bloom chain and the window textures, and none of the square shadow maps,
+// probes, blur chains and dummies (all 256, 128, 64, 32 or 8 texels square), nor the 100 by 57 integer tile grid. The four transition masks (1600 by 900 R8 and 800 by 450 RG8, flags
+// 0xc) are in the set: the CPU fills them through CopyBufferToTexture, which goes through a 1x image (vk_scaled_scratch). Returns the factor `n` for a texture in the set, else 1.
+u32 vk_scaled_texture_scale(const NvnTexture& texture, const VkFormatInfo& info, u32 n);
 void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& image, VkDeviceAddress packed_address, const VkBufferImageCopy2& region, bool to_image);
+// ---- transfers between memory and a scaled image ------------------------------------------------------------------------------------------------------
+// Everything that moves texels between memory (a buffer, the pool's block-linear storage, the CPU) and a scaled image goes through a scratch image of the game's own size (1x), of the same
+// format, levels and layers: the data is copied into or out of the scratch image with the game's regions, and the scratch image is blitted to or from the scaled image (a filtered
+// upscale or downscale of the region times the scale). One scratch image per queue and shape is made once and kept (the transition masks are filled 46 times a run); queue == nullptr is the
+// immediate path's (vk_texture_read_region). The scratch image is in VK_IMAGE_LAYOUT_GENERAL after the call (the layout is recorded into `cb` the first time). A depth or stencil format
+// has no such path (vk_copy_depth_stencil works on the image it is given) and stops the run by name, as does a format the device cannot blit.
+VkImage vk_scaled_scratch(VkCommandBuffer cb, VkQueueData* queue, const VkImageRec& img);
+// Records the blit of the region (the game's texels of `layers`' level, `extent` across) between the scratch image and the scaled image: up (scratch to scaled, region times the scale) or down.
+void vk_scaled_transfer_blit(VkCommandBuffer cb, const VkImageRec& img, VkImage scratch, const VkImageSubresourceLayers& layers, VkOffset3D offset, VkExtent3D extent, bool up);
+// What the report's resolution_scale object counts.
+struct VkScaleStats {
+    std::atomic<u64> images_created{0}, images_live{0}, bytes_live{0}, bytes_peak{0};  // scaled images (and their allocations)
+    std::atomic<u64> transfers_up{0}, transfers_down{0};                               // memory -> 1x image -> scaled image, and the way back
+    std::atomic<u64> scratch_images{0}, scratch_bytes{0}, scratch_reused{0};
+    std::atomic<u64> scaled_dispatches{0}, sub_dispatches{0};                          // dispatches that wrote scaled images, and the N * N repetitions they ran as
+    std::atomic<u64> scaled_passes{0};                                                 // rendering scopes into scaled attachments
+};
+VkScaleStats& vk_scale_stats();
+// The resolution_scale object of the run report (vulkan_backend).
+void vk_resolution_scale_report(JsonWriter& json);
+
 VkTexData* vk_texture_attach(NvnTexture& texture);
 void vk_texture_detach(NvnTexture& texture);
 

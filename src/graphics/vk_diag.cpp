@@ -77,6 +77,7 @@ std::string describe(const Note& n) {
     const std::string_view kind(c.kind);
     if (kind == "dispatch") {
         text += std::format(": compute stage {}, {}x{}x{} groups", stage_name(c.stages[0]), c.a, c.b, c.c);
+        if (c.d > 1) text += std::format(", run {} times (the sub-dispatches of the internal resolution scale)", c.d);
     } else if (kind == "capture diff") {
         text += std::format(": capture command {}, texture {}", c.a, c.b);
     } else if (kind.starts_with("texture") || kind.starts_with("copy") || kind.starts_with("clear") || kind.starts_with("fill") || kind.starts_with("update") || kind.starts_with("begin") || kind.starts_with("end")) {  // a transfer: a, b, c, d say what (vk_texture.cpp, vk_queue.cpp)
@@ -329,6 +330,10 @@ size_t format_record_text(char* out, size_t size, u64 seq, u64 present, u32 queu
         text.put_dec(b);
         text.put('x');
         text.put_dec(c);
+        if (d > 1) {  // internal resolution: N * N sub-dispatches of one command, one note
+            text.put(" reps=");
+            text.put_dec(d);
+        }
     } else {
         text.put(" kind=");
         text.put(kind);
@@ -887,7 +892,10 @@ namespace {
 std::string reference_record(u64 seq, u64 present, const VkDiagCommand& command) {
     auto hash = [](const ShaderRow* row) { return row ? row->hash.c_str() : "-"; };
     char text[kCrashRingRecordBytes];
-    if (std::string_view(command.kind) == "dispatch")
+    if (std::string_view(command.kind) == "dispatch" && command.d > 1)
+        std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=dispatch compute=%.12s groups=%ux%ux%u reps=%u", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(present), command.queue,
+                      hash(command.stages[0]), command.a, command.b, command.c, command.d);
+    else if (std::string_view(command.kind) == "dispatch")
         std::snprintf(text, sizeof text, "#%llu present=%llu queue=%u kind=dispatch compute=%.12s groups=%ux%ux%u", static_cast<unsigned long long>(seq), static_cast<unsigned long long>(present), command.queue,
                       hash(command.stages[0]), command.a, command.b, command.c);
     else

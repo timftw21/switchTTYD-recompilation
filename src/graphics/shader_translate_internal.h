@@ -159,6 +159,7 @@ struct Tx {
     u32 interpolated(u32 byte_address, u32 mode, u32 sample_mode, u32 rb_bits);
     u32 imap_value(u32 location, u32 component) const;  // the pixel program header's map of generic inputs: 0 none, 1 constant, 2 perspective, 3 screen-linear
     u32 frag_coord_component(u32 component);            // FragCoord x, y (window origin as the render parameters say), z or w (1/w)
+    u32 frag_coord_raw(u32 component);                  // Vulkan's FragCoord x, y, z or w as the hardware gives it: no resolution division, no y flip
     u32 vertex_output_default = 0;                      // initializer for position and generic output vectors
     u32 clip_count = 0;                                 // the clip distances a vertex stage writes: the highest index + 1 (prepare_outputs)
     void prepare_outputs();                             // sizes and zeroes the clip distance output before the code runs
@@ -176,7 +177,7 @@ struct Tx {
     u32 base_vertex_in = 0, base_instance_in = 0, depth_out = 0, sample_mask_out = 0;
     std::vector<u32> interface_ids;
     u32 render_params = 0;  // the push constant block
-    u32 render_param(u32 index);  // RenderParameters word `index` as a uint (0 alpha function, 1 alpha reference, 2 height, 3 y flip)
+    u32 render_param(u32 index);  // RenderParameters word `index` as a uint (0 alpha function, 1 alpha reference, 2 height, 3 y flip, 6 the run's resolution scale, 7 the pass scale, 10 the sub-dispatch offset)
     std::map<u32, u32> color_out;  // render target -> variable
     u32 io_var(std::map<u32, Io>& table, u32 location, bool input, bool flat, bool noperspective, bool centroid);
     bool pixel_stage() const { return stage.kind == ShaderKind::Pixel; }
@@ -245,6 +246,17 @@ struct Tx {
     u32 image_type(u32 dim, int kind = 0);                   // the sampled image type of descriptor array `dim` (1D, 2D, 2D array, 3D, cube, cube array), float or of an integer kind
     u32 sampled_image_of(u32 dim, u32 handle);               // OpSampledImage from set 0: image `handle & 0xFFFFF` of array `dim`, sampler `handle >> 20`
     u32 image_of(u32 dim, u32 handle);                       // the image alone (fetch, size queries)
+    // Internal resolution scaling (shader_translate.h, RESOLUTION SCALING; shader_translate_tex.cpp). type_table_word: the word of set 0 binding 12 at `index` (a texture id, or kSampledArrayCount + an
+    // image id): bits 0 to 7 the view type, bit 8 says the id's image is scaled. scale_from_word: the scale s of an id whose word is `word`: the run's N when bit 8 is set and N is above 1, else 1 (no
+    // memory read). texture_scale: s for a texture (image false) or an image handle, read from the table only when N is above 1 (at 1x the code before the branch is all that runs), and the
+    // sub-texel offset of the invocation within the scaled texel block (zero unless the stage is a pixel stage drawing into a pass of that scale or a compute stage of a sub-dispatch, and
+    // always zero when `want_sub` is false). All three are u32 ids.
+    struct TexScale {
+        u32 scale = 0, sub_x = 0, sub_y = 0;
+    };
+    u32 type_table_word(u32 index);
+    u32 scale_from_word(u32 word);
+    TexScale texture_scale(u32 handle, bool image, bool want_sub);
     u32 storage_image_of(u32 dim, u32 handle);               // set 0 storage image arrays 7..11 (the id is the handle's low 20 bits; untrusted ids are clamped)
     u32 global_pointer(u32 address64);                       // OpConvertUToPtr to PhysicalStorageBuffer u32
     u32 local_ptr(u32 byte_address);                         // the word of the per-invocation local memory
