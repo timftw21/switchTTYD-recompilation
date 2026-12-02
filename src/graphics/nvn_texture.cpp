@@ -16,6 +16,9 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstring>
+#include <immintrin.h>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -490,12 +493,68 @@ void finalize_descriptor_pool(Context& c) {
     delete pool;
 }
 
-NvnDescriptorPool::Entry& entry_at(Context& c, NvnDescriptorPool& pool, u32 id) {
+u32 checked_id(Context& c, const NvnDescriptorPool& pool, u32 id) {
     if (id >= pool.entries.size()) nvn_unsupported(c, "nvn*PoolRegister*", "a descriptor id beyond the pool's size");
-    return pool.entries[id];
+    return id;
 }
 
+std::mutex g_descriptor_write_lock;  // one registration at a time (writers are rare; readers never take it)
+std::atomic<u64> g_descriptor_read_retries{0};
+
+constexpr size_t kEntryWords = 2 + sizeof(NvnDescriptorPool::Entry::state) / 8;  // object, serial and state, as 64-bit words
+
 }  // namespace
+
+namespace ttyd {
+
+// The entry's words go through std::atomic_ref (relaxed): with the sequence number's fences around them this is the seqlock of nvn_objects.h without a data race.
+void nvn_descriptor_write(NvnDescriptorPool& pool, u32 id, u64 object, u64 serial, const u8* state, size_t bytes) {
+    NvnDescriptorPool::Entry& e = pool.entries[id];
+    u64 words[kEntryWords] = {};
+    words[0] = object;
+    words[1] = serial;
+    if (state) std::memcpy(&words[2], state, std::min(bytes, sizeof e.state));
+    const std::lock_guard lock(g_descriptor_write_lock);
+    std::atomic_ref<u32> sequence(e.sequence);
+    const u32 s = sequence.load(std::memory_order_relaxed);
+    sequence.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);  // the odd number is seen before any word of the new registration
+    std::atomic_ref<u64>(e.object).store(words[0], std::memory_order_relaxed);
+    std::atomic_ref<u64>(e.serial).store(words[1], std::memory_order_relaxed);
+    u64* state_words = reinterpret_cast<u64*>(e.state);
+    for (size_t i = 2; i < kEntryWords; ++i) std::atomic_ref<u64>(state_words[i - 2]).store(words[i], std::memory_order_relaxed);
+    sequence.store(s + 2, std::memory_order_release);
+    pool.generation.fetch_add(1, std::memory_order_release);
+}
+
+NvnDescriptorPool::Entry nvn_descriptor_read(const NvnDescriptorPool& pool, u32 id) {
+    auto& e = const_cast<NvnDescriptorPool::Entry&>(pool.entries[id]);
+    std::atomic_ref<u32> sequence(e.sequence);
+    u64* state_words = reinterpret_cast<u64*>(e.state);
+    NvnDescriptorPool::Entry copy;
+    for (;;) {
+        const u32 before = sequence.load(std::memory_order_acquire);
+        if (!(before & 1)) {
+            copy.object = std::atomic_ref<u64>(e.object).load(std::memory_order_relaxed);
+            copy.serial = std::atomic_ref<u64>(e.serial).load(std::memory_order_relaxed);
+            for (size_t i = 2; i < kEntryWords; ++i) {
+                const u64 word = std::atomic_ref<u64>(state_words[i - 2]).load(std::memory_order_relaxed);
+                std::memcpy(copy.state + (i - 2) * 8, &word, 8);
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);  // the words are read before the number is read again
+            if (sequence.load(std::memory_order_relaxed) == before) {
+                copy.sequence = before;
+                return copy;
+            }
+        }
+        g_descriptor_read_retries.fetch_add(1, std::memory_order_relaxed);
+        _mm_pause();
+    }
+}
+
+u64 nvn_descriptor_read_retries() { return g_descriptor_read_retries.load(std::memory_order_relaxed); }
+
+}  // namespace ttyd
 
 NVN_FN(TexturePoolInitialize) { initialize_descriptor_pool(c, NvnKind::TexturePool); }
 NVN_FN(TexturePoolFinalize) { finalize_descriptor_pool(c); }
@@ -506,12 +565,15 @@ NVN_FN(TexturePoolGetSize) { set_result(c, nvn_object_at<NvnDescriptorPool>(arg(
 // void nvnTexturePoolRegisterTexture(NVNtexturePool*, int id, const NVNtexture*, const NVNtextureView* view) and RegisterImage
 static void register_texture(Context& c) {
     NvnDescriptorPool& pool = *nvn_object_at<NvnDescriptorPool>(arg(c, 0));
-    NvnDescriptorPool::Entry& entry = entry_at(c, pool, arg32(c, 1));
-    entry.object = arg(c, 2);
-    std::memset(entry.state, 0, sizeof entry.state);
-    if (arg(c, 3)) std::memcpy(entry.state, arg_ptr<const u8>(c, 3), 16);  // a texture view is 16 bytes (sdk 0x45eb00)
-    ++pool.generation;
-    if (vk_lifetime_on()) vk_lifetime_texture_registered(pool, arg32(c, 1), arg(c, 2) ? nvn_object_at<NvnTexture>(arg(c, 2)) : nullptr, c.x[30]);  // run --lifetime-check
+    const u32 id = checked_id(c, pool, arg32(c, 1));
+    u64 serial = 0;  // the texture this registration is for (the storage can hold another texture later: the id is stale then)
+    if (arg(c, 2)) {
+        const auto hold = nvn_texture_hold();
+        if (const NvnTexture* t = nvn_texture_live_at_held(arg(c, 2))) serial = t->id;
+    }
+    // a texture view is 16 bytes (sdk 0x45eb00); none: zeros
+    nvn_descriptor_write(pool, id, arg(c, 2), serial, arg(c, 3) ? arg_ptr<const u8>(c, 3) : nullptr, arg(c, 3) ? 16 : 0);
+    if (vk_lifetime_on()) vk_lifetime_texture_registered(pool, id, arg(c, 2) ? nvn_object_at<NvnTexture>(arg(c, 2)) : nullptr, c.x[30]);  // run --lifetime-check
 }
 NVN_FN(TexturePoolRegisterTexture) { register_texture(c); }
 NVN_FN(TexturePoolRegisterImage) { register_texture(c); }
@@ -526,18 +588,12 @@ NVN_FN(SamplerPoolGetSize) { set_result(c, nvn_object_at<NvnDescriptorPool>(arg(
 // builder's 48 bytes at +8, sdk 0x45c710)
 NVN_FN(SamplerPoolRegisterSampler) {
     NvnDescriptorPool& pool = *nvn_object_at<NvnDescriptorPool>(arg(c, 0));
-    NvnDescriptorPool::Entry& entry = entry_at(c, pool, arg32(c, 1));
-    entry.object = arg(c, 2);
-    std::memcpy(entry.state, arg_ptr<const u8>(c, 2) + 8, 48);
-    ++pool.generation;
+    nvn_descriptor_write(pool, checked_id(c, pool, arg32(c, 1)), arg(c, 2), 0, arg_ptr<const u8>(c, 2) + 8, 48);
 }
 // void nvnSamplerPoolRegisterSamplerBuilder(NVNsamplerPool*, int id, const NVNsamplerBuilder*)
 NVN_FN(SamplerPoolRegisterSamplerBuilder) {
     NvnDescriptorPool& pool = *nvn_object_at<NvnDescriptorPool>(arg(c, 0));
-    NvnDescriptorPool::Entry& entry = entry_at(c, pool, arg32(c, 1));
-    entry.object = 0;
-    std::memcpy(entry.state, arg_ptr<const u8>(c, 2), 48);
-    ++pool.generation;
+    nvn_descriptor_write(pool, checked_id(c, pool, arg32(c, 1)), 0, 0, arg_ptr<const u8>(c, 2), 48);
 }
 namespace ttyd {
 void nvn_link_texture() {}

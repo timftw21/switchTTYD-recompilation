@@ -264,6 +264,7 @@ struct Globals {
         std::vector<u32> texture_ids, sampler_ids;
         std::vector<NvnTexture*> textures_used;
         u64 syncs = 0, entries = 0, ns = 0, refreshes = 0, refresh_ns = 0;  // the report
+        u64 stale_skipped = 0;  // registrations the walks skipped: made for a texture whose storage another texture has now (nvn_objects.h)
     } bindless;
 };
 
@@ -465,10 +466,15 @@ Registered registered_texture(DrawState& d, u32 id, const char* what) {
     NvnDescriptorPool* pool = texture_pool_of(d);
     if (!pool) vk_stop("texture", std::format("{} names texture id {} and no texture pool is set (SetTexturePool)", what, id));
     if (id >= pool->entries.size()) vk_stop("texture", std::format("{} names texture id {}, past the pool's {} descriptors", what, id, pool->entries.size()));
-    const NvnDescriptorPool::Entry& entry = pool->entries[id];
+    const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*pool, id);  // one registration whole (a guest thread may be registering this id now)
     if (!entry.object) vk_stop("texture", std::format("{} names texture id {}, which was never registered in the texture pool", what, id));
     NvnTexture* texture = nvn_object_at<NvnTexture>(entry.object);
     if (!texture) vk_stop("texture", std::format("{} names texture id {}, whose texture was finalized", what, id));
+    // The storage holds another texture than the one the id was registered for (nvn_objects.h): its view state describes the old texture, and no view of it fits the new one's image.
+    if (entry.serial && texture->id != entry.serial)
+        vk_stop("texture", std::format("{} names texture id {}, registered for texture #{}; that texture was finalized and texture #{} (NVN format {}, {}x{}, {} levels) now has its storage, and the id was "
+                                       "not registered again",
+                                       what, id, entry.serial, texture->id, texture->format, texture->width, texture->height, texture->levels));
     if (vk_lifetime_on()) vk_lifetime_texture_resolved(*pool, id, *texture, what);  // run --lifetime-check: the entry still names the texture it was registered for
     return registered_entry(entry, texture);
 }
@@ -753,7 +759,8 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     const auto hold = nvn_texture_hold();
     const NvnDescriptorPool* textures = texture_pool_of(d);
     const NvnDescriptorPool* samplers = sampler_pool_of(d);
-    const u64 texture_generation = textures ? textures->generation : 0, sampler_generation = samplers ? samplers->generation : 0;
+    // (read before the walk: a registration during it raises the generation again, and the next draw walks the pools once more)
+    const u64 texture_generation = textures ? textures->generation.load(std::memory_order_acquire) : 0, sampler_generation = samplers ? samplers->generation.load(std::memory_order_acquire) : 0;
     // A texture the game finalized is deleted at once, without a registration that changes the pool's generation: the kept pointers (textures_used) are good only while no
     // texture was finalized since the walk (the fast path below once touched deleted textures at a scene change, and ensure() wrote into freed memory: heap corruption).
     const u64 finalizes = nvn_texture_finalize_count();
@@ -785,10 +792,16 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
         std::sort(pools.begin(), pools.end());
         const u32 count = static_cast<u32>(std::min<size_t>(textures->entries.size(), kSampledCount - 1));
         for (u32 id = 0; id < count; ++id) {
-            const NvnDescriptorPool::Entry& entry = textures->entries[id];
+            const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*textures, id);  // one registration whole: the texture and the view of the same one
             if (!entry.object) continue;
             NvnTexture* t = nvn_texture_live_at_held(entry.object);  // never nvn_object_at: a stale registration's storage can be memory the game freed (a host fault reading it)
             if (!t || !t->pool || !std::binary_search(pools.begin(), pools.end(), static_cast<const NvnPool*>(t->pool))) continue;
+            // A registration made for a texture that is gone, whose storage another texture has now (nvn_objects.h): its view is the old texture's, not this one's. The slot stays as
+            // it was; a draw that binds the id stops (registered_texture).
+            if (entry.serial && t->id != entry.serial) {
+                ++b.stale_skipped;
+                continue;
+            }
             Registered r = registered_entry(entry, t);
             if (!samplable(r)) continue;
             live.push_back(r);
@@ -810,7 +823,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     if (samplers) {
         const u32 count = static_cast<u32>(std::min<size_t>(samplers->entries.size(), kSamplerCount));
         for (u32 id = 0; id < count; ++id) {
-            const NvnDescriptorPool::Entry& entry = samplers->entries[id];
+            const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*samplers, id);
             if (!entry.object && std::all_of(entry.state, entry.state + 48, [](u8 v) { return v == 0; })) continue;  // never registered
             write_sampler_slot(g, q, id, entry);
             b.sampler_ids.push_back(id);
@@ -897,7 +910,7 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
             NvnDescriptorPool* pool = sampler_pool_of(d);
             if (!pool) vk_stop("sampler", std::format("a texture handle names sampler id {} and no sampler pool is set (SetSamplerPool)", sampler_id));
             if (sampler_id >= pool->entries.size()) vk_stop("sampler", std::format("the sampler id {} is past the pool's {} descriptors", sampler_id, pool->entries.size()));
-            write_sampler_slot(g, q, sampler_id, pool->entries[sampler_id]);
+            write_sampler_slot(g, q, sampler_id, nvn_descriptor_read(*pool, sampler_id));
         }
     }
     // the textures: prepared (the render pass ends when one has work to record), then their views written
@@ -1803,7 +1816,7 @@ void note_textures(VkDiagCommand& note, DrawState& d, u32 nvn_stage, const Shade
         const u32 slot = (offset - 0x20) / 8;
         const u32 id = b.texture[slot] & 0xFFFFF;
         if (!(b.texture_bound & (u64{1} << slot)) || id >= pool->entries.size()) continue;
-        const NvnDescriptorPool::Entry& entry = pool->entries[id];
+        const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*pool, id);
         const NvnTexture* texture = entry.object ? nvn_object_at<NvnTexture>(entry.object) : nullptr;
         if (!texture) continue;
         const ViewState v = decode_view_state(entry.state);
@@ -2077,7 +2090,7 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
                     j.field("sampler", sampler_id);
                     if (NvnDescriptorPool* pool = sampler_pool_of(d); pool && sampler_id < pool->entries.size()) {
                         j.key("sampler_state");
-                        sampler_json(j, pool->entries[sampler_id].state);
+                        sampler_json(j, nvn_descriptor_read(*pool, sampler_id).state);
                     }
                 }
                 j.end_object();
@@ -2434,6 +2447,8 @@ void vk_draw_report(JsonWriter& json) {
     json.field("texture_descriptor_writes", n(s.texture_descriptor_writes)).field("descriptor_slots_of_textures_made_again_at_the_same_address", n(s.slots_of_recreated_textures)).field("descriptor_ids_whose_view_class_changed", n(s.descriptor_class_changes)).field("samplers_created", n(s.sampler_creates)).field("bank_sets_allocated", n(s.set_allocations)).field("render_passes_split_for_textures", n(s.render_passes_split_for_textures)).field("descriptor_rewrites_that_waited", n(s.descriptor_waits));
     {
         const Globals& g = globals();
+        json.field("descriptor_reads_retried", nvn_descriptor_read_retries());  // a read of a pool entry that met a registration under way (nvn_objects.h): the race the sequence numbers close
+        json.field("bindless_stale_registrations_skipped", g.bindless.stale_skipped);
         json.field("bindless_pool_walks", g.bindless.syncs).field("bindless_pool_entries_walked", g.bindless.entries).field("bindless_textures_last_walk", static_cast<u64>(g.bindless.texture_ids.size()))
             .field("bindless_walk_ms", static_cast<double>(g.bindless.ns) / 1e6).field("bindless_refreshes", g.bindless.refreshes).field("bindless_refresh_ms", static_cast<double>(g.bindless.refresh_ns) / 1e6);
     }

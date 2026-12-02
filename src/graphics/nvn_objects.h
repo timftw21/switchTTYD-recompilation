@@ -132,6 +132,12 @@ struct NvnWindow : NvnHeader {
 // A texture or sampler descriptor pool: which texture (and a copy of its view state) or sampler (a copy of its 48 bytes of state) the
 // game registered under each id. The console's driver writes hardware descriptors into the pool's memory for this; the capture
 // back end keeps the registration instead.
+//
+// A registration names the storage of an NVNtexture, and the game may finalize that texture and initialize another in the same storage without registering the id again (the id is
+// then stale: on the console its descriptor still describes the old texture). The entry keeps the creation id of the texture it was registered for, so a stale id is told from a
+// current one: the bindless walk made a view of the old registration's format and levels on the new texture's image (a BC5 view of 9 levels on a BC7 image of 6, a 144 Hz validation
+// run, 2026-12-01). Guest threads may register while the recording thread reads: an entry is written and read under its own sequence number (a seqlock: odd while a write is under
+// way), so a reader always gets one registration whole.
 struct NvnDescriptorPool : NvnHeader {
     explicit NvnDescriptorPool(NvnKind kind) : NvnHeader(kind) {}
     NvnPool* pool = nullptr;
@@ -139,11 +145,19 @@ struct NvnDescriptorPool : NvnHeader {
     u32 count = 0;                    // descriptors the pool holds
     struct Entry {
         u64 object = 0;               // the game's NVNtexture or NVNsampler storage
-        u8 state[48] = {};            // the texture view (32 bytes of driver-layout state) or the sampler's 48 bytes at registration
+        u64 serial = 0;               // a texture's: the creation id (NvnTexture::id) of the texture at `object` when it was registered (0: none was alive there)
+        alignas(8) u8 state[48] = {};  // the texture view (32 bytes of driver-layout state) or the sampler's 48 bytes at registration
+        u32 sequence = 0;             // odd while a registration writes the entry (nvn_descriptor_write); only through std::atomic_ref
     };
-    std::vector<Entry> entries;       // by id, sized on first use
-    u64 generation = 0;               // counts the registrations (vk_draw.cpp bind_pools: a draw finds the global arrays as the pool is, or brings them up to it)
+    std::vector<Entry> entries;       // by id, sized once when the pool is initialized (never reallocated)
+    std::atomic<u64> generation{0};   // counts the registrations, raised after the entry is written (vk_draw.cpp bind_pools: a draw finds the global arrays as the pool is, or brings them up to it)
 };
+
+// A registration: the entry's object, its serial and the first `bytes` of its state (the rest zero), then the pool's generation. Any guest thread.
+void nvn_descriptor_write(NvnDescriptorPool& pool, u32 id, u64 object, u64 serial, const u8* state, size_t bytes);
+// One registration whole: a copy of entry `id` (the caller checks the id against entries.size()). Any thread; it never waits for a lock.
+NvnDescriptorPool::Entry nvn_descriptor_read(const NvnDescriptorPool& pool, u32 id);
+u64 nvn_descriptor_read_retries();  // reads that met a registration under way and read again (the report's)
 
 // One shader stage of a program: the code the game gave and a hash of it and of its control section (the identity step 1's BNSH
 // variations are matched by).
