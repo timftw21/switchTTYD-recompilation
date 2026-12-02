@@ -12,6 +12,14 @@ namespace {
 
 constexpr float kTau = 6.28318531f;
 
+ImU32 toward_white(ImU32 c, float t) {
+    auto channel = [&](int shift) {
+        const float v = static_cast<float>((c >> shift) & 0xFFu);
+        return static_cast<ImU32>(v + (255.0f - v) * t + 0.5f) << shift;
+    };
+    return channel(IM_COL32_R_SHIFT) | channel(IM_COL32_G_SHIFT) | channel(IM_COL32_B_SHIFT) | (c & IM_COL32_A_MASK);
+}
+
 ImU32 hsv(float h, float s, float v, float a = 1.0f) {
     float r = 0, g = 0, b = 0;
     ImGui::ColorConvertHSVtoRGB(h - std::floor(h), std::clamp(s, 0.0f, 1.0f), std::clamp(v, 0.0f, 1.0f), r, g, b);
@@ -222,8 +230,10 @@ void tab(ImDrawList* dl, ImVec2 a, ImVec2 b, const Palette& p, float s, bool sel
     shadow(dl, ImVec2(a.x, a.y + 3 * s), ImVec2(b.x, b.y), r, 3 * s, IM_COL32(0, 0, 0, 40));
     dl->AddRectFilled(a, b, fade(p.tab_outline, selected ? 1.0f : 0.8f), r, ImDrawFlags_RoundCornersTop);
     const ImVec2 ia(a.x + 2.5f * s, a.y + 2.5f * s), ib(b.x - 2.5f * s, b.y);
-    gradient_rect(dl, ia, ib, hot ? p.tab_top : p.tab, hot ? p.tab_top : p.tab, r - 2.5f * s, ImDrawFlags_RoundCornersTop);
-    gradient_rect(dl, ia, ImVec2(ib.x, ia.y + (ib.y - ia.y) * 0.45f), p.tab_top, p.tab, r - 2.5f * s, ImDrawFlags_RoundCornersTop);
+    // hovered, the whole tab lights: its body takes the top colour and the shine above it goes nearer white
+    const ImU32 body = hot ? p.tab_top : p.tab, shine = hot ? toward_white(p.tab_top, 0.35f) : p.tab_top;
+    gradient_rect(dl, ia, ib, body, body, r - 2.5f * s, ImDrawFlags_RoundCornersTop);
+    gradient_rect(dl, ia, ImVec2(ib.x, ia.y + (ib.y - ia.y) * 0.45f), shine, body, r - 2.5f * s, ImDrawFlags_RoundCornersTop);
     dl->AddLine(ImVec2(ia.x + r * 0.6f, ia.y + 2 * s), ImVec2(ib.x - r * 0.6f, ia.y + 2 * s), fade(IM_COL32(255, 255, 255, 110)), 2 * s);
 }
 
@@ -337,25 +347,6 @@ void help_box(ImDrawList* dl, ImVec2 a, ImVec2 b, float s) {
     shadow(dl, ImVec2(a.x, a.y + 6 * s), ImVec2(b.x, b.y + 6 * s), r, 8 * s, IM_COL32(0, 0, 0, 50));
     dl->AddRectFilled(a, b, fade(IM_COL32(196, 196, 200, 255)), r);
     gradient_rect(dl, ImVec2(a.x + 2.5f * s, a.y + 2.5f * s), ImVec2(b.x - 2.5f * s, b.y - 2.5f * s), IM_COL32(255, 255, 255, 255), IM_COL32(236, 236, 238, 255), r - 2.5f * s);
-}
-
-void glove(ImDrawList* dl, ImVec2 tip, float s) {
-    const ImU32 ink = fade(IM_COL32(60, 60, 66, 255)), white = fade(IM_COL32(255, 255, 255, 255)), grey = fade(IM_COL32(222, 222, 228, 255));
-    const float t = 1.8f * s;
-    auto box = [&](float x0, float y0, float x1, float y1, float r, ImU32 fill) {
-        const ImVec2 a(tip.x + x0 * s, tip.y + y0 * s), b(tip.x + x1 * s, tip.y + y1 * s);
-        dl->AddRectFilled(a, b, fill, r * s);
-        dl->AddRect(a, b, ink, r * s, 0, t);
-    };
-    dl->AddEllipseFilled(ImVec2(tip.x - 40 * s, tip.y + 3 * s), ImVec2(15 * s, 17 * s), fade(IM_COL32(0, 0, 0, 50)));  // its shadow
-    dl->AddEllipseFilled(ImVec2(tip.x - 44 * s, tip.y), ImVec2(7 * s, 13 * s), grey);  // the cuff
-    dl->AddEllipse(ImVec2(tip.x - 44 * s, tip.y), ImVec2(7 * s, 13 * s), ink, 0.0f, 0, t);
-    box(-40, -12, -16, 14, 9, white);  // the back of the hand
-    box(-24, 1, -10, 8, 3.5f, white);  // the folded fingers
-    box(-25, 7, -12, 14, 3.5f, white);
-    box(-31, -18, -17, -8, 4.5f, white);  // the thumb
-    box(-28, -11, 0, -2, 4.5f, white);    // the pointing finger
-    dl->AddLine(ImVec2(tip.x - 36 * s, tip.y - 4 * s), ImVec2(tip.x - 36 * s, tip.y + 8 * s), ink, t);  // a crease
 }
 
 void gear(ImDrawList* dl, ImVec2 centre, float radius, ImU32 fill, ImU32 outline, float thickness) {

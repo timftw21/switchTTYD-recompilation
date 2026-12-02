@@ -1,6 +1,6 @@
 #pragma once
 // The look of the settings window (settings_ui.cpp, ttyd only): the game's pause menus drawn with Dear ImGui's draw lists. Coloured tabs along the top, a patterned paper panel in the
-// selected tab's colour, capsule buttons with a diamond pattern (brighter when picked), grey value boxes, the pointing glove, a white help box and button hints. Everything is drawn from
+// selected tab's colour, capsule buttons with a diamond pattern (brighter when picked), grey value boxes, an arrow at the picked one, a white help box and button hints. Everything is drawn from
 // shapes (no game textures); the text is the game's own font when it was found (game_font.h). Sizes are pixels: the caller multiplies its design units (a 1280x720 layout) by its
 // scale. Every colour is multiplied by ImGui's style alpha, so a BeginDisabled block fades what it draws.
 
@@ -41,10 +41,11 @@ void pill(ImDrawList* dl, ImVec2 a, ImVec2 b, const Palette& p, float s, bool pi
 void value_box(ImDrawList* dl, ImVec2 a, ImVec2 b, float s, ImU32 edge);
 void round_button(ImDrawList* dl, ImVec2 centre, float radius, const Palette& p, float s, bool picked);
 void help_box(ImDrawList* dl, ImVec2 a, ImVec2 b, float s);
-void glove(ImDrawList* dl, ImVec2 tip, float s);  // pointing right, its fingertip at `tip`
 void gear(ImDrawList* dl, ImVec2 centre, float radius, ImU32 fill, ImU32 outline, float thickness);
 void cross(ImDrawList* dl, ImVec2 centre, float radius, ImU32 colour, float thickness);
-void side_arrow(ImDrawList* dl, ImVec2 centre, float s, bool left, bool hot);  // the big ZL / ZR arrows beside the tabs
+// The big ZL / ZR arrows beside the tabs; smaller, the cursor at the picked setting. Its point is kSideArrowReach * s from `centre`.
+void side_arrow(ImDrawList* dl, ImVec2 centre, float s, bool left, bool hot);
+constexpr float kSideArrowReach = 27.0f + 3.0f * 1.6f;
 void small_arrow(ImDrawList* dl, ImVec2 centre, float size, bool left, ImU32 colour);
 // A button or key glyph (a dark disc for one letter, a rounded key for a word) with its label; returns its width.
 float key_cap(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, std::string_view label);

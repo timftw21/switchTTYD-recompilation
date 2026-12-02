@@ -5,7 +5,7 @@
 // game's controller is released.
 //
 // It looks like the game's pause menus (settings_theme.h, in the game's own font when the game files have it: game_font.h): a coloured tab per page over a patterned paper panel in
-// that colour, the page's settings as capsule buttons with grey value boxes beside them, the pointing glove at the picked one, a white help box saying what it does, and button hints.
+// that colour, the page's settings as capsule buttons with grey value boxes beside them, an arrow at the picked one, a white help box saying what it does, and button hints.
 // Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch, the frame rate, the text speed) and Advanced (the
 // gear tab: diagnostics, the file's notes, the live statistics, Restore all defaults). Each page ends with Restore defaults. A setting the running game reads only at start says so in its
 // help text.
@@ -82,7 +82,7 @@ private:
     RowRects row_rects() const;
     void end_row(const RowRects& r);
     bool focus_here();  // the first row after the window opens or the page changes takes the focus
-    bool pick(const char* help, ImVec2 glove_tip);
+    bool pick(const char* help, ImVec2 cursor_tip, bool small_cursor = false);  // small: an item beside another (a binding's key, its remove button)
     bool row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options);
     bool row_toggle(const char* id, const char* label, const char* help, bool& value);
     void row_text(const char* id, const char* label, const char* help, std::string& value);
@@ -123,7 +123,8 @@ private:
     int page_ = 0;
     bool was_open_ = false, focus_first_ = true, using_pad_ = false;
     bool idle_prev_ = true, close_armed_ = false;
-    ImGuiID hovered_prev_ = 0, hovered_now_ = 0, editing_ = 0, refocus_ = 0, dragging_ = 0;
+    ImGuiID hover_focus_ = 0, hover_focus_next_ = 0;  // the item the mouse moved onto, which takes the focus in the next frame (pick)
+    ImGuiID editing_ = 0, refocus_ = 0, dragging_ = 0;
     bool editing_started_ = false;
     char edit_buffer_[1025] = {};
     int last_nav_source_ = -1;
@@ -134,8 +135,8 @@ private:
     float row_left_ = 0, row_width_ = 0;
     const char* help_ = nullptr;
     const char* last_help_ = nullptr;
-    bool glove_ = false, last_glove_ = false;
-    ImVec2 glove_tip_{}, last_glove_tip_{};
+    bool cursor_ = false, last_cursor_ = false, cursor_small_ = false, last_cursor_small_ = false;
+    ImVec2 cursor_tip_{}, last_cursor_tip_{};
 };
 
 }  // namespace ttyd

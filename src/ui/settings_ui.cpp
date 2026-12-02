@@ -234,14 +234,21 @@ bool SettingsUi::focus_here() {
     return true;
 }
 
-bool SettingsUi::pick(const char* help, ImVec2 glove_tip) {
-    const bool hovered = ImGui::IsItemHovered();
-    if (hovered) hovered_now_ = ImGui::GetItemID();
-    const bool picked = hovered || (hovered_prev_ == 0 && ImGui::IsItemFocused());
+// The picked item is the one with ImGui's navigation focus, whatever moved it there. The mouse moves it too: an item the mouse moves onto (or that the wheel scrolls
+// under it) takes the focus at its turn in the next frame, so no frame shows two picked items, and the focus stays on the last item the mouse touched, as the
+// game's cursor stays where it was left. A mouse resting still never takes the focus back from the keyboard or the gamepad.
+bool SettingsUi::pick(const char* help, ImVec2 cursor_tip, bool small_cursor) {
+    const ImGuiID id = ImGui::GetItemID();
+    if (hover_focus_ == id) ImGui::SetFocusID(id, ImGui::GetCurrentWindow());
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool mouse_moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0 || io.MouseWheel != 0;
+    if (mouse_moved && ImGui::IsItemHovered() && !ImGui::IsItemFocused()) hover_focus_next_ = id;
+    const bool picked = hover_focus_ ? hover_focus_ == id : ImGui::IsItemFocused();
     if (picked) {
         help_ = help;
-        glove_ = true;
-        glove_tip_ = glove_tip;
+        cursor_ = true;
+        cursor_tip_ = cursor_tip;
+        cursor_small_ = small_cursor;
     }
     return picked;
 }
@@ -363,8 +370,9 @@ void SettingsUi::row_text(const char* id, const char* label, const char* help, s
     bool picked = true;
     if (editing_ == me) {
         help_ = help;
-        glove_ = true;
-        glove_tip_ = ImVec2(r.pill_a.x - 4 * s, (r.pill_a.y + r.pill_b.y) * 0.5f);
+        cursor_ = true;
+        cursor_tip_ = ImVec2(r.pill_a.x - 4 * s, (r.pill_a.y + r.pill_b.y) * 0.5f);
+        cursor_small_ = false;
         theme::pill(dl, r.pill_a, r.pill_b, pal_, s, true);
         theme::value_box(dl, r.box_a, r.box_b, s, pal_.pick_edge);
         push_font(kTextValue * s);
@@ -631,8 +639,8 @@ void SettingsUi::bindings(const char* title, std::vector<BindingEntry>& list, bo
         BindingEntry& b = list[static_cast<size_t>(i)];
         const bool this_row = capture_active_.load() && capture_gamepad_ == gamepad && capture_row_ == i;
         RowRects r = row_rects();
-        r.box_b.x -= 58 * s;
-        const ImVec2 x_centre(r.box_b.x + 34 * s, (r.box_a.y + r.box_b.y) * 0.5f);
+        r.box_b.x -= 72 * s;  // room for the remove button, and for a small cursor before it
+        const ImVec2 x_centre(r.box_b.x + 48 * s, (r.box_a.y + r.box_b.y) * 0.5f);
         const float x_radius = 21 * s;
         const float mid = (r.pill_a.y + r.pill_b.y) * 0.5f;
 
@@ -644,10 +652,10 @@ void SettingsUi::bindings(const char* title, std::vector<BindingEntry>& list, bo
         const bool source_pressed = ImGui::InvisibleButton("source", ImVec2(r.box_b.x - r.box_a.x, r.box_b.y - r.box_a.y), ImGuiButtonFlags_EnableNav);
         const bool source_picked = pick(this_row ? "Press the key, button or stick direction to use. Escape cancels; choosing it again cancels too."
                                                  : "Your key or button for it. Choose it to rebind: the next one you press takes its place (Escape cancels).",
-                                        ImVec2(r.box_a.x - 2 * s, mid));
+                                        ImVec2(r.box_a.x - 2 * s, mid), true);
         ImGui::SetCursorScreenPos(ImVec2(x_centre.x - x_radius, x_centre.y - x_radius));
         const bool remove_pressed = ImGui::InvisibleButton("remove", ImVec2(2 * x_radius, 2 * x_radius), ImGuiButtonFlags_EnableNav);
-        const bool remove_picked = pick(list.size() > 1 ? "Removes this binding." : "The last binding stays: rebind it instead.", ImVec2(x_centre.x - x_radius - 2 * s, mid));
+        const bool remove_picked = pick(list.size() > 1 ? "Removes this binding." : "The last binding stays: rebind it instead.", ImVec2(x_centre.x - x_radius - 2 * s, mid), true);
 
         if (target_pressed) ImGui::OpenPopup("targets");
         int target = std::max(0, target_index(b.target));
@@ -788,8 +796,8 @@ void SettingsUi::set_page(int page) {
     focus_first_ = true;
     editing_ = 0;
     dragging_ = 0;
-    hovered_prev_ = 0;
-    last_glove_ = false;
+    hover_focus_ = hover_focus_next_ = 0;
+    last_cursor_ = false;
 }
 
 void SettingsUi::draw_chrome(ImDrawList* dl) {
@@ -902,8 +910,8 @@ void SettingsUi::draw_window() {
         close_armed_ = false;
         editing_ = 0;
         dragging_ = 0;
-        hovered_prev_ = 0;
-        last_glove_ = false;
+        hover_focus_ = hover_focus_next_ = 0;
+        last_cursor_ = false;
         using_pad_ = (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
     }
     if (const int wanted = std::exchange(open_page_, -1); wanted >= 0 && wanted < kPageCount) set_page(wanted);
@@ -943,7 +951,7 @@ void SettingsUi::draw_window() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, kRowGap * s));
-    ImGui::PushStyleColor(ImGuiCol_NavCursor, IM_COL32(0, 0, 0, 0));  // the glove and the bright button are the cursor
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, IM_COL32(0, 0, 0, 0));  // the arrow and the bright button are the cursor
     if (ImGui::Begin("##settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                                 ImGuiWindowFlags_NoScrollWithMouse)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -959,8 +967,7 @@ void SettingsUi::draw_window() {
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, pal_.pick);
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, pal_.pick_edge);
         help_ = nullptr;
-        glove_ = false;
-        hovered_now_ = 0;
+        cursor_ = false;
         ImGui::PushID(page_);
         // flattened into the window's navigation: otherwise the list is itself one item of the window, the cursor lands on the whole list and Down only scrolls it
         if (ImGui::BeginChild("rows", ImVec2((kRowsX1 - kRowsX0) * s, (kRowsY1 - kRowsY0) * s), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground)) {
@@ -977,27 +984,29 @@ void SettingsUi::draw_window() {
             default: page_advanced(); break;
             }
             ImGui::Dummy(ImVec2(1.0f, 4 * s));  // room for the last button's shadow when the list scrolls to its end
-            // a frame without a picked row (the mouse just left one) keeps the last: the glove does not blink
-            if (!glove_ && last_glove_) {
-                glove_ = true;
-                glove_tip_ = last_glove_tip_;
+            // a frame without a picked item (the focus between two items) keeps the last: the cursor does not blink
+            if (!cursor_ && last_cursor_) {
+                cursor_ = true;
+                cursor_tip_ = last_cursor_tip_;
+                cursor_small_ = last_cursor_small_;
                 help_ = last_help_;
-                last_glove_ = false;
+                last_cursor_ = false;
             } else {
-                last_glove_ = glove_;
-                last_glove_tip_ = glove_tip_;
+                last_cursor_ = cursor_;
+                last_cursor_tip_ = cursor_tip_;
+                last_cursor_small_ = cursor_small_;
                 last_help_ = help_;
             }
-            if (glove_) {
-                const float bob = 4.0f * s * (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 7.0f));
-                theme::glove(ImGui::GetWindowDrawList(), ImVec2(glove_tip_.x - bob, glove_tip_.y), s);
+            if (cursor_) {  // the page arrow, smaller, pointing at the picked item from its left and bobbing towards it
+                const float k = (cursor_small_ ? 0.42f : 0.6f) * s, bob = 4.0f * s * (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 7.0f));
+                theme::side_arrow(ImGui::GetWindowDrawList(), ImVec2(cursor_tip_.x - theme::kSideArrowReach * k - bob, cursor_tip_.y), k, false, true);
             }
         }
         ImGui::EndChild();
         ImGui::PopID();
         ImGui::PopStyleColor(4);
         ImGui::PopStyleVar(2);
-        hovered_prev_ = hovered_now_;
+        hover_focus_ = std::exchange(hover_focus_next_, 0);
         draw_help(dl);
     }
     ImGui::End();

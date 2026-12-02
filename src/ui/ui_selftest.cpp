@@ -97,6 +97,22 @@ int ui_selftest(JsonWriter& result) {
                                                                                           second_window == first_window,
               std::format("first {:08x} in {}, then {:08x} in {}", first, first_window, g.NavId, second_window));
     }
+    {  // the mouse picks the row it moves onto (Display's second, at 1280x720), and the row stays picked when the mouse leaves the list
+        ImGuiContext& g = *ImGui::GetCurrentContext();
+        ui.open_page(1);
+        io.AddMousePosEvent(20, 400);  // a first position: ImGui gives no movement for it
+        for (int i = 0; i < 3; ++i) frame();
+        const ImGuiID first = g.NavId;
+        io.AddMousePosEvent(300, 256);
+        frame();
+        frame();
+        const ImGuiID hovered = g.NavId;
+        io.AddMousePosEvent(20, 400);
+        frame();
+        frame();
+        check("the mouse picks the row it moves onto, and it stays picked after the mouse leaves", first != 0 && hovered != 0 && hovered != first && g.NavId == hovered,
+              std::format("first {:08x}, under the mouse {:08x}, after it left {:08x}", first, hovered, g.NavId));
+    }
     Settings taken;
     check("looking at the pages changes nothing", !ui.take_changes(taken) && taken == settings);
     ui.set_open(false);
