@@ -425,6 +425,7 @@ void Display::init_imgui() {
     style.ScaleAllSizes(scale);
     style.FontScaleDpi = scale;
     style.WindowRounding = 4.0f;
+    if (overlay_setup_) overlay_setup_();
     ImGui_ImplSDL3_InitForVulkan(window_);
     ImGui_ImplVulkan_InitInfo init{};
     init.ApiVersion = VK_API_VERSION_1_3;

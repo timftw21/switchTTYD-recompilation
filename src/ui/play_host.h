@@ -47,6 +47,7 @@ public:
     bool set_script(const fs::path& path, std::string& error);
     // Where the debug captures go (data/local/debug).
     void set_debug_root(fs::path root) { debug_root_ = std::move(root); }
+    void set_romfs_root(fs::path root) { romfs_root_ = std::move(root); }  // where the settings window finds the game's font
 
     // PlayHost
     std::vector<std::string> instance_extensions() override;
@@ -72,6 +73,7 @@ private:
     std::string capture_context() const;
     void update_toasts();
     fs::path debug_root_ = "data/local/debug";
+    fs::path romfs_root_ = "data/local/romfs";
     double script_probe_[2] = {-1, -1};  // a script's probe for its `debug frame` step
     std::string capture_note_;  // the last answer to a request (shown with the toasts for a few seconds)
     std::chrono::steady_clock::time_point capture_note_until_{}, last_toasts_{};

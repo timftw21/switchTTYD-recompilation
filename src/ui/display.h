@@ -67,6 +67,7 @@ public:
     // From the main thread, once the Vulkan device exists: the surface, the swap chain and the pipeline of display_blit.comp. False with the reason.
     bool create(const DisplayConfig& config, std::string& error);
     void set_overlay(Overlay overlay) { overlay_ = std::move(overlay); }  // before start
+    void set_overlay_setup(Overlay setup) { overlay_setup_ = std::move(setup); }  // before start: runs once on the overlay's new ImGui context (its fonts)
     // Sets the hook and starts the thread (which sets up the overlay's ImGui context). stop() ends the thread, clears the hook and releases every texture the game was kept from.
     void start();
     // Callable from any thread, whatever locks it holds, and never waits more than three seconds. False when the thread did not end in time (or the caller is the thread itself).
@@ -107,7 +108,7 @@ private:
     void rectangle(const PresentedFrame& frame, s32 out_position[2], s32 out_size[2]) const;
 
     SDL_Window* window_;
-    Overlay overlay_;
+    Overlay overlay_, overlay_setup_;
     DisplayConfig config_;
     mutable std::mutex config_lock_;
     std::atomic<bool> config_dirty_{true};

@@ -11,6 +11,7 @@
 #include "graphics/vk_framecap.h"
 #include "system/platform_state.h"
 #include "system/text_speed.h"
+#include "ui/game_font.h"
 
 namespace ttyd {
 
@@ -138,6 +139,11 @@ void PlayHostImpl::graphics_ready() {
     std::string error;
     if (!display_->create({settings_.display.scaling, settings_.display.filter, settings_.display.vsync}, error)) fail("the window's picture: {}", error);
     ui_ = std::make_unique<SettingsUi>(settings_, supported_languages_, AudioOutput::playback_devices(), notes_);
+    std::string font_error;
+    std::vector<u8> font = load_game_ui_font(romfs_root_, font_error);  // the pause menus' typeface, for the settings window
+    if (font.empty()) std::println(stderr, "play: the settings window uses ImGui's own font ({})", font_error);
+    ui_->set_font_data(std::move(font));
+    display_->set_overlay_setup([ui = ui_.get()] { ui->setup_fonts(); });
     display_->set_overlay([ui = ui_.get()] { ui->draw(); });
     display_->start();  // sets the hook: from here every flip of the game's window reaches the display thread
 }

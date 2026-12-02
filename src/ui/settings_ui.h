@@ -1,28 +1,40 @@
 #pragma once
 // The settings window (DESIGN.txt section 8, step 5; ttyd only): a Dear ImGui overlay over the settings model (src/system/settings.h). It runs on the display thread (display.h) between
 // ImGui's NewFrame and Render, so it only edits the model's working copy and says what changed; the main thread takes the changes (take_changes), applies them (window size,
-// fullscreen, volume, display options) and saves the file. Keyboard, mouse and gamepad navigation come from ImGui's own (arrow keys and Tab, the mouse, the D-pad and face buttons);
-// the overlay is opened and closed with F1 or the gamepad's Guide button (the host's event loop), and while it is open the game's controller is released.
+// fullscreen, volume, display options) and saves the file. The overlay is opened and closed with F1 or the gamepad's Guide button (the host's event loop), and while it is open the
+// game's controller is released.
 //
-// Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch, the frame rate) and Advanced (diagnostics, the file's notes, the
-// live statistics). Each page has Restore defaults, and the footer has Restore all defaults. A setting that the running game reads only at start (game files, console mode and
-// language, the validation layer) says so beside it.
+// It looks like the game's pause menus (settings_theme.h, in the game's own font when the game files have it: game_font.h): a coloured tab per page over a patterned paper panel in
+// that colour, the page's settings as capsule buttons with grey value boxes beside them, the pointing glove at the picked one, a white help box saying what it does, and button hints.
+// Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch, the frame rate, the text speed) and Advanced (the
+// gear tab: diagnostics, the file's notes, the live statistics, Restore all defaults). Each page ends with Restore defaults. A setting the running game reads only at start says so in its
+// help text.
 //
-// Rebinding: "Rebind" asks the host for the next key, gamepad button or axis (the host's event loop, which sees SDL's names, answers with deliver_capture); Escape cancels.
+// Navigation: the mouse; the arrow keys or the D-pad move between settings, Left and Right change the picked one, Enter or A chooses (opens a list, edits a folder, starts a rebinding);
+// Q and E, Page Up and Page Down, or the shoulder buttons (L, R, ZL, ZR) change the page; Escape or B closes the window (on release, so the game never sees the press).
+//
+// Rebinding: choosing a binding's key asks the host for the next key, gamepad button or axis (the host's event loop, which sees SDL's names, answers with deliver_capture); Escape cancels.
 
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "system/settings.h"
+#include "ui/settings_theme.h"
 
 namespace ttyd {
 
 class SettingsUi {
 public:
     SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes);
+
+    // The main thread, before the overlay starts: the game's font (load_game_ui_font), handed to ImGui by setup_fonts. Without it the window uses ImGui's own font.
+    void set_font_data(std::vector<u8> font) { font_data_ = std::move(font); }
+    // Right after the overlay's ImGui context is made (Display::init_imgui): ImGui's own font first (the statistics and the toasts), then the game's.
+    void setup_fonts();
 
     // The display thread.
     void draw();
@@ -37,7 +49,7 @@ public:
     bool capturing() const { return capture_active_.load(std::memory_order_relaxed); }
     void deliver_capture(const std::string& source);  // "key:W", "pad:south", "axis:leftx-"; an empty string cancels
     // The scripted session (`ttyd --script`, a test aid): `edit` changes the working copy as a widget would and the change is taken like one; `script_capture` starts the rebinding
-    // of the keyboard binding with `target` (the first one) as the Rebind button does, so that the host's capture path and the UI's answer to it run for real. False when there is none.
+    // of the keyboard binding with `target` (the first one) as choosing its key does, so that the host's capture path and the UI's answer to it run for real. False when there is none.
     void script_edit(const std::function<void(Settings&)>& edit);
     bool script_capture(const std::string& target, bool gamepad);
     // The settings as they are now, and whether the player changed anything since the last call (the host applies and saves them).
@@ -47,9 +59,18 @@ public:
     void set_diagnostics(std::vector<std::string> lines);
     // Short notices shown over the picture whether or not the window is open (the debug captures' progress: F9, F10).
     void set_toasts(std::vector<std::string> lines);
-    // The player pressed "Close" or the host asked to: whether a window-size or fullscreen change is waiting is the host's to see in take_changes.
 
 private:
+    struct RowRects {
+        ImVec2 pill_a, pill_b, box_a, box_b;
+    };
+
+    // the window
+    void draw_window();
+    void set_page(int page);
+    void draw_chrome(ImDrawList* dl);  // tabs, arrows, panel, title, hint bar
+    void draw_help(ImDrawList* dl);
+    // the pages
     void page_game();
     void page_display();
     void page_console();
@@ -57,8 +78,23 @@ private:
     void page_controls();
     void page_enhancements();
     void page_advanced();
-    void restore_button(const char* section);
-    void bindings_table(const char* title, std::vector<BindingEntry>& list, bool gamepad);
+    // the rows of a page, top to bottom
+    RowRects row_rects() const;
+    void end_row(const RowRects& r);
+    bool focus_here();  // the first row after the window opens or the page changes takes the focus
+    bool pick(const char* help, ImVec2 glove_tip);
+    bool row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options);
+    bool row_toggle(const char* id, const char* label, const char* help, bool& value);
+    void row_text(const char* id, const char* label, const char* help, std::string& value);
+    bool row_volume(const char* id, const char* label, const char* help, float& volume);
+    bool row_button(const char* id, const char* label, const char* help, float width = 420.0f);
+    void row_section(const char* label);
+    void row_lines(const std::vector<std::string>& lines, const char* empty);
+    void row_restore(const char* section);
+    void bindings(const char* title, std::vector<BindingEntry>& list, bool gamepad);
+    bool list_popup(const char* id, ImVec2 at, float width, int& index, std::span<const std::string> options);
+    bool small_pill(const char* id, const char* label, ImVec2 size);
+    void push_font(float pixels);
     void mark_changed() { changed_ = true; }
 
     mutable std::mutex lock_;
@@ -66,20 +102,40 @@ private:
     u32 started_frame_rate_;  // the frame rate in effect when the game started (the setting is read at start: a different one needs a restart)
     u32 supported_languages_;
     std::vector<std::string> languages_, devices_;
+    std::vector<std::string> language_labels_, device_labels_, frame_rate_labels_;
     std::vector<SettingsNote> notes_;
     std::vector<std::string> diagnostics_;
     std::vector<std::string> toasts_;
     bool changed_ = false;
     std::atomic<bool> open_{false};
+    int open_page_ = -1;
     // the rebinding in progress
     std::atomic<bool> capture_active_{false};
     bool capture_gamepad_ = false;
     int capture_row_ = -1;
     std::string capture_result_;
     bool capture_has_result_ = false;
-    // a window size being typed (applied with its button)
-    int pending_width_ = 0, pending_height_ = 0;
-    int open_page_ = -1;
+
+    // the font
+    std::vector<u8> font_data_;
+    ImFont* font_ = nullptr;  // the game's, once setup_fonts added it
+    // the window's state between frames
+    int page_ = 0;
+    bool was_open_ = false, focus_first_ = true, using_pad_ = false;
+    bool idle_prev_ = true, close_armed_ = false;
+    ImGuiID hovered_prev_ = 0, hovered_now_ = 0, editing_ = 0, refocus_ = 0, dragging_ = 0;
+    bool editing_started_ = false;
+    char edit_buffer_[1025] = {};
+    int last_nav_source_ = -1;
+    // this frame's look and what the rows found
+    ImFont* f_ = nullptr;
+    float s_ = 1.0f;
+    theme::Palette pal_{};
+    float row_left_ = 0, row_width_ = 0;
+    const char* help_ = nullptr;
+    const char* last_help_ = nullptr;
+    bool glove_ = false, last_glove_ = false;
+    ImVec2 glove_tip_{}, last_glove_tip_{};
 };
 
 }  // namespace ttyd

@@ -1,10 +1,12 @@
 #include "ui/ui_selftest.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <format>
 #include <string>
 
+#include "ui/game_font.h"
 #include "ui/settings_ui.h"
 
 namespace ttyd {
@@ -18,6 +20,14 @@ int ui_selftest(JsonWriter& result) {
         result.end_object();
         if (!ok) ++failures;
     };
+
+    {  // the game's font file: an sfnt behind a header, XORed word by word (game_font.h)
+        const std::vector<u8> sfnt = {'O', 'T', 'T', 'O', 0, 1, 2, 3, 0xF0, 0x0D, 0xBE, 0xEF, 9, 8, 7, 6};
+        std::vector<u8> file = encode_nintendo_font(sfnt, 0x49621806u);
+        const bool decoded = decode_nintendo_font(file) == sfnt;
+        file[5] ^= 1;  // a size that does not match the file
+        check("the game's font format decodes, and a damaged header is refused", decoded && decode_nintendo_font(file).empty() && decode_nintendo_font(sfnt).empty());
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -71,6 +81,22 @@ int ui_selftest(JsonWriter& result) {
         drawn += std::format("{}{}", page ? "," : "", vertices);
     }
     check("the open window draws on each of its seven pages", every_page, "vertices per page: " + drawn);
+    {  // the keyboard and the gamepad start on the page's first setting, and Down moves to the next one inside the list
+        ImGuiContext& g = *ImGui::GetCurrentContext();
+        ui.open_page(1);
+        for (int i = 0; i < 3; ++i) frame();
+        const ImGuiID first = g.NavId;
+        const std::string first_window = g.NavWindow ? g.NavWindow->Name : "(none)";
+        io.AddKeyEvent(ImGuiKey_DownArrow, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_DownArrow, false);
+        frame();
+        frame();
+        const std::string second_window = g.NavWindow ? g.NavWindow->Name : "(none)";
+        check("the first setting is picked when a page opens, and Down picks the next", first != 0 && g.NavId != 0 && g.NavId != first && first_window.find("rows") != std::string::npos &&
+                                                                                          second_window == first_window,
+              std::format("first {:08x} in {}, then {:08x} in {}", first, first_window, g.NavId, second_window));
+    }
     Settings taken;
     check("looking at the pages changes nothing", !ui.take_changes(taken) && taken == settings);
     ui.set_open(false);
