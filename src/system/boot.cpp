@@ -38,6 +38,7 @@
 #include "graphics/frame_rate.h"
 #include "graphics/nvn.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_framecap.h"
 #include "graphics/vk_survey.h"
 #include "system/bindings.h"
@@ -445,6 +446,9 @@ struct Ending {
 // (run_step_begins), so that one script plays at every rate.
 void run_presented(u64 presents) {
     if (!frame_rate_on()) input_script_after_present(presents);
+    // run --anisotropic-filtering-at: the level is set after the present, through the call ttyd's play host makes when the settings change (so the present's own work, and its screenshot, are at the old one)
+    for (const auto& [present, level] : g_run.options.anisotropic_filtering_at)
+        if (present == presents) vk_set_anisotropic_filtering(level);
 }
 
 // The game's step `step` (1 is the first, and its state was set before the guest started) is about to run: the controller takes the state the script has for it.
@@ -618,6 +622,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.breadcrumbs = options.breadcrumbs;
         nvn.flip_queue = options.flip_queue;
         nvn.resolution_scale = std::clamp<u32>(options.resolution_scale, 1, 4);
+        nvn.anisotropic_filtering = options.anisotropic_filtering;
         nvn.fake_display_ms = options.fake_display_ms;
         nvn.gpu_frame_timing = options.gpu_frame_timing;
         nvn.check_recording = options.check_recording;

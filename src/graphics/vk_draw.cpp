@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <format>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <type_traits>
 #include <unordered_map>
@@ -128,6 +130,33 @@ void note_value(StateField field, u32 value) {
         }
     }
     bump(s.values_dropped);
+}
+
+// ---- the anisotropic-filtering enhancement (the rule is nvn::effective_anisotropy, nvn_enums.h) ----------------------------------------------------------------------------
+
+// The level in effect: 0 (the game's own anisotropy everywhere), or 2 to 16. One value for the whole process: the run's start sets it (NvnOptions::anisotropic_filtering), and
+// ttyd's play host sets it again when the settings change (vk_set_anisotropic_filtering), from its own thread while the game records. The recording reads it once a draw and once a
+// walk of the pools, and what it was made for is kept with each sampler slot (SamplerSlot::level), so a change is seen by the next draw that binds a sampler and costs nothing before.
+std::atomic<u32> g_anisotropic_level{0};
+
+// What the report's anisotropic_filtering object counts.
+struct AnisotropyStats {
+    struct State {
+        float asked = 0.0f;
+        bool qualifies = false, raised = false;
+    };
+    std::mutex lock;                        // the map below: written when a sampler is created (a few dozen times a run), read by the report
+    std::unordered_map<u64, State> states;  // the game's sampler states made into samplers, by a hash of their 48 bytes: the same state made at two levels is one entry (raised: at any level)
+    std::atomic<u64> level_changes{0};      // calls of vk_set_anisotropic_filtering that changed the level
+    // the sampler slots a draw or a walk met written at another level than the one in effect: those whose sampler had to change (the descriptor was rewritten, after waiting for the GPU
+    // to be past the old one's last use) and those that held the right sampler anyway (a state that does not qualify, or one the game's own value or the old level already gave)
+    u64 slots_rewritten_for_a_level_change = 0, slots_kept_through_a_level_change = 0;
+    u64 rewrite_ns_for_a_level_change = 0;  // the time those rewrites took in all (the wait for the GPU to be past the old sampler included): what a change of the level costs the recording thread
+    u32 level_at_start = 0;
+};
+AnisotropyStats& aniso_stats() {
+    static AnisotropyStats* s = new AnisotropyStats();
+    return *s;
 }
 
 // ---- the global descriptor set, the sampler cache and the per-slot resources ---------------------------------------------------------
@@ -324,6 +353,7 @@ struct SamplerSlot {
     u64 used_value = 0;
     u32 used_queue = 0;
     u32 pool_id = 0, sequence = 0;  // the sampler pool and the sequence number of the entry the slot was last written from (0: not from one): the same pair names the same state
+    u32 level = 0;                  // the anisotropic-filtering level (vk_anisotropic_filtering) the slot was last written or checked at: the pair above names the same state, but the sampler under it is for this level only
 };
 
 struct Globals {
@@ -346,6 +376,7 @@ struct Globals {
         const NvnDescriptorPool* samplers = nullptr;
         u64 texture_generation = 0, sampler_generation = 0, value = 0, slot_writes = 0, finalizes = 0;
         u32 queue = ~0u;
+        u32 level = 0;  // the anisotropic-filtering level the sampler slots were made for (a change of it is a change of the pools: the walk makes them again)
         std::vector<u32> texture_ids, sampler_ids;
         std::vector<NvnTexture*> textures_used;
         std::vector<const std::atomic<u64>*> clean_epochs;  // by texture used: its VkTexData::clean_epoch (a texture whose is the epoch now has nothing to prepare)
@@ -532,6 +563,29 @@ u64 hash_bytes(const void* data, u64 size, u64 seed = 0xcbf29ce484222325ull) {
     return h;
 }
 
+// The seed of a hash that names a sampler (the cache's key, a slot's key) for the sampler `a` describes: the plain seed for the sampler the game's state makes, so that nothing changes
+// at level 0, and one that names the raised value otherwise (the same state raised to 4 and to 8 are two samplers, and neither is the game's).
+u64 anisotropy_seed(u64 seed, const nvn::SamplerAnisotropy& a) { return a.raised ? seed ^ ((u64{std::bit_cast<u32>(a.effective)} + 1) << 8) : seed; }
+
+// The device's limit the enhancement clamps its level to (read, not assumed: 16 on the NVIDIA device this was made on).
+float device_max_anisotropy() { return vk().properties.limits.maxSamplerAnisotropy; }
+
+// The key of a sampler slot: the entry's 48 bytes of state, whether it names an object, and the sampler it makes at `level` (a raised sampler is another sampler).
+u64 sampler_slot_key(const NvnDescriptorPool::Entry& entry, u32 level) {
+    return hash_bytes(entry.state, 48, anisotropy_seed(entry.object ? 1 : 2, nvn::effective_anisotropy(entry.state, level, device_max_anisotropy())));
+}
+
+// What the report says about one sampler state made into a sampler (the plain sampler of a handle with no state is not one of the game's).
+void note_anisotropy(const u8* state, const nvn::SamplerAnisotropy& a) {
+    if (std::all_of(state, state + 48, [](u8 v) { return v == 0; })) return;
+    AnisotropyStats& s = aniso_stats();
+    std::lock_guard lock(s.lock);
+    AnisotropyStats::State& rec = s.states[hash_bytes(state, 48)];
+    rec.asked = a.asked;
+    rec.qualifies = a.qualifies;
+    rec.raised |= a.raised;
+}
+
 NvnDescriptorPool* texture_pool_of(DrawState& d) { return d.texture_pool ? nvn_object_at<NvnDescriptorPool>(d.texture_pool) : nullptr; }
 NvnDescriptorPool* sampler_pool_of(DrawState& d) { return d.sampler_pool ? nvn_object_at<NvnDescriptorPool>(d.sampler_pool) : nullptr; }
 
@@ -637,8 +691,13 @@ Registered registered_texture(DrawState& d, u32 id, const char* what) {
 
 VkFormat sampled_format(const Registered& r) { return r.sampled; }
 
-VkSampler sampler_for(Globals& g, const u8* state) {
-    const u64 key = hash_bytes(state, 48);
+// The sampler for an NVN sampler state at an anisotropic-filtering level. The cache is keyed by the state and by the anisotropy the sampler is made with (anisotropy_seed): at level 0 and
+// for every state the enhancement does not raise that is the state alone, and a raised state has one sampler per value it is raised to. Samplers are kept for the run: there are a few
+// dozen states and at most five values (the game's own, 2, 4, 8, 16), far under the device's maxSamplerAllocationCount, and a sampler that stays in the cache is never one the GPU
+// may still be using when a descriptor goes back to it.
+VkSampler sampler_for(Globals& g, const u8* state, u32 level) {
+    const nvn::SamplerAnisotropy anisotropy = nvn::effective_anisotropy(state, level, device_max_anisotropy());
+    const u64 key = hash_bytes(state, 48, anisotropy_seed(0xcbf29ce484222325ull, anisotropy));
     if (const auto it = g.sampler_cache.find(key); it != g.sampler_cache.end()) return it->second;
     auto word = [&](u32 offset) {
         u32 v;
@@ -674,6 +733,11 @@ VkSampler sampler_for(Globals& g, const u8* state) {
     const float aniso = real(20);
     info.anisotropyEnable = aniso > 1.0f ? VK_TRUE : VK_FALSE;
     info.maxAnisotropy = std::max(aniso, 1.0f);
+    if (anisotropy.raised) {  // the enhancement (nvn_enums.h effective_anisotropy): only ever above the game's own value, and never at level 0
+        info.anisotropyEnable = VK_TRUE;
+        info.maxAnisotropy = anisotropy.effective;
+    }
+    note_anisotropy(state, anisotropy);
     const u32 compare_mode = (modes >> 24) & 3, compare_func = modes >> 26;
     if (compare_mode == 1) {
         info.compareEnable = VK_TRUE;
@@ -776,29 +840,38 @@ void write_texture_slot(Globals& g, VkQueueData& q, TexSlot& slot, u32 id, const
 }
 
 // Makes a sampler slot hold the sampler a sampler-pool entry describes, and stamps it with the open command buffer.
-void write_sampler_slot(Globals& g, VkQueueData& q, u32 sampler_id, const NvnDescriptorPool::Entry& entry, u32 pool_id) {
-    const u64 key = hash_bytes(entry.state, 48, entry.object ? 1 : 2);
+// `level` is the anisotropic-filtering level (vk_anisotropic_filtering) the caller read: the key and the sampler are for that level, and the slot remembers it. A slot whose state the
+// level does not change (a state that does not qualify, or one the old level and the new give the same sampler) keeps its descriptor and only learns the level; one whose sampler
+// differs is rewritten as any other change under an id is: after the GPU is past the old sampler's last use (settle_entry), the old sampler staying in the cache.
+void write_sampler_slot(Globals& g, VkQueueData& q, u32 sampler_id, const NvnDescriptorPool::Entry& entry, u32 pool_id, u32 level) {
+    const u64 key = sampler_slot_key(entry, level);
     SamplerSlot& slot = g.samplers[sampler_id];
+    const bool met_at_another_level = slot.sampler && slot.level != level;
     if (slot.key == key && slot.sampler) {
         slot.pool_id = pool_id;
         slot.sequence = entry.sequence;
+        slot.level = level;
         slot.used_value = vk_queue_open_value(q);
         slot.used_queue = q.index;
+        if (met_at_another_level) ++aniso_stats().slots_kept_through_a_level_change;
         return;
     }
+    const auto started = met_at_another_level ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    if (met_at_another_level) ++aniso_stats().slots_rewritten_for_a_level_change;
     if (slot.sampler) settle_entry(q, slot.used_value, slot.used_queue);  // another sampler goes under an id: nothing that runs may still use the old one
     slot.key = key;
     slot.pool_id = pool_id;
     slot.sequence = entry.sequence;
+    slot.level = level;
     ++g.slot_writes;
     if (!entry.object && std::all_of(entry.state, entry.state + 48, [](u8 b) { return b == 0; })) {
         // A handle with no sampler (DeviceGetTexelFetchHandle: sampler id 0, used by the fetch instructions, which read no sampler) names an id nothing was registered
         // under: a plain nearest sampler stands there so that the descriptor is defined, and the report counts it.
         static const u8 plain[48] = {};
         note_value(StateField::SamplerWithoutRegistration, sampler_id);
-        slot.sampler = sampler_for(g, plain);
+        slot.sampler = sampler_for(g, plain, level);
     } else {
-        slot.sampler = sampler_for(g, entry.state);
+        slot.sampler = sampler_for(g, entry.state, level);
     }
     VkDescriptorImageInfo info{slot.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -811,6 +884,7 @@ void write_sampler_slot(Globals& g, VkQueueData& q, u32 sampler_id, const NvnDes
     vkUpdateDescriptorSets(vk().device, 1, &write, 0, nullptr);
     slot.used_value = vk_queue_open_value(q);
     slot.used_queue = q.index;
+    if (met_at_another_level) aniso_stats().rewrite_ns_for_a_level_change += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
 }
 
 // What a stage reads through the driver's banks: the bound texture handles it uses, by texture id.
@@ -913,8 +987,10 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     // A texture the game finalized is deleted at once, without a registration that changes the pool's generation: the kept pointers (textures_used) are good only while no
     // texture was finalized since the walk (the fast path below once touched deleted textures at a scene change, and ensure() wrote into freed memory: heap corruption).
     const u64 finalizes = nvn_texture_finalize_count();
+    // (the anisotropic-filtering level is read before the walk, like the generations: a change during it is the next walk's)
+    const u32 level = vk_anisotropic_filtering();
     const bool unchanged = b.textures == textures && b.samplers == samplers && b.texture_generation == texture_generation && b.sampler_generation == sampler_generation && b.slot_writes == g.slot_writes &&
-                           b.finalizes == finalizes;
+                           b.finalizes == finalizes && b.level == level;
     if (unchanged && b.queue == q.index && b.value == vk_queue_open_value(q)) return;  // this command buffer already has the pools as they are
     const auto started = std::chrono::steady_clock::now();
     if (unchanged) {  // the arrays hold the pools already: this command buffer's uploads and stamps only
@@ -992,7 +1068,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
         for (u32 id = 0; id < count; ++id) {
             const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*samplers, id);
             if (!entry.object && std::all_of(entry.state, entry.state + 48, [](u8 v) { return v == 0; })) continue;  // never registered
-            write_sampler_slot(g, q, id, entry, samplers->id);
+            write_sampler_slot(g, q, id, entry, samplers->id, level);
             b.sampler_ids.push_back(id);
         }
     }
@@ -1000,6 +1076,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     b.samplers = samplers;
     b.texture_generation = texture_generation;
     b.sampler_generation = sampler_generation;
+    b.level = level;
     b.finalizes = finalizes;
     stamp_pools(g, q);  // with the buffer open now (a settle above may have submitted the one that was)
     b.slot_writes = g.slot_writes;
@@ -1074,6 +1151,7 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
         for (const u32 h : uses[s].images) items.push_back({h & 0xFFFFF, true, rows[s], s});
     }
     // the samplers first (nothing to prepare)
+    const u32 level = vk_anisotropic_filtering();  // (once a draw: a slot written at another level is written again, below)
     for (size_t s = 0; s < stages.size(); ++s) {
         const StageUse& use = uses[s];
         for (const u32 h : use.textures) {
@@ -1084,17 +1162,19 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
             if (sampler_id >= pool->entries.size()) vk_stop("sampler", std::format("the sampler id {} is past the pool's {} descriptors", sampler_id, pool->entries.size()));
             SamplerSlot& sampler_slot = g.samplers[sampler_id];
             const u32 sequence = std::atomic_ref<u32>(const_cast<u32&>(pool->entries[sampler_id].sequence)).load(std::memory_order_acquire);
-            if (sampler_slot.sampler && sampler_slot.pool_id == pool->id && sampler_slot.sequence == sequence && !(sequence & 1)) {  // the slot was written from this very entry: nothing to read or compare
+            // the slot was written from this very entry, for this level: nothing to read or compare (one more compare of a word for the anisotropic-filtering level: a change of it sends the
+            // slot through write_sampler_slot, which keeps the descriptor when the sampler is the same)
+            if (sampler_slot.sampler && sampler_slot.pool_id == pool->id && sampler_slot.sequence == sequence && !(sequence & 1) && sampler_slot.level == level) {
                 if (vk_recording_check()) {  // run --check-recording: the entry's state must hash to the key the slot has
                     const NvnDescriptorPool::Entry now = nvn_descriptor_read(*pool, sampler_id);
-                    const bool same = hash_bytes(now.state, 48, now.object ? 1 : 2) == sampler_slot.key;
+                    const bool same = sampler_slot_key(now, level) == sampler_slot.key;
                     ++g_checks.sampler_slots;
                     if (!same) vk_stop("recording check", std::format("sampler id {}: the entry is not what the slot was written from", sampler_id));
                 }
                 sampler_slot.used_value = vk_queue_open_value(q);
                 sampler_slot.used_queue = q.index;
             } else {
-                write_sampler_slot(g, q, sampler_id, nvn_descriptor_read(*pool, sampler_id), pool->id);
+                write_sampler_slot(g, q, sampler_id, nvn_descriptor_read(*pool, sampler_id), pool->id, level);
             }
         }
     }
@@ -2470,6 +2550,10 @@ void sampler_json(JsonWriter& j, const u8* state) {
     const bool known = nvn::min_filter(min, filter, mip, uses_mips);
     j.field("min_filter", known ? (filter == VK_FILTER_LINEAR ? "LINEAR" : "NEAREST") : "?").field("mip_filter", !known ? "?" : !uses_mips ? "NONE" : mip == VK_SAMPLER_MIPMAP_MODE_LINEAR ? "LINEAR" : "NEAREST");
     j.field("mag_filter", mag ? "LINEAR" : "NEAREST").field("lod_min", static_cast<double>(lod_min)).field("lod_max", static_cast<double>(lod_max)).field("lod_bias", static_cast<double>(bias)).field("max_anisotropy", static_cast<double>(aniso));
+    {  // what the sampler is made with at the level in effect (the anisotropic-filtering enhancement: max_anisotropy above is the game's own)
+        const nvn::SamplerAnisotropy a = nvn::effective_anisotropy(state, vk_anisotropic_filtering(), device_max_anisotropy());
+        j.field("effective_anisotropy", static_cast<double>(a.effective)).field("anisotropy_qualifies", a.qualifies).field("anisotropy_raised", a.raised);
+    }
     if (((modes >> 24) & 3) == 1) {
         VkCompareOp op;
         j.field("compare", nvn::compare_op(modes >> 26, op) ? compare_name(op) : "?");
@@ -2964,7 +3048,53 @@ std::string vk_draw_slots_text() {
 bool g_vk_recording_check = false;
 std::atomic<u64> g_vk_foreign_pushes{0};
 
-void vk_draw_start(const NvnOptions& options) { g_vk_recording_check = options.check_recording; }
+void vk_draw_start(const NvnOptions& options) {
+    g_vk_recording_check = options.check_recording;
+    // the run's own level, set before the game records anything (not a change: the report's level_changes counts what came after)
+    const u32 level = options.anisotropic_filtering < 2 ? 0 : std::min(options.anisotropic_filtering, 16u);
+    g_anisotropic_level.store(level, std::memory_order_relaxed);
+    aniso_stats().level_at_start = level;
+}
+
+void vk_set_anisotropic_filtering(u32 level) {
+    level = level < 2 ? 0 : std::min(level, 16u);  // the settings take 0 and 2, 4, 8, 16; any whole number from 2 to 16 is a sampler Vulkan can make (1 is off, as it is the game's own default)
+    if (g_anisotropic_level.exchange(level, std::memory_order_relaxed) != level) aniso_stats().level_changes.fetch_add(1, std::memory_order_relaxed);
+}
+
+u32 vk_anisotropic_filtering() { return g_anisotropic_level.load(std::memory_order_relaxed); }
+
+void vk_anisotropic_filtering_report(JsonWriter& json) {
+    AnisotropyStats& s = aniso_stats();
+    const float device_max = vk_ready() ? device_max_anisotropy() : 0.0f;
+    const u32 level = vk_anisotropic_filtering();
+    json.key("anisotropic_filtering").begin_object();
+    json.field("level", level).field("enabled", level > 0).field("level_at_start", s.level_at_start).field("level_changes", s.level_changes.load(std::memory_order_relaxed));
+    json.field("device_max_sampler_anisotropy", static_cast<double>(device_max)).field("level_clamped_to_device", static_cast<double>(level) > static_cast<double>(device_max));
+    json.field("samplers_created", stats().sampler_creates.load(std::memory_order_relaxed));
+    json.field("slots_rewritten_for_a_level_change", s.slots_rewritten_for_a_level_change).field("slots_kept_through_a_level_change", s.slots_kept_through_a_level_change);
+    json.field("level_change_rewrite_ms", static_cast<double>(s.rewrite_ns_for_a_level_change) / 1e6);
+    {
+        std::lock_guard lock(s.lock);
+        u64 qualified = 0, raised = 0;
+        std::map<float, u64> by_value, qualifying_by_value;
+        for (const auto& [hash, state] : s.states) {
+            qualified += state.qualifies;
+            raised += state.raised;
+            ++by_value[state.asked];
+            if (state.qualifies) ++qualifying_by_value[state.asked];
+        }
+        json.field("sampler_states", static_cast<u64>(s.states.size())).field("sampler_states_qualified", qualified).field("sampler_states_raised", raised);
+        // the game's own max anisotropy (the state's word, 0 when it sets none) of the distinct sampler states the run made into samplers, and of those that qualify
+        json.key("game_values_by_state").begin_object();
+        for (const auto& [value, count] : by_value) json.field(std::format("{}", value), count);
+        json.end_object();
+        json.key("game_values_by_qualifying_state").begin_object();
+        for (const auto& [value, count] : qualifying_by_value) json.field(std::format("{}", value), count);
+        json.end_object();
+    }
+    json.field("note", "a state qualifies when its mag filter is LINEAR and its min filter LINEAR with mipmaps, with no depth compare and no min/max reduction (nvn_enums.h effective_anisotropy); a level above the device's maxSamplerAnisotropy is clamped to it without a message, and the game's own value is never lowered");
+    json.end_object();
+}
 
 bool vk_draw_slot_full(VkQueueData& q) {
     if (!q.cb || !q.draw_data) return false;

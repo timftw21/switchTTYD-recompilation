@@ -76,6 +76,13 @@ const std::vector<u32>& enhancement_resolution_scales() {
 
 u32 enhancement_resolution_scale(const Settings& settings) { return settings.enhancements.original ? 1u : settings.enhancements.resolution_scale; }
 
+const std::vector<u32>& enhancement_anisotropic_filtering_levels() {
+    static const std::vector<u32> levels{0, 2, 4, 8, 16};
+    return levels;
+}
+
+u32 enhancement_anisotropic_filtering(const Settings& settings) { return settings.enhancements.original ? 0u : settings.enhancements.anisotropic_filtering; }
+
 TextSpeed enhancement_text_speed(const Settings& settings) {
     TextSpeed speed = TextSpeed::Default;
     if (!settings.enhancements.original) text_speed_parse(settings.enhancements.text_speed, speed);
@@ -86,7 +93,7 @@ bool Settings::operator==(const Settings& o) const {
     return game.game_dir == o.game.game_dir && game.keys_dir == o.game.keys_dir && display.window_width == o.display.window_width && display.window_height == o.display.window_height &&
            display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
            platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.device == o.audio.device &&
-           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed && enhancements.resolution_scale == o.enhancements.resolution_scale &&
+           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed && enhancements.resolution_scale == o.enhancements.resolution_scale && enhancements.anisotropic_filtering == o.enhancements.anisotropic_filtering &&
            advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
 }
 
@@ -197,6 +204,11 @@ void settings_validate(Settings& s, u32 supported_languages, std::vector<Setting
         note(notes, "enhancements.resolution_scale", std::format("{} is not 1, 2, 3 or 4: the default {} is used", s.enhancements.resolution_scale, d.enhancements.resolution_scale));
         s.enhancements.resolution_scale = d.enhancements.resolution_scale;
     }
+    const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();
+    if (std::find(levels.begin(), levels.end(), s.enhancements.anisotropic_filtering) == levels.end()) {
+        note(notes, "enhancements.anisotropic_filtering", std::format("{} is not 0 (the game's own), 2, 4, 8 or 16: the default {} is used", s.enhancements.anisotropic_filtering, d.enhancements.anisotropic_filtering));
+        s.enhancements.anisotropic_filtering = d.enhancements.anisotropic_filtering;
+    }
     if (TextSpeed speed; !text_speed_parse(s.enhancements.text_speed, speed)) {
         note(notes, "enhancements.text_speed", std::format("\"{}\" is not default, fast, faster or instant: the default \"{}\" is used", s.enhancements.text_speed, d.enhancements.text_speed));
         s.enhancements.text_speed = d.enhancements.text_speed;
@@ -233,7 +245,7 @@ std::string settings_to_json(const Settings& s) {
     json.end_object();
     json.key("enhancements").begin_object().field("original", s.enhancements.original).key("enabled").begin_object();
     for (const auto& [name, on] : s.enhancements.enabled) json.field(name, on);
-    json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).field("resolution_scale", s.enhancements.resolution_scale).end_object();
+    json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).field("resolution_scale", s.enhancements.resolution_scale).field("anisotropic_filtering", s.enhancements.anisotropic_filtering).end_object();
     json.key("advanced").begin_object().field("show_overlay", s.advanced.show_overlay).field("vk_validation", s.advanced.vk_validation).field("robust_images", s.advanced.robust_images).end_object();
     json.end_object();
     return json.text() + "\n";
@@ -368,6 +380,7 @@ bool settings_from_json(std::string_view text, u32 supported_languages, Settings
         r.whole(*o, "frame_rate", s.enhancements.frame_rate);
         r.text(*o, "text_speed", s.enhancements.text_speed);
         r.whole(*o, "resolution_scale", s.enhancements.resolution_scale);
+        r.whole(*o, "anisotropic_filtering", s.enhancements.anisotropic_filtering);
         if (const JsonValue* list = r.member(*o, "enabled")) {
             if (!list->is_object()) {
                 note(notes, "enhancements.enabled", "is not an object of name: true|false: the default (none) is used");
@@ -426,6 +439,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.frame_rate = enhancement_frame_rate(settings);  // -> frame_rate_install (graphics/frame_rate.h): read at start
     options.text_speed = enhancement_text_speed(settings);  // -> text_speed_set (system/text_speed.h): ttyd also applies a change at once (play_host.cpp)
     options.resolution_scale = enhancement_resolution_scale(settings);  // -> NvnOptions::resolution_scale (graphics/nvn.h): read at start, like the frame rate
+    options.anisotropic_filtering = enhancement_anisotropic_filtering(settings);  // -> NvnOptions::anisotropic_filtering (graphics/nvn.h) at start: ttyd also applies a change at once (play_host.cpp)
 }
 
 // ---- the self-test ------------------------------------------------------------------------------------------------------------------------------------
@@ -491,6 +505,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.enhancements.original = false;
         s.enhancements.frame_rate = 120;
         s.enhancements.resolution_scale = 3;
+        s.enhancements.anisotropic_filtering = 8;
         s.advanced = {true, true, false};
         const std::string a = settings_to_json(s);
         Settings back;
@@ -668,10 +683,44 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
                   defaults.enhancements.resolution_scale == 1 && enhancement_resolution_scale(defaults) == 1 && while_original == 1 && enhancement_resolution_scale(r) == 3 && enhancement_resolution_scales() == std::vector<u32>{1, 2, 3, 4} &&
                       loaded == "1:1 2:2 3:3 4:4 " && refused == "1 1 1 1 1 " && old_file.enhancements.resolution_scale == 1 && old_notes.empty());
         }
+        {  // the anisotropic-filtering level: 0 while the Original switch is on, the setting once it is off; 0, 2, 4, 8 and 16 round-trip; a number outside the list, a negative, a fraction and a
+           // wrong type are 0 with a note; a file from before the setting has it as 0 with no note
+            Settings a = defaults;
+            a.enhancements.anisotropic_filtering = 16;
+            const u32 while_original = enhancement_anisotropic_filtering(a);
+            a.enhancements.original = false;
+            std::string loaded;
+            for (const u32 n : {0u, 2u, 4u, 8u, 16u}) {
+                Settings one = a;
+                one.enhancements.anisotropic_filtering = n;
+                Settings back;
+                std::vector<SettingsNote> n2;
+                settings_from_json(settings_to_json(one), kAll, back, n2);
+                loaded += std::format("{}{}:{} ", n2.empty() && back == one ? "" : "!", back.enhancements.anisotropic_filtering, enhancement_anisotropic_filtering(back));
+            }
+            std::string refused;
+            for (const char* text : {R"({"enhancements":{"original":false,"anisotropic_filtering":1}})", R"({"enhancements":{"original":false,"anisotropic_filtering":3}})", R"({"enhancements":{"original":false,"anisotropic_filtering":32}})",
+                                     R"({"enhancements":{"original":false,"anisotropic_filtering":-4}})", R"({"enhancements":{"original":false,"anisotropic_filtering":4.5}})", R"({"enhancements":{"original":false,"anisotropic_filtering":"4x"}})"}) {
+                Settings odd;
+                std::vector<SettingsNote> odd_notes;
+                settings_from_json(text, kAll, odd, odd_notes);
+                refused += std::format("{}{} ", has_note(odd_notes, "enhancements.anisotropic_filtering") ? "" : "!", odd.enhancements.anisotropic_filtering);
+            }
+            Settings old_file;
+            std::vector<SettingsNote> old_notes;
+            settings_from_json(R"({"enhancements":{"original":false,"frame_rate":60}})", kAll, old_file, old_notes);
+            check(std::format("settings: the anisotropic-filtering level is 0 while the Original switch is on and the setting (0, 2, 4, 8 or 16) once it is off; each round-trips ({}); 1, 3, 32, -4, 4.5 and \"4x\" are 0 with a "
+                              "note naming the field ({}); a file without the member is 0 with no note",
+                              loaded, refused),
+                  defaults.enhancements.anisotropic_filtering == 0 && enhancement_anisotropic_filtering(defaults) == 0 && while_original == 0 && enhancement_anisotropic_filtering(a) == 16 &&
+                      enhancement_anisotropic_filtering_levels() == std::vector<u32>{0, 2, 4, 8, 16} && loaded == "0:0 2:2 4:4 8:8 16:16 " && refused == "0 0 0 0 0 0 " && old_file.enhancements.anisotropic_filtering == 0 && old_notes.empty());
+        }
         f.enhancements.resolution_scale = 4;
+        f.enhancements.anisotropic_filtering = 8;
         Settings restored = f;
         settings_restore_defaults(restored, "enhancements", kAll);
-        check("settings: restoring the enhancements puts the Original switch on, the frame rate back to 30 and the resolution scale back to 1", restored.enhancements.original && restored.enhancements.frame_rate == 30 && restored.enhancements.resolution_scale == 1);
+        check("settings: restoring the enhancements puts the Original switch on, the frame rate back to 30, the resolution scale back to 1 and the anisotropic filtering back to the game's own",
+              restored.enhancements.original && restored.enhancements.frame_rate == 30 && restored.enhancements.resolution_scale == 1 && restored.enhancements.anisotropic_filtering == 0);
     }
 
     // where it reaches the game
@@ -682,6 +731,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.advanced.vk_validation = true;
         s.enhancements.frame_rate = 120;
         s.enhancements.resolution_scale = 3;
+        s.enhancements.anisotropic_filtering = 8;
         s.advanced.robust_images = false;
         InstallPaths paths{"unset", "unset", "data/local", "knowledge"};
         RunOptions options;
@@ -692,10 +742,11 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.platform.docked = true;
         settings_apply(s, paths, options);
         check("settings: a keys folder of its own is used, and docked is the platform's default", paths.keys == fs::path("keys") && !options.handheld);
-        const u32 original_rate = options.frame_rate, original_scale = options.resolution_scale;
+        const u32 original_rate = options.frame_rate, original_scale = options.resolution_scale, original_aniso = options.anisotropic_filtering;
         s.enhancements.original = false;
         settings_apply(s, paths, options);
-        check("settings: the frame rate and the resolution scale reach the run only with the Original switch off", original_rate == 30 && options.frame_rate == 120 && original_scale == 1 && options.resolution_scale == 3);
+        check("settings: the frame rate, the resolution scale and the anisotropic-filtering level reach the run only with the Original switch off",
+              original_rate == 30 && options.frame_rate == 120 && original_scale == 1 && options.resolution_scale == 3 && original_aniso == 0 && options.anisotropic_filtering == 8);
     }
 
     // a remapped control reaches the input core

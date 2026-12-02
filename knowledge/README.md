@@ -1255,3 +1255,16 @@ section stands).
 - **Approximations.** A compute sub-dispatch reconstructs positions at the game texel's centre (under half a game pixel); the tile light lists are the last repetition's; TEX/TEXS
   constant offsets on a scaled texture stay in image texels (none seen); passes at one third resolution fetch one image texel per game texel of their input.
 - **Pre-existing, unrelated:** `run --unpaced` renders black from present 300 on (seen with the build before this work too).
+
+## Anisotropic filtering (2026-12-02)
+
+- **What the game asks for.** Of the 53 sampler states of a headless walk, 29 are world samplers (mag LINEAR, min LINEAR with mipmaps, no depth compare, no min/max reduction): 26 ask
+  for no anisotropy, one for 2x and two for 4x. In the user's Rogueport capture 140 of about 740 sampler uses are 4x and the rest 1 (or 0). The back end has always passed the
+  game's value through (`sampler_for`: anisotropy on when the state's float at byte 20 is above 1).
+- **The enhancement** (setting `enhancements.anisotropic_filtering`: 0 the game's own, 2, 4, 8, 16; 0 while Original is on; `run --anisotropic-filtering n`, and
+  `--anisotropic-filtering-at <present>:<level>` to change it during a run). `nvn::effective_anisotropy` (nvn_enums.h): a world sampler gets max(the game's value, the level),
+  clamped to the device's maxSamplerAnisotropy (16 on the RTX 5060 Ti); every other sampler, and every sampler at level 0, is made exactly as before. It applies at once: the
+  level is an atomic the play host sets; a sampler slot remembers the level it was written at, so the per-draw fast path takes one more compare, and a slot met at another
+  level is written again (raised states get a new sampler, kept in the cache; the others keep theirs). A switch rewrote 29 slots in 0.07 ms in all, with no GPU wait.
+- **Measured:** no GPU cost within the noise (title 3D 6.73 ms at the game's own against 6.42 at 16x; walk 4.17 against 4.19). Validation core: 0 messages at 16x and across a live
+  change. The far cobblestones of Rogueport keep their cracks and grain at 16x where the game's own filtering blurs them.

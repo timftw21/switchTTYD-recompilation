@@ -144,6 +144,12 @@ commands:
                --resolution-scale <n>  the internal-resolution enhancement (never in accuracy runs): 1 (the game as it shipped), 2, 3 or 4 times the width and height of the screen-sized
                                 render targets, the window's textures included (docked 2x presents 3840x2160); the cost in GPU time and video memory grows with n squared. The report's
                                 vulkan_backend.resolution_scale says what was scaled (src/graphics/vk_texture.h, shader_translate.h)
+               --anisotropic-filtering <n>  the anisotropic-filtering enhancement (never in accuracy runs): 0 (the default: the game's own anisotropy everywhere), 2, 4, 8 or 16. The samplers
+                                of the world's textures (mag filter LINEAR, min filter LINEAR with mipmaps, no depth compare, no min/max reduction) are made with at least that anisotropy,
+                                clamped to the device's limit; the game's own value (4 on some surfaces) is never lowered, and every other sampler is the game's. The report's
+                                vulkan_backend.anisotropic_filtering counts the sampler states, how many qualified and were raised (src/graphics/nvn_enums.h, vk_draw.h)
+               --anisotropic-filtering-at <present>:<level>[,...]  with it: after that present the level is set again, as ttyd's play host sets it when the settings change, to test
+                                the live change (900:16,1100:0); the report's level_changes and slots_rewritten_for_a_level_change count what it did
                --interpolation on|off  with --frame-rate: whether the back end may draw the steps between the game's states (default on; off: the extra passes
                                 draw the same state again; on: the Vulkan back end draws the state between the game's last two steps, src/graphics/vk_interpolate.h)
                --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its 60 Hz virtual clock (1 to 4) whatever interval the
@@ -608,6 +614,41 @@ int main(int argc, char** argv) {
                 return 2;
             }
             run_options.resolution_scale = static_cast<u32>(n);
+        }
+        else if (arg == "--anisotropic-filtering") {
+            const std::string text = display(value);
+            char* end = nullptr;
+            const long n = std::strtol(text.c_str(), &end, 10);
+            const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();
+            if (text.empty() || *end != '\0' || n < 0 || std::find(levels.begin(), levels.end(), static_cast<u32>(n)) == levels.end()) {
+                std::print(stderr, "--anisotropic-filtering takes 0 (the game's own), 2, 4, 8 or 16 (got {})\n{}", text, kUsage);
+                return 2;
+            }
+            run_options.anisotropic_filtering = static_cast<u32>(n);
+        }
+        else if (arg == "--anisotropic-filtering-at") {  // <present>:<level>[,<present>:<level>...]
+            const std::string text = display(value);
+            const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();
+            bool ok = !text.empty();
+            for (size_t from = 0; ok && from < text.size();) {
+                const size_t comma = std::min(text.find(',', from), text.size());
+                const std::string item = text.substr(from, comma - from);
+                const size_t colon = item.find(':');
+                char* end_present = nullptr;
+                char* end_level = nullptr;
+                const long present = colon == std::string::npos ? -1 : std::strtol(item.c_str(), &end_present, 10);
+                const long level = colon == std::string::npos ? -1 : std::strtol(item.c_str() + colon + 1, &end_level, 10);
+                if (colon == std::string::npos || colon == 0 || end_present != item.c_str() + colon || *end_level != '\0' || item.size() == colon + 1 || present < 1 || level < 0 ||
+                    std::find(levels.begin(), levels.end(), static_cast<u32>(level)) == levels.end())
+                    ok = false;
+                else
+                    run_options.anisotropic_filtering_at.emplace_back(static_cast<u32>(present), static_cast<u32>(level));
+                from = comma + 1;
+            }
+            if (!ok) {
+                std::print(stderr, "--anisotropic-filtering-at takes <present>:<level> pairs, comma separated, the level 0, 2, 4, 8 or 16 (got {})\n{}", text, kUsage);
+                return 2;
+            }
         }
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full" || display(value) == "off")) {

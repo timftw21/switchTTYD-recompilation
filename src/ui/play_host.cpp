@@ -8,6 +8,7 @@
 #include <print>
 
 #include "diagnostics/perf.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_framecap.h"
 #include "system/platform_state.h"
 #include "system/text_speed.h"
@@ -454,6 +455,7 @@ void PlayHostImpl::apply_settings(const Settings& s) {
         audio_->set_mute(s.audio.mute);
     }
     text_speed_set(enhancement_text_speed(s));  // the text-speed enhancement applies at once (Default while the Original switch is on)
+    vk_set_anisotropic_filtering(enhancement_anisotropic_filtering(s));  // so does the anisotropic-filtering level (0, the game's own, while the Original switch is on): the next draw that binds a sampler made at another level writes the new one
     const bool rebind = s.input.keyboard != settings_.input.keyboard || s.input.gamepad != settings_.input.gamepad;
     settings_ = s;
     if (rebind) rebuild_bindings();

@@ -36,6 +36,14 @@ void vk_draw_queue_destroy(VkQueueData& q);
 extern bool g_vk_recording_check;
 inline bool vk_recording_check() { return g_vk_recording_check; }
 void vk_draw_start(const NvnOptions& options);
+// The anisotropic-filtering enhancement (settings enhancements.anisotropic_filtering, `run --anisotropic-filtering`; the rule is nvn::effective_anisotropy in nvn_enums.h): the level in
+// effect, 0 for the game's own anisotropy everywhere, else 2 to 16 (the setting offers 2, 4, 8 and 16; 1 means 0). It is one atomic for the whole process, set at the start from
+// NvnOptions::anisotropic_filtering and by ttyd's play host (from its own thread) whenever the settings change, and it applies at once: the next draw that binds a sampler made at
+// another level writes the sampler it should have into its slot, after the GPU is past the old one's last use. Safe from any thread.
+void vk_set_anisotropic_filtering(u32 level);
+u32 vk_anisotropic_filtering();
+// The run report's anisotropic_filtering object (vulkan_backend): the level, the device's limit, the sampler states and how many qualified and were raised, the game's own values.
+void vk_anisotropic_filtering_report(JsonWriter& json);
 // The back end's own compute passes (texture uploads, the masked clear, the frame capture's diff) push constants with layouts of their own into the game's command buffer, and Vulkan
 // does not keep the draws' push constants across a push with a layout that is not compatible: the next draw pushes its own again even when they are what it pushed last.
 extern std::atomic<u64> g_vk_foreign_pushes;

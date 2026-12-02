@@ -134,6 +134,59 @@ inline bool min_filter(u32 v, VkFilter& filter, VkSamplerMipmapMode& mip, bool& 
     return true;
 }
 
+// ---- the anisotropic-filtering enhancement's rule -------------------------------------------------------------------------------------------------------------------------
+//
+// What the enhancement (vk_draw.h, vk_set_anisotropic_filtering; settings enhancements.anisotropic_filtering; `run --anisotropic-filtering`) makes of one NVN sampler state (the 48 bytes
+// of an NVNsampler: the modes in the word at 44, the maximum anisotropy as a float at 20). A pure function of the state, the level and the device's limit, so that the rule is
+// one place that a self-test (vk_checks.cpp) and the frame capture's JSON read, and the one sampler_for (vk_draw.cpp) builds the sampler from.
+//
+//  - asked: the game's own value in the state (0 when it sets none: NVN's default is 1 and some states carry 0).
+//  - game: what the game as it shipped makes the sampler with, max(asked, 1): anisotropy is on when it is above 1 (the state of the sampler at level 0 is exactly this, so
+//    level 0 changes nothing).
+//  - qualifies: the state is one the enhancement may raise, whatever the level. All of these hold:
+//      * the magnification filter is LINEAR and the minification filter is LINEAR with mipmaps (LINEAR_MIPMAP_NEAREST or LINEAR_MIPMAP_LINEAR). These are the world's textures
+//        (floors, walls, the paper's stage). A sampler with a NEAREST filter is a pixel-exact choice of the game's (the interface, palette and G-buffer lookups, fetches), where
+//        smearing a texel over its neighbours would change what is read. A LINEAR minification without mipmaps is the game's choice for a post-process or screen-aligned read, where
+//        one texel of the source is about one pixel and there is no footprint to elongate: the enhancement leaves it alone rather than pay taps for nothing (a surface seen at an
+//        angle is drawn with mipmaps, which is also what the game's own 4x is on).
+//      * no depth comparison: a comparison sampler reads a shadow map, and its taps are a depth test (percentage-closer filtering), not a colour to be sharpened. Elongating its
+//        footprint would blur the shadow's edge differently from the game's.
+//      * no reduction mode (MIN or MAX): those samplers answer with the smallest or largest texel of the footprint, a query of data, which more taps along an axis would change.
+//  - effective: for a state that qualifies, max(game, min(level, device_max)); else game. The enhancement only raises, so the 4x the game asks for on some surfaces stays 4x at level
+//    2, and the level is clamped to the device's limit alone (never the game's own value: a device with a limit below the game's 4 gets the game's value, as it did before).
+//    At level 0 every state keeps `game`.
+//  - raised: effective is above game (the state's sampler differs from the game's own).
+struct SamplerAnisotropy {
+    float asked = 0.0f, game = 1.0f, effective = 1.0f;
+    bool qualifies = false, raised = false;
+};
+inline SamplerAnisotropy effective_anisotropy(const u8* state, u32 level, float device_max) {
+    u32 modes;
+    float asked;
+    std::memcpy(&modes, state + 44, 4);
+    std::memcpy(&asked, state + 20, 4);
+    SamplerAnisotropy r;
+    r.asked = asked;
+    r.game = std::max(asked, 1.0f);
+    r.effective = r.game;
+    const u32 min = (modes >> 16) & 0xF, mag = (modes >> 20) & 0xF;
+    VkFilter min_filter_kind = VK_FILTER_NEAREST;
+    VkSamplerMipmapMode mip = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    bool uses_mips = false;
+    const bool known = min_filter(min, min_filter_kind, mip, uses_mips);
+    const bool compares = ((modes >> 24) & 3) == 1;  // (what sampler_for makes compareEnable of)
+    const bool reduces = ((modes >> 12) & 0xF) != 0;
+    r.qualifies = known && uses_mips && min_filter_kind == VK_FILTER_LINEAR && mag == 1 && !compares && !reduces;
+    if (r.qualifies && level > 0) {
+        const float wanted = std::min(static_cast<float>(level), device_max);
+        if (wanted > r.game) {
+            r.effective = wanted;
+            r.raised = true;
+        }
+    }
+    return r;
+}
+
 // NVNtextureSwizzle: 0 ZERO, 1 ONE, 2 R, 3 G, 4 B, 5 A
 inline bool swizzle(u32 v, VkComponentSwizzle& out) {
     static constexpr VkComponentSwizzle table[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};

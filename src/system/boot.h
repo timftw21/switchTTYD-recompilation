@@ -8,6 +8,7 @@
 //   boot --plan                     static analysis only: what the boot path reaches and which nn:: functions lead to IPC.
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "install/install.h"
@@ -49,6 +50,8 @@ struct RunOptions {
     u32 frame_rate = 30;       // --frame-rate <hz> (or the settings' enhancement): the frame-rate enhancement, a whole number of Hz from 30 to 360; 30 is the game as it shipped; 0 (the settings' "Match display") is resolved by the window to frame_rate_exact before the run starts (graphics/frame_rate.h)
     double frame_rate_exact = 0;  // the exact display rate (143.98) that "Match display" resolved to: when above 0 it is the rate, and frame_rate is its rounding
     TextSpeed text_speed = TextSpeed::Default;  // --text-speed default|fast|faster|instant (or the settings' enhancement): system/text_speed.h
+    u32 anisotropic_filtering = 0;  // --anisotropic-filtering <0|2|4|8|16> (or the settings' enhancement): the anisotropic-filtering enhancement's level at the start; 0 is the game's own anisotropy everywhere (graphics/vk_draw.h, nvn_enums.h)
+    std::vector<std::pair<u32, u32>> anisotropic_filtering_at;  // --anisotropic-filtering-at <present>:<level>[,...] (a test of the live change): after that present the level is set, as ttyd's play host sets it when the settings change
     u32 resolution_scale = 1;  // --resolution-scale <n> (or the settings' enhancement): the internal-resolution enhancement, 1 to 4 times the game's screen-sized render targets; 1 is the game as it shipped (graphics/vk_texture.h)
     bool frame_interpolation = true;  // --interpolation on|off: with a frame rate above 30, whether the back end draws the steps between the game's states
     u32 present_interval = 0;  // --present-interval <n>: the window flips every n vblanks of its virtual clock whatever the game set (an experiment; 0: the game's own)

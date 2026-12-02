@@ -7,12 +7,14 @@
 // execute on the GPU and read back; the order of syncs and reports on the timelines of two queues; and the PNG writer.
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,10 +23,12 @@
 #include "cpu/service_entries.h"
 #include "graphics/astc.h"
 #include "graphics/texel.h"
+#include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_checks.h"
 #include "graphics/vk_device.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
 #include "graphics/vk_resources.h"
@@ -123,6 +127,101 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             else not_astc += std::format(" {}({}x{}, {} bytes: {})", id, entry[8], entry[9], entry[16], why);
         }
         check("ASTC formats are recognized and map to the RGBA8 image the decode fills", astc_found == astc_ok, std::format("{} of {} 16-byte block formats past BC;{} (8-byte 4x4 entries, not ASTC:{})", astc_ok, astc_found, not_astc, other_blocks));
+    }
+
+    // ---- the anisotropic-filtering enhancement's rule (nvn_enums.h effective_anisotropy), and that the device makes the samplers it gives ---------------------------------------
+    {
+        // an NVN sampler state of the 48 bytes: wrap REPEAT on the three axes, the filters, the reduction, the compare mode and function, the LODs, the game's own max anisotropy
+        const auto state = [](u32 min, u32 mag, float asked, u32 compare_mode = 0, u32 reduction = 0) {
+            std::array<u8, 48> s{};
+            const u32 modes = 1u | (1u << 4) | (1u << 8) | (reduction << 12) | (min << 16) | (mag << 20) | (compare_mode << 24) | (compare_mode ? 4u << 26 : 0u);
+            const float lod_max = 1000.0f;
+            std::memcpy(s.data() + 12, &lod_max, 4);
+            std::memcpy(s.data() + 20, &asked, 4);
+            std::memcpy(s.data() + 44, &modes, 4);
+            return s;
+        };
+        const float device_max = vk().properties.limits.maxSamplerAnisotropy;
+        std::string wrong;
+        const auto expect = [&](const char* what, const std::array<u8, 48>& s, u32 level, float limit, float effective, bool qualifies) {
+            const nvn::SamplerAnisotropy a = nvn::effective_anisotropy(s.data(), level, limit);
+            if (a.effective != effective || a.qualifies != qualifies || a.raised != (a.effective > a.game)) wrong += std::format(" [{} at {}: {} qualifies {} raised {}, wanted {} {}]", what, level, a.effective, a.qualifies, a.raised, effective, qualifies);
+        };
+        const std::array<u8, 48> world = state(5, 1, 1.0f), world_mip_nearest = state(3, 1, 1.0f), world_zero = state(5, 1, 0.0f), world4 = state(5, 1, 4.0f), world16 = state(3, 1, 16.0f);
+        wrong.clear();
+        for (const u32 level : {2u, 4u, 8u, 16u}) {
+            const float want = std::min(static_cast<float>(level), device_max);
+            expect("LINEAR_MIPMAP_LINEAR, game 1", world, level, device_max, want, true);
+            expect("LINEAR_MIPMAP_NEAREST, game 1", world_mip_nearest, level, device_max, want, true);
+            expect("LINEAR_MIPMAP_LINEAR, game 0", world_zero, level, device_max, want, true);
+        }
+        check("anisotropy: a mag LINEAR, min LINEAR_MIPMAP_LINEAR or LINEAR_MIPMAP_NEAREST sampler with no compare or reduction qualifies and is raised to 2, 4, 8 and 16 (the device's limit clamps it)", wrong.empty(),
+              std::format("device limit {}{}", device_max, wrong));
+        wrong.clear();
+        expect("game 4 at 2", world4, 2, 16.0f, 4.0f, true);
+        expect("game 4 at 4", world4, 4, 16.0f, 4.0f, true);
+        expect("game 4 at 8", world4, 8, 16.0f, 8.0f, true);
+        expect("game 16 at 8", world16, 8, 16.0f, 16.0f, true);
+        expect("game 16 at 16", world16, 16, 16.0f, 16.0f, true);
+        check("anisotropy: it only raises: the game's own 4x stays 4x at 2x and 4x, and 8x makes it 8x; the game's 16x stays", wrong.empty(), wrong);
+        wrong.clear();
+        {
+            const std::array<u8, 48> every[] = {world, world_mip_nearest, world_zero, world4, world16, state(1, 1, 1.0f), state(0, 0, 1.0f), state(5, 0, 4.0f), state(5, 1, 1.0f, 1), state(5, 1, 1.0f, 0, 1), state(2, 1, 1.0f), state(4, 1, 8.0f)};
+            const float game[] = {1.0f, 1.0f, 1.0f, 4.0f, 16.0f, 1.0f, 1.0f, 4.0f, 1.0f, 1.0f, 1.0f, 8.0f};
+            for (size_t i = 0; i < std::size(every); ++i) {
+                const nvn::SamplerAnisotropy a = nvn::effective_anisotropy(every[i].data(), 0, device_max);
+                if (a.effective != game[i] || a.raised) wrong += std::format(" [state {} at level 0: {} raised {}, the game's is {}]", i, a.effective, a.raised, game[i]);
+            }
+        }
+        check("anisotropy: at level 0 every sampler keeps exactly the game's own value (a state of 0 is 1, 4 is 4), raised or not", wrong.empty(), wrong);
+        wrong.clear();
+        expect("min LINEAR without mipmaps", state(1, 1, 1.0f), 16, 16.0f, 1.0f, false);
+        expect("min NEAREST", state(0, 1, 1.0f), 16, 16.0f, 1.0f, false);
+        expect("min NEAREST_MIPMAP_NEAREST", state(2, 1, 1.0f), 16, 16.0f, 1.0f, false);
+        expect("min NEAREST_MIPMAP_LINEAR", state(4, 1, 1.0f), 16, 16.0f, 1.0f, false);
+        expect("mag NEAREST", state(5, 0, 1.0f), 16, 16.0f, 1.0f, false);
+        expect("mag NEAREST, game 4", state(5, 0, 4.0f), 16, 16.0f, 4.0f, false);
+        expect("depth compare", state(5, 1, 1.0f, 1), 16, 16.0f, 1.0f, false);
+        expect("reduction MIN", state(5, 1, 1.0f, 0, 1), 16, 16.0f, 1.0f, false);
+        expect("reduction MAX", state(5, 1, 1.0f, 0, 2), 16, 16.0f, 1.0f, false);
+        expect("an unknown min filter", state(9, 1, 1.0f), 16, 16.0f, 1.0f, false);
+        expect("the plain sampler of a handle with no state (all zero)", std::array<u8, 48>{}, 16, 16.0f, 1.0f, false);
+        check("anisotropy: a NEAREST filter, a LINEAR minification without mipmaps, a NEAREST magnification, a depth compare and a min or max reduction each keep the game's own value even at 16x", wrong.empty(), wrong);
+        wrong.clear();
+        expect("limit 8, level 16", world, 16, 8.0f, 8.0f, true);
+        expect("limit 8, level 2", world, 2, 8.0f, 2.0f, true);
+        expect("limit 2, game 4, level 16: never lowered", world4, 16, 2.0f, 4.0f, true);
+        expect("limit 1, level 16: nothing to raise to", world, 16, 1.0f, 1.0f, true);
+        expect("limit 1, game 4, level 16", world4, 16, 1.0f, 4.0f, true);
+        check("anisotropy: the level is clamped to the device's limit and never below the game's own value (a limit under the game's 4 leaves the 4)", wrong.empty(), wrong);
+        {  // the device accepts what the rule gives: a sampler of the world's kind at each level, with the effective value
+            std::string refused;
+            for (const u32 level : {2u, 4u, 8u, 16u}) {
+                const nvn::SamplerAnisotropy a = nvn::effective_anisotropy(world.data(), level, device_max);
+                VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                info.magFilter = info.minFilter = VK_FILTER_LINEAR;
+                info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+                info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                info.anisotropyEnable = a.raised ? VK_TRUE : VK_FALSE;
+                info.maxAnisotropy = a.effective;
+                info.maxLod = 1000.0f;
+                VkSampler sampler = VK_NULL_HANDLE;
+                const VkResult result = vkCreateSampler(vk().device, &info, nullptr, &sampler);
+                if (result != VK_SUCCESS) refused += std::format(" {}x: result {}", level, static_cast<int>(result));
+                if (sampler) vkDestroySampler(vk().device, sampler, nullptr);
+            }
+            check("anisotropy: the device makes a sampler at 2x, 4x, 8x and 16x (the effective value, clamped to its limit)", refused.empty(), std::format("limit {}{}", device_max, refused));
+        }
+        {  // the level in effect: set from any thread, 1 is off, a value above 16 is 16; put back as it was
+            const u32 before = vk_anisotropic_filtering();
+            std::string got;
+            for (const u32 level : {16u, 4u, 1u, 0u, 3u, 99u}) {
+                vk_set_anisotropic_filtering(level);
+                got += std::format(" {}:{}", level, vk_anisotropic_filtering());
+            }
+            vk_set_anisotropic_filtering(before);
+            check("anisotropy: vk_set_anisotropic_filtering takes 0 and 2 to 16 (1 is 0, more than 16 is 16) and vk_anisotropic_filtering returns it", got == " 16:16 4:4 1:0 0:0 3:3 99:16" && vk_anisotropic_filtering() == before, got);
+        }
     }
 
     // ---- the device, queues and pools through the entries ---------------------------------------------------------------------------------
