@@ -286,6 +286,10 @@ if(WIN32)
     target_compile_options(ttyd PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
     target_link_options(ttyd PRIVATE /HIGHENTROPYVA:NO ${TTYD_HOST_DEBUG_LINK})
     add_custom_command(TARGET ttyd POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/bin/SDL3.dll" "$<TARGET_FILE_DIR:ttyd>")
+    # The project icon (resources/ttyd.svg is its source): the executable's first icon, which SDL also gives the window and the taskbar.
+    enable_language(RC)
+    target_sources(ttyd PRIVATE resources/ttyd.rc)
+    target_include_directories(ttyd PRIVATE resources)
 endif()
 
 # The generated guest code (DESIGN.txt section 2): ttyd-tool recompile --stage generate writes the shards, the

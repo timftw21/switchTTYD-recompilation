@@ -1,5 +1,8 @@
 Third-party components
 
+The project's own code is licensed under the GNU General Public License, version 3 or (at
+your option) any later version (LICENSE). The components below keep their own licences.
+
 zstd 1.5.7 (decompression sources only)
   Location: third_party/zstd (see third_party/zstd/VERSION.txt)
   Source:   https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
@@ -16,7 +19,8 @@ Unicorn 2.1.4 (AArch64 only; built locally, not in the repository and not redist
   Build:    third_party/unicorn/build.cmd, into data/local/unicorn/
   Licence:  GPL-2.0
   Used by:  ttyd-tool only, loaded at run time as the reference for the cpu --unicorn checks.
-            Never linked into or shipped with ttyd.
+            Never linked into or shipped with ttyd or ttyd-tool: each developer builds and loads their own copy,
+            so it is never combined with or distributed alongside the project's GPL-3.0 code.
 
 Vulkan headers 1.4.357 (C headers only)
   Location: third_party/vulkan/include (see third_party/vulkan/VERSION.txt for each file's SHA-256)
@@ -56,7 +60,7 @@ SDL 3.4.14 (headers, import library and DLL for Windows x64)
 
 Dear ImGui 1.93.0 (core, SDL3 and Vulkan backends)
   Location: third_party/imgui (VERSION.txt: provenance, SHA-256 of each file)
-  Source:   copied from a local checkout of imgui 1.93.0 (D:\burnout2-recompilation\build\windows\_deps\imgui-src); upstream https://github.com/ocornut/imgui
+  Source:   copied from a checkout of imgui 1.93.0 (VERSION.txt has the SHA-256 of each file); upstream https://github.com/ocornut/imgui
   Licence:  MIT (third_party/imgui/LICENSE.txt)
   Used by:  ttyd (settings UI); not linked by ttyd-tool
 

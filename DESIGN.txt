@@ -433,6 +433,7 @@ Install.sh and Play.sh.
   src/ui/           SDL3 window, input and ImGui settings
   src/diagnostics/  batches, captures, comparison and benchmarks
   knowledge/        verified facts about the supported build
+  resources/        the project icon and Windows resources
   tests/            scenarios: save, input script, checkpoints, tolerances
   screenshots/      reference screenshots (local only)
   data/local/       extracted files, generated code, caches (local only)
@@ -456,8 +457,9 @@ Dependencies:
   only the Matroska demuxer and the VP9, Opus and Vorbis decoders, plus
   swresample), for movies and Opus streams.
 Pin exact versions and list them in THIRD_PARTY_NOTICES.txt. Add others only
-for proven needs. Keep caches bounded. The project's own code is MIT licensed
-(LICENSE); third-party code keeps its own licences.
+for proven needs. Keep caches bounded. The project's own code is licensed
+under the GNU GPL, version 3 or later (LICENSE); third-party code keeps its
+own licences.
 
 10. SDL3 and Vulkan
 

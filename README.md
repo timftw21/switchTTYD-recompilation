@@ -1,80 +1,164 @@
-# Paper Mario: The Thousand-Year Door — native PC recompilation
+<p align="center">
+  <img src="resources/ttyd.png" alt="Paper Mario: The Thousand-Year Door recompilation project icon" width="128">
+</p>
 
-A native Windows and Linux version of the Nintendo Switch game, built from your
-own copy. The game's code is translated to C++ ahead of time and compiled; it
-does not run in an emulator.
+<h1 align="center">Paper Mario: The Thousand-Year Door — Static Recompilation</h1>
 
-**Status:** steps 1 to 3 of 7 are done. The tools check your game files and
-keys, unpack the game and record what is inside. All of the game's code
-translates to C++, compiles and matches a reference CPU in over a million
-tests. The translated game starts, with or without a window.
+<p align="center">
+  <em>From the creator of the <a href="https://github.com/timftw21/burnout2-recompilation">Burnout 2</a>, <a href="https://github.com/timftw21/scoobymm-recompilation">Scooby-Doo! Mystery Mayhem</a> and <a href="https://github.com/timftw21/smbd-recompilation">Super Monkey Ball Deluxe</a> recompilations.</em>
+</p>
 
-Step 4 (graphics) is nearly done. All of the game's 10,675 distinct shaders
-translate to Vulkan, and the game draws with them on the graphics card,
-ASTC textures included: its first 20 seconds, the logos and the title
-screen with its stage, curtains and "Press any button", render at the
-game's 30 frames per second and look like the original. They have not yet
-been compared with reference frames from the original game.
+This is an unofficial native version of the Nintendo Switch game for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. This fan project is independent of Nintendo and Intelligent Systems.
 
-Step 5 (play) has begun:
-- `ttyd.exe` opens a window, shows the game, and takes the keyboard:
-  Return gets past the title screen to file select, and F1 opens the
-  settings. A new game plays the opening movie (decoded with FFmpeg) and
-  the first cutscene after it; Mario cannot be controlled yet.
-- Settings are kept in `data\user\settings.json`, and saves are written so
-  that an interruption never leaves a half-written one.
-- Debug captures, for reporting problems: **F9** captures the next frame
-  whole (point the mouse at a wrong pixel first; Shift+F9 also keeps what
-  each draw changed), **F10** records five seconds of performance (press
-  it again to stop early). Each writes a folder in `data\local\debug` with
-  a `summary.txt`; `ttyd-tool frame` and `ttyd-tool perf` read them.
-- Sound plays, the movies' included.
+**There are no downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here. See [Legal](#legal).
 
-Nothing is playable from start to end yet.
-[DESIGN.txt](DESIGN.txt) describes the whole plan.
+**Early development, with no release yet.** The game starts, plays its opening and has been played through the prologue into Chapter 1. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
-## What you need
+## AI disclosure
 
-- Your own dump of the game (base NSP) and of update 1.0.1 (update NSP).
-- `prod.keys` and `title.keys` dumped from your own console after it has run
-  update 1.0.1.
-- Windows 11 x64 with Visual Studio 2026 C++ build tools, Clang/LLVM 23 or newer
-  and CMake 3.30 or newer.
-- The Vulkan SDK 1.4 or newer, with `VULKAN_SDK` set (the installer does
-  this). The build uses its `glslc` to compile the project's own GPU shaders.
-- A graphics card and driver with Vulkan 1.3 and shader objects
-  (`VK_EXT_shader_object`), for example a recent NVIDIA GeForce. If something
-  is missing, the run names it.
+OpenAI Codex and Anthropic Claude have assisted with development and research. Changes are checked using native diagnostics, CPU checks against the Unicorn reference emulator, scripted gameplay, and frame and performance captures. Those checks establish specific results, rather than complete game compatibility.
 
-## Install
+## Current status
+
+### Known issues
+
+- Minor timing issues at higher frame rates.
+- High frame rates may not hold steady in busy scenes. Selecting a frame rate does not guarantee the hardware can reach it.
+- Bugs and stops in parts of the game that have not been played yet.
+
+### What works
+
+- Startup, the logos, the title screen, file select and new games.
+- The opening movie with its sound.
+- The prologue in Rogueport, the first battle and the start of Chapter 1.
+- All 10,675 of the game's shaders. Install translates them to Vulkan ahead of time and prepares them for your graphics card.
+- Keyboard and controller input with rebinding, controller rumble, docked and handheld modes, and the game's languages.
+- Saving and loading. An interrupted save never leaves a half-written file.
+- Enhancements: higher frame rates with interpolated frames, 1×–4× internal resolution, up to 16× anisotropic filtering, and faster text.
+- Frame captures and performance captures for bug reports.
+
+### What still needs work
+
+- Testing the rest of the game.
+- Visual and audio comparisons against the Switch release.
+- Performance at high frame rates, toward the 360 fps benchmark target.
+- Linux x86-64. Windows comes first; macOS is undecided.
+
+## Building the game (Windows x64)
+
+### What you need
+
+- **Your own copy of the game,** dumped from a Nintendo Switch you own:
+  - the base game, *Paper Mario: The Thousand-Year Door* (title ID `0100ECD018EBE000`), as an NSP;
+  - its version 1.0.1 update, as an NSP;
+  - `prod.keys` and `title.keys` from the same console, dumped after it has installed update 1.0.1.
+
+  Other versions are refused. Every file is checked against [the supported-target record](knowledge/supported_target.json).
+- Windows 11 x64.
+- Visual Studio 2026 C++ build tools and the Windows SDK.
+- Clang/LLVM 23 or newer, including `clang-cl` and LLD.
+- CMake 3.30 or newer, and Ninja. Visual Studio's CMake tools include both.
+- The Vulkan SDK 1.4 or newer, with `VULKAN_SDK` set. Its installer sets it.
+- Git.
+- A graphics card and driver with Vulkan 1.3 and shader objects (`VK_EXT_shader_object`), for example a recent NVIDIA GeForce. If something is missing, the game names it.
+- About 20 GB of free disk space, your NSPs included.
+
+Python is not required.
+
+### Steps
+
+Clone the repository, then run these from its folder in PowerShell:
+
+```powershell
+git clone https://github.com/timftw21/switchTTYD-recompilation.git
+cd switchTTYD-recompilation
+```
 
 1. Put both NSPs in `Paper Mario The Thousand Year Door\`.
 2. Put `prod.keys` and `title.keys` in `Paper Mario The Thousand Year Door\Keys\`.
-3. Run `Install.cmd`.
+3. Run `.\Install.cmd`.
+4. Start the game with `.\Play.cmd`.
 
-It builds the tools, checks every file against Nintendo's own hashes, and
-unpacks the game into `data\local\` (about 5.5 GB). If something is wrong, it
-stops and says what, for example a damaged file or a missing key.
+Install.cmd does the following:
 
-Install translates the game shaders and prepares a native shader pack for your
-GPU and driver. Existing installs can run `ttyd-tool shader --translate` and
-`ttyd-tool shader --prepare` after rebuilding. A driver change rebuilds the
-pack before gameplay. Subsequent launches load the saved pack.
+1. Builds the tools.
+2. Checks every file against Nintendo's own hashes.
+3. Unpacks the game into `data\local\`.
+4. Translates the game's code to C++ and compiles it.
+5. Translates the game's shaders and prepares them for your graphics card.
 
-## Folders
+The compile is the longest step. Your NSPs and keys are never modified. If something is wrong, Install.cmd stops and says what, for example a damaged file or a missing key. A later graphics driver update rebuilds the prepared shaders the next time the game starts.
 
-| Folder | What it holds |
-|---|---|
-| `Paper Mario The Thousand Year Door\` | your NSPs and keys (never changed, never shared) |
-| `src\` | the source code |
-| `knowledge\` | facts found in your game files, regenerated by `Install.cmd` |
-| `data\local\` | the unpacked game and generated files (yours only) |
-| `build\` | compiled tools |
+To update, close the game, pull the new source and run `.\Install.cmd` again. Your saves and settings in `data\user\` are kept.
 
-Nothing from your game files, keys or the `data` folder belongs in the
-repository; `.gitignore` keeps them out.
+## Game settings
 
-## Licence
+Press **F1**, or the **Home** button on a controller, to open settings. Preferences save automatically to `data\user\settings.json`.
 
-The project's own code is MIT licensed ([LICENSE](LICENSE)). The game and
-everything extracted from it remain Nintendo's.
+- **Game Files:** where your NSPs and keys are.
+- **Display:** fullscreen, vertical sync, window size, scaling and filtering.
+- **Console:** docked or handheld mode, and the game's language.
+- **Audio:** volume, mute and the output device.
+- **Controls:** rebind keys, controller buttons and stick directions.
+- **Enhancements:** off by default, and all of them stay off while **Original** is on.
+  - **Frame rate:** 60, 120, 144, 165 or 240 Hz, or Match display. The game still runs 30 steps a second, and the frames between steps are interpolated.
+  - **Resolution:** 2×, 3× or 4× internal resolution.
+  - **Anisotropic filtering:** 2× to 16×.
+  - **Text speed:** fast, faster or instant.
+- **Advanced:** an on-screen statistics overlay, diagnostics, and restoring every default.
+
+## Controls
+
+Controllers use the Switch's button positions: the right face button is **A** and the bottom one is **B**.
+
+| Switch | Keyboard |
+| --- | --- |
+| Left stick | W / A / S / D |
+| Right stick | I / J / K / L |
+| A / B / X / Y | F / G / R / T |
+| L / R | Q / E |
+| ZL / ZR | 1 / 3 |
+| + / − | Enter or M / Backspace or N |
+| D-pad | Arrow keys |
+| Stick buttons | Z / X |
+| Open settings | F1 |
+| Capture a frame | F9 (Shift+F9 also records what each draw changed) |
+| Record performance | F10 (press again to stop early) |
+
+Change bindings in **Controls**.
+
+## Saves and bug reports
+
+Game saves are in `data\user\save\` and settings in `data\user\settings.json`. **Back up the whole `data\user\` folder.**
+
+F9 and F10 each write a folder to `data\local\debug\` with a `summary.txt`. To report a rendering bug, point the mouse at the wrong pixel and press F9. To report a slowdown, press F10 while it happens. Then attach the folder's `summary.txt` to your issue. The captures can contain pieces of the game's data, so never attach anything else from them.
+
+## Development and credits
+
+The game's code is translated ahead of time into native C++23 and compiled with Clang. There is no CPU emulator or interpreter at run time. Nintendo SDK and system calls are bound to native implementations. The NVN graphics API runs on Vulkan 1.3, with the game's Maxwell shaders translated to SPIR-V ahead of time.
+
+- SDL3: the window, controllers and audio output.
+- Dear ImGui: the settings.
+- Vulkan, volk, the Vulkan Memory Allocator and the SPIR-V headers: rendering.
+- FFmpeg (an LGPL build): the game's movies.
+- zstd and stb_image: compressed game assets and images.
+- LLVM: disassembly for offline analysis.
+- Unicorn: the reference that the translated CPU code is checked against.
+- SwitchBrew, Atmosphère's Mesosphere, envytools, Mesa's nouveau compiler and Ryujinx: public documentation of the Switch's system and of the Maxwell instruction set, used as research references.
+
+See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for the requirements, evidence and dependency notices. NSPs, keys, extracted game files, generated game sources, saves and local diagnostics are intentionally excluded from this repository.
+
+## Legal
+
+This section describes the project's policy. It is not legal advice, and you are responsible for following the laws where you live.
+
+- **Not affiliated with Nintendo.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Nintendo Co., Ltd. or Intelligent Systems Co., Ltd. *Nintendo*, *Nintendo Switch* and *Paper Mario* are trademarks of Nintendo. Their names appear here only to identify the game this project works with. The project icon is original artwork.
+- **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported game version, used to verify your files and work with them. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies, shaders, keys or system firmware.
+- **You need your own copy.** You must own the game and dump it, its update and your keys from your own Nintendo Switch. Everything made from your copy, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
+- **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders, your NSPs or your keys either.
+- **No piracy.** Issues and pull requests that ask for, include or link to game files, keys, firmware or builds will be closed. This project does not help anyone obtain the game in any way other than buying it.
+- **Rights holders:** if you have a concern about this repository, please open an issue or contact the owner through GitHub, and it will be addressed promptly.
+
+## License
+
+This project's source code is licensed under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version (GPL-3.0-or-later). Third-party components keep their own licenses, listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The license does not cover Paper Mario: The Thousand-Year Door itself or any of its game files, which remain the property of Nintendo and are not distributed here.
