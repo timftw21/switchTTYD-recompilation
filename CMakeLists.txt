@@ -289,6 +289,7 @@ if(WIN32)
     # The project icon (resources/ttyd.svg is its source): the executable's first icon, which SDL also gives the window and the taskbar.
     enable_language(RC)
     target_sources(ttyd PRIVATE resources/ttyd.rc)
+    set_property(SOURCE resources/ttyd.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ttyd.ico")  # the resource compiler's scan misses it
     target_include_directories(ttyd PRIVATE resources)
 endif()
 

@@ -89,7 +89,7 @@ bool PlayHostImpl::init_window(std::string& error) {
         error = std::format("SDL_Vulkan_LoadLibrary: {}", SDL_GetError());
         return false;
     }
-    window_ = SDL_CreateWindow("Paper Mario: The Thousand-Year Door", static_cast<int>(settings_.display.window_width), static_cast<int>(settings_.display.window_height),
+    window_ = SDL_CreateWindow("Paper Mache", static_cast<int>(settings_.display.window_width), static_cast<int>(settings_.display.window_height),
                                SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window_) {
         error = std::format("SDL_CreateWindow: {}", SDL_GetError());
@@ -135,7 +135,7 @@ bool PlayHostImpl::shader_progress(u32 done, u32 total) {
 }
 
 void PlayHostImpl::graphics_ready() {
-    SDL_SetWindowTitle(window_, "Paper Mario: The Thousand-Year Door");
+    SDL_SetWindowTitle(window_, "Paper Mache");
     display_ = std::make_unique<Display>(window_);
     std::string error;
     if (!display_->create({settings_.display.scaling, settings_.display.filter, settings_.display.vsync}, error)) fail("the window's picture: {}", error);

@@ -1,14 +1,18 @@
 <p align="center">
-  <img src="resources/ttyd.png" alt="Paper Mario: The Thousand-Year Door recompilation project icon" width="128">
+  <img src="resources/ttyd.png" alt="Paper Mache project icon, a faceted crystal star in the colors of the Crystal Stars" width="128">
 </p>
 
-<h1 align="center">Paper Mario: The Thousand-Year Door — Static Recompilation</h1>
+<h1 align="center">Paper Mache</h1>
+
+<p align="center">
+  <strong>An unofficial Paper Mario: The Thousand-Year Door recompilation</strong>
+</p>
 
 <p align="center">
   <em>From the creator of the <a href="https://github.com/timftw21/burnout2-recompilation">Burnout 2</a>, <a href="https://github.com/timftw21/scoobymm-recompilation">Scooby-Doo! Mystery Mayhem</a> and <a href="https://github.com/timftw21/smbd-recompilation">Super Monkey Ball Deluxe</a> recompilations.</em>
 </p>
 
-This is an unofficial native version of the Nintendo Switch game for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. This fan project is independent of Nintendo and Intelligent Systems.
+Paper Mache is an unofficial native version of the Nintendo Switch game *Paper Mario: The Thousand-Year Door* for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. This fan project is independent of Nintendo and Intelligent Systems.
 
 **There are no downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here. See [Legal](#legal).
 
@@ -152,7 +156,7 @@ See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/) and [THIRD_PARTY_
 
 This section describes the project's policy. It is not legal advice, and you are responsible for following the laws where you live.
 
-- **Not affiliated with Nintendo.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Nintendo Co., Ltd. or Intelligent Systems Co., Ltd. *Nintendo*, *Nintendo Switch* and *Paper Mario* are trademarks of Nintendo. Their names appear here only to identify the game this project works with. The project icon is original artwork.
+- **Not affiliated with Nintendo.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Nintendo Co., Ltd. or Intelligent Systems Co., Ltd. *Nintendo*, *Nintendo Switch* and *Paper Mario* are trademarks of Nintendo. Their names appear here only to identify the game this project works with. *Paper Mache* is this project's own name, a pun on papier-mâché, and not a Nintendo product. The project icon is original artwork.
 - **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported game version, used to verify your files and work with them. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies, shaders, keys or system firmware.
 - **You need your own copy.** You must own the game and dump it, its update and your keys from your own Nintendo Switch. Everything made from your copy, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
 - **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders, your NSPs or your keys either.
