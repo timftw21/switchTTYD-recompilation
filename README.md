@@ -86,8 +86,6 @@ This section describes the project's policy. It is not legal advice, and you are
 - A graphics card and driver with Vulkan 1.3 and shader objects (`VK_EXT_shader_object`), for example a recent NVIDIA GeForce. If something is missing, the game names it.
 - About 20 GB of free disk space, your NSPs included.
 
-Python is not required.
-
 ### Steps
 
 Clone the repository, then run these from its folder in PowerShell:
