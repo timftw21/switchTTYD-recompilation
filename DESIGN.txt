@@ -433,7 +433,7 @@ Install.sh and Play.sh.
   src/ui/           SDL3 window, input and ImGui settings
   src/diagnostics/  batches, captures, comparison and benchmarks
   knowledge/        verified facts about the supported build
-  resources/        the project icon and Windows resources
+  resources/        the project icon, README screenshots and Windows resources
   tests/            scenarios: save, input script, checkpoints, tolerances
   screenshots/      reference screenshots (local only)
   data/local/       extracted files, generated code, caches (local only)

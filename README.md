@@ -22,11 +22,30 @@ Paper Mache is an unofficial native version of the Nintendo Switch game *Paper M
 
 OpenAI Codex and Anthropic Claude have assisted with development and research. Changes are checked using native diagnostics, CPU checks against the Unicorn reference emulator, scripted gameplay, and frame and performance captures. Those checks establish specific results, rather than complete game compatibility.
 
+## Legal
+
+This section describes the project's policy. It is not legal advice, and you are responsible for following the laws where you live.
+
+- **Not affiliated with Nintendo.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Nintendo Co., Ltd. or Intelligent Systems Co., Ltd. *Nintendo*, *Nintendo Switch* and *Paper Mario* are trademarks of Nintendo. Their names appear here only to identify the game this project works with. *Paper Mache* is this project's own name, a pun on papier-mâché, and not a Nintendo product. The project icon is original artwork.
+- **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported game version, used to verify your files and work with them. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies, shaders, keys or system firmware.
+- **You need your own copy.** You must own the game, which is sold on [Nintendo's official page](https://www.nintendo.com/us/store/products/paper-mario-the-thousand-year-door-switch/), and dump it, its update and your keys from your own Nintendo Switch. Everything made from your copy, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
+- **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders, your NSPs or your keys either.
+- **No piracy.** Issues and pull requests that ask for, include or link to game files, keys, firmware or builds will be closed. This project does not help anyone obtain the game in any way other than buying it.
+- **Rights holders:** if you have a concern about this repository, please open an issue or contact the owner through GitHub, and it will be addressed promptly.
+
+## Screenshots
+
+| Title Screen | Battle |
+| :---: | :---: |
+| [<img src="resources/screenshots/title.jpg" alt="The title screen, with Mario, Goombella, Koops, Bowser, Peach and Kammy Koopa" width="400">](resources/screenshots/title.jpg) | [<img src="resources/screenshots/battle.jpg" alt="Mario and Koops facing two Spiky Goombas on the battle stage" width="400">](resources/screenshots/battle.jpg) |
+| **Rogueport** | **Boggly Woods** |
+| [<img src="resources/screenshots/rogueport.jpg" alt="Mario and Goombella in Rogueport's town square" width="400">](resources/screenshots/rogueport.jpg) | [<img src="resources/screenshots/boggly-woods.jpg" alt="Mario and Koops in Boggly Woods" width="400">](resources/screenshots/boggly-woods.jpg) |
+
 ## Current status
 
 ### Known issues
 
-- Minor timing issues at higher frame rates.
+- Timing issues at higher frame rates.
 - High frame rates may not hold steady in busy scenes. Selecting a frame rate does not guarantee the hardware can reach it.
 - Bugs and stops in parts of the game that have not been played yet.
 
@@ -151,17 +170,6 @@ The game's code is translated ahead of time into native C++23 and compiled with 
 - SwitchBrew, Atmosphère's Mesosphere, envytools, Mesa's nouveau compiler and Ryujinx: public documentation of the Switch's system and of the Maxwell instruction set, used as research references.
 
 See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for the requirements, evidence and dependency notices. NSPs, keys, extracted game files, generated game sources, saves and local diagnostics are intentionally excluded from this repository.
-
-## Legal
-
-This section describes the project's policy. It is not legal advice, and you are responsible for following the laws where you live.
-
-- **Not affiliated with Nintendo.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Nintendo Co., Ltd. or Intelligent Systems Co., Ltd. *Nintendo*, *Nintendo Switch* and *Paper Mario* are trademarks of Nintendo. Their names appear here only to identify the game this project works with. *Paper Mache* is this project's own name, a pun on papier-mâché, and not a Nintendo product. The project icon is original artwork.
-- **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported game version, used to verify your files and work with them. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies, shaders, keys or system firmware.
-- **You need your own copy.** You must own the game and dump it, its update and your keys from your own Nintendo Switch. Everything made from your copy, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
-- **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders, your NSPs or your keys either.
-- **No piracy.** Issues and pull requests that ask for, include or link to game files, keys, firmware or builds will be closed. This project does not help anyone obtain the game in any way other than buying it.
-- **Rights holders:** if you have a concern about this repository, please open an issue or contact the owner through GitHub, and it will be addressed promptly.
 
 ## License
 
