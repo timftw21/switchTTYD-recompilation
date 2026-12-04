@@ -253,7 +253,7 @@ void mix_audio_out_locked(std::vector<s16>& out, u32 frames, u32 channels, u32 r
 // (count at +304, 16-bit indexes from +308, in the list's mix buffer array) as interleaved 16-bit frames. The int32 to int16 rule is
 // the circular buffer sink's (sdk 0x21dd38 to 0x21dd50, in Process's handler for command type 0x14): clamp to -32768..32767, no shift.
 //
-// This runs on the renderer thread every quantum, where nothing may allocate (AGENTS.md): the voice list is a fixed array and the frames go
+// This runs on the renderer thread every quantum, where nothing may allocate (DESIGN.txt): the voice list is a fixed array and the frames go
 // through buffers (State::scratch_output, State::last_output) that audio_start sizes for the largest sink once and every quantum reuses.
 // Only one thread runs the DSP, so the scratch buffer needs no lock. What does grow is kept for measuring and never runs in a played game: the
 // self-test's collection of every frame and the WAV of --capture full (both appended to below, under the lock).

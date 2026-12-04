@@ -16,7 +16,7 @@ Paper Mache is an unofficial native version of the Nintendo Switch game *Paper M
 
 **There are no downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here. See [Legal](#legal).
 
-**Early development, with no release yet.** The game starts, plays its opening and has been played through the prologue into Chapter 1. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
+**Early development, with no release yet.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
 ## AI disclosure
 
@@ -53,7 +53,7 @@ This section describes the project's policy. It is not legal advice, and you are
 
 - Startup, the logos, the title screen, file select and new games.
 - The opening movie with its sound.
-- The prologue in Rogueport, the first battle and the start of Chapter 1.
+- The prologue in Rogueport, Chapter 1 and the start of Chapter 2.
 - All 10,675 of the game's shaders. Install translates them to Vulkan ahead of time and prepares them for your graphics card.
 - Keyboard and controller input with rebinding, controller rumble, docked and handheld modes, and the game's languages.
 - Saving and loading. An interrupted save never leaves a half-written file.
