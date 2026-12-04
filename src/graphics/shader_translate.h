@@ -102,6 +102,7 @@
 // vertex and a base instance of 0. What a base vertex or base instance does to Maxwell's values is not settled here (the translator does not subtract
 // anything): M4 decides it from the draws the game makes (a base value of 0 everywhere makes the question moot).
 
+#include <array>
 #include <span>
 #include <string>
 #include <vector>
@@ -163,6 +164,9 @@ struct ShaderInterface {
     // stage reads statically, in the order it reads them; `indirect`: it also reads with a register offset (any word of the bank).
     std::vector<u32> c0_offsets, c2_offsets;
     bool c0_indirect = false, c2_indirect = false;
+    std::vector<u32> uniform_float_words, uniform_opaque_words;  // (bank << 14) | word index for each direct uniform read
+    u32 uniform_indirect = 0;       // bit b: the stage also indexes bank b dynamically
+    std::array<u32, 4> uniform_indexed_float{}, uniform_indexed_opaque{};  // indexed bank masks by word offset modulo four
     bool reads_c1 = false, indirect_c1 = false;
     bool writes_depth = false, writes_sample_mask = false, kills = false, reads_frag_coord = false, reads_front_facing = false, reads_point_coord = false;
     bool subgroup_ops = false;  // the stage ballots, votes or shuffles (SHFL, VOTE): what it computes depends on which lanes are active there (TranslateOptions::maximal_reconvergence)

@@ -8,9 +8,12 @@
 // also says when each pass is planned to flip; the fraction of the way is (t[pass] - t[change] + d) / T for display times t, display period d and step period T). The shown words go into the command buffer's
 // ring and the draw binds that range; a buffer that shows the game's content as it is keeps the zero-copy binding of its pool. Nothing in the game's memory is touched.
 //
-// A draw is recognised across passes by its key (its programs, index buffer, counts and textures: not its vertex buffers, which a game that allocates them per frame moves; knowledge/
-// README.md has the match rates) and the place of the draw among the draws of that key in the pass. Only the recording thread calls this (the submit lock holds it), and only while
-// frame_rate_interpolating().
+// A draw is recognised across passes by its key (queue, targets and their subresources, programs, vertex layout, index buffer, counts and resolved texture views).
+// Draws with the same key can share a bank's history when there is a single source of data per pass. When several sources appear for a bank, the series uses the game's
+// data for that bank. Shared banks in those draws retain their histories. Only the recording thread calls this (the submit lock holds it), and only while frame_rate_interpolating().
+
+#include <span>
+#include <vector>
 
 #include "common/json.h"
 
@@ -27,12 +30,15 @@ struct InterpHash {
 
 // True while the layer is on (frame_rate_interpolating(), one atomic load).
 bool vk_interp_on();
+// View and inverse-view matrices at the front of the camera block shared by graphics and lighting.
+inline constexpr u32 kInterpCameraBank = 5, kInterpCameraBytes = 0x1f0;
+inline constexpr u32 kInterpViewProjectionOffset = 0x110, kInterpMatrixBytes = 0x40;
+inline constexpr u32 kInterpCameraRingBank = 8, kInterpCameraRingBytes = 0x140;
 // The processor's time stamp counter (the layer measures its own cost with it: a clock read is 7 ns, the steady clock's 25; the report converts with the two clocks' rates).
 u64 vk_interp_ticks();
 
-// A draw begins: its key and the ticks it took to make. The layer counts the draw's place among the draws of the same key in this pass. The first call of a new pass number
-// starts the pass (the per-pass state is reset, the pass's display slot is noted and old history evicted).
-void vk_interp_draw_begin(u64 key, u64 key_ticks);
+// A draw begins with its key, source binding identities within this pass and the ticks spent computing them.
+void vk_interp_draw_begin(u64 key, u64 geometry, u64 sources, u64 key_ticks);
 
 // The command buffer's ring the blended copies go into (SlotData's): `used` advances; `generation` changes whenever the slot is opened again.
 struct InterpRing {
@@ -48,13 +54,26 @@ struct InterpBank {
     bool blended = false;  // bind the ring at `offset` instead of the pool
     u64 offset = 0;
 };
+struct InterpBankLayout {
+    std::span<const u32> words;  // sorted offsets packed with the bank in bits 14 and up
+    std::span<const u32> excluded;  // opaque static offsets inside the verified indexed lanes
+    u64 key = 0;               // banks with distinct read sets require their own copies
+    u8 indexed_lanes = 0;      // verified word offsets modulo four
+    bool indirect = false;     // all words are eligible
+    // The shader's selection is constant across draws. Expand a mixed bank
+    // only when a binding extends beyond the range already seen.
+    std::span<const u32> read_words(u32 bank, u32 count) const;
+private:
+    mutable std::vector<u32> expanded_words_;
+    mutable u32 covered_words_ = 0;
+};
 // A graphics stage's uniform buffer (bank 3 and up) of the draw begun last: `host` is its guest memory (CPU-visible pool), `bytes` the size the draw binds. A blended copy is
 // written at an offset aligned to the ring's alignment and the ring's use advances past it, aligned again.
-InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring);
+InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, u64 model_owner);
 // What the draw begun last binds for a bank instead of the guest's memory (the words in the ring), or null: for --trace-commands.
 const u32* vk_interp_shown(u32 nvn_stage, u32 bank);
 // The display slot the layer timed the pass being recorded by (for --trace-commands).
-double vk_interp_pass_slot();
+double vk_interp_pass_slot();  // display slot in paced mode, pass number when uncapped
 
 void vk_interp_report(JsonWriter& json);
 

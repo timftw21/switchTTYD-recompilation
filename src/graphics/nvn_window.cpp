@@ -59,9 +59,10 @@ struct Display {
     u64 flips = 0, late_flips = 0;
 } g_display;
 
-// ttyd's display hook (vk_display.h): null in every headless run.
+// ttyd's display hook and its headless display diagnostic.
 std::atomic<DisplayHook> g_hook{nullptr};
-std::atomic<void*> g_hook_user{nullptr};
+std::mutex g_hook_lock;
+void* g_hook_user = nullptr;  // under g_hook_lock, which also drains an in-flight mailbox callback at shutdown
 // Windows with a texture on its way to the screen. Added to under g_display.lock and g_held_lock together (the flip, the window's finalize); vk_display_release_all takes g_held_lock
 // alone. Every other holder of g_held_lock already holds g_display.lock and keeps it for a set insert or erase only, so a thread that holds g_display.lock (a stop that comes from inside
 // a flip) can take g_held_lock without ever waiting on anything.
@@ -86,6 +87,7 @@ u64 vblank_at(std::chrono::steady_clock::time_point t) {
 
 // What the flip ring's pacing did (the frame-rate enhancement only; the run report's nvn.windows[].flip_ring).
 struct RingStats {
+    u64 deliveries = 0, late_deliveries = 0, max_delivery_lag = 0;
     u64 presents_by_queued[kMaxFlipImages + 1] = {};  // the flips queued and not yet flipped when a present was made (before it joined them)
     u64 acquires = 0, waited = 0;                    // acquires, and the ones that had to wait
     u64 first_wait_queue = 0, first_wait_ring = 0, first_wait_texture = 0;  // what an acquire that waited first waited for: the queue (depth flips queued), a free ring image, the game's own texture
@@ -99,11 +101,14 @@ struct RingStats {
 struct PendingFlips {
     u32 index[kMaxFlipImages];
     u64 vblank[kMaxFlipImages];
+    PresentedFrame frames[kMaxFlipImages];  // ring image metadata captured with its GPU copy
     u32 count = 0;
     u64 last_flip = 0;
     RingStats ring;
 };
-std::map<const NvnWindow*, PendingFlips> g_pending;  // under g_display.lock
+std::map<NvnWindow*, PendingFlips> g_pending;  // under g_display.lock
+std::condition_variable_any g_flip_wake;
+u64 g_flip_revision = 0;  // a newly queued deadline may precede the one the timer is waiting for
 
 // The flip ring's pacing: the queue depth (run --flip-queue) and the ring images that are free (not queued, not on screen, not held by the display thread).
 u32 flip_queue_depth() { return std::clamp<u32>(nvn_options().flip_queue, 1, kMaxFlipImages - 4); }
@@ -115,6 +120,9 @@ u32 flip_free_mask(const NvnWindow& window) {
     return all & ~busy;
 }
 
+PresentedFrame display_frame(NvnWindow& window, u32 index);
+bool deliver(PresentedFrame frame);
+
 void process_flips(NvnWindow& window, u64 now) {
     PendingFlips& pending = g_pending[&window];
     while (pending.count > 0 && pending.vblank[0] <= now) {
@@ -122,7 +130,16 @@ void process_flips(NvnWindow& window, u64 now) {
         window.queued_mask &= ~(1u << pending.index[0]);
         pending.last_flip = pending.vblank[0];
         ++g_display.flips;
-        if (g_hook.load(std::memory_order_acquire)) vk_display_flip(window, pending.index[0]);
+        if (vk_display_active()) {
+            const u32 index = pending.index[0];
+            const bool enhanced = frame_rate_on();
+            if (deliver(enhanced ? pending.frames[index] : display_frame(window, index)) && enhanced) {
+                const u64 lag = now - pending.last_flip;
+                ++pending.ring.deliveries;
+                pending.ring.late_deliveries += lag > 0;
+                pending.ring.max_delivery_lag = std::max(pending.ring.max_delivery_lag, lag);
+            }
+        }
         for (u32 i = 1; i < pending.count; ++i) {
             pending.index[i - 1] = pending.index[i];
             pending.vblank[i - 1] = pending.vblank[i];
@@ -131,26 +148,53 @@ void process_flips(NvnWindow& window, u64 now) {
     }
 }
 
+// An update, a movie upload or a load can occupy the producer across multiple vblanks.
+// Deliver queued images at their deadlines even while the guest is working on its next frame.
+void notify_flip_timer() {
+    static std::jthread timer([](std::stop_token stop) {
+        perf_thread_register("display flips");
+        std::unique_lock lock(g_display.lock);
+        while (!stop.stop_requested()) {
+            const u64 revision = g_flip_revision;
+            u64 earliest = ~u64{0};
+            const u64 now = vblank_at(std::chrono::steady_clock::now());
+            for (auto& [window, pending] : g_pending) {
+                process_flips(*window, now);
+                if (pending.count) earliest = std::min(earliest, pending.vblank[0]);
+            }
+            auto changed = [&] { return revision != g_flip_revision; };
+            if (earliest == ~u64{0}) {
+                g_flip_wake.wait(lock, stop, changed);
+            } else {
+                const auto delta = std::chrono::duration<double>(static_cast<double>(earliest) * vblank_real_seconds());
+                g_flip_wake.wait_until(lock, stop, g_display.epoch + std::chrono::ceil<std::chrono::steady_clock::duration>(delta), changed);
+            }
+        }
+    });
+    ++g_flip_revision;
+    g_flip_wake.notify_one();
+}
+
 }  // namespace
 
 // ---- the display hook (vk_display.h) ---------------------------------------------------------------------------------------------------------------
 
 void vk_display_set_hook(DisplayHook hook, void* user) {
-    g_hook_user.store(user, std::memory_order_relaxed);
+    std::lock_guard lock(g_hook_lock);
+    g_hook_user = user;
     g_hook.store(hook, std::memory_order_release);
 }
 
 bool vk_display_active() { return g_hook.load(std::memory_order_acquire) != nullptr; }
 
-// Under g_display.lock, from process_flips: texture `index` of the window came on screen.
-void vk_display_flip(NvnWindow& window, u32 index) {
-    const DisplayHook hook = g_hook.load(std::memory_order_acquire);
-    if (!hook) return;
+namespace {
+
+// Read image, crop and orientation on the producing thread while they describe this frame.
+PresentedFrame display_frame(NvnWindow& window, u32 index) {
     PresentedFrame frame;
-    frame.number = g_display.flips;
     if (window.flip_ring) {  // the frame-rate enhancement: `index` is a ring image, made by vk_flip_copy (the display thread waits for that copy on the game queue's timeline)
         const VkFlipRing& ring = *window.flip_ring;
-        if (index >= ring.count) return;
+        if (index >= ring.count) return frame;
         frame.timeline = window.flip_queue[index] ? window.flip_queue[index]->timeline : VK_NULL_HANDLE;
         frame.value = window.flip_value[index];
         frame.image = ring.image[index];
@@ -159,7 +203,7 @@ void vk_display_flip(NvnWindow& window, u32 index) {
         frame.height = ring.height;
     } else {
         NvnTexture* texture = window.textures[index];
-        if (!texture) return;
+        if (!texture) return frame;
         VkImageRec& image = vk_texture_image(*texture);
         frame.timeline = window.ready_queue[index] ? window.ready_queue[index]->timeline : VK_NULL_HANDLE;
         frame.value = window.ready_value[index];
@@ -176,13 +220,25 @@ void vk_display_flip(NvnWindow& window, u32 index) {
     frame.interval = nvn_window_interval(window);
     frame.window = &window;
     frame.index = index;
-    window.display_hold.fetch_or(1u << index);
+    return frame;
+}
+
+bool deliver(PresentedFrame frame) {
+    if (!frame.window) return false;
+    std::lock_guard callback(g_hook_lock);
+    const DisplayHook hook = g_hook.load(std::memory_order_relaxed);
+    if (!hook) return false;
+    frame.number = g_display.flips;
+    frame.window->display_hold.fetch_or(1u << frame.index);
     {
         std::lock_guard held(g_held_lock);
-        g_held_windows.insert(&window);
+        g_held_windows.insert(frame.window);
     }
-    hook(g_hook_user.load(std::memory_order_relaxed), frame);
+    hook(g_hook_user, frame);
+    return true;
 }
+
+}  // namespace
 
 // No g_display.lock here, on purpose. A run can end from any thread, including one that holds g_display.lock (a stop inside a flip), and ending joins the display thread, which is
 // releasing textures at the same moment: if releasing took g_display.lock the two would wait for each other. The hold is an atomic, so a release is one atomic AND and the game's
@@ -301,6 +357,7 @@ void nvn_display_report(JsonWriter& json) {
             const RingStats& s = pending.ring;
             json.key("flip_ring").begin_object().field("images", ring.count).field("width", ring.width).field("height", ring.height).field("vk_format", static_cast<u32>(ring.format)).field("image_bytes", ring.bytes_each);
             json.field("queue_depth", flip_queue_depth()).field("copies", ring.copies);
+            json.field("frames_delivered", s.deliveries).field("delivered_at_least_one_slot_late", s.late_deliveries).field("max_delivery_lag_slots", s.max_delivery_lag);
             json.key("queued_flips_at_each_present").begin_array();  // [k]: presents made with k flips queued and not yet flipped (a 1 is the window's old two-texture pacing; deeper is the queue absorbing an overrun)
             for (u32 i = 0; i <= ring.count && i <= kMaxFlipImages; ++i) json.value(s.presents_by_queued[i]);
             json.end_array();
@@ -333,8 +390,12 @@ double nvn_display_slot_seconds() { return vblank_real_seconds(); }
 
 void nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
     // (A stop does not happen under the display lock: its report asks for the lock.) The ring image was taken for this present by nvn_window_flip_take and nothing else queues one.
-    if (flip != ~0u && (flip >= window.flip_count || (window.queued_mask & (1u << flip)))) vk_stop("flip ring", std::format("a present of ring image {} that is not free (queued mask {:#x}, {} images)", flip, window.queued_mask, window.flip_count));
-    std::lock_guard lock(g_display.lock);
+    std::unique_lock lock(g_display.lock);
+    if (flip != ~0u && (flip >= window.flip_count || (window.queued_mask & (1u << flip)))) {
+        const u32 queued = window.queued_mask;
+        lock.unlock();
+        vk_stop("flip ring", std::format("a present of ring image {} that is not free (queued mask {:#x}, {} images)", flip, queued, window.flip_count));
+    }
     if (!g_display.started) {
         g_display.started = true;
         g_display.epoch = std::chrono::steady_clock::now();
@@ -346,6 +407,10 @@ void nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
     const u64 target = g_display.paced ? std::max(now + 1, previous + interval) : now;
     if (g_display.paced && now + 1 > previous + interval && previous != 0) ++g_display.late_flips;  // the vblank this flip was due at is past
     if (flip != ~0u) {  // the frame-rate enhancement: the ring image `flip` flips, and the game's texture is free at once
+        if (vk_display_active()) {
+            pending.frames[flip] = display_frame(window, flip);
+            if (g_display.paced && pending.count == 0) notify_flip_timer();
+        }
         ++pending.ring.presents_by_queued[pending.count];
         pending.index[pending.count] = flip;
         pending.vblank[pending.count] = target;
@@ -508,6 +573,9 @@ NVN_FN(WindowInitialize) {
     window->crop[2] = window->textures[0]->width;
     window->crop[3] = window->textures[0]->height;
     nvn_register_object(*window, storage);
+    if (frame_rate_on())
+        for (NvnTexture* texture : window->textures)
+            if (texture) texture->window_id.store(window->id, std::memory_order_relaxed);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, window);
     set_result(c, 1);
@@ -516,6 +584,15 @@ NVN_FN(WindowInitialize) {
 NVN_FN(WindowFinalize) {
     const u64 storage = arg(c, 0);
     NvnWindow* window = nvn_object_at<NvnWindow>(storage);
+    if (frame_rate_on()) {
+        const auto hold = nvn_texture_hold();
+        for (u64 texture_storage : window->texture_storage) {
+            if (NvnTexture* texture = nvn_texture_live_at_held(texture_storage)) {
+                u32 id = window->id;
+                texture->window_id.compare_exchange_strong(id, 0, std::memory_order_relaxed);
+            }
+        }
+    }
     {
         std::lock_guard lock(g_display.lock);
         std::lock_guard held(g_held_lock);

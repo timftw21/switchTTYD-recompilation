@@ -161,6 +161,7 @@ struct State {
     };
     struct Out {
         std::shared_ptr<KEvent> event;
+        u64 id = 0;
         u32 rate = 48000, channels = 2;
         bool started = false;
         float volume = 1.0f;
@@ -736,6 +737,7 @@ u32 open_audio_out(Context& c, u64 audio_out, u64 event, u64 parameter) {
     out.channels = channels;
     out.fifo.assign(static_cast<size_t>(rate / 5) * channels, 0);  // 200 ms: forty quanta of the renderer
     out.last_tick = guest_cntpct();
+    out.id = g.out_opened + 1;
     g.outs[audio_out] = std::move(out);
     ++g.out_opened;
     return 0;
@@ -914,6 +916,13 @@ AudioStats audio_stats() {
     copy.systems_registered = g.systems.size();
     for (const auto& [address, out] : g.outs) copy.audio_out_frames += out.played_frames;
     return copy;
+}
+
+AudioOutPosition audio_out_position(u64 address) {
+    std::lock_guard lock(g.lock);
+    const State::Out* out = out_of(address);
+    if (!out) return {};
+    return {out->id, out->played_frames, out->rate, out->started, !out->queue.empty()};
 }
 
 std::vector<s16> audio_last_output() {

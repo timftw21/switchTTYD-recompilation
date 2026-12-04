@@ -577,6 +577,16 @@ void vk_diag_trace(u64 seq) {
         text += std::format("    uniform bank c{} first words: {}\n", c.uniform[i].index, words_hex(c.uniform[i].address, c.uniform[i].size));
         // the frame-rate enhancement's interpolation: the words the draw binds instead (the buffer shown between the game's last two states, vk_interpolate.h)
         if (c.uniform[i].shown) text += std::format("    uniform bank c{} shown words: {}\n", c.uniform[i].index, words_hex_host(reinterpret_cast<const void*>(c.uniform[i].shown), c.uniform[i].size));
+        if (!g_trace.stage.empty() && c.uniform[i].index == 5 && c.uniform[i].size == kInterpCameraBytes) {
+            text += std::format("    uniform bank c5 view-projection words: {}\n", words_hex(c.uniform[i].address + kInterpViewProjectionOffset, kInterpMatrixBytes));
+            if (c.uniform[i].shown) text += std::format("    uniform bank c5 shown view-projection words: {}\n", words_hex_host(reinterpret_cast<const void*>(c.uniform[i].shown + kInterpViewProjectionOffset), kInterpMatrixBytes));
+        }
+        if (!g_trace.stage.empty() && c.uniform[i].index == kInterpCameraRingBank && c.uniform[i].size == kInterpCameraRingBytes) {
+            for (u32 offset = 0x80; offset < kInterpCameraRingBytes; offset += 0x40) {
+                text += std::format("    uniform bank c8 words at {:#x}: {}\n", offset, words_hex(c.uniform[i].address + offset, 0x40));
+                if (c.uniform[i].shown) text += std::format("    uniform bank c8 shown words at {:#x}: {}\n", offset, words_hex_host(reinterpret_cast<const void*>(c.uniform[i].shown + offset), 0x40));
+            }
+        }
     }
     for (u32 i = 0; i < c.storage_count; ++i) text += std::format("    storage buffer {} first words: {}\n", c.storage[i].index, words_hex(c.storage[i].address, c.storage[i].size));
     std::lock_guard lock(g_trace.lock);

@@ -36,6 +36,8 @@ struct BufferRange {
 // One shader stage's bindings: what BindUniformBuffer(s), BindStorageBuffer(s), BindTexture(s) and BindImage(s) set, and the stage the program put there.
 struct StageBinding {
     BufferRange uniform[16];  // uniform buffer index i is constant bank c[3 + i]
+    u64 model_owner = 0;      // vertex c10's model and part identity when the game records one
+    u64 palette_owner = 0;    // creation IDs of vertex c8's two rotating palette buffers
     BufferRange storage[16];  // storage buffer i is the 16-byte descriptor at c0[(base + i) * 16]
     u32 texture[64] = {};     // texture handle word i is at c2[0x20 + 8 i]
     u32 image[64] = {};       // image handle word i is at c2[0x120 + 8 i]

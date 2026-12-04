@@ -70,6 +70,12 @@ struct AudioStats {
     u64 audio_out_frames = 0, audio_out_released = 0;  // AudioOut: frames played, buffers released
 };
 AudioStats audio_stats();
+struct AudioOutPosition {
+    u64 id = 0, played_frames = 0;
+    u32 rate = 0;
+    bool started = false, queued = false;
+};
+AudioOutPosition audio_out_position(u64 address);
 // The play path: where the renderer's mixed output goes. The renderer or standalone AudioOut clock delivers serialized interleaved
 // 16-bit frames, and must not block, allocate or lock (the audio ring's push is all it does). Set before the guest starts; null (the default) plays nothing.
 using AudioOutputFunction = void (*)(void* user, const s16* frames, u32 frame_count, u32 channels, u32 rate);

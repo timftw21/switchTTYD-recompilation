@@ -3,7 +3,7 @@
 //
 // Facts (knowledge/README.md, "The update/draw split"): the main loop main 0x2e6d5c runs about 30 tasks per pass in priority order through their run method (vtable slot 2), the call at
 // main 0x2e6e54. One of them is the render task (main 0x30dcac through the wrapper main 0x2e7428): it acquires the window texture, builds and submits the frame and presents. A pass of
-// only that task draws the state again and has no effect on the game's logic.
+// only that task rebuilds the drawing commands. Its movie callback also consumes decoded frames, so extra passes select the current picture below.
 //
 // The order is cyclic: [tasks before the render task] [render task] [tasks after it]. A pass ends when the render task returns; the tasks that follow it belong to the next pass, so an
 // update pass is the tasks after one render task, the tasks before the next one and then that render task. Every task still runs once per step, in its own order.
@@ -20,8 +20,11 @@
 #include <vector>
 
 #include "cpu/dispatch_hook.h"
+#include "cpu/guest.h"
+#include "cpu/patch_points.h"
 #include "graphics/nvn.h"
 #include "graphics/nvn_window.h"
+#include "system/movie.h"
 
 namespace ttyd {
 
@@ -73,6 +76,9 @@ using Clock = std::chrono::steady_clock;
 
 std::atomic<double> g_hz{static_cast<double>(kFrameRateBase)};
 std::atomic<bool> g_interpolate{false}, g_paced{true};
+u64 g_uniform_main = 0;  // installed before the guest threads start
+u64 g_palette_main = 0;
+thread_local u64 g_render_item = 0;  // renderer workers can record different item lists concurrently
 std::atomic<u32> g_nominal_passes{1}, g_fixed_passes{1};
 std::atomic<double> g_step_slots{1.0};                // r
 std::atomic<u64> g_pass_number{0};                    // presents so far: the number of the pass being recorded until it presents
@@ -104,6 +110,12 @@ std::atomic<u64> g_flip_log[kFlipLog] = {};  // the slot each recent pass flippe
 u64 g_render_task = 0;                                // the task whose run presented last
 u64 g_calls_since_render = 0, g_calls_per_pass = 0;   // task calls since the render task last ran, and between its last two runs (about 30: every task of the loop is visited once a pass)
 FrameStepClock g_clock;
+struct MovieStepClock {
+    u64 due = 0, period = 0, generation = 0;
+} g_movie_clock;
+std::atomic<u64> g_movie_seen{0}, g_movie_player{0};
+std::atomic<u32> g_movie_game_interval{2};
+std::atomic<u64> g_movie_interpolation_epoch{0}, g_movie_interpolation_anchor{0}, g_movie_interpolation_period{0};
 std::atomic<u64> g_step_number{1};                    // the step being run (1-based): what run --inputs scripts count
 u32 g_passes_in_step = 0;
 u32 g_presents_in_run = 0;                            // presents since the render task began its run
@@ -160,9 +172,31 @@ void pass_finished() {
         anchor = d.anchor;
         restarted = d.restarted;
     } else if (!paced) {
-        // fixed passes per step: the pass after the render-only ones that fit
-        update = index + 1 >= g_fixed_passes.load(std::memory_order_relaxed);
-        anchor = static_cast<double>(slot);
+        const u64 movie = g_movie_seen.exchange(0, std::memory_order_relaxed);
+        const u64 previous_movie = g_movie_player.exchange(movie, std::memory_order_relaxed);
+        if (movie) {
+            // The scene can retire a movie after a fixed number of game steps.
+            // Pace those steps by the game's vblank interval while the movie
+            // is drawn. Extra renders continue without waiting for a vblank.
+            const u64 ticks = guest_cntpct();
+            const u64 period = guest_cntfrq() / 60 * g_movie_game_interval.load(std::memory_order_relaxed);
+            if (movie != previous_movie || g_movie_clock.period != period) {
+                g_movie_clock.due = ticks + period;
+                g_movie_clock.period = period;
+                g_movie_interpolation_anchor.store(ticks, std::memory_order_relaxed);
+                g_movie_interpolation_period.store(period, std::memory_order_relaxed);
+                g_movie_interpolation_epoch.store(++g_movie_clock.generation, std::memory_order_release);
+            }
+            update = ticks >= g_movie_clock.due;
+            // Keep ordinary rounding error, but resume at normal speed after a stall.
+            if (update) {
+                g_movie_clock.due = std::max(g_movie_clock.due + period, ticks + period / 2);
+                g_movie_interpolation_anchor.store(g_movie_clock.due - period, std::memory_order_relaxed);
+            }
+        } else {
+            if (previous_movie) g_movie_interpolation_epoch.store(0, std::memory_order_release);
+            update = index + 1 >= g_fixed_passes.load(std::memory_order_relaxed);
+        }
     }  // else the display clock has not started (no pass has asked for a texture yet): a full pass
     if (restarted) g_restarts.fetch_add(1, std::memory_order_relaxed);
     if (update) {
@@ -203,6 +237,10 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
         g_clock = FrameStepClock{};
         g_passes_in_step = 0;
         g_step_shift = 0.0;
+        if (g_movie_interpolation_epoch.load(std::memory_order_relaxed)) {
+            g_movie_interpolation_anchor.store(guest_cntpct(), std::memory_order_relaxed);
+            g_movie_interpolation_epoch.store(++g_movie_clock.generation, std::memory_order_release);
+        }
         set_pass(true, 0, g_pass_slot.load(std::memory_order_relaxed), static_cast<double>(g_pass_slot.load(std::memory_order_relaxed)));
     }
     const u64 before = g_pass_number.load(std::memory_order_relaxed);
@@ -223,6 +261,36 @@ double step_slots_for(u32 game_interval) {
     return std::fabs(r - whole) < 1e-9 ? whole : r;  // 120 Hz and the interval 2 are exactly 4: the layer's blend is then the whole-pass one bit for bit
 }
 
+// For paced playback, follow the existing current-picture path on extra renders.
+// Unpaced playback can select a picture on any pass, once its PTS is due.
+void movie_reuse_picture(Context& c) {
+    if (g_render_only.load(std::memory_order_relaxed)) c.x[8] = 1;
+}
+
+void movie_note_render(Context& c) {
+    const u64 player = ld<u64>(c.x[19] + 1560);
+    if (player == g_movie_player.load(std::memory_order_relaxed)) {
+        g_movie_seen.store(player, std::memory_order_relaxed);
+    } else {
+        u64 empty = 0;
+        g_movie_seen.compare_exchange_strong(empty, player, std::memory_order_relaxed);
+    }
+}
+
+void movie_unpaced_next_picture(Context& c) {
+    if (!c.x[8]) return;
+    const u64 first = ld<u64>(c.x[19] + 2848);
+    const u32 flags = ld<u32>(first + 32);
+    // The decoder's explicit EOS still goes through the original dequeue.
+    if (flags != 4 && !movie_picture_due(c.x[19], ld<s64>(first + 24))) c.x[8] = 0;
+}
+
+void movie_unpaced_empty_queue(Context& c) { c.x[8] = 1; }
+
+void capture_render_item(Context& c) {
+    g_render_item = c.x[22] + 4240;  // this item's uniform ring, selected by main 0x3a3f78
+}
+
 }  // namespace
 
 void frame_rate_install(double hz, bool interpolate, bool paced) {
@@ -235,12 +303,49 @@ void frame_rate_install(double hz, bool interpolate, bool paced) {
     g_step_slots.store(hz > kFrameRateBase ? step_slots_for(2) : 1.0);
     g_index.store(0);
     g_render_only.store(false);
-    if (hz <= kFrameRateBase) return;
+    g_movie_clock = {};
+    g_movie_seen.store(0, std::memory_order_relaxed);
+    g_movie_player.store(0, std::memory_order_relaxed);
+    g_movie_game_interval.store(2, std::memory_order_relaxed);
+    g_movie_interpolation_epoch.store(0, std::memory_order_relaxed);
     const u64 base = guest_module_base("main");
+    g_uniform_main = frame_rate_interpolating() ? base : 0;
+    g_palette_main = hz > kFrameRateBase ? base : 0;
+    patch_point_set(patch_point_index("render_item_uniform"), g_uniform_main ? &capture_render_item : nullptr);
+    if (hz <= kFrameRateBase) return;
+    patch_point_set(patch_point_index("movie_check_reuse"), paced ? &movie_reuse_picture : &movie_note_render);
+    patch_point_set(patch_point_index("movie_draw_current"), paced ? &movie_reuse_picture : nullptr);
+    if (!paced) {
+        patch_point_set(patch_point_index("movie_unpaced_next_picture"), &movie_unpaced_next_picture);
+        patch_point_set(patch_point_index("movie_unpaced_empty_queue"), &movie_unpaced_empty_queue);
+    }
     if (base) dispatch_set_site_hook(base + kMainLoopTaskCall, &scheduler_task);
 }
 
+u64 frame_rate_palette_skeleton(const Context& c) {
+    // The model binder takes its double-buffered skinning palette from the
+    // skeleton at model+1592. Only the recording thread reads that object.
+    return g_palette_main && c.x[30] - g_palette_main == 0x2669c0 ? ld<u64>(c.x[20] + 1592) : 0;
+}
+
+u64 frame_rate_model_owner(const Context& c) {
+    if (!g_uniform_main) return 0;
+    switch (c.x[30] - g_uniform_main) {
+        case 0x26672c:  // main 0x2665c8 keeps the model in x23 and its part index in w19 across the call to model vtable slot 168
+            return c.x[23] ^ (u64{static_cast<u32>(c.x[19])} * 0x9e3779b97f4a7c15ull);
+        case 0x3a3fc0:  // the vertex c10 bind of the indexed drawing list
+            return g_render_item;
+        case 0x1d95dc:  // main 0x1d9594 selects a rotating buffer from the object in x21
+            return c.x[21];
+        case 0x9e8254:  // main 0x9e8200 selects the uniform ring of the object in x25
+            return c.x[25];
+        default:
+            return 0;
+    }
+}
+
 bool frame_rate_on() { return g_hz.load(std::memory_order_relaxed) > static_cast<double>(kFrameRateBase); }
+bool frame_rate_paced() { return g_paced.load(std::memory_order_relaxed); }
 double frame_rate_display_hz() { return g_hz.load(std::memory_order_relaxed); }
 u32 frame_rate_hz() { return static_cast<u32>(std::lround(g_hz.load(std::memory_order_relaxed))); }
 u32 frame_rate_passes() { return g_nominal_passes.load(std::memory_order_relaxed); }
@@ -263,6 +368,16 @@ double frame_rate_step_slots() { return g_step_slots.load(std::memory_order_rela
 double frame_rate_display_period_ns() { return g_paced.load(std::memory_order_relaxed) && frame_rate_on() ? nvn_display_slot_seconds() * 1e9 : 1.0; }
 double frame_rate_step_period_ns() { return frame_rate_step_slots() * frame_rate_display_period_ns(); }
 
+u64 frame_rate_movie_interpolation_epoch() { return g_movie_interpolation_epoch.load(std::memory_order_acquire); }
+
+static FrameMovieInterpolationTime movie_interpolation_time(u64 sampled, u64 scheduled, u64 period, bool update) {
+    return {sampled, update ? std::min(sampled, scheduled) : sampled, period};
+}
+
+FrameMovieInterpolationTime frame_rate_movie_interpolation_time() {
+    return movie_interpolation_time(guest_cntpct(), g_movie_interpolation_anchor.load(std::memory_order_relaxed), g_movie_interpolation_period.load(std::memory_order_relaxed), frame_rate_pass_index() == 0);
+}
+
 void frame_rate_note_present(u64 slot, u32 game_interval) {
     const u64 number = g_pass_number.fetch_add(1, std::memory_order_relaxed);
     if (!frame_rate_on()) return;
@@ -273,7 +388,10 @@ void frame_rate_note_present(u64 slot, u32 game_interval) {
     ++g_presents_in_run;
     g_flip_log[number % kFlipLog].store(slot, std::memory_order_relaxed);
     g_step_slots.store(step_slots_for(game_interval), std::memory_order_relaxed);
-    if (!g_paced.load(std::memory_order_relaxed)) return;
+    if (!g_paced.load(std::memory_order_relaxed)) {
+        g_movie_game_interval.store(std::max(game_interval, 1u), std::memory_order_relaxed);
+        return;
+    }
     g_previous_flip_slot = g_flip_slot;
     g_flip_slot = slot;
     if (number > 0) {
@@ -424,6 +542,21 @@ void frame_rate_selftest(const std::function<void(std::string_view, bool)>& chec
               frame_rate_match_display(0.0) == 60.0 && frame_rate_match_display(30.0) == 60.0 && frame_rate_match_display(29.97) == 60.0 && frame_rate_match_display(std::nan("")) == 60.0 && frame_rate_match_display(-5.0) == 60.0);
     check("frame rate: without a display clock a step has round(hz / 30) passes (at least 1)", frame_rate_fixed_passes(60) == 2 && frame_rate_fixed_passes(120) == 4 && frame_rate_fixed_passes(144) == 5 && frame_rate_fixed_passes(165) == 6 &&
                                                                                                    frame_rate_fixed_passes(360) == 12 && frame_rate_fixed_passes(31) == 1);
+    {
+        const u64 step = guest_cntfrq() / 30, due = 10 * guest_cntfrq();
+        bool guest_time_used = true;
+        for (const u64 scale : {1u, 2u}) {
+            const auto sample = [&](u64 host_us, bool update) {
+                return movie_interpolation_time(due + host_us * scale * guest_cntfrq() / 1'000'000, due, step, update);
+            };
+            const FrameMovieInterpolationTime update = sample(2'000 / scale, true);
+            const FrameMovieInterpolationTime early = sample(8'500 / scale, false), late = sample(19'500 / scale, false), end = sample(34'000 / scale, false);
+            guest_time_used &= update.anchor_tick == due && update.step_ticks == step && early.anchor_tick == early.sample_tick &&
+                               update.sample_tick < early.sample_tick && early.sample_tick < late.sample_tick && late.sample_tick < end.sample_tick &&
+                               (early.sample_tick - due) * 1000 == step * 255 && (late.sample_tick - due) * 1000 == step * 585 && end.sample_tick - due >= step;
+        }
+        check("frame rate scheduler: irregular movie renders keep their guest-time interpolation phase at normal and double speed", guest_time_used);
+    }
     {  // the rule by hand: 120 Hz (r = 4) with the first pass flipping at slot 10
         FrameStepClock clock;
         const FrameDecision a = frame_schedule_next(clock, 10, 8, 4.0), b = frame_schedule_next(clock, 11, 9, 4.0), c = frame_schedule_next(clock, 12, 10, 4.0), d = frame_schedule_next(clock, 13, 11, 4.0);

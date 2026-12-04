@@ -138,7 +138,7 @@ commands:
                                 still steps 30 times a second; the window's virtual vblank is hz Hz and every pass flips at its interval 1. A step is due every n/60 s (n: the
                                 game's present interval, 2); the pass that follows the render task is the step's update (every task of the main loop runs) when its planned
                                 flip is at or past the due time, else a render-only pass (only the render task runs), so a pass the machine cannot fit is the first thing
-                                dropped (--unpaced: a fixed round(hz/30) passes per step). The report's nvn.frame_rate has steps and presents per second, passes per step and drops
+                                dropped. Unpaced gameplay draws round(hz/30) passes per step outside movie playback. The report gives update and presentation rates and dropped slots
                --text-speed default|fast|faster|instant  the text-speed enhancement (never in accuracy runs): message text appears 2x, 4x as fast, or a page at once
                                 (src/system/text_speed.h); default is the game as it shipped. The report's text_speed counts the characters revealed
                --resolution-scale <n>  the internal-resolution enhancement (never in accuracy runs): 1 (the game as it shipped), 2, 3 or 4 times the width and height of the screen-sized

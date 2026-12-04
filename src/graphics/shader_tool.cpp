@@ -827,7 +827,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     }
 
     // the index, and the files of stages that no longer translate
-    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\tblob_bytes\thead\tgroup\tc0\tc2\tspirv_sha256\tshader_abi\n";
+    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\tblob_bytes\thead\tgroup\tc0\tc2\tspirv_sha256\tshader_abi\tinterpolation_lanes\n";
     for (const Row& r : rows) {
         std::string flags;
         auto flag = [&](bool on, const char* name) {
@@ -858,10 +858,27 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             if (indirect) text += "*";
             return text.empty() ? std::string("-") : text;
         };
-        index += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.hash, shader_kind_name(r.kind), r.ok ? 1 : 0, flow_tier_name(r.tier), r.tier_reason.empty() ? "-" : r.tier_reason,
+        auto words = r.iface.uniform_float_words;
+        auto opaque = r.iface.uniform_opaque_words;
+        std::sort(words.begin(), words.end());
+        words.erase(std::unique(words.begin(), words.end()), words.end());
+        std::sort(opaque.begin(), opaque.end());
+        opaque.erase(std::unique(opaque.begin(), opaque.end()), opaque.end());
+        const auto in_lanes = [](const std::array<u32, 4>& lanes, u32 word) { return (lanes[word & 3] & (1u << (word >> 14))) != 0; };
+        // A dynamic opaque use blocks all of its possible word residues. Retain
+        // other verified static words and exclude known opaque words in float lanes.
+        std::erase_if(words, [&](u32 word) {
+            return in_lanes(r.iface.uniform_indexed_opaque, word) || in_lanes(r.iface.uniform_indexed_float, word) ||
+                   std::binary_search(opaque.begin(), opaque.end(), word);
+        });
+        std::erase_if(opaque, [&](u32 word) { return !in_lanes(r.iface.uniform_indexed_float, word); });
+        const auto& lane = r.iface.uniform_indexed_float;
+        const std::string uniform_reads = std::format("{:x},{:x},{:x},{:x}|{}|{}", lane[0], lane[1], lane[2], lane[3], bank_text(std::move(words), false), bank_text(std::move(opaque), false));
+        index += std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.hash, shader_kind_name(r.kind), r.ok ? 1 : 0, flow_tier_name(r.tier), r.tier_reason.empty() ? "-" : r.tier_reason,
                              r.blocks, r.instructions, r.spirv_bytes, r.iface.banks_used, r.iface.reads_c1 ? 1 : 0, r.iface.indirect_c1 ? 1 : 0, interface_text(r.iface.inputs), interface_text(r.iface.outputs),
                              r.iface.color_targets, flags.empty() ? "-" : flags, unsupported.empty() ? "-" : unsupported, r.blob_bytes, r.head, r.group, bank_text(r.iface.c0_offsets, r.iface.c0_indirect),
-                             bank_text(r.iface.c2_offsets, r.iface.c2_indirect), r.module_hash, options.hang_guard ? std::format("{}-guard-{}", kShaderTranslatorVersion, options.hang_guard) : kShaderTranslatorVersion);
+                             bank_text(r.iface.c2_offsets, r.iface.c2_indirect), r.module_hash, options.hang_guard ? std::format("{}-guard-{}", kShaderTranslatorVersion, options.hang_guard) : kShaderTranslatorVersion,
+                             uniform_reads);
     }
     if (options.only.empty() && options.salt == 0) {
         std::vector<u8> bytes(index.begin(), index.end());

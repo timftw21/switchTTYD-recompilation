@@ -26,6 +26,8 @@ struct ShaderRow {
     u32 banks = 0;             // bit b: constant bank b is read
     std::vector<u32> c0, c2;   // the byte offsets of the driver's banks the stage reads (a register offset too when `*_indirect`)
     bool c0_indirect = false, c2_indirect = false;
+    std::vector<u32> uniform_words, uniform_excluded_words;
+    std::array<u32, 4> uniform_indexed_lanes{};
     // The stage names a texture by a handle in a register (the bindless forms of TEX, TLD, TLD4, TXD, TXQ and TMML): a handle from the game's own data, not from bank 2, so a draw
     // with it makes the global arrays hold the whole texture and sampler pools (vk_draw.cpp bind_pools). Recorded during offline translation.
     bool bindless = false;

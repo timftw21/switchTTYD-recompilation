@@ -24,8 +24,8 @@ namespace ttyd {
 namespace {
 
 struct Job {
-    u64 frame;
-    u32 width, height;
+    u64 frame, step;
+    u32 pass_index, width, height;
     std::vector<u8> rgb;
 };
 
@@ -63,6 +63,8 @@ void writer_loop() {
         }
         VkShot shot;
         shot.frame = job.frame;
+        shot.step = job.step;
+        shot.pass_index = job.pass_index;
         shot.width = job.width;
         shot.height = job.height;
         const fs::path path = g_directory / std::format("frame-{:06}.png", job.frame);
@@ -86,10 +88,10 @@ void vk_png_start(const fs::path& directory) {
     g_writer.detach();  // ends with the process
 }
 
-void vk_png_submit(u64 frame, u32 width, u32 height, std::vector<u8> rgb) {
+void vk_png_submit(u64 frame, u64 step, u32 pass_index, u32 width, u32 height, std::vector<u8> rgb) {
     {
         std::lock_guard lock(g_lock);
-        g_jobs.push_back({frame, width, height, std::move(rgb)});
+        g_jobs.push_back({frame, step, pass_index, width, height, std::move(rgb)});
     }
     g_wake.notify_one();
 }

@@ -17,6 +17,7 @@
 //     the picture and sound by more than that.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #include <vector>
 
 #include "cpu/dispatch.h"
+#include "cpu/guest.h"
 #include "cpu/stop.h"
 #include "system/bindings.h"
 #include "system/host.h"
@@ -271,6 +273,14 @@ struct OutputSlot {
     enum class State : u8 { Free, Ready, Acquired } state = State::Free;
 };
 
+// A presentation origin for an unpaced run. It belongs to the decoder so a
+// pause, flush, restart or a different movie starts a new timeline.
+struct MoviePlaybackClock {
+    s64 pts = 0, last_pts = 0;
+    u64 tick = 0, audio_id = 0, audio_start = 0, audio_last = 0;
+    bool started = false;
+};
+
 struct DecoderState {
     std::mutex state_lock;
     s32 type = 0, format = 0, mode = 0;
@@ -287,6 +297,7 @@ struct DecoderState {
     u32 backlog_limit = 0;
     s32 last_error = 0;
     DecoderRecord record, published;  // published is read and written under g_stats.lock
+    MoviePlaybackClock playback;
 
     u32 backlog() const { return static_cast<u32>(ready.size()) + acquired; }
 };
@@ -523,6 +534,7 @@ void dec_configure(Context& c) {  // (MediaData*)
     d.acquired = 0;
     d.eos_emitted = false;
     d.format_signalled = false;
+    d.playback = {};
     d.configured = true;
     d.record.configured = true;
     { std::lock_guard stats(g_stats.lock); d.published = d.record; }
@@ -558,6 +570,7 @@ void dec_start(Context& c) {
         std::lock_guard lock(d.state_lock);
         if (!d.configured) return set_status(c, kBadState);
         d.running = true;
+        d.playback = {};
         d.free_inputs.clear();
         d.pending_free.clear();
         for (u32 i = 0; i < d.inputs.size(); ++i) {
@@ -576,6 +589,7 @@ void dec_stop(Context& c) {
     DecoderState& d = decoder_of(c, arg_ptr<GuestObject>(c, 0));
     std::lock_guard lock(d.state_lock);
     d.running = false;
+    d.playback = {};
     set_status(c, kOk);
 }
 // Drops everything in flight: the codec's frames, the decoded buffers, the inputs the game still held.
@@ -597,6 +611,7 @@ void dec_reset_all(DecoderState& d, bool stop) {
     }
     d.eos_emitted = false;
     d.format_signalled = false;
+    d.playback = {};
 }
 void dec_reset(Context& c) {
     DecoderState& d = decoder_of(c, arg_ptr<GuestObject>(c, 0));
@@ -862,6 +877,59 @@ void init_vtables() {
 }
 
 }  // namespace
+
+bool movie_picture_due(u64 renderer, s64 pts_us) {
+    const u64 player = ld<u64>(renderer + 1560);
+    const auto* video = reinterpret_cast<const GuestObject*>(ld<u64>(player + 112));
+    if (!video || !video->impl) return false;
+    auto& decoder = *reinterpret_cast<DecoderState*>(video->impl);
+
+    // The PCM player at player+144 owns an audio device at +16. The native
+    // open at main 0x845d90 and start at 0x847a2c use device+208.
+    const auto* audio = reinterpret_cast<const GuestObject*>(ld<u64>(player + 120));
+    const u64 output = audio ? ld<u64>(player + 144) : 0;
+    const u64 device = output ? ld<u64>(output + 16) : 0;
+    const AudioOutPosition position = device ? audio_out_position(device + 208) : AudioOutPosition{};
+    bool audio_drained = false;
+    if (position.started && !position.queued && audio && audio->impl) {
+        auto& sound = *reinterpret_cast<DecoderState*>(audio->impl);
+        std::lock_guard lock(sound.state_lock);
+        audio_drained = sound.eos_emitted && sound.ready.empty() && !sound.acquired;
+    }
+
+    const u64 tick = guest_cntpct();
+    const auto microseconds = [](u64 units, u64 rate) {
+        return units / rate * 1'000'000 + (units % rate) * 1'000'000 / rate;
+    };
+    std::lock_guard lock(decoder.state_lock);
+    if (!decoder.video || !decoder.running) return false;
+    MoviePlaybackClock& clock = decoder.playback;
+    if (!clock.started || pts_us < clock.last_pts) {
+        clock = {pts_us, pts_us, tick, position.id, position.played_frames, position.played_frames, true};
+        return true;
+    }
+
+    u64 elapsed;
+    if (audio) {
+        if (!position.started || !position.rate) return false;
+        if (position.id != clock.audio_id) {
+            clock = {clock.last_pts, clock.last_pts, tick, position.id, position.played_frames, position.played_frames, true};
+        }
+        if (position.played_frames != clock.audio_last) {
+            clock.audio_last = position.played_frames;
+            clock.tick = tick;
+        }
+        elapsed = microseconds(position.played_frames - clock.audio_start, position.rate);
+        // Only the tail after a drained audio decoder and output uses the
+        // guest clock. A temporarily empty or paused AudioOut holds the pose.
+        if (audio_drained) elapsed += microseconds(tick - clock.tick, guest_cntfrq());
+    } else {
+        elapsed = microseconds(tick - clock.tick, guest_cntfrq());
+    }
+    if (static_cast<u64>(pts_us - clock.pts) > elapsed) return false;
+    clock.last_pts = pts_us;
+    return true;
+}
 
 void movie_report(JsonWriter& json) {
     std::lock_guard lock(g_stats.lock);

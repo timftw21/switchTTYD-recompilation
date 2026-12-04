@@ -88,10 +88,10 @@ u32 nvn_command_count() { return static_cast<u32>(command_table().size()); }
 //   T  the SetRenderTargets block (colour textures, their views, the depth texture and its view; see below)
 //   S  the command buffer's copy row stride and image stride (nvnCommandBufferSetCopyRowStride and SetCopyImageStride), two words, no register
 // Two passes over the spec: the first counts the words (so one check makes room), the second writes.
-void record_command(Context& c, u32 opcode, const char* spec) {
+void record_command(Context& c, u32 opcode, const char* spec, u64 model_owner) {
     NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
     unsigned next_int = 1, next_fp = 0;
-    u32 total_words = 1, last_int = 0;
+    u32 total_words = model_owner ? 3 : 1, last_int = 0;
     u64 last_quad = 0;
     for (const char* s = spec; *s;) {
         const char kind = *s++;
@@ -171,6 +171,12 @@ void record_command(Context& c, u32 opcode, const char* spec) {
             case 'S': *out++ = cmd.copy_row_stride; *out++ = cmd.copy_image_stride; break;  // the strides are the command buffer's state when the copy is recorded
             default: break;
         }
+    }
+    // Keep the optional producer identity with the recorded bind through queue submission,
+    // nested command buffers and command copies. The header includes these two words.
+    if (model_owner) {
+        *out++ = static_cast<u32>(model_owner);
+        *out++ = static_cast<u32>(model_owner >> 32);
     }
     cmd.cursor = out;
     ++cmd.commands_recorded;

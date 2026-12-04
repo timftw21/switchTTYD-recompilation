@@ -17,6 +17,8 @@
 
 namespace ttyd {
 
+bool movie_picture_due(u64 renderer, s64 pts_us);
+
 struct MovieProbeOptions {
     u32 threads = 3;  // the decoder's threads (frame and slice threading); 1 decodes on the calling thread
 };

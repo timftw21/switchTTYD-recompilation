@@ -26,6 +26,7 @@ extern "C" unsigned char* stbi_zlib_compress(unsigned char*, int, int*, int);
 
 #include "common/sha256.h"
 #include "diagnostics/perf.h"
+#include "graphics/frame_rate.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/shader_census.h"
 #include "graphics/nvn_objects.h"
@@ -114,7 +115,21 @@ std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget) {
     // The module set (shaders or shaders-guard) and the guard's budget: a guarded stage has the same hash as the plain one, and its binary must never stand in for it (a
     // guard that trips with no flag buffer would store to address 0).
     feed("device-pack-deflate-1");
-    sha.update(index);
+    const std::string_view index_text(reinterpret_cast<const char*>(index.data()), index.size());
+    const std::string_view header = index_text.substr(0, index_text.find('\n'));
+    if (header.ends_with("\tinterpolation_lanes")) {
+        // These offsets affect CPU-side interpolation only. Keep shader binaries prepared with the earlier index.
+        for (size_t start = 0; start < index_text.size();) {
+            const size_t end = index_text.find('\n', start);
+            const std::string_view line = index_text.substr(start, end == std::string_view::npos ? end : end - start);
+            feed(line.substr(0, line.rfind('\t')));
+            if (end == std::string_view::npos) break;
+            feed("\n");
+            start = end + 1;
+        }
+    } else {
+        sha.update(index);
+    }
     sha.update({reinterpret_cast<const u8*>(&kSharedWords), sizeof kSharedWords});
     for (const auto& [key, row] : s.controls) feed(row->module_hash);
     feed(s.directory.filename().string());
@@ -330,9 +345,13 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
     };
     const int c_hash = column("hash"), c_kind = column("kind"), c_translated = column("translated"), c_banks = column("banks"), c_inputs = column("inputs"),
               c_blob = column("blob_bytes"), c_head = column("head"), c_group = column("group"), c_c0 = column("c0"), c_c2 = column("c2"),
-              c_module = column("spirv_sha256"), c_abi = column("shader_abi"), c_flags = column("flags");
+              c_module = column("spirv_sha256"), c_abi = column("shader_abi"), c_flags = column("flags"), c_uniform_reads = column("interpolation_lanes");
     if (std::min({c_hash, c_kind, c_blob, c_head, c_group, c_c0, c_c2, c_banks, c_translated, c_inputs, c_module, c_abi, c_flags}) < 0) {
         why = std::format("the installed shader index is out of date; run {}", translate);
+        return false;
+    }
+    if (frame_rate_interpolating() && c_uniform_reads < 0) {
+        why = std::format("the installed shader index needs uniform read offsets for frame interpolation; run {}", translate);
         return false;
     }
     const std::string abi = budget ? std::format("{}-guard-{}", kShaderTranslatorVersion, budget) : kShaderTranslatorVersion;
@@ -364,6 +383,26 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         row->input_locations = location_mask(f[c_inputs]);
         row->c0 = offsets_of(f[c_c0], row->c0_indirect);
         row->c2 = offsets_of(f[c_c2], row->c2_indirect);
+        if (c_uniform_reads >= 0 && frame_rate_interpolating()) {
+            const std::string_view field = f[c_uniform_reads];
+            const size_t first = field.find('|'), second = first == std::string_view::npos ? first : field.find('|', first + 1);
+            bool unused;
+            const std::vector<u32> lanes = offsets_of(field.substr(0, first), unused);
+            if (lanes.size() != 4 || second == std::string_view::npos) {
+                why = std::format("invalid uniform read offsets for shader {}; run {}", f[c_hash], translate);
+                return false;
+            }
+            std::copy(lanes.begin(), lanes.end(), row->uniform_indexed_lanes.begin());
+            row->uniform_words = offsets_of(field.substr(first + 1, second - first - 1), unused);
+            row->uniform_excluded_words = offsets_of(field.substr(second + 1), unused);
+            const auto valid_words = [](const std::vector<u32>& words) {
+                return std::is_sorted(words.begin(), words.end()) && std::adjacent_find(words.begin(), words.end()) == words.end();
+            };
+            if (!valid_words(row->uniform_words) || !valid_words(row->uniform_excluded_words)) {
+                why = std::format("invalid uniform read offsets for shader {}; run {}", f[c_hash], translate);
+                return false;
+            }
+        }
         s.by_head[row->head][row->blob_bytes].emplace(row->hash, row.get());
         s.rows.push_back(std::move(row));
     }

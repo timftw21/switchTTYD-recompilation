@@ -20,6 +20,7 @@
 #include <map>
 
 #include "diagnostics/perf.h"
+#include "graphics/frame_rate.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_diag.h"
@@ -46,8 +47,11 @@ struct GpuSpace {
         u64 caller;  // the guest return address of the nvnMemoryPoolFinalize call
     };
     std::vector<Gone> finalized;  // the last pools that were finalized (for the message of a stop on an address nothing holds)
-    // Finalized pools whose GPU addresses still resolve (the deferred unmap, see kRetirePresents): by gpu_base, with the present they were finalized at.
-    std::map<u64, std::pair<NvnPool*, u64>> retiring;
+    struct Retiring {
+        NvnPool* pool;
+        u64 present, step;
+    };
+    std::map<u64, Retiring> retiring;  // by GPU address
     u64 retiring_reads = 0, retiring_max_age = 0;  // lookups that found a retiring pool, and the oldest such pool (in presents) at a lookup
     u32 retiring_max_age_pool = 0;                 // that pool's id, its size and flags, the finalize's caller, and the present of the lookup
     u64 retiring_max_age_size = 0, retiring_max_age_caller = 0, retiring_max_age_at = 0;
@@ -57,9 +61,9 @@ struct GpuSpace {
 // ASSUMPTION (M4j): the game finalizes memory pools and goes on reading them. At present 9,645 it finalizes the pool that holds the scene's per-frame uniform
 // buffer (bank c8, 0x13e0 bytes) and binds that buffer in the same present and for 352 presents after (60,860 lookups of finalized pools by present 10,460, 140 such
 // pools still read). The console does not fault there, so its driver evidently keeps a finalized pool's memory mapped for the GPU. A finalized pool's addresses therefore
-// keep resolving for this many presents (2 minutes of game time; each lookup is counted, with the oldest pool's age and its finalizer, in the run report); after that
+// keep resolving for this many game steps (2 minutes of game time; each lookup is counted, with the oldest pool's age and its finalizer, in the run report); after that
 // its buffer goes when the GPU is done with it, and an address in it stops the run by name, so a longer use shows.
-constexpr u64 kRetirePresents = 3600;
+constexpr u64 kRetireSteps = 3600;
 
 // The lookup of a pool by GPU address ran for every uniform, vertex and index buffer of every draw (a mutex and a std::map search, about twice per buffer). Each thread now keeps the
 // last few LIVE pools it found, and a lookup that lands in one of them takes no lock.
@@ -69,7 +73,7 @@ constexpr u64 kRetirePresents = 3600;
 // the lock, with the generation read there. So a cached entry is a pool that was live and at that range when the generation was current, and a lookup that finds the generation unchanged
 // finds what the locked search would have (a lookup that races a finalize is ordered before it, as under the lock; one that is ordered after it, by the game's own synchronization,
 // reads the bumped generation). A pool that is not live is never cached: an address in a finalized pool that still resolves (g_space.retiring) always takes the locked search, which counts
-// the lookup and the age of the pool exactly as before. A pool structure outlives its live period by kRetirePresents, so a pointer returned just after a finalize is still valid, as it was
+// the lookup and the age of the pool exactly as before. A pool structure outlives its live period by kRetireSteps, so a pointer returned just after a finalize is still valid, as it was
 // when the lock was released before the caller used it.
 std::atomic<u64> g_pool_generation{1};
 struct PoolCache {
@@ -109,10 +113,10 @@ NvnPool* nvn_pool_at_gpu(u64 gpu_address) {
     auto r = g_space.retiring.upper_bound(gpu_address);
     if (r == g_space.retiring.begin()) return nullptr;
     --r;
-    NvnPool* pool = r->second.first;
+    NvnPool* pool = r->second.pool;
     if (gpu_address >= r->first + pool->size) return nullptr;
     ++g_space.retiring_reads;
-    const u64 age = vk_diag_present_now() - r->second.second;
+    const u64 age = vk_diag_present_now() - r->second.present;
     if (age >= g_space.retiring_max_age) {
         g_space.retiring_max_age = age;
         g_space.retiring_max_age_pool = pool->id;
@@ -124,14 +128,15 @@ NvnPool* nvn_pool_at_gpu(u64 gpu_address) {
     return pool;
 }
 
-// At each present: the pools finalized more than kRetirePresents presents ago stop resolving, and their buffers go when no queue uses them any more.
+// The guest's deferred-unmap window counts simulation steps. Intervening display frames can use the pool too.
 void nvn_pools_retire(u64 present) {
+    const u64 step = frame_rate_on() ? frame_rate_step_number() : present;
     std::vector<NvnPool*> done;
     {
         std::lock_guard lock(g_space.lock);
         for (auto it = g_space.retiring.begin(); it != g_space.retiring.end();) {
-            if (present > it->second.second + kRetirePresents) {
-                done.push_back(it->second.first);
+            if (step > it->second.step + kRetireSteps) {
+                done.push_back(it->second.pool);
                 it = g_space.retiring.erase(it);
             } else {
                 ++it;
@@ -249,7 +254,8 @@ NVN_FN(MemoryPoolFinalize) {
         g_space.finalized.push_back({pool->id, pool->gpu_base, pool->size, pool->flags, pool->memory, pool->created_present, vk_diag_present_now(), c.x[30]});
         if (g_space.finalized.size() > 4096) g_space.finalized.erase(g_space.finalized.begin(), g_space.finalized.begin() + 1024);
         pool->finalized_by = c.x[30];
-        g_space.retiring[pool->gpu_base] = {pool, vk_diag_present_now()};  // its addresses still resolve for a while (kRetirePresents); nvn_pools_retire frees it
+        const u64 present = vk_diag_present_now();
+        g_space.retiring[pool->gpu_base] = {pool, present, frame_rate_on() ? frame_rate_step_number() : present};
     }
     nvn_unregister_object(*pool);
     vk_lifetime_pool_finalized(*pool, vk_diag_present_now(), c.x[30]);  // run --lifetime-check (additive: records the pool dead, changes nothing above)

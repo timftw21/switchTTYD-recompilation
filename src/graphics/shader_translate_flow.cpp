@@ -9,9 +9,336 @@
 #include <set>
 #include <unordered_map>
 
+#include <GLSL.std.450.h>
+
 #include "graphics/shader_translate_internal.h"
 
 namespace ttyd {
+
+namespace {
+
+bool uniform_float_glsl_op(u32 op) {
+    switch (op) {
+        case GLSLstd450Fma: case GLSLstd450FClamp: case GLSLstd450NMin: case GLSLstd450NMax:
+        case GLSLstd450Sin: case GLSLstd450Cos: case GLSLstd450Exp2: case GLSLstd450Log2:
+        case GLSLstd450Sqrt: case GLSLstd450InverseSqrt:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// The possible low four bits of an integer address. The powers-of-two modulus
+// makes low bits independent of carries from the unknown upper bits.
+constexpr u16 kAnyAddress = 0xffff;
+u16 address_arithmetic(spv::Op op, u16 left, u16 right) {
+    if (!left || !right) return 0;
+    if ((op == spv::Op::OpIAdd || op == spv::Op::OpISub) && (left == kAnyAddress || right == kAnyAddress)) return kAnyAddress;
+    if (left == kAnyAddress && right == kAnyAddress) return kAnyAddress;
+    u16 result = 0;
+    for (u32 a = left; a; a &= a - 1) {
+        const u32 x = std::countr_zero(a);
+        for (u32 b = right; b; b &= b - 1) {
+            const u32 y = std::countr_zero(b);
+            u32 value = 0;
+            switch (op) {
+                case spv::Op::OpIAdd: value = x + y; break;
+                case spv::Op::OpISub: value = x - y; break;
+                case spv::Op::OpIMul: value = x * y; break;
+                case spv::Op::OpBitwiseAnd: value = x & y; break;
+                case spv::Op::OpBitwiseOr: value = x | y; break;
+                case spv::Op::OpBitwiseXor: value = x ^ y; break;
+                default: break;
+            }
+            result |= static_cast<u16>(1u << (value & 15));
+        }
+    }
+    return result;
+}
+
+// Follow the raw values of uniform loads through the translated shader. Register
+// variables, bitcasts and value selection retain the original bits. Floating operations
+// interpret them as a number. Any other use is opaque for the words it can read.
+void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoad>& direct_loads,
+                   std::span<const Tx::IndexedUniformLoad> indexed_loads, std::span<const u32> ftz_operations,
+                   u32 float_type, u32 glsl, ShaderInterface& iface) {
+    iface.uniform_indexed_opaque.fill(iface.uniform_indirect);
+    for (const auto& load : direct_loads) iface.uniform_opaque_words.push_back(load.word);
+    if (direct_loads.empty() && indexed_loads.empty()) return;
+    constexpr u32 missing = ~0u;
+    constexpr u32 tracked_banks = 15;  // c3 to c17 in each of four word-offset classes
+    struct Block {
+        size_t begin, end;
+        std::vector<u32> successors;
+        std::vector<u16> addresses;
+        std::vector<u64> registers;
+    };
+    const u32 bound = module[3];
+    std::vector<u32> labels(bound, missing), locals(bound, missing), constants(bound, missing);
+    std::vector<u16> address_values(bound, kAnyAddress);
+    std::vector<u64> values(bound, 0);
+    std::vector<Block> blocks;
+    u32 local_count = 0;
+    for (size_t at = 5; at < module.size();) {
+        const u32 count = module[at] >> 16;
+        const auto op = static_cast<spv::Op>(module[at] & 0xffffu);
+        if (op == spv::Op::OpLabel) {
+            if (!blocks.empty() && blocks.back().end == 0) blocks.back().end = at;
+            labels[module[at + 1]] = static_cast<u32>(blocks.size());
+            blocks.push_back({at + count, 0, {}, {}, {}});
+        } else if (op == spv::Op::OpFunctionEnd) {
+            blocks.back().end = at;
+        } else if (op == spv::Op::OpVariable && module[at + 3] == static_cast<u32>(spv::StorageClass::Function)) {
+            locals[module[at + 2]] = local_count++;
+        } else if (op == spv::Op::OpConstant || op == spv::Op::OpConstantNull) {
+            const u32 id = module[at + 2];
+            constants[id] = op == spv::Op::OpConstant ? module[at + 3] : 0;
+            address_values[id] = static_cast<u16>(1u << (constants[id] & 15));
+        } else if (op == spv::Op::OpBranch) {
+            blocks.back().successors.push_back(module[at + 1]);
+        } else if (op == spv::Op::OpBranchConditional) {
+            blocks.back().successors.push_back(module[at + 2]);
+            blocks.back().successors.push_back(module[at + 3]);
+        } else if (op == spv::Op::OpSwitch) {
+            blocks.back().successors.push_back(module[at + 2]);
+            for (u32 i = 4; i < count; i += 2) blocks.back().successors.push_back(module[at + i]);
+        }
+        at += count;
+    }
+    std::vector<bool> escaped(local_count);
+    for (Block& block : blocks) {
+        for (u32& label : block.successors) {
+            if (label >= bound) return;
+            label = labels[label];
+            if (label == missing) return;
+        }
+        block.registers.resize(local_count);
+        if (!indexed_loads.empty()) block.addresses.resize(local_count);
+        for (size_t at = block.begin; at < block.end;) {
+            const u32 count = module[at] >> 16;
+            const auto op = static_cast<spv::Op>(module[at] & 0xffffu);
+            const u32* const in = module.data() + at;
+            at += count;
+            switch (op) {
+                case spv::Op::OpLoad: case spv::Op::OpCopyObject: case spv::Op::OpBitcast:
+                case spv::Op::OpUConvert: case spv::Op::OpSConvert: case spv::Op::OpSelect: case spv::Op::OpPhi:
+                case spv::Op::OpIAdd: case spv::Op::OpISub: case spv::Op::OpIMul:
+                case spv::Op::OpBitwiseAnd: case spv::Op::OpBitwiseOr: case spv::Op::OpBitwiseXor:
+                case spv::Op::OpShiftLeftLogical:
+                    address_values[in[2]] = 0;
+                    break;
+                default:
+                    break;
+            }
+            // Only scalar cells confined to direct loads and stores can be
+            // modeled as registers. An address passed, copied, or indexed escapes.
+            if (op == spv::Op::OpVariable || op == spv::Op::OpLoad) continue;
+            const u32 first = op == spv::Op::OpStore ? 2 : 1;
+            for (u32 i = first; i < count; ++i) {
+                const u32 id = in[i];
+                if (id < bound && locals[id] != missing) escaped[locals[id]] = true;
+            }
+        }
+    }
+    std::vector<u16> addresses(local_count);
+    bool addresses_complete = false;
+    for (u32 iteration = 0; !indexed_loads.empty() && iteration < 64; ++iteration) {
+        bool changed = false;
+        const auto merge = [&](u16& into, u16 from) {
+            changed |= (from & ~into) != 0;
+            into |= from;
+        };
+        const auto known = [&](u32 id) { return address_values[id]; };
+        for (const Block& block : blocks) {
+            addresses = block.addresses;
+            for (size_t at = block.begin; at < block.end;) {
+                const u32 count = module[at] >> 16;
+                const auto op = static_cast<spv::Op>(module[at] & 0xffffu);
+                const u32* const in = module.data() + at;
+                at += count;
+                switch (op) {
+                    case spv::Op::OpVariable:
+                        addresses[locals[in[2]]] = count > 4 ? known(in[4]) : kAnyAddress;
+                        break;
+                    case spv::Op::OpLoad:
+                        merge(address_values[in[2]], locals[in[3]] == missing || escaped[locals[in[3]]] ? kAnyAddress : addresses[locals[in[3]]]);
+                        break;
+                    case spv::Op::OpStore:
+                        if (locals[in[1]] != missing && !escaped[locals[in[1]]]) addresses[locals[in[1]]] = known(in[2]);
+                        break;
+                    case spv::Op::OpCopyObject: case spv::Op::OpBitcast:
+                    case spv::Op::OpUConvert: case spv::Op::OpSConvert:
+                        merge(address_values[in[2]], known(in[3]));
+                        break;
+                    case spv::Op::OpSelect:
+                        merge(address_values[in[2]], known(in[4]) | known(in[5]));
+                        break;
+                    case spv::Op::OpPhi:
+                        for (u32 i = 3; i < count; i += 2) merge(address_values[in[2]], known(in[i]));
+                        break;
+                    case spv::Op::OpIAdd: case spv::Op::OpISub: case spv::Op::OpIMul:
+                    case spv::Op::OpBitwiseAnd: case spv::Op::OpBitwiseOr: case spv::Op::OpBitwiseXor:
+                        merge(address_values[in[2]], address_arithmetic(op, known(in[3]), known(in[4])));
+                        break;
+                    case spv::Op::OpShiftLeftLogical: {
+                        const u32 shift = constants[in[4]];
+                        u16 residues = shift == missing ? kAnyAddress : 0;
+                        if (shift != missing) {
+                            for (u32 set = known(in[3]); set; set &= set - 1) {
+                                const u32 low = shift >= 4 ? 0 : (std::countr_zero(set) << shift) & 15;
+                                residues |= static_cast<u16>(1u << low);
+                            }
+                        }
+                        merge(address_values[in[2]], residues);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+            for (u32 successor : block.successors)
+                for (u32 local = 0; local < local_count; ++local) merge(blocks[successor].addresses[local], addresses[local]);
+        }
+        if (!changed) {
+            addresses_complete = true;
+            break;
+        }
+    }
+    std::vector<u64> registers(local_count);
+    struct UniformUses {
+        u64 numeric, opaque;
+    };
+    const auto classify = [&]() -> UniformUses {
+        for (Block& block : blocks) std::ranges::fill(block.registers, 0);
+        UniformUses uses{};
+        // A write replaces a register on that path. The sets grow monotonically
+        // where control-flow paths rejoin and where SSA values merge.
+        for (u32 iteration = 0; iteration < 64; ++iteration) {
+            bool changed = false;
+            const auto merge = [&](u64& into, u64 from) {
+                changed |= (from & ~into) != 0;
+                into |= from;
+            };
+            const auto bits = [&](u32 id) { return id < bound ? values[id] : u64{0}; };
+            for (const Block& block : blocks) {
+                registers = block.registers;
+                for (size_t at = block.begin; at < block.end;) {
+                    const u32 count = module[at] >> 16;
+                    const auto op = static_cast<spv::Op>(module[at] & 0xffffu);
+                    const u32* const in = module.data() + at;
+                    at += count;
+                    switch (op) {
+                        case spv::Op::OpLoad:
+                            if (locals[in[3]] != missing && !escaped[locals[in[3]]]) merge(values[in[2]], registers[locals[in[3]]]);
+                            else uses.opaque |= bits(in[3]);
+                            break;
+                        case spv::Op::OpStore:
+                            if (locals[in[1]] != missing && !escaped[locals[in[1]]]) registers[locals[in[1]]] = bits(in[2]);
+                            else uses.opaque |= bits(in[1]) | bits(in[2]);
+                            break;
+                        case spv::Op::OpCopyObject:
+                        case spv::Op::OpBitcast:
+                        case spv::Op::OpFNegate:
+                            merge(values[in[2]], bits(in[3]));
+                            break;
+                        case spv::Op::OpSelect:
+                            uses.opaque |= bits(in[3]);
+                            merge(values[in[2]], bits(in[4]) | bits(in[5]));
+                            break;
+                        case spv::Op::OpPhi:
+                            for (u32 i = 3; i < count; i += 2) merge(values[in[2]], bits(in[i]));
+                            break;
+                        case spv::Op::OpFMul:
+                            if (std::binary_search(ftz_operations.begin(), ftz_operations.end(), in[2])) {
+                                merge(values[in[2]], bits(in[3]));
+                                break;
+                            }
+                            [[fallthrough]];
+                        case spv::Op::OpFAdd: case spv::Op::OpFSub: case spv::Op::OpFDiv:
+                        case spv::Op::OpFRem: case spv::Op::OpFMod:
+                            for (u32 i = 3; i < count; ++i) uses.numeric |= bits(in[i]);
+                            break;
+                        case spv::Op::OpFOrdLessThan:
+                            // Only the translator's denormal check preserves the data's
+                            // use. The game's comparisons can select a mode or branch.
+                            if (!std::binary_search(ftz_operations.begin(), ftz_operations.end(), in[2])) uses.opaque |= bits(in[3]) | bits(in[4]);
+                            break;
+                        case spv::Op::OpExtInst:
+                            if (in[1] == float_type && in[3] == glsl && in[4] == GLSLstd450FAbs) {
+                                merge(values[in[2]], bits(in[5]));
+                            } else if (in[1] == float_type && in[3] == glsl && uniform_float_glsl_op(in[4])) {
+                                for (u32 i = 5; i < count; ++i) uses.numeric |= bits(in[i]);
+                            } else {
+                                for (u32 i = 5; i < count; ++i) uses.opaque |= bits(in[i]);
+                            }
+                            break;
+                        case spv::Op::OpBranchConditional:
+                        case spv::Op::OpSwitch:
+                            uses.opaque |= bits(in[1]);
+                            break;
+                        case spv::Op::OpVariable:
+                        case spv::Op::OpBranch:
+                        case spv::Op::OpSelectionMerge:
+                        case spv::Op::OpLoopMerge:
+                        case spv::Op::OpReturn:
+                            break;
+                        default:
+                            // An apparent ID in an unclassified operation can only
+                            // exclude a source, even if the operand was a literal.
+                            for (u32 i = 1; i < count; ++i) uses.opaque |= bits(in[i]);
+                            break;
+                    }
+                }
+                for (u32 successor : block.successors)
+                    for (u32 local = 0; local < local_count; ++local) merge(blocks[successor].registers[local], registers[local]);
+            }
+            if (!changed) return uses;
+        }
+        return {0, ~u64{0}};  // unresolved provenance stays on the game clock
+    };
+
+    if (!indexed_loads.empty()) {
+        u64 touched = 0;
+        for (const auto& [id, bank, address] : indexed_loads) {
+            const u16 residues = addresses_complete && address_values[address] ? address_values[address] : kAnyAddress;
+            for (u32 word = 0; word < 4; ++word)
+                if (residues & (15u << (word * 4))) values[id] |= u64{1} << (word * tracked_banks + bank - 3);
+            touched |= values[id];
+        }
+        const UniformUses uses = classify();
+        for (u32 word = 0; word < 4; ++word) {
+            constexpr u64 mask = (u64{1} << tracked_banks) - 1;
+            iface.uniform_indexed_float[word] = static_cast<u32>(((uses.numeric & ~uses.opaque) >> (word * tracked_banks)) & mask) << 3;
+            iface.uniform_indexed_opaque[word] = static_cast<u32>(((uses.opaque & touched) >> (word * tracked_banks)) & mask) << 3;
+        }
+    }
+
+    // Track exact offsets in batches of 64 so each load carries the identity of
+    // its word even when it first moves through a raw Maxwell register.
+    iface.uniform_opaque_words.clear();
+    std::ranges::sort(direct_loads, {}, &Tx::DirectUniformLoad::word);
+    for (size_t next = 0; next < direct_loads.size();) {
+        std::ranges::fill(values, 0);
+        std::array<u32, 64> words;
+        u32 count = 0;
+        while (next < direct_loads.size() && count < words.size()) {
+            const u32 word = direct_loads[next].word;
+            words[count] = word;
+            const u64 bit = u64{1} << count++;
+            do {
+                values[direct_loads[next].value] |= bit;
+                ++next;
+            } while (next < direct_loads.size() && direct_loads[next].word == word);
+        }
+        const UniformUses uses = classify();
+        for (u32 i = 0; i < count; ++i) {
+            auto& out = ((uses.numeric & ~uses.opaque) & (u64{1} << i)) ? iface.uniform_float_words : iface.uniform_opaque_words;
+            out.push_back(words[i]);
+        }
+    }
+}
+
+}  // namespace
 
 // ---- small Tx members -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1410,6 +1737,7 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
         m.execution_mode(main_fn, spv::ExecutionMode::MaximallyReconvergesKHR);
     }
     result.spirv = m.finish();
+    uniform_types(result.spirv, t.direct_uniform_loads, t.indexed_uniform_loads, t.ftz_operations, t.t_f32, t.glsl, result.iface);
     result.ok = t.unsupported.empty();
     for (auto& [what, u] : t.unsupported) result.iface.unsupported.push_back(u);
     return true;

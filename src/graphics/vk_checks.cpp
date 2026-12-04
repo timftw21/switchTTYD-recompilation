@@ -973,7 +973,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         const bool read = vk_png_read(direct, w, h, back);
         check("a PNG written with stb_image_write reads back with stb_image as the same 64x48 pixels", written && read && w == 64 && h == 48 && back == rgb);
         vk_png_start(directory / "frames");
-        vk_png_submit(42, 64, 48, rgb);
+        vk_png_submit(42, 21, 1, 64, 48, rgb);
         vk_png_flush();
         const std::vector<VkShot> shots = vk_png_shots();
         bool thread_ok = false;
@@ -981,7 +981,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             if (s.frame == 42 && s.ok) {
                 std::vector<u8> again;
                 u32 w2 = 0, h2 = 0;
-                thread_ok = vk_png_read(fs::path(s.path), w2, h2, again) && again == rgb;
+                thread_ok = s.step == 21 && s.pass_index == 1 && vk_png_read(fs::path(s.path), w2, h2, again) && again == rgb;
             }
         check("the background PNG writer writes frame-000042.png and lists it, pixels intact", thread_ok && fs::exists(directory / "frames" / "frame-000042.png"));
         fs::remove_all(directory, ignored);

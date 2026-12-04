@@ -10,7 +10,9 @@
 // Commands the game has not used yet are not here: calling one stops the run with its name (nvn_proc_table.cpp), so a missing line is found
 // the first time it matters.
 
+#include "cpu/guest.h"
 #include "graphics/capture.h"
+#include "graphics/frame_rate.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
@@ -18,6 +20,29 @@
 #include "graphics/vk_state.h"
 
 namespace ttyd {
+
+namespace {
+
+u64 phase_palette_owner(const Context& c, u64 gpu_address) {
+    const u64 skeleton = frame_rate_palette_skeleton(c);
+    // The native palette constructor builds one 0x48-byte record per entry
+    // in the skeleton's byte-sized buffer count at offset 10.
+    if (!skeleton || ld<u8>(skeleton + 10) < 2) return 0;
+    const u64 records = ld<u64>(skeleton + 64);
+    if (!records) return 0;
+    const u64 first_storage = ld<u64>(records + 8), second_storage = ld<u64>(records + 0x48 + 8);
+    if (!first_storage || !second_storage) return 0;
+    const auto* first = nvn_object_at<NvnBuffer>(first_storage);
+    const auto* second = nvn_object_at<NvnBuffer>(second_storage);
+    if (!first || !second || first->size < kPhaseAnchoredPaletteBytes || second->size < kPhaseAnchoredPaletteBytes) return 0;
+    const u64 a = first->pool->gpu_base + first->offset, b = second->pool->gpu_base + second->offset;
+    if (a == b || (gpu_address != a && gpu_address != b)) return 0;
+    // Both records outlive a step. Use creation IDs so a recycled skeleton or
+    // buffer address has to establish a fresh anchor.
+    return (u64{first->id} << 32) | second->id;
+}
+
+}  // namespace
 
 // The opcode is given out when the program starts (static initialisation is single-threaded), so recording never touches the table.
 #define NVN_COMMAND(name, spec)                                              \
@@ -51,8 +76,21 @@ NVN_COMMAND(BindStorageBuffer, "iiqq")
 NVN_COMMAND(BindStorageBuffers, "iiia4")
 NVN_COMMAND(BindTexture, "iiq")
 NVN_COMMAND(BindTextures, "iiia2")
-NVN_COMMAND(BindUniformBuffer, "iiqq")
-NVN_COMMAND(BindUniformBuffers, "iiia4")
+static const u32 nvn_opcode_BindUniformBuffer = nvn_command_register("BindUniformBuffer", "iiqq");
+NVN_FN(CommandBufferBindUniformBuffer) {
+    u64 owner = 0;
+    if (arg32(c, 1) == 0) {
+        if (arg32(c, 2) == 7) owner = frame_rate_model_owner(c);
+        if (arg32(c, 2) == 5 && arg(c, 4) == kPhaseAnchoredPaletteBytes) owner = phase_palette_owner(c, arg(c, 3));
+    }
+    record_command(c, nvn_opcode_BindUniformBuffer, "iiqq", owner);
+}
+static const u32 nvn_opcode_BindUniformBuffers = nvn_command_register("BindUniformBuffers", "iiia4");
+NVN_FN(CommandBufferBindUniformBuffers) {
+    const u32 first = arg32(c, 2);
+    const bool binds_model = arg32(c, 1) == 0 && first <= 7 && arg32(c, 3) > 7 - first;
+    record_command(c, nvn_opcode_BindUniformBuffers, "iiia4", binds_model ? frame_rate_model_owner(c) : 0);
+}
 NVN_COMMAND(BindVertexAttribState, "ia1")
 NVN_COMMAND(BindVertexBuffer, "iqq")
 NVN_COMMAND(BindVertexBuffers, "iia4")

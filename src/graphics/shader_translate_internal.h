@@ -112,6 +112,15 @@ struct Tx {
     u32 cbuf_word(u32 bank, u32 byte_offset);       // c[bank][offset], offset known
     u32 cbuf_word_dynamic(u32 bank, u32 byte_offset_id);  // c[bank][R + imm]: the offset is a runtime byte offset
     u32 bank_load(u32 bank, u32 byte_offset_id);         // the load itself (banks other than 1)
+    struct DirectUniformLoad {
+        u32 value, word;  // SPIR-V load result and (bank << 14) | word index
+    };
+    struct IndexedUniformLoad {
+        u32 value, bank, byte_address;  // SPIR-V load result, NVN bank, and SPIR-V byte address
+    };
+    std::vector<DirectUniformLoad> direct_uniform_loads;
+    std::vector<IndexedUniformLoad> indexed_uniform_loads;
+    std::vector<u32> ftz_operations;  // ordered result IDs of the compare and signed-zero multiply emitted by ftz()
     std::map<u32, u32> bank_var;                    // bank -> the uniform variable
     u32 bank_block = 0;                             // the block type of a bank (made once)
     u32 bank_variable(u32 bank);

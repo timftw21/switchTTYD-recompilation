@@ -51,6 +51,38 @@ constexpr double kSlotEpsilon = 1e-6;         // slots are whole numbers and the
 constexpr bool kNominalChange = true;         // a change is counted from its pass's nominal slot (frame_rate_pass_anchor: the slot less its step's update pass's rounding to a slot), not from the slot itself: equal with whole passes per step, and it makes the motion linear in time at 144 and 165 Hz (knowledge/README.md)
 constexpr bool kExpectedSlot = true;          // a pass is timed by the slot it is expected to flip at when it is recorded (frame_rate_pass_expected_slot: the planned slot, or the one after now when the pass is late); false: by the planned slot
 constexpr u32 kStageCount = 6, kBankCount = 18;
+constexpr u32 kComputeStage = 5;
+constexpr u32 kViewProjection = kInterpViewProjectionOffset / 4, kMatrixWords = kInterpMatrixBytes / 4;
+constexpr u32 kViewWords = 12, kViewPairWords = 2 * kViewWords;
+constexpr u32 kDuplicateView = 24, kLens = 36, kInverseLens = 52, kInverseViewProjection = 84, kPreviousViewProjection = 100, kEye = 116;
+constexpr u32 kRingProjection = 0x40 / 4, kRingViewProjection = 0x80 / 4, kRingInverseRotation = 0xc0 / 4;
+constexpr u32 kRingCameraAxis = 0x100 / 4, kRingCameraPosition = 0x110 / 4;
+constexpr auto kCameraMatrixWords = [] {
+    std::array<u32, kViewPairWords + kMatrixWords> words{};
+    constexpr u32 bank = kInterpCameraBank << 14;
+    for (u32 i = 0; i < kViewPairWords; ++i) words[i] = bank + i;
+    for (u32 i = 0; i < kMatrixWords; ++i) words[kViewPairWords + i] = bank + kViewProjection + i;
+    return words;
+}();
+// The other matrices and the eye position in the full camera layout are
+// derived from these two independent inputs.
+constexpr auto kCameraInputs = [] {
+    std::array<u32, kViewWords + kMatrixWords> words{};
+    constexpr u32 bank = kInterpCameraBank << 14;
+    for (u32 i = 0; i < kViewWords; ++i) words[i] = bank + i;
+    for (u32 i = 0; i < kMatrixWords; ++i) words[kViewWords + i] = bank + kLens + i;
+    return words;
+}();
+constexpr auto kRigidCameraInputs = [] {
+    std::array<u32, kViewWords + kMatrixWords> words{};
+    constexpr u32 bank = kInterpCameraBank << 14;
+    u32 at = 0;
+    for (u32 i = 0; i < kViewWords; ++i)
+        if (i % 4 != 3) words[at++] = bank + i;
+    for (u32 i = 0; i < kMatrixWords; ++i) words[at++] = bank + kLens + i;
+    for (u32 i = 0; i < 3; ++i) words[at++] = bank + kEye + i;
+    return words;
+}();
 constexpr u64 kHistoryHistogramMax = 1u << 20;  // passes whose cost is kept for the percentiles (the totals go on)
 constexpr float kDeltaBuckets[11] = {0.001f, 0.01f, 0.05f, 0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 64.0f};  // the report's histogram of the largest step of a changed buffer
 
@@ -68,15 +100,21 @@ inline u64 mix(u64 a, u64 b) {
 
 // ---- the history ---------------------------------------------------------------------------------------------------------------------
 
+enum class CameraLayout : u8 { ViewPair, Affine, Rigid };
+
 // What the layer remembers of one buffer of one draw: for each word, the content the game last wrote (cur), the value that was shown when it last changed (from) and the pass of
 // that change. The value shown at pass P is from + (cur - from) * min(1, (t[P] - t[changed] + d) / T): t[] is the display time (slot) a pass is planned to flip at, d the display
 // period (one slot) and T the step period (r slots, frame_rate.h). With passes in every slot, T = R d, this is (P - changed + 1) / R.
 struct Entry {
     u64 last_seen = 0;
+    u64 source_pass = ~u64{0}, source_address = 0, source_bytes = 0;
+    const Entry* source = nullptr;  // the entry supplying this pass's data, possibly shared with another draw
+    bool ambiguous = false;        // several sources have appeared for this draw and bank in one pass
+    CameraLayout camera_layout = CameraLayout::ViewPair;  // the independent fields this camera history tracks
+    std::shared_ptr<Entry> camera;  // the camera history this logical graphics consumer saw
     u32 words = 0;
     u32 latest = 0;          // the pass of the newest change of any word: once its motion has run for a step period, the whole buffer shows `cur`
     std::vector<u32> data;   // cur[words], from[words], changed[words]
-    std::array<u32, 32> shown_head{};  // the first words of the blended copy that was last written to the ring, for the trace (the ring is write-combined memory: slow to read)
     std::vector<float> step;  // per word: the signed step of its latest change that was a number (0: none yet)
     std::vector<u8> wild;    // per word: how many of its latest changes in a row were wild (a jump, or into something that is not a number), up to 3
     u32* cur() { return data.data(); }
@@ -85,10 +123,10 @@ struct Entry {
 };
 
 struct CacheKey {
-    u64 address, bytes;
+    u64 address, bytes, layout, model_owner;
     const void* slot;
     u64 generation;
-    bool operator==(const CacheKey& o) const { return address == o.address && bytes == o.bytes && slot == o.slot && generation == o.generation; }
+    bool operator==(const CacheKey&) const = default;
 };
 struct CacheValue {
     Entry* entry = nullptr;
@@ -118,6 +156,7 @@ struct HistoryTable {
         std::unique_ptr<Entry> entry;
     };
     std::vector<Slot> slots = std::vector<Slot>(1u << 13);
+    std::vector<Slot> rehash_slots;  // keep the storage for the next eviction
     size_t count = 0;
     static u64 fix(u64 key) { return key ? key : 0x9E3779B97F4A7C15ull; }
     Entry& get(u64 key) {
@@ -141,11 +180,11 @@ struct HistoryTable {
     // Keeps the entries `keep` says (the others are destroyed), in a table of `size` slots.
     template <class Keep>
     size_t rebuild(size_t size, Keep&& keep) {
-        std::vector<Slot> old(size);
-        old.swap(slots);
+        rehash_slots.resize(size);
+        rehash_slots.swap(slots);
         count = 0;
         size_t dropped = 0;
-        for (Slot& s : old) {
+        for (Slot& s : rehash_slots) {
             if (!s.key) continue;
             if (!keep(*s.entry)) {
                 ++dropped;
@@ -158,45 +197,48 @@ struct HistoryTable {
                     break;
                 }
         }
+        rehash_slots.clear();
         return dropped;
     }
 };
 
-// How many draws of one key a pass had, and the pass before: a draw is the same draw as in the pass before when that had more draws of its key than this draw's place among them.
-struct Ordinal {
+// The source addresses can rotate at a game step. Within a pass they distinguish draws of the same geometry and material with different uniform data.
+struct DrawSeries {
     u64 pass = ~u64{0}, previous_pass = ~u64{0};
-    u32 count = 0, previous_count = 0;
+    u64 sources = 0;
+    bool ambiguous = false;
 };
-struct OrdinalTable {
+struct DrawTable {
     struct Slot {
         u64 key = 0;
-        Ordinal ordinal;
+        DrawSeries draw;
     };
     std::vector<Slot> slots = std::vector<Slot>(1u << 12);
+    std::vector<Slot> rehash_slots;
     size_t count = 0;
-    Ordinal& get(u64 key) {
+    DrawSeries& get(u64 key) {
         key = HistoryTable::fix(key);
         for (size_t at = table_hash(key, 2) & (slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
             Slot& slot = slots[at];
-            if (slot.key == key) return slot.ordinal;
+            if (slot.key == key) return slot.draw;
             if (slot.key == 0) {
                 if ((count + 1) * 2 > slots.size()) {
-                    rebuild(slots.size() * 2, [](const Ordinal&) { return true; });
+                    rebuild(slots.size() * 2, [](const DrawSeries&) { return true; });
                     return get(key);
                 }
                 slot.key = key;
                 ++count;
-                return slot.ordinal;
+                return slot.draw;
             }
         }
     }
     template <class Keep>
     void rebuild(size_t size, Keep&& keep) {
-        std::vector<Slot> old(size);
-        old.swap(slots);
+        rehash_slots.resize(size);
+        rehash_slots.swap(slots);
         count = 0;
-        for (Slot& s : old) {
-            if (!s.key || !keep(s.ordinal)) continue;
+        for (Slot& s : rehash_slots) {
+            if (!s.key || !keep(s.draw)) continue;
             for (size_t at = table_hash(s.key, 2) & (size - 1);; at = (at + 1) & (size - 1))
                 if (!slots[at].key) {
                     slots[at] = s;
@@ -204,6 +246,7 @@ struct OrdinalTable {
                     break;
                 }
         }
+        rehash_slots.clear();
     }
 };
 
@@ -221,7 +264,9 @@ struct CacheTable {
         ++tag;
         used = 0;
     }
-    static size_t index(const CacheKey& k, size_t mask) { return table_hash(table_hash(k.address, k.bytes), table_hash(reinterpret_cast<u64>(k.slot), k.generation)) & mask; }
+    static size_t index(const CacheKey& k, size_t mask) {
+        return table_hash(table_hash(k.address ^ k.model_owner, k.bytes ^ k.layout), table_hash(reinterpret_cast<u64>(k.slot), k.generation)) & mask;
+    }
     const CacheValue* find(const CacheKey& key) const {
         for (size_t at = index(key, slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
             const Slot& slot = slots[at];
@@ -261,8 +306,16 @@ struct CacheTable {
 };
 
 struct Counters {
-    u64 passes = 0, draws = 0, draws_matched = 0;
+    u64 passes = 0, draws = 0, draws_matched = 0, draws_ambiguous = 0;
     u64 buffers = 0, buffers_cached = 0, buffers_new = 0, buffers_settled = 0, buffers_moving = 0, buffers_written = 0, buffers_skipped_size = 0, buffers_ring_full = 0;
+    u64 ambiguous_banks[kBankCount] = {};
+    u64 shared_compute_cameras = 0, ambiguous_camera_consumers = 0;
+    u64 shared_camera_ring = 0, lagged_camera_ring = 0;
+    u64 owned_model_uniforms = 0, ambiguous_owned_models = 0;
+    u64 shared_ambiguous_cameras = 0;
+    u64 recovered_camera_sources = 0, recovered_moving_cameras = 0;
+    u64 rejected_camera_histories = 0, fresh_camera_histories_after_rejection = 0, ambiguous_native_camera_links = 0;
+    u64 movie_clock_passes = 0, clock_basis_changes = 0;
     u64 words_blended = 0, words_changed = 0, pointer_words = 0, snaps = 0, snaps_large = 0, snaps_wrap = 0, gap_resets = 0, evictions = 0, bytes_written = 0, entries_peak = 0;
     u64 ticks_draw_begin = 0, ticks_buffers = 0;
     u64 changed_at_index[16] = {};  // buffers that changed (any word) at the pass index of the step
@@ -270,18 +323,34 @@ struct Counters {
     u64 delta_histogram[12] = {};  // changed buffers by the largest step of a word (kDeltaBuckets)
 };
 
-struct PassTime {  // the display slot of one recent pass
+struct PassTime {  // time of one recent pass in the current interpolation basis
     u64 pass = ~u64{0};
-    double slot = 0;     // the slot it is expected to flip at
-    double nominal = 0;  // where it would be if the step clock were exact (frame_rate_pass_anchor): the slot less the rounding of its step's update pass to a slot
+    double sample = 0;
+    double anchor = 0;  // scheduled step time on an update pass
 };
-
+struct CameraSource {
+    u64 address;
+    std::array<u32, kInterpCameraBytes / 4> raw;
+    std::array<u32, kInterpCameraBytes / 4> sampled;
+    std::array<u32, kInterpCameraBytes / 4> previous;
+    bool has_previous = false;
+    CameraLayout layout = CameraLayout::ViewPair;
+    std::shared_ptr<Entry> motion;
+};
+struct CameraRingSource {
+    u64 address;
+    std::array<u32, kInterpCameraRingBytes / 4> raw;
+    std::array<u32, kInterpCameraRingBytes / 4> sampled;
+    size_t cameras_checked = 0;
+    bool matched = false, lagged = false, conflicted = false, lens_changed = false;
+};
 struct State {
-    double step_slots = 1.0;  // r = T / d: the step period in display periods (frame_rate_step_slots)
+    double step_span = 1.0, sample_lead = 1.0;
+    u64 movie_epoch = 0;
     u32 pass_index = 0;
     u64 pass = ~u64{0};
-    double pass_slot = 0;     // the slot of the pass being recorded
-    std::array<PassTime, kTimeRing> times{};  // the slots of the last kTimeRing passes that drew, by pass number
+    double sample_time = 0;
+    std::array<PassTime, kTimeRing> times{};
     u64 pass_ticks = 0;
     std::mutex report_lock;      // the report reads what a pass adds to these from another thread
     std::vector<u64> pass_cost;  // the layer's time of each finished pass, in clock ticks
@@ -290,12 +359,14 @@ struct State {
     HistoryTable history;
     CacheTable cache;
     Memo memo[kStageCount][kBankCount];
-    OrdinalTable ordinals;
+    DrawTable draws;
     // the draw begun last
-    u64 draw_key = 0;
-    u32 draw_ordinal = 0;
+    u64 draw_key = 0, geometry_key = 0;
     const u32* shown[kStageCount][kBankCount] = {};
     std::vector<u32> scratch;
+    std::vector<CameraSource> graphics_cameras;
+    std::vector<CameraSource> previous_cameras;
+    std::vector<CameraRingSource> camera_ring;
     std::vector<u8> blendable;                 // scratch: per word of the buffer being processed, whether its change may be blended
     std::vector<std::pair<u64, u64>> pools;    // the live memory pools' GPU address ranges [base, end), sorted: a word pair that is an address into one is a pointer
     Counters counters;
@@ -317,50 +388,42 @@ State& state() {
     return *s;
 }
 
-// The display slot of a recent pass that drew; false for a pass older than the ring (or one that never drew), which is longer ago than any motion lasts.
-inline bool slot_of(const State& s, u64 pass, double& slot) {
-    const PassTime& entry = s.times[pass % kTimeRing];
-    if (entry.pass != pass) return false;
-    slot = entry.slot;
-    return true;
-}
-
-// The time a change that began at pass `pass` is counted from (its slot, or its nominal slot); false when the pass is too old to know.
+// The time a change that began at pass `pass` is counted from. A missing entry has no active motion.
 inline bool change_time(const State& s, u64 pass, double& time) {
     const PassTime& entry = s.times[pass % kTimeRing];
     if (entry.pass != pass) return false;
-    time = kNominalChange ? entry.nominal : entry.slot;
+    time = kNominalChange ? entry.anchor : entry.sample;
     return true;
 }
 
-// How long ago pass `since` was, in display periods: this pass's slot minus its own (0 for the pass itself), or a negative number when it is too old to know.
-inline double slots_since(const State& s, u64 since) {
-    double slot;
-    return slot_of(s, since, slot) ? s.pass_slot - slot : -1.0;
+// Elapsed time since a sampled pass, or a negative number when its time is no longer known.
+inline double time_since(const State& s, u64 since) {
+    const PassTime& entry = s.times[since % kTimeRing];
+    return entry.pass == since ? s.sample_time - entry.sample : -1.0;
 }
 
-// A motion that started at the pass `since` shows the fraction (slots_since + 1) / r of its way now (1 when it is over); `over` says the whole way has been made. A pass that is not
-// known is a motion that is over.
+// Display slots and ordinary uncapped passes include their usual one-sample lead.
+// Movie passes sample the elapsed guest time directly.
 inline bool motion_over(const State& s, u64 since, double& x) {
     double time;
     if (!change_time(s, since, time)) return true;
-    x = s.pass_slot - time + 1.0;
-    return x >= s.step_slots - kSlotEpsilon;
+    x = s.sample_time - time + s.sample_lead;
+    return x >= s.step_span - kSlotEpsilon;
 }
 
 void evict(State& s) {
-    const double limit = kEvictSteps * s.step_slots + 0.5;
+    const double limit = kEvictSteps * s.step_span + s.sample_lead * 0.5;
     s.counters.evictions += s.history.rebuild(s.history.slots.size(), [&](const Entry& e) {
-        const double ago = slots_since(s, e.last_seen);
+        const double ago = time_since(s, e.source_pass);
         return !(ago < 0.0 || ago > limit);
     });
-    s.ordinals.rebuild(s.ordinals.slots.size(), [&](const Ordinal& o) {
-        const double ago = slots_since(s, o.pass);
+    s.draws.rebuild(s.draws.slots.size(), [&](const DrawSeries& draw) {
+        const double ago = time_since(s, draw.pass);
         return !(ago < 0.0 || ago > limit);
     });
 }
 
-void begin_pass(State& s, u64 pass) {
+void begin_pass(State& s, u64 pass, u64 movie_epoch) {
     if (s.pass != ~u64{0}) {
         const std::lock_guard lock(s.report_lock);
         if (s.pass_cost.size() < kHistoryHistogramMax) s.pass_cost.push_back(s.pass_ticks);
@@ -368,25 +431,50 @@ void begin_pass(State& s, u64 pass) {
     }
     s.pass_ticks = 0;
     s.pass = pass;
-    s.step_slots = frame_rate_step_slots();
-    s.pass_slot = static_cast<double>(kExpectedSlot ? frame_rate_pass_expected_slot() : frame_rate_pass_slot());
-    s.times[pass % kTimeRing] = {pass, s.pass_slot, frame_rate_pass_anchor()};
+    const bool basis_changed = movie_epoch != s.movie_epoch;
+    s.movie_epoch = movie_epoch;
+    if (basis_changed) {
+        s.times = {};
+        for (auto& stage : s.memo) for (Memo& memo : stage) memo = {};
+        // Forget the old histories before publishing this pass's new time. A
+        // renderer recovery or a movie ending need not have presented yet.
+        evict(s);
+        ++s.counters.clock_basis_changes;
+    }
+    if (movie_epoch) {
+        const FrameMovieInterpolationTime time = frame_rate_movie_interpolation_time();
+        const double sample = static_cast<double>(time.sample_tick);
+        s.sample_time = basis_changed ? sample : std::max(s.sample_time, sample);
+        s.step_span = static_cast<double>(time.step_ticks);
+        s.sample_lead = 0.0;
+        s.times[pass % kTimeRing] = {pass, s.sample_time, static_cast<double>(time.anchor_tick)};
+        ++s.counters.movie_clock_passes;
+    } else {
+        s.step_span = frame_rate_step_slots();
+        s.sample_lead = 1.0;
+        s.sample_time = static_cast<double>(kExpectedSlot ? frame_rate_pass_expected_slot() : frame_rate_pass_slot());
+        s.times[pass % kTimeRing] = {pass, s.sample_time, frame_rate_pass_anchor()};
+    }
     s.pass_index = frame_rate_pass_index();
     ++s.counters.passes;
     s.cache.new_pass();
+    s.previous_cameras.swap(s.graphics_cameras);
+    s.graphics_cameras.clear();
+    if (basis_changed) s.previous_cameras.clear();
+    s.camera_ring.clear();
     s.pools.clear();
     nvn_pools_for_each([&](const NvnPool& pool) {
         if (!pool.virtual_pool) s.pools.emplace_back(pool.gpu_base, pool.gpu_base + pool.size);
     });
     std::sort(s.pools.begin(), s.pools.end());
-    if (s.pass_index == 0) evict(s);
+    if (s.pass_index == 0 && !basis_changed) evict(s);
     s.counters.entries_peak = std::max<u64>(s.counters.entries_peak, s.history.count);
     s.history_size.store(s.history.count, std::memory_order_relaxed);
 }
 
 // Whether the two words are a GPU address inside a live memory pool (a pointer the shaders load through: it must never be moved a fraction of the way toward another).
 bool is_pointer(const State& s, u32 low, u32 high) {
-    if (high >= 0x100u || low < 0x1000u) return false;  // the GPU address space is a few hundred GB, above the first page
+    if (high >= 0x100u) return false;  // the GPU address space is a few hundred GB
     const u64 address = (u64{high} << 32) | low;
     const auto it = std::upper_bound(s.pools.begin(), s.pools.end(), std::make_pair(address, ~u64{0}));
     return it != s.pools.begin() && address < std::prev(it)->second;
@@ -404,10 +492,11 @@ inline u32 change_kind(float a, float b, float previous_step) {
 }
 
 // Takes the game's words `now` into `e` at pass `pass` and leaves the value to show for each word in `shown`; returns whether any differs from `now` (the buffer needs the ring).
-bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32* shown) {
+bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, std::span<const u32> words, bool all_words, u32* shown) {
     Counters& c = s.counters;
-    const double since_last = slots_since(s, e.last_seen);
-    if (e.words != n || e.data.empty() || since_last < 0.0 || since_last > s.step_slots + 0.5) {  // new, or not seen for more than a step period: no history to move from
+    const u32 nread = all_words ? n : static_cast<u32>(words.size());
+    const double since_last = time_since(s, e.last_seen);
+    if (e.words != n || e.data.empty() || since_last < 0.0 || since_last > s.step_span + s.sample_lead * 0.5) {  // new, or not seen for more than a step period: no history to move from
         if (!e.data.empty() && e.words == n) ++c.gap_resets;
         e.words = n;
         e.data.assign(3 * size_t{n}, 0);
@@ -435,10 +524,12 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32* shown) {
     u32 nchanged = 0;
     bool snap = false, snap_large = false, snap_wrap = false;
     float max_delta = 0.0f;
-    s.blendable.assign(n, 0);
+    s.blendable.assign(nread, 0);
     u8* wild = e.wild.data();
     float* step = e.step.data();
-    for (u32 w = 0; w < n; ++w) {
+    const auto word_at = [&](u32 i) { return all_words ? i : words[i] & 0x3fffu; };
+    for (u32 i = 0; i < nread; ++i) {
+        const u32 w = word_at(i);
         const u32 a = cur[w], b = now[w];
         if (a == b) continue;
         ++nchanged;
@@ -454,7 +545,7 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32* shown) {
         if (kind == 3) step[w] = 0.0f;
         if (kind == 0) {
             wild[w] = 0;
-            s.blendable[w] = 1;
+            s.blendable[i] = 1;
             max_delta = std::max(max_delta, std::fabs(as_float(b) - as_float(a)));
             continue;
         }
@@ -485,33 +576,36 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32* shown) {
         e.last_seen = pass;
         return false;
     }
-    const float inverse = 1.0f / static_cast<float>(s.step_slots);
+    const float inverse = 1.0f / static_cast<float>(s.step_span);
     if (nchanged) {
         // a change that began at pass P (the words of one buffer mostly changed together): the fraction of its way the word was at in the pass this buffer was seen in last, or 1
         u32 memo_pass = kSettled;
         double memo_x = 0.0;
         bool memo_over = true;
-        const double slot_last = s.pass_slot - since_last;
-        for (u32 w = 0; w < n; ++w) {
+        const double time_last = s.sample_time - since_last;
+        for (u32 i = 0; i < nread; ++i) {
+            const u32 w = word_at(i);
             const u32 b = now[w];
             if (cur[w] == b) continue;
             // the value shown in the pass this buffer was seen in last
             if (changed[w] != memo_pass) {
                 memo_pass = changed[w];
                 double time_changed;
-                memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = slot_last - time_changed + 1.0) >= s.step_slots - kSlotEpsilon;
+                memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = time_last - time_changed + s.sample_lead) >= s.step_span - kSlotEpsilon;
             }
             u32 previous = cur[w];
             if (!memo_over && from[w] != cur[w] && plausible(from[w]) && plausible(cur[w])) {
                 const float f = as_float(from[w]), t = as_float(cur[w]);
                 previous = as_bits(f + (t - f) * (static_cast<float>(memo_x) * inverse));
             }
-            from[w] = s.blendable[w] && plausible(previous) ? previous : b;
+            from[w] = s.blendable[i] && plausible(previous) ? previous : b;
             cur[w] = b;
             changed[w] = pass;
         }
         e.latest = pass;
     }
+    // Keep the source comparison and the bytes the GPU actually binds exact, including words this shader never reads.
+    if (!all_words) std::memcpy(cur, now, size_t{n} * 4);
     e.last_seen = pass;
     if (motion_over(s, e.latest, x_latest)) {  // every word has arrived
         ++c.buffers_settled;
@@ -522,11 +616,13 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32* shown) {
     double memo_x = 0.0;
     bool memo_over = true;
     u64 blended = 0;
-    for (u32 w = 0; w < n; ++w) {
+    if (!all_words) std::memcpy(shown, now, size_t{n} * 4);
+    for (u32 i = 0; i < nread; ++i) {
+        const u32 w = word_at(i);
         if (changed[w] != memo_pass) {
             memo_pass = changed[w];
             double time_changed;
-            memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = s.pass_slot - time_changed + 1.0) >= s.step_slots - kSlotEpsilon;
+            memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = s.sample_time - time_changed + s.sample_lead) >= s.step_span - kSlotEpsilon;
         }
         u32 value = cur[w];
         if (!memo_over && from[w] != cur[w]) {
@@ -540,40 +636,413 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, u32* shown) {
     return blended != 0;
 }
 
+// The camera block begins with a pair of affine 3x4 matrices. Check that they are
+// inverses before treating a c5 binding with this size as a camera.
+bool has_view_and_inverse(const u32* words) {
+    const auto value = [&](u32 at) { return static_cast<double>(as_float(words[at])); };
+    for (u32 row = 0; row < 3; ++row) {
+        for (u32 col = 0; col < 4; ++col) {
+            double product = col == 3 ? value(row * 4 + 3) : 0;
+            for (u32 k = 0; k < 3; ++k) product += value(row * 4 + k) * value(12 + k * 4 + col);
+            if (!(std::abs(product - (row == col ? 1.0 : 0.0)) < 0.01)) return false;
+        }
+    }
+    return true;
+}
+
+using Matrix = std::array<std::array<double, 4>, 4>;
+constexpr Matrix kIdentity{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}};
+
+Matrix read_matrix(const u32* words, u32 rows = 4) {
+    Matrix result = kIdentity;
+    for (u32 r = 0; r < rows; ++r)
+        for (u32 c = 0; c < 4; ++c) result[r][c] = as_float(words[r * 4 + c]);
+    return result;
+}
+
+void write_matrix(u32* words, const Matrix& matrix, u32 rows = 4) {
+    for (u32 r = 0; r < rows; ++r)
+        for (u32 c = 0; c < 4; ++c) words[r * 4 + c] = as_bits(static_cast<float>(matrix[r][c]));
+}
+
+Matrix multiply(const Matrix& a, const Matrix& b) {
+    Matrix result{};
+    for (u32 r = 0; r < 4; ++r)
+        for (u32 c = 0; c < 4; ++c)
+            for (u32 k = 0; k < 4; ++k) result[r][c] += a[r][k] * b[k][c];
+    return result;
+}
+
+bool matrix_matches(const Matrix& a, const Matrix& b, double tolerance) {
+    for (u32 r = 0; r < 4; ++r)
+        for (u32 c = 0; c < 4; ++c)
+            if (!std::isfinite(b[r][c]) || !(std::abs(a[r][c] - b[r][c]) <= tolerance * std::max(1.0, std::abs(b[r][c])))) return false;
+    return true;
+}
+
+bool invert(Matrix a, Matrix& inverse) {
+    inverse = kIdentity;
+    for (u32 i = 0; i < 4; ++i) {
+        u32 pivot = i;
+        for (u32 r = i + 1; r < 4; ++r)
+            if (std::abs(a[r][i]) > std::abs(a[pivot][i])) pivot = r;
+        if (!(std::abs(a[pivot][i]) > 1e-10)) return false;
+        std::swap(a[i], a[pivot]);
+        std::swap(inverse[i], inverse[pivot]);
+        const double scale = 1.0 / a[i][i];
+        for (u32 c = 0; c < 4; ++c) {
+            a[i][c] *= scale;
+            inverse[i][c] *= scale;
+        }
+        for (u32 r = 0; r < 4; ++r) {
+            if (r == i) continue;
+            const double factor = a[r][i];
+            for (u32 c = 0; c < 4; ++c) {
+                a[r][c] -= factor * a[i][c];
+                inverse[r][c] -= factor * inverse[i][c];
+            }
+        }
+    }
+    return true;
+}
+
+bool full_camera_layout(const u32* words) {
+    if (!std::equal(words, words + kViewWords, words + kDuplicateView)) return false;
+    for (u32 r = 0; r < 3; ++r)
+        if (words[kEye + r] != words[kViewWords + r * 4 + 3]) return false;
+    const Matrix lens = read_matrix(words + kLens), inverse_lens = read_matrix(words + kInverseLens);
+    return matrix_matches(multiply(lens, read_matrix(words, 3)), read_matrix(words + kViewProjection), 2e-5) &&
+           matrix_matches(multiply(lens, inverse_lens), kIdentity, 2e-4) &&
+           matrix_matches(multiply(read_matrix(words + kViewWords, 3), inverse_lens), read_matrix(words + kInverseViewProjection), 5e-4);
+}
+
+double dot3(const std::array<double, 4>& a, const std::array<double, 4>& b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+bool rigid_view(const Matrix& view) {
+    for (u32 r = 0; r < 3; ++r)
+        for (u32 c = 0; c <= r; ++c)
+            if (std::abs(dot3(view[r], view[c]) - static_cast<double>(r == c)) > 1e-5) return false;
+    return true;
+}
+
+// A linear blend of camera axes can shorten or skew the view. Restore an
+// orthonormal basis and place its origin at the sampled world-space eye.
+bool rigid_pose(Matrix& view, Matrix& inverse, const u32* eye) {
+    const auto normalize = [](std::array<double, 4>& row) {
+        const double length = std::sqrt(dot3(row, row));
+        if (!(length > 1e-5)) return false;
+        for (u32 c = 0; c < 3; ++c) row[c] /= length;
+        return true;
+    };
+    // Keep the third axis's original handedness, including mirrored views.
+    for (u32 r = 0; r < 3; ++r) {
+        for (u32 other = 0; other < r; ++other) {
+            const double projection = dot3(view[r], view[other]);
+            for (u32 c = 0; c < 3; ++c) view[r][c] -= projection * view[other][c];
+        }
+        if (!normalize(view[r])) return false;
+    }
+    for (u32 r = 0; r < 3; ++r) {
+        view[r][3] = 0.0;
+        for (u32 c = 0; c < 3; ++c) {
+            view[r][3] -= view[r][c] * as_float(eye[c]);
+            inverse[c][r] = view[r][c];
+        }
+        inverse[r][3] = as_float(eye[r]);
+    }
+    return true;
+}
+
+// Reconstruct the game's dependent matrices from the pose being displayed.
+// Preserve the native bits at the endpoint and for an unchanged lens or view.
+void derive_camera(CameraSource& source) {
+    u32* sampled = source.sampled.data();
+    const bool native_view = std::equal(sampled, sampled + kViewWords, source.raw.begin());
+    const bool moving_view = !native_view || (source.layout == CameraLayout::Rigid && !std::equal(sampled + kEye, sampled + kEye + 3, source.raw.begin() + kEye));
+    const bool moving_lens = !std::equal(sampled + kLens, sampled + kInverseLens, source.raw.begin() + kLens);
+    if (!moving_view && !moving_lens) return;
+    Matrix view = read_matrix(sampled, 3);
+    const Matrix lens = read_matrix(sampled + kLens);
+    Matrix inverse_view = read_matrix(sampled + kViewWords, 3), inverse_lens = read_matrix(sampled + kInverseLens);
+    bool valid_view = true;
+    if (moving_view && source.layout == CameraLayout::Rigid && native_view) {
+        // A pure pan keeps both native rotation matrices. Apply the world
+        // displacement to the native translation at its original precision.
+        for (u32 r = 0; r < 3; ++r) {
+            for (u32 c = 0; c < 3; ++c)
+                view[r][3] -= view[r][c] * (static_cast<double>(as_float(sampled[kEye + c])) - as_float(source.raw[kEye + c]));
+            inverse_view[r][3] = as_float(sampled[kEye + r]);
+        }
+    } else if (moving_view) {
+        valid_view = source.layout == CameraLayout::Rigid ? rigid_pose(view, inverse_view, sampled + kEye) : invert(view, inverse_view);
+    }
+    if (!valid_view || (moving_lens && !invert(lens, inverse_lens))) {
+        source.sampled = source.raw;
+        return;
+    }
+    if (moving_view) {
+        if (source.layout == CameraLayout::Rigid) write_matrix(sampled, view, 3);
+        write_matrix(sampled + kViewWords, inverse_view, 3);
+        std::copy_n(sampled, kViewWords, sampled + kDuplicateView);
+        for (u32 r = 0; r < 3; ++r) sampled[kEye + r] = sampled[kViewWords + r * 4 + 3];
+    }
+    if (moving_lens) write_matrix(sampled + kInverseLens, inverse_lens);
+    write_matrix(sampled + kViewProjection, multiply(lens, view));
+    write_matrix(sampled + kInverseViewProjection, multiply(inverse_view, inverse_lens));
+}
+
+bool shared_camera_word(CameraLayout layout, u32 word) {
+    if (layout == CameraLayout::ViewPair) return word < kViewPairWords || (word >= kViewProjection && word < kViewProjection + kMatrixWords);
+    return word < kInverseViewProjection + kMatrixWords || (word >= kEye && word < kEye + 3);
+}
+
+bool same_camera_pose(const u32* prior, const u32* now) {
+    return std::equal(prior, prior + kPreviousViewProjection, now) && std::equal(prior + kEye, prior + kEye + 3, now + kEye);
+}
+
+bool follows_camera(const u32* prior, const u32* now, bool update) {
+    return (update && std::equal(prior + kViewProjection, prior + kViewProjection + kMatrixWords, now + kPreviousViewProjection)) || same_camera_pose(prior, now);
+}
+
+// A newly visible mesh may be the first draw to bind the camera this pass.
+// The full native camera records its previous update's clip matrix. Use that
+// link on an update, or the unchanged native pose on a repeat render, when
+// the first mesh has no history. A reused address can distinguish otherwise
+// identical views. A tie at that address also leaves the views independent.
+const CameraSource* previous_camera(State& s, const CameraSource& now) {
+    if (now.layout == CameraLayout::ViewPair) return nullptr;
+    const CameraSource* match = nullptr;
+    const CameraSource* same_address = nullptr;
+    bool multiple = false, address_conflict = false;
+    for (const CameraSource& prior : s.previous_cameras) {
+        if (prior.layout != now.layout || prior.motion->source_pass + 1 != s.pass) continue;
+        if (!follows_camera(prior.raw.data(), now.raw.data(), s.pass_index == 0)) continue;
+        multiple |= match != nullptr;
+        match = &prior;
+        if (prior.address == now.address) {
+            address_conflict |= same_address != nullptr;
+            same_address = &prior;
+        }
+    }
+    if (same_address ? address_conflict : multiple) {
+        ++s.counters.ambiguous_native_camera_links;
+        return nullptr;
+    }
+    return same_address ? same_address : match;
+}
+
+// Sample a graphics camera once. Later graphics and compute bindings of those
+// same bytes use this result for the camera fields their shader can interpolate.
+const CameraSource* camera_source(State& s, u64 address, const u32* words, bool compute) {
+    CameraSource* found = nullptr;
+    for (CameraSource& source : s.graphics_cameras) {
+        if (source.address == address && same_camera_pose(source.raw.data(), words)) {
+            found = &source;
+            break;
+        }
+    }
+    if (compute) return found;
+    if (!found && !has_view_and_inverse(words)) return nullptr;
+
+    // Each graphics consumer carries its camera's history to the next pass. The
+    // physical buffer can rotate and another consumer may be the first one there.
+    Entry& consumer = s.history.get(mix(s.geometry_key, ~u64{0}));
+    if (!found) {
+        CameraSource& source = s.graphics_cameras.emplace_back();
+        source.address = address;
+        std::copy_n(words, source.raw.size(), source.raw.begin());
+        source.sampled = source.raw;
+        if (full_camera_layout(words)) source.layout = rigid_view(read_matrix(words, 3)) ? CameraLayout::Rigid : CameraLayout::Affine;
+        if (!consumer.ambiguous && consumer.source_pass != ~u64{0} && consumer.source_pass + 1 == s.pass &&
+            consumer.camera && consumer.camera->source_pass != s.pass && consumer.camera->camera_layout == source.layout) {
+            source.motion = consumer.camera;
+        }
+        // A mesh can remain visible across a change to a different camera.
+        // A rejected history can neither drive motion nor identify the c8 ring's previous pose.
+        const bool rejected = source.motion && source.layout != CameraLayout::ViewPair && !follows_camera(source.motion->cur(), words, s.pass_index == 0);
+        if (rejected) {
+            source.motion.reset();
+            ++s.counters.rejected_camera_histories;
+        }
+        bool recovered = false;
+        if (!source.motion) {
+            if (const CameraSource* prior = previous_camera(s, source)) {
+                source.motion = prior->motion;
+                recovered = true;
+                ++s.counters.recovered_camera_sources;
+            }
+        }
+        if (!source.motion) {
+            source.motion = std::make_shared<Entry>();
+            s.counters.fresh_camera_histories_after_rejection += rejected;
+        }
+        source.has_previous = source.motion->words == source.raw.size() && source.motion->last_seen + 1 == s.pass;
+        if (source.has_previous) std::copy_n(source.motion->cur(), source.previous.size(), source.previous.begin());
+        source.motion->source_pass = s.pass;
+        source.motion->camera_layout = source.layout;
+        std::span<const u32> inputs = kCameraMatrixWords;
+        if (source.layout == CameraLayout::Rigid) inputs = kRigidCameraInputs;
+        if (source.layout == CameraLayout::Affine) inputs = kCameraInputs;
+        const bool moving = process(s, *source.motion, words, static_cast<u32>(source.raw.size()), static_cast<u32>(s.pass), inputs, false, source.sampled.data());
+        if (moving && source.layout != CameraLayout::ViewPair) derive_camera(source);
+        s.counters.recovered_moving_cameras += recovered && source.raw != source.sampled;
+        found = &source;
+    }
+    if (!consumer.ambiguous && consumer.source_pass == s.pass && consumer.camera != found->motion) {
+        consumer.ambiguous = true;
+        ++s.counters.ambiguous_camera_consumers;
+    }
+    consumer.source_pass = s.pass;
+    if (!consumer.ambiguous) consumer.camera = found->motion;
+    return found;
+}
+
+bool near_camera_value(double actual, double expected) {
+    return std::abs(actual - expected) <= 2e-5 * std::max(1.0, std::abs(expected));
+}
+
+bool affine_row(const u32* row) {
+    return as_float(row[0]) == 0.0f && as_float(row[1]) == 0.0f && as_float(row[2]) == 0.0f && row[3] == as_bits(1.0f);
+}
+
+bool projection_matches(const u32* projection, const u32* camera) {
+    // The c8 lens is the same camera when projection times view gives the c5 clip matrix.
+    for (u32 row = 0; row < 4; ++row) {
+        for (u32 col = 0; col < 4; ++col) {
+            double product = col == 3 ? as_float(projection[row * 4 + 3]) : 0.0;
+            for (u32 k = 0; k < 3; ++k)
+                product += static_cast<double>(as_float(projection[row * 4 + k])) * as_float(camera[k * 4 + col]);
+            if (!near_camera_value(product, as_float(camera[kViewProjection + row * 4 + col]))) return false;
+        }
+    }
+    return true;
+}
+
+bool camera_ring_matches(const u32* ring, const u32* camera) {
+    if (std::memcmp(ring, camera, kViewWords * sizeof(u32)) != 0) return false;
+    if (!affine_row(ring + kViewWords) || !affine_row(ring + kRingInverseRotation + kViewWords) ||
+        !projection_matches(ring + kRingProjection, camera)) return false;
+    for (u32 i = 0; i < kMatrixWords; ++i) {
+        if (!near_camera_value(as_float(ring[kRingViewProjection + i]), as_float(camera[kViewProjection + i]))) return false;
+    }
+    for (u32 i = 0; i < 3; ++i) {
+        const u32 row = i * 4;
+        for (u32 j = 0; j < 3; ++j)
+            if (!near_camera_value(as_float(ring[kRingInverseRotation + row + j]), as_float(camera[kViewWords + row + j]))) return false;
+        if (as_float(ring[kRingInverseRotation + row + 3]) != 0.0f ||
+            !near_camera_value(as_float(ring[kRingCameraAxis + i]), as_float(camera[8 + i])) ||
+            !near_camera_value(as_float(ring[kRingCameraPosition + i]), as_float(camera[kViewWords + row + 3]))) return false;
+    }
+    return true;
+}
+
+const CameraRingSource& camera_ring_source(State& s, u64 address, const u32* words) {
+    auto it = std::find_if(s.camera_ring.begin(), s.camera_ring.end(), [&](const CameraRingSource& source) {
+        return source.address == address && std::memcmp(words, source.raw.data(), sizeof source.raw) == 0;
+    });
+    const bool new_source = it == s.camera_ring.end();
+    CameraRingSource& source = new_source ? s.camera_ring.emplace_back() : *it;
+    if (new_source) {
+        source.address = address;
+        std::copy_n(words, source.raw.size(), source.raw.begin());
+    }
+    // A later draw can introduce another camera for these same ring bytes.
+    while (!source.conflicted && source.cameras_checked < s.graphics_cameras.size()) {
+        const CameraSource& camera = s.graphics_cameras[source.cameras_checked++];
+        const bool current = camera_ring_matches(words, camera.raw.data());
+        const bool previous = !current && camera.has_previous && camera_ring_matches(words, camera.previous.data());
+        if (previous && camera.layout == CameraLayout::ViewPair && !projection_matches(words + kRingProjection, camera.raw.data())) {
+            source.lens_changed = true;
+            continue;
+        }
+        if (!current && !previous) continue;
+        auto sample = source.raw;
+        // A current ring at its native endpoint already has the game's exact
+        // representation, including any rounding from its own matrix writes.
+        if (previous || camera.sampled != camera.raw) {
+            if (camera.layout != CameraLayout::ViewPair) std::copy_n(camera.sampled.begin() + kLens, kMatrixWords, sample.begin() + kRingProjection);
+            std::copy_n(camera.sampled.begin(), kViewWords, sample.begin());
+            std::copy_n(camera.sampled.begin() + kViewProjection, kMatrixWords, sample.begin() + kRingViewProjection);
+            for (u32 i = 0; i < 3; ++i) {
+                const u32 row = i * 4;
+                std::copy_n(camera.sampled.begin() + kViewWords + row, 3, sample.begin() + kRingInverseRotation + row);
+                sample[kRingCameraAxis + i] = camera.sampled[8 + i];
+                sample[kRingCameraPosition + i] = camera.sampled[kViewWords + row + 3];
+            }
+        }
+        if (source.matched && source.sampled != sample) {
+            source.matched = false;  // two otherwise plausible camera sources disagree
+            source.conflicted = true;
+            break;
+        }
+        source.matched = true;
+        source.lagged |= previous;
+        source.sampled = sample;
+    }
+    return source;
+}
+
 }  // namespace
 
 bool vk_interp_on() { return frame_rate_interpolating(); }
 u64 vk_interp_ticks() { return ticks(); }
 
-void vk_interp_draw_begin(u64 key, u64 key_ticks) {
+std::span<const u32> InterpBankLayout::read_words(u32 bank, u32 count) const {
+    const u32 base = bank << 14, end = base + count;
+    if (!indexed_lanes) return {words.begin(), std::lower_bound(words.begin(), words.end(), end)};
+    if (count > covered_words_) {
+        const u32 first = base + covered_words_;
+        auto include = std::lower_bound(words.begin(), words.end(), first);
+        auto exclude = std::lower_bound(excluded.begin(), excluded.end(), first);
+        for (u32 word = first; word < end; ++word) {
+            const bool direct = include != words.end() && *include == word;
+            const bool opaque = exclude != excluded.end() && *exclude == word;
+            if (direct) ++include;
+            if (opaque) ++exclude;
+            if (!opaque && (direct || (indexed_lanes & (1u << (word & 3))))) expanded_words_.push_back(word);
+        }
+        covered_words_ = count;
+    }
+    if (count == covered_words_) return expanded_words_;
+    return {expanded_words_.begin(), std::lower_bound(expanded_words_.begin(), expanded_words_.end(), end)};
+}
+
+void vk_interp_draw_begin(u64 key, u64 geometry, u64 sources, u64 key_ticks) {
     const u64 started = ticks();
     State& s = state();
     const u64 pass = frame_rate_pass_number();
-    if (pass != s.pass) begin_pass(s, pass);
+    const u64 movie_epoch = frame_rate_movie_interpolation_epoch();
+    if (pass != s.pass || movie_epoch != s.movie_epoch) begin_pass(s, pass, movie_epoch);
     Counters& c = s.counters;
     ++c.draws;
-    Ordinal& o = s.ordinals.get(key);
-    if (o.pass != pass) {
-        o.previous_pass = o.pass;
-        o.previous_count = o.count;
-        o.pass = pass;
-        o.count = 0;
+    DrawSeries& draw = s.draws.get(key);
+    if (draw.pass != pass) {
+        draw.previous_pass = draw.pass;
+        draw.pass = pass;
+        draw.sources = sources;
+    } else if (draw.sources != sources) {
+        draw.ambiguous = true;
     }
     s.draw_key = key;
-    s.draw_ordinal = o.count++;
-    if (o.previous_pass + 1 == pass && s.draw_ordinal < o.previous_count) ++c.draws_matched;
+    s.geometry_key = geometry;
+    if (draw.ambiguous) ++c.draws_ambiguous;
+    else if (draw.previous_pass != ~u64{0} && draw.previous_pass + 1 == pass) ++c.draws_matched;
     std::memset(s.shown, 0, sizeof s.shown);
     const u64 spent = ticks() - started + key_ticks;
     s.pass_ticks += spent;
     c.ticks_draw_begin += spent;
 }
 
-InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring) {
+InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, u64 model_owner) {
     const u64 started = ticks();
     State& s = state();
     Counters& c = s.counters;
     InterpBank result;
     ++c.buffers;
+    const bool owned_model = bank == 10 && model_owner;
+    if (owned_model) ++c.owned_model_uniforms;
     const u32 n = static_cast<u32>(bytes / 4);
     const auto finish = [&] {
         const u64 spent = ticks() - started;
@@ -585,26 +1054,79 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
         ++c.buffers_skipped_size;
         return finish();
     }
-    const CacheKey cache_key{gpu_address, bytes, ring.slot, ring.generation};
+    const bool compute = nvn_stage == kComputeStage;
+    const CameraSource* camera = bank == kInterpCameraBank && bytes == kInterpCameraBytes ? camera_source(s, gpu_address, host, compute) : nullptr;
+    if (compute) {
+        if (!camera) return finish();
+        ++c.shared_compute_cameras;
+    }
+    const CameraRingSource* camera_ring = nullptr;
+    if (!compute && bank == kInterpCameraRingBank && bytes == kInterpCameraRingBytes) {
+        const CameraRingSource& candidate = camera_ring_source(s, gpu_address, host);
+        if (candidate.matched) {
+            camera_ring = &candidate;
+            ++c.shared_camera_ring;
+            c.lagged_camera_ring += candidate.lagged;
+        } else if (candidate.conflicted || candidate.lens_changed) return finish();
+    }
+    if (!camera_ring && !layout.indexed_lanes && (layout.words.empty() || layout.words.front() >= (bank << 14) + n)) return finish();
+    u64 key = mix(model_owner ? s.geometry_key : s.draw_key, (u64{nvn_stage} << 8) | bank);
+    if (model_owner) key = mix(key, model_owner);
+    if (camera_ring) key = mix(key, gpu_address);
+    Entry& entry = s.history.get(key);
+    if (entry.source_pass != s.pass) {
+        entry.source_pass = s.pass;
+        entry.source_address = gpu_address;
+        entry.source_bytes = bytes;
+        entry.source = nullptr;
+    } else if (entry.source_address != gpu_address || entry.source_bytes != bytes ||
+               (entry.source && std::memcmp(host, entry.source->data.data(), size_t{n} * 4) != 0)) {
+        entry.ambiguous = true;
+    }
+    if (entry.ambiguous) {
+        ++c.ambiguous_banks[bank];
+        if (owned_model) ++c.ambiguous_owned_models;
+        // A draw with multiple sources cannot supply a material history. Its
+        // verified camera can still provide exactly the fields this stage reads.
+        if ((!camera || camera->sampled == camera->raw) && (!camera_ring || camera_ring->sampled == camera_ring->raw)) return finish();
+    }
+    const u64 layout_key = camera_ring ? mix(layout.key, ~u64{0}) : compute ? mix(layout.key, kComputeStage) : layout.key;
+    const CacheKey cache_key{gpu_address, bytes, layout_key, model_owner, ring.slot, ring.generation};
     // A buffer another draw of this pass bound already (the camera's, say) is shown as it was then, if the game's words are still the ones it was made from.
     Memo& memo = s.memo[nvn_stage][bank];
     const CacheValue* hit = nullptr;
-    if (memo.pass == s.pass && memo.key == cache_key) {
-        hit = &memo.value;
-    } else {
-        hit = s.cache.find(cache_key);
+    if (!entry.ambiguous) {
+        if (memo.pass == s.pass && memo.key == cache_key) hit = &memo.value;
+        else hit = s.cache.find(cache_key);
     }
     if (hit && std::memcmp(host, hit->entry->cur(), size_t{n} * 4) == 0) {
+        entry.source = hit->entry;
         ++c.buffers_cached;
         result = {hit->blended, hit->offset};
         s.shown[nvn_stage][bank] = hit->shown;
         memo = {s.pass, cache_key, *hit};
         return finish();
     }
-    const u64 key = mix(mix(s.draw_key, s.draw_ordinal), (u64{nvn_stage} << 8) | bank);
-    Entry& entry = s.history.get(key);
     s.scratch.resize(n);
-    const bool differs = process(s, entry, host, n, static_cast<u32>(s.pass), s.scratch.data());
+    const bool all_words = !camera_ring && layout.indirect;
+    const auto selected = camera_ring || all_words ? std::span<const u32>{} : layout.read_words(bank, n);
+    bool differs = !entry.ambiguous && process(s, entry, host, n, static_cast<u32>(s.pass), compute ? std::span<const u32>{} : selected, all_words, s.scratch.data());
+    if (camera_ring) {
+        std::copy(camera_ring->sampled.begin(), camera_ring->sampled.end(), s.scratch.begin());
+        differs = camera_ring->sampled != camera_ring->raw;
+    } else if (camera) {
+        if (!differs) std::memcpy(s.scratch.data(), host, size_t{n} * 4);
+        if (all_words) {
+            for (u32 word = 0; word < n; ++word)
+                if (shared_camera_word(camera->layout, word)) s.scratch[word] = camera->sampled[word];
+        } else {
+            for (const u32 packed : selected) {
+                const u32 word = packed & 0x3fffu;
+                if (shared_camera_word(camera->layout, word)) s.scratch[word] = camera->sampled[word];
+            }
+        }
+        differs = std::memcmp(s.scratch.data(), host, size_t{n} * 4) != 0;
+    }
     CacheValue value;
     value.entry = &entry;
     if (differs) {
@@ -618,20 +1140,23 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, u64 gpu_address, const u32* h
             vmaFlushAllocation(vk().vma, static_cast<VmaAllocation>(ring.allocation), offset, bytes);
             value.blended = true;
             value.offset = offset;
-            std::memcpy(entry.shown_head.data(), s.scratch.data(), std::min<size_t>(size_t{n}, entry.shown_head.size()) * 4);
-            value.shown = entry.shown_head.data();
+            value.shown = reinterpret_cast<const u32*>(ring.mapped + offset);
             ++c.buffers_written;
+            c.shared_ambiguous_cameras += entry.ambiguous;
             c.bytes_written += bytes;
         }
     }
-    s.cache.put(cache_key, value);
-    memo = {s.pass, cache_key, value};
+    if (!entry.ambiguous) {
+        entry.source = &entry;
+        s.cache.put(cache_key, value);
+        memo = {s.pass, cache_key, value};
+    }
     result = {value.blended, value.offset};
     s.shown[nvn_stage][bank] = value.shown;
     return finish();
 }
 
-double vk_interp_pass_slot() { return state().pass_slot; }
+double vk_interp_pass_slot() { return state().movie_epoch ? static_cast<double>(state().pass) : state().sample_time; }
 
 const u32* vk_interp_shown(u32 nvn_stage, u32 bank) {
     if (!vk_interp_on() || nvn_stage >= kStageCount || bank >= kBankCount) return nullptr;
@@ -657,9 +1182,21 @@ void vk_interp_report(JsonWriter& json) {
     double sum = 0;
     for (const u64 t : times) sum += static_cast<double>(t);
     json.key("interpolation").begin_object();
-    json.field("passes", c.passes).field("draws_seen", c.draws).field("draws_matched_by_the_pass_before", c.draws_matched);
+    json.field("passes", c.passes).field("draws_seen", c.draws).field("draws_matched_by_the_pass_before", c.draws_matched).field("draws_with_ambiguous_sources", c.draws_ambiguous);
+    json.field("passes_using_movie_clock", c.movie_clock_passes).field("interpolation_clock_changes", c.clock_basis_changes);
     json.field("buffers_seen", c.buffers).field("buffers_served_from_the_pass_cache", c.buffers_cached).field("buffers_new_or_reset", c.buffers_new).field("history_gap_resets", c.gap_resets);
     json.field("buffers_settled", c.buffers_settled).field("buffers_moving", c.buffers_moving).field("buffers_blended_into_the_ring", c.buffers_written).field("buffers_skipped_by_size", c.buffers_skipped_size).field("buffers_ring_full", c.buffers_ring_full);
+    json.field("shared_compute_camera_bindings", c.shared_compute_cameras).field("ambiguous_camera_consumers", c.ambiguous_camera_consumers);
+    json.field("ambiguous_draws_using_shared_camera", c.shared_ambiguous_cameras);
+    json.field("camera_histories_from_native_link", c.recovered_camera_sources).field("moving_cameras_from_native_link", c.recovered_moving_cameras);
+    json.field("camera_consumer_histories_rejected", c.rejected_camera_histories).field("camera_histories_restarted_after_rejection", c.fresh_camera_histories_after_rejection);
+    json.field("ambiguous_native_camera_links", c.ambiguous_native_camera_links);
+    json.field("shared_camera_ring_bindings", c.shared_camera_ring).field("lagged_camera_ring_bindings", c.lagged_camera_ring);
+    json.field("model_uniforms_with_owner", c.owned_model_uniforms).field("ambiguous_model_uniforms_with_owner", c.ambiguous_owned_models);
+    json.key("ambiguous_uniforms_by_bank").begin_object();
+    for (u32 bank = 3; bank < kBankCount; ++bank)
+        if (c.ambiguous_banks[bank]) json.field(std::format("c{}", bank), c.ambiguous_banks[bank]);
+    json.end_object();
     json.field("words_changed", c.words_changed).field("words_blended", c.words_blended).field("pointer_words_not_blended", c.pointer_words);
     json.field("snaps", c.snaps).field("snaps_of_a_step_over_the_threshold", c.snaps_large).field("snaps_of_a_wrap_around_only", c.snaps_wrap).field("largest_change_seen", static_cast<double>(c.largest_delta)).field("evictions", c.evictions);
     json.field("bytes_written", c.bytes_written).field("history_entries", s.history_size.load(std::memory_order_relaxed)).field("history_entries_peak", c.entries_peak);

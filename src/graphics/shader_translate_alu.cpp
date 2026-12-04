@@ -118,7 +118,12 @@ u32 Tx::ftz(u32 f) {
         }
     }
     const u32 small = m.op(spv::Op::OpFOrdLessThan, t_bool, {fabs_(f), cf(1.17549435e-38f)});
-    const u32 result = selb_f(small, m.op(spv::Op::OpFMul, t_f32, {f, f_zero}), f);  // no NoContraction needed: nothing is added to a product with zero
+    const u32 signed_zero = m.op(spv::Op::OpFMul, t_f32, {f, f_zero});
+    if (options.draw_formats) {
+        ftz_operations.push_back(small);
+        ftz_operations.push_back(signed_zero);
+    }
+    const u32 result = selb_f(small, signed_zero, f);
     if (tracking()) flushed_f.insert(result);
     return result;
 }

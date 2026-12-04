@@ -24,6 +24,18 @@ inline constexpr PatchPoint kPatchPoints[] = {
     // system/text_speed.cpp. msg::Message's text update (main 0x296604) reveals characters while an accumulator stays at 1 or more, and each character costs -2 / max(X, 1), X a global
     // time factor: 0x296cc0 `fdiv s0, s13, s0` makes the cost, 0x296cc4 `fadd s0, s1, s0` adds it to the accumulator (s1). Here s0 is the cost.
     {"main", 0x296cc4, "text_speed_character_cost"},
+    // graphics/frame_rate.cpp. The movie renderer can reuse its current decoded picture. Its two
+    // tests (cbz w8 and cbnz w8) precede the dequeue, texture rotation and end-of-stream handling.
+    {"main", 0x9530ac, "movie_check_reuse"},
+    {"main", 0x9530b4, "movie_draw_current"},
+    // The drawing list's c10 buffer has one ring per item. At 0x3a3f70 x22 points
+    // to the item record, before the renderer selects its current ring allocation.
+    {"main", 0x3a3f70, "render_item_uniform"},
+    // Unpaced movie playback: the video queue lock is held. The first branch
+    // routes an early picture to the empty-queue path. Its EOF test then
+    // releases the lock and reuses the current picture without counting a miss.
+    {"main", 0x9530c8, "movie_unpaced_next_picture"},
+    {"main", 0x953594, "movie_unpaced_empty_queue"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 

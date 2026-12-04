@@ -1643,7 +1643,9 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     // A window whose origin is the lower left (NVN's default) is shown flipped vertically: row 0 of its memory is the bottom of the picture (the game renders with that
     // origin and is upright on the console; see vk_draw.cpp's viewport note), so the screenshot flips it.
     const bool flip = vk_origin_lower_left();
-    vk_queue_after(q, value, [readback, w, h, frame, flip]() mutable {
+    const u64 step = frame_rate_on() ? frame_rate_step_number() : frame;
+    const u32 pass_index = frame_rate_pass_index();
+    vk_queue_after(q, value, [readback, w, h, frame, step, pass_index, flip]() mutable {
         const u8* pixels = static_cast<const u8*>(readback.mapped);
         vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);
         std::vector<u8> rgb(static_cast<size_t>(w) * h * 3);
@@ -1655,7 +1657,7 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
                 rgb[3 * to + 2] = pixels[4 * from + 2];
             }
         vk_destroy_buffer(readback);
-        vk_png_submit(frame, w, h, std::move(rgb));
+        vk_png_submit(frame, step, pass_index, w, h, std::move(rgb));
     });
 }
 
@@ -1850,7 +1852,7 @@ void vk_queue_report(JsonWriter& json) {
     vk_diag_report(json);
     json.key("screenshots").begin_array();
     for (const VkShot& s : vk_png_shots())
-        json.begin_object().field("frame", s.frame).field("path", s.path).field("width", s.width).field("height", s.height).field("file_bytes", s.file_bytes).field("written", s.ok).end_object();
+        json.begin_object().field("frame", s.frame).field("game_step", s.step).field("pass_index", s.pass_index).field("path", s.path).field("width", s.width).field("height", s.height).field("file_bytes", s.file_bytes).field("written", s.ok).end_object();
     json.end_array();
     vk_texture_report(json);
     vk_resolution_scale_report(json);

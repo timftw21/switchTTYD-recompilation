@@ -899,10 +899,17 @@ void analyse(std::unique_ptr<Capture> owned) {
         const double limiter_ms = std::max(cpu_median, gpu_median);
         std::vector<std::string> verdict;
         const double fps = mean_of(intervals) > 0 ? 1000.0 / mean_of(intervals) : 0;
-        verdict.push_back(std::format("{:.2f} fps over {} frames (median interval {:.2f} ms, p95 {:.2f}, p99 {:.2f}, max {:.2f}); the game's cadence is {:.1f} fps ({:.2f} ms)", fps, nframes, median_interval,
-                                      percentile(intervals, 0.95), percentile(intervals, 0.99), intervals.empty() ? 0.0 : *std::max_element(intervals.begin(), intervals.end()), 1000.0 / target, target));
-        if (cap.enhanced) verdict.push_back(std::format("The frame-rate enhancement is on: the display clock is {:.2f} Hz and every present is one of its slots; the game updates 30 times a second among them (a frame here is one present, and the update frames cost the most: see by_pass_kind in perf.json).", cap.display_hz));
-        if (perf_below_cadence(median_interval, target)) {
+        const bool paced = frame_rate_paced();
+        const auto updates = std::count_if(cap.frames.begin(), cap.frames.begin() + nframes, [](const FrameRec& frame) { return frame.pass_index == 0; });
+        const double steps_per_second = nframes ? fps * static_cast<double>(updates) / nframes : 0.0;
+        verdict.push_back(std::format("{:.2f} fps over {} frames (median interval {:.2f} ms, p95 {:.2f}, p99 {:.2f}, max {:.2f}).", fps, nframes, median_interval,
+                                      percentile(intervals, 0.95), percentile(intervals, 0.99), intervals.empty() ? 0.0 : *std::max_element(intervals.begin(), intervals.end())));
+        if (paced) verdict.push_back(std::format("The configured presentation rate is {:.2f} Hz ({:.2f} ms per frame).", 1000.0 / target, target));
+        else verdict.push_back("The benchmark runs without waiting for a display slot.");
+        if (cap.enhanced) verdict.push_back(std::format("The capture included {} game updates ({:.2f} updates per second) and {} render-only frames.", updates, steps_per_second, nframes - updates));
+        if (!paced) {
+            verdict.push_back(std::format("The measured throughput was {:.2f} fps against the 360 fps benchmark target. Median work per frame was {:.2f} ms on the busiest CPU thread and {:.2f} ms on the GPU.", fps, cpu_median, gpu_median));
+        } else if (perf_below_cadence(median_interval, target)) {
             std::string why;
             if (gpu_median > median_interval * 0.85) why = std::format("the GPU: {:.2f} ms of GPU work per frame", gpu_median);
             else if (cpu_median > median_interval * 0.85) why = std::format("the CPU, on {} ({:.2f} ms busy per frame)", order.empty() ? std::string("?") : names[top_thread], cpu_median);
@@ -911,7 +918,7 @@ void analyse(std::unique_ptr<Capture> owned) {
         } else {
             verdict.push_back(std::format("The cadence holds. Headroom: the busiest thread ({}) needs {:.2f} ms and the GPU {:.2f} ms of the {:.2f} ms a frame has.", order.empty() ? std::string("?") : names[top_thread], cpu_median, gpu_median, target));
         }
-        if (limiter_ms > 0)
+        if (paced && limiter_ms > 0)
             verdict.push_back(std::format("Unpaced, the frame would take about {:.2f} ms ({:.0f} fps), limited by {}; the benchmark target is 2.778 ms (360 fps): {:.1f}x away.", limiter_ms, 1000.0 / limiter_ms,
                                           gpu_median >= cpu_median ? std::string("the GPU") : names[top_thread], limiter_ms / 2.778));
         // hitches
@@ -965,7 +972,8 @@ void analyse(std::unique_ptr<Capture> owned) {
         // perf.json
         JsonWriter j;
         j.begin_object().field("format", "ttyd perf capture 1").field("first_present", cap.first_present).field("frames", nframes).field("started_at", cap.started_at).field("trigger", cap.request.trigger);
-        j.field("window_ms", window_ms).field("cadence_ms", target).field("present_interval", cap.present_interval).field("display_hz", cap.display_hz).field("frame_rate_enhancement", cap.enhanced).field("tsc_ticks_per_ms", tpm);
+        j.field("window_ms", window_ms).field("cadence_ms", target).field("present_interval", cap.present_interval).field("display_hz", cap.display_hz).field("paced", paced).field("frame_rate_enhancement", cap.enhanced)
+            .field("game_updates", static_cast<u64>(updates)).field("game_updates_per_second", steps_per_second).field("tsc_ticks_per_ms", tpm);
         j.key("context").begin_array();
         {
             size_t at = 0;

@@ -13,7 +13,7 @@
 // frame at once; what the display thread holds, and vk_display_release gives back, is a ring image (`index` is the ring's, and bit `index` of the window's display_hold). The rules
 // for the display thread are the same: the image is in VK_IMAGE_LAYOUT_GENERAL once the timeline reaches the value, and nothing writes to it before it is released.
 //
-// The hook runs under the display's lock on the thread that processes the flip (a game thread waiting in nvnWindowAcquireTexture or presenting): it must do no more than copy the
+// The hook runs under the display's lock on the thread that processes the flip (the flip timer or a game thread): it must do no more than copy the
 // frame into a mailbox.
 
 #include "graphics/nvn_objects.h"
@@ -41,8 +41,6 @@ using DisplayHook = void (*)(void* user, const PresentedFrame& frame);
 // Sets (or, with null, clears) the hook, before the guest starts (or after the display thread has stopped).
 void vk_display_set_hook(DisplayHook hook, void* user);
 bool vk_display_active();
-// Called by nvn_window.cpp when a flip brings texture `index` on screen (under the display's lock): marks it held and calls the hook.
-void vk_display_flip(NvnWindow& window, u32 index);
 // The display thread has finished with the texture (its blit has completed on the GPU, or the frame was dropped): the game may draw into it again.
 void vk_display_release(NvnWindow& window, u32 index);
 // Releases every texture of every window (the display thread is going away).

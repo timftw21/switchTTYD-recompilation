@@ -13,11 +13,10 @@
 // when its planned slot is more than a step period past the due time (the machine cannot keep up even with no render-only pass) the due time restarts from the planned slot, so the
 // game slows down as it would on the console and never makes up the lost time in a burst. A render-only pass that does not fit is therefore the first thing dropped, and the passes in
 // a step vary (4 or 5 at 144 Hz): the game keeps its 30 steps per second for as long as its update and one render fit in a step.
-// Without a display clock (run --unpaced, a benchmark) every step has a fixed round(H / 30) passes.
+// Without a display clock (run --unpaced), gameplay normally draws round(H / 30) passes per step. During a movie, game steps follow the guest clock at the game's vblank interval.
 //
-// What the render-only passes draw is the state the update left, so with nothing interpolated they show the frame before again (bit for bit in the movie scenes; in rooms a few
-// pixels of time-driven shading differ, knowledge/README.md; the render task has no side effect on the game's logic). The interpolation of the state between steps is the Vulkan
-// back end's job (graphics/vk_interpolate.h: it asks the functions below on the recording thread, in units of display slots); this file runs the passes.
+// Render-only passes rebuild draws from the state the update left. Paced movie renders reuse the selected picture. Unpaced renders select a new picture when its timestamp is due.
+// The Vulkan back end interpolates game state between steps. It uses display slots for paced play, pass numbers for ordinary uncapped play, and guest ticks for uncapped movies.
 //
 // The render task is the task during whose run a present happens (found at the first present: the game's own render task, main 0x30dcac through the wrapper main 0x2e7428).
 // A step ends when the render task has run, presenting or not. Should the render task ever be replaced (another task presents, and the old one is not called for several passes'
@@ -33,6 +32,8 @@
 
 namespace ttyd {
 
+struct Context;
+
 constexpr u32 kFrameRateBase = 30;  // the game's own rate
 constexpr u32 kFrameRateMax = 360;  // the benchmark's target; the largest rate the options take
 
@@ -40,7 +41,7 @@ constexpr u32 kFrameRateMax = 360;  // the benchmark's target; the largest rate 
 bool frame_rate_valid(u32 hz);
 // "Match display": the rate to use for a display of `refresh_hz` (0 when unknown): the refresh rate itself, from 31 to 360 Hz (59.94 stays 59.94); 60 when it is unknown or 30 or less.
 double frame_rate_match_display(double refresh_hz);
-// The passes of a step without a display clock: round(hz / 30), at least 1.
+// The passes of an ordinary gameplay step without a display clock: round(hz / 30), at least 1.
 u32 frame_rate_fixed_passes(double hz);
 
 // ---- the scheduler's decision (pure: no clock, no globals; checked by simulation in the self-test) --------------------------------------------------------------------------------
@@ -61,18 +62,24 @@ FrameDecision frame_schedule_next(FrameStepClock& clock, u64 last_slot, u64 now_
 u64 frame_schedule_dropped(u64 previous_slot, u64 slot, double due);
 
 // ---- the installation -----------------------------------------------------------------------------------------------------------------------------------------------------------
-// Before guest code runs. hz is H (30 or less installs nothing); `interpolate` is what frame_rate_interpolating() answers (false: the extra passes draw the same state again, bit for
-// bit); `paced` is false for run --unpaced (fixed passes per step).
+// Before guest code runs. hz is H (30 or less disables the enhancement). Without interpolation
+// the extra passes draw the game's current values.
 void frame_rate_install(double hz, bool interpolate, bool paced);
 
 // ---- what the rest of the program asks (safe from any thread, one atomic load each) ----------------------------------------------------------------------------------------------
 bool frame_rate_on();                 // H above 30: the hook is installed and the display clock is H Hz
+bool frame_rate_paced();              // whether presentation waits for the display clock
 double frame_rate_display_hz();       // H (30 when off)
 u32 frame_rate_hz();                  // H rounded to a whole number of Hz (30 when off)
 // The nominal passes per step, H / 30 rounded (1 when off). The real number varies from step to step (4 or 5 at 144 Hz, fewer when the machine is slow): use it to size tables and to
 // word a report, never as a count to wait for or to divide by (use frame_rate_step_slots for the step period in display periods).
 u32 frame_rate_passes();
 bool frame_rate_interpolating();      // the enhancement is on and interpolation is on: the back end should draw the steps between the game's states
+// The render producer's model and part, when this call is known to bind their uniform;
+// zero lets the renderer use its ordinary draw identity.
+u64 frame_rate_model_owner(const Context& c);
+inline constexpr u32 kPhaseAnchoredPaletteBytes = 0x60;
+u64 frame_rate_palette_skeleton(const Context& c);
 
 // The pass being recorded, valid on a guest thread from the start of the render task until it presents (nvnQueuePresentTexture advances the number; the decision at the end of the
 // render task sets the rest for the next pass):
@@ -86,6 +93,15 @@ double frame_rate_pass_anchor();      // the pass's nominal slot, where it would
 double frame_rate_step_slots();       // r: the step period in display periods (n H / 60, from the game's present interval n; round(H / 30) without a display clock)
 double frame_rate_display_period_ns();  // d: the display period in nanoseconds of host time (a --time-scale run has them shorter); 1 without a display clock
 double frame_rate_step_period_ns();     // T = r d
+
+// Uncapped movie interpolation uses the scheduled step and samples guest time once per render pass.
+// An epoch of zero selects the ordinary display-slot or pass-count basis. A different nonzero epoch
+// starts when the movie or interval changes. Read these within the same recording pass as the data above.
+struct FrameMovieInterpolationTime {
+    u64 sample_tick = 0, anchor_tick = 0, step_ticks = 0;
+};
+u64 frame_rate_movie_interpolation_epoch();
+FrameMovieInterpolationTime frame_rate_movie_interpolation_time();
 
 // nvn_window_present: a present happened, flipping at display slot `slot` (the game's own present interval is `game_interval`): tells the hook which task presents and counts the pass.
 void frame_rate_note_present(u64 slot, u32 game_interval);

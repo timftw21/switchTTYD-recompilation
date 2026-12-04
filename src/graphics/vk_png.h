@@ -16,6 +16,8 @@ namespace ttyd {
 
 struct VkShot {
     u64 frame = 0;
+    u64 step = 0;
+    u32 pass_index = 0;
     std::string path;
     u32 width = 0, height = 0;
     u64 file_bytes = 0;
@@ -24,7 +26,7 @@ struct VkShot {
 
 void vk_png_start(const fs::path& directory);
 // Queues a screenshot of `frame`: width x height pixels of RGB, row by row from the top. The vector's memory is taken over.
-void vk_png_submit(u64 frame, u32 width, u32 height, std::vector<u8> rgb);
+void vk_png_submit(u64 frame, u64 step, u32 pass_index, u32 width, u32 height, std::vector<u8> rgb);
 // Writes one file now on the calling thread (the self-test's).
 bool vk_png_write(const fs::path& path, u32 width, u32 height, const std::vector<u8>& rgb);
 void vk_png_flush();

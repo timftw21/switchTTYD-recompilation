@@ -198,6 +198,8 @@ u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
     std::vector<u32>* seen = bank == 0 ? &result.iface.c0_offsets : (bank == 2 ? &result.iface.c2_offsets : nullptr);
     if (seen && std::find(seen->begin(), seen->end(), byte_offset) == seen->end()) seen->push_back(byte_offset);
     const u32 word = bank_load(bank, cu(byte_offset));
+    if (bank >= 3 && bank < 18 && byte_offset < 65536 && options.draw_formats)
+        direct_uniform_loads.push_back({word, (bank << 14) | (byte_offset / 4)});
     if (bank == 2) {
         c2_static_ids.insert(word);  // a handle the runtime wrote at this offset and checked (the bounds hardening trusts it)
         c2_static_offsets[word] = byte_offset;  // where it was read (TranslateOptions::unsigned_textures names slots by offset)
@@ -209,7 +211,10 @@ u32 Tx::cbuf_word_dynamic(u32 bank, u32 byte_offset_id) {
     if (bank == 1) return c1_word(shr(byte_offset_id, c2));
     if (bank == 0) result.iface.c0_indirect = true;
     if (bank == 2) result.iface.c2_indirect = true;
-    return bank_load(bank, byte_offset_id);
+    if (bank >= 3) result.iface.uniform_indirect |= 1u << bank;
+    const u32 word = bank_load(bank, byte_offset_id);
+    if (bank >= 3 && bank < 18 && options.draw_formats) indexed_uniform_loads.push_back({word, bank, byte_offset_id});
+    return word;
 }
 
 u32 Tx::bank_load(u32 bank, u32 byte_offset_id) {

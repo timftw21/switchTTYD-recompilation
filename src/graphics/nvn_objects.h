@@ -76,6 +76,7 @@ struct NvnTexture : NvnHeader {
     u64 size = 0, alignment = 0;  // what the driver's own layout code said for this builder (nvnTextureGetStorageSize)
     u64 gpu_address = 0;
     VkTexData* vk = nullptr;      // the texture's image, made when it is first used (vk_texture.cpp)
+    std::atomic<u32> window_id{0};  // the display surface identity shared by its swap-chain textures
 };
 
 // ---- the display: windows, syncs, events ---------------------------------------------------------------------------------------
