@@ -4,6 +4,7 @@
 // result to stdout (also saved in data/local/reports/<command>.json) and exits with:
 //   0 success, 1 a check failed or the input is unsupported, 2 usage error, 3 internal error.
 
+#include <cstring>
 #include <print>
 
 #include "audio/audio_ring.h"
@@ -123,7 +124,14 @@ commands:
                --frame-capture <n>  the frame capture ttyd takes with F9 (src/graphics/vk_framecap.h): present n's work taken apart command by command into
                                 data/local/debug/frame-<time>-p<n> (the images each command wrote, which command wrote each texel, every command's state, statistics
                                 and GPU time, the problems found); --frame-probe <u>,<v> the pixel followed through it (fractions of the picture, default the centre);
-                                --frame-capture-deep also a preview of what each command changed
+                                --frame-capture-deep also a preview of what each command changed; --frame-capture-vertices also the first 256 bytes of each draw's vertex
+                                streams and index buffer (in the command's uniform_buffers, as "vertex stream N" and "index buffer")
+               --operation-mode-at <present>:handheld|docked[,...]  a diagnostic: after that present the console's operation mode changes (nn::oe reports it from then on; the controller and the audio device stay as they were) and nn::oe
+                                posts OperationModeChanged (message 30), as when the console is docked or undocked; read what the game does with the report's oe section, a texture survey or a frame capture
+               --guest-scan <present>:<word>[,<word>...][:<context>]  a diagnostic: after that present every committed, readable page of the guest arena is scanned for the 32-bit words
+                                (0x1234abcd exact; 2.5372 a float within 1e-4; 0 or any integer exact; * any); each hit is written with <context> words (default 24) on each side, floats
+                                beside the hex and the pointers into main named by offset, to data/local/reports/guest-probe.txt
+               --guest-peek <present>:<hex address>:<bytes>  the same file: that many bytes of guest memory after that present
                --perf-capture <n>[:<frames>]  the performance capture ttyd takes with F10 (src/diagnostics/perf.h): from present n, <frames> presents
                                 (default 150) of frame times, per-thread CPU time, runtime zones, a 1 kHz stack sampler, GPU time per command, into
                                 data/local/debug/perf-<time>-p<n> (summary.txt, perf.json, stacks.folded)
@@ -150,6 +158,12 @@ commands:
                                 vulkan_backend.anisotropic_filtering counts the sampler states, how many qualified and were raised (src/graphics/nvn_enums.h, vk_draw.h)
                --anisotropic-filtering-at <present>:<level>[,...]  with it: after that present the level is set again, as ttyd's play host sets it when the settings change, to test
                                 the live change (900:16,1100:0); the report's level_changes and slots_rewritten_for_a_level_change count what it did
+               --aspect-ratio 16:9|21:9  the aspect-ratio enhancement (never in accuracy runs): 16:9 (the default: the game as it shipped) or 21:9 (ultrawide, exactly 64:27: the output is 2560x1080
+                                docked, 1706x720 handheld). The render sizes, the output set, the window crop and the 3D and UI cameras' lenses are widened (more of the world to the sides, the
+                                menus and text centred as designed); the window's images are wide enough for both. The report's aspect_ratio says the ratio in effect, the live changes and each
+                                patch point's hits and changes (src/system/aspect_ratio.h)
+               --aspect-ratio-at <present>:<ratio>[,...]  with it: after that present the ratio is requested again, as ttyd's play host requests it when the settings change, to test the
+                                live change (900:21:9,1100:16:9: the game applies it at its next apply task and re-creates its screen targets); the report's live_changes_applied counts them
                --interpolation on|off  with --frame-rate: whether the back end may draw the steps between the game's states (default on; off: the extra passes
                                 draw the same state again; on: the Vulkan back end draws the state between the game's last two steps, src/graphics/vk_interpolate.h)
                --present-interval <n>  an experiment, never in accuracy runs: the window flips every n vblanks of its 60 Hz virtual clock (1 to 4) whatever interval the
@@ -527,6 +541,10 @@ int main(int argc, char** argv) {
             run_options.frame_capture_deep = true;
             continue;
         }
+        if (arg == "--frame-capture-vertices") {
+            run_options.frame_capture_vertices = true;
+            continue;
+        }
         if (arg == "--full") {
             shader_options.full = true;
             continue;
@@ -599,6 +617,31 @@ int main(int argc, char** argv) {
             run_options.frame_rate = static_cast<u32>(hz);
         }
         else if (arg == "--interpolation" && (display(value) == "on" || display(value) == "off")) run_options.frame_interpolation = display(value) == "on";
+        else if (arg == "--aspect-ratio") {
+            if (!aspect_ratio_parse(display(value), run_options.aspect_ratio)) {
+                std::print(stderr, "--aspect-ratio takes 16:9 (the game as it is) or 21:9 (got {})\n{}", display(value), kUsage);
+                return 2;
+            }
+        }
+        else if (arg == "--aspect-ratio-at") {  // <present>:<ratio>[,<present>:<ratio>...]
+            const std::string text = display(value);
+            bool ok = !text.empty();
+            for (size_t from = 0; ok && from < text.size();) {
+                const size_t comma = std::min(text.find(',', from), text.size());
+                const std::string item = text.substr(from, comma - from);
+                const size_t colon = item.find(':');
+                char* end_present = nullptr;
+                const long present = colon == std::string::npos ? -1 : std::strtol(item.c_str(), &end_present, 10);
+                AspectRatio ratio = AspectRatio::Ratio16x9;
+                if (colon == std::string::npos || colon == 0 || end_present != item.c_str() + colon || present < 1 || !aspect_ratio_parse(std::string_view(item).substr(colon + 1), ratio)) ok = false;
+                else run_options.aspect_ratio_at.emplace_back(static_cast<u32>(present), ratio);
+                from = comma + 1;
+            }
+            if (!ok) {
+                std::print(stderr, "--aspect-ratio-at takes <present>:<ratio> pairs, comma separated, the ratio 16:9 or 21:9 (got {})\n{}", text, kUsage);
+                return 2;
+            }
+        }
         else if (arg == "--text-speed") {
             if (!text_speed_parse(display(value), run_options.text_speed)) {
                 std::print(stderr, "--text-speed takes default, fast, faster or instant (got {})\n{}", display(value), kUsage);
@@ -649,6 +692,66 @@ int main(int argc, char** argv) {
                 std::print(stderr, "--anisotropic-filtering-at takes <present>:<level> pairs, comma separated, the level 0, 2, 4, 8 or 16 (got {})\n{}", text, kUsage);
                 return 2;
             }
+        }
+        else if (arg == "--operation-mode-at") {  // <present>:handheld|docked[,<present>:...]
+            const std::string text = display(value);
+            bool ok = !text.empty();
+            for (size_t from = 0; ok && from < text.size();) {
+                const size_t comma = std::min(text.find(',', from), text.size());
+                const std::string item = text.substr(from, comma - from);
+                const size_t colon = item.find(':');
+                char* end_present = nullptr;
+                const long present = colon == std::string::npos ? -1 : std::strtol(item.c_str(), &end_present, 10);
+                const std::string mode = colon == std::string::npos ? "" : item.substr(colon + 1);
+                if (colon == std::string::npos || colon == 0 || end_present != item.c_str() + colon || present < 1 || (mode != "handheld" && mode != "docked")) ok = false;
+                else run_options.operation_mode_at.emplace_back(static_cast<u32>(present), mode == "docked");
+                from = comma + 1;
+            }
+            if (!ok) {
+                std::print(stderr, "--operation-mode-at takes <present>:handheld or <present>:docked pairs, comma separated (got {})\n{}", text, kUsage);
+                return 2;
+            }
+        }
+        else if (arg == "--guest-scan" || arg == "--guest-peek") {  // <present>:<word>[,<word>...][:<context>]  |  <present>:<hex address>:<bytes>
+            const std::string text = display(value);
+            RunOptions::GuestProbe probe;
+            probe.scan = arg == "--guest-scan";
+            const size_t first = text.find(':');
+            bool ok = first != std::string::npos && first > 0;
+            if (ok) {
+                probe.present = static_cast<u32>(std::max(1l, std::atol(text.c_str())));
+                const size_t second = text.find(':', first + 1);
+                const std::string middle = text.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1);
+                const std::string last = second == std::string::npos ? "" : text.substr(second + 1);
+                if (probe.scan) {
+                    for (size_t from = 0; ok && from < middle.size();) {
+                        const size_t comma = std::min(middle.find(',', from), middle.size());
+                        const std::string token = middle.substr(from, comma - from);
+                        RunOptions::GuestProbe::Word word;
+                        if (token == "*") word.kind = 2;
+                        else if (token.starts_with("0x")) word.bits = static_cast<u32>(std::strtoull(token.c_str(), nullptr, 16));
+                        else if (token.find_first_of(".eE") != std::string::npos) {
+                            const float f = std::strtof(token.c_str(), nullptr);
+                            std::memcpy(&word.bits, &f, 4);
+                            word.kind = 1;
+                        } else if (!token.empty()) word.bits = static_cast<u32>(std::strtol(token.c_str(), nullptr, 10));
+                        else ok = false;
+                        probe.pattern.push_back(word);
+                        from = comma + 1;
+                    }
+                    ok = ok && !probe.pattern.empty();
+                    if (!last.empty()) probe.context = static_cast<u32>(std::clamp(std::atoi(last.c_str()), 0, 512));
+                } else {
+                    probe.address = std::strtoull(middle.c_str(), nullptr, 16);
+                    probe.bytes = static_cast<u64>(std::clamp(std::atol(last.c_str()), 4l, 65536l));
+                    ok = probe.address != 0 && !last.empty();
+                }
+            }
+            if (!ok) {
+                std::print(stderr, "{} takes {}\n{}", arg, probe.scan ? "<present>:<word>[,<word>...][:<context>] (0x.. exact, 1.5 a float, 0 an integer, * any)" : "<present>:<hex address>:<bytes>", kUsage);
+                return 2;
+            }
+            run_options.guest_probes.push_back(std::move(probe));
         }
         else if (arg == "--until" && display(value) == "first-present") run_options.frames = 1;
         else if (arg == "--capture" && (display(value) == "summary" || display(value) == "full" || display(value) == "off")) {

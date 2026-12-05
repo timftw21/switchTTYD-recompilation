@@ -10,6 +10,7 @@
 #include "diagnostics/perf.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_framecap.h"
+#include "system/aspect_ratio.h"
 #include "system/platform_state.h"
 #include "system/text_speed.h"
 #include "ui/game_font.h"
@@ -454,6 +455,7 @@ void PlayHostImpl::apply_settings(const Settings& s) {
         audio_->set_volume(s.audio.volume);
         audio_->set_mute(s.audio.mute);
     }
+    aspect_ratio_set(enhancement_aspect_ratio(s));  // so does the aspect ratio (16:9, the game's own, while the Original switch is on): the game applies it at its next apply task, a few presents later
     text_speed_set(enhancement_text_speed(s));  // the text-speed enhancement applies at once (Default while the Original switch is on)
     vk_set_anisotropic_filtering(enhancement_anisotropic_filtering(s));  // so does the anisotropic-filtering level (0, the game's own, while the Original switch is on): the next draw that binds a sampler made at another level writes the new one
     const bool rebind = s.input.keyboard != settings_.input.keyboard || s.input.gamepad != settings_.input.gamepad;

@@ -14,6 +14,7 @@ namespace ttyd {
 // values are AM's AppletMessage numbers (the game's message loop, main 0x3299b0, handles 4 to 31).
 enum class OeMessage : u32 { None = 0, ExitRequest = 4, FocusStateChanged = 15, Resume = 16, OperationModeChanged = 30, PerformanceModeChanged = 31 };
 void oe_post_message(OeMessage message);  // queues it and wakes a thread waiting in nn::oe::PopNotificationMessage
+void oe_set_operation_mode(bool docked);  // run --operation-mode-at: nn::oe reports this mode from now on (the controller and audio device stay as they were) and posts OperationModeChanged (30)
 
 // nn::hid (bind_hid.cpp): what the one connected controller does. All zero is "nothing pressed, sticks centred" (the run's state).
 // buttons are nn::hid::NpadButton bits (A 0, B 1, X 2, Y 3, StickL 4, StickR 5, L 6, R 7, ZL 8, ZR 9, Plus 10, Minus 11, Left 12, Up 13,

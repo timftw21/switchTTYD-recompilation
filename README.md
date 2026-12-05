@@ -57,7 +57,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - All 10,675 of the game's shaders. Install translates them to Vulkan ahead of time and prepares them for your graphics card.
 - Keyboard and controller input with rebinding, controller rumble, docked and handheld modes, and the game's languages.
 - Saving and loading. An interrupted save never leaves a half-written file.
-- Enhancements: higher frame rates with interpolated frames, 1×–4× internal resolution, up to 16× anisotropic filtering, and faster text.
+- Enhancements: higher frame rates with interpolated frames, 1×–4× internal resolution, up to 16× anisotropic filtering, faster text, and an early 21:9 ultrawide mode.
 - Frame captures and performance captures for bug reports.
 
 ### What still needs work
@@ -125,6 +125,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Frame rate:** 60, 120, 144, 165 or 240 Hz, or Match display. The game still runs 30 steps a second, and the frames between steps are interpolated.
   - **Resolution:** 2×, 3× or 4× internal resolution.
   - **Anisotropic filtering:** 2× to 16×.
+  - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; screen-wide effects such as the menu dimming and the HUD's edges are not widened yet.
   - **Text speed:** fast, faster or instant.
 - **Advanced:** an on-screen statistics overlay, diagnostics, and restoring every default.
 

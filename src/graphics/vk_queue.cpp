@@ -1773,10 +1773,16 @@ void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 fl
         vkCmdPipelineBarrier2(cb, &dep);
         ring->laid_out[flip] = true;
     }
+    // Only the picture the game shows, its crop (the image is as wide as the widest picture of the aspect-ratio enhancement, wider than a 16:9 picture); the display reads the crop and nothing
+    // else (display_frame), in the same texels. A crop the game left empty is the whole image.
+    const u32 x = std::min(window.crop[0] * img.scale, img.width), y = std::min(window.crop[1] * img.scale, img.height);
+    u32 w = std::min(window.crop[2] * img.scale, img.width - x), h = std::min(window.crop[3] * img.scale, img.height - y);
+    if (w == 0 || h == 0) w = img.width, h = img.height;
     VkImageCopy2 region{VK_STRUCTURE_TYPE_IMAGE_COPY_2};
     region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.extent = {ring->width, ring->height, 1};
+    if (w != img.width || h != img.height) region.srcOffset = region.dstOffset = {static_cast<s32>(x), static_cast<s32>(y), 0};
+    region.extent = {w, h, 1};
     VkCopyImageInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
     info.srcImage = img.image;
     info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;

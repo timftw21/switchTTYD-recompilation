@@ -198,6 +198,7 @@ add_library(ttyd_core STATIC
     src/graphics/vk_texture.cpp
     src/graphics/vk_vma.cpp
     src/recompiler/recompile.cpp
+    src/system/aspect_ratio.cpp
     src/system/audio_checks.cpp
     src/system/bindings.cpp
     src/system/bind_account.cpp

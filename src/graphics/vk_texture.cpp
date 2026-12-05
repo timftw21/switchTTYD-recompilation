@@ -18,6 +18,7 @@
 #include "graphics/vk_draw.h"
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_survey.h"
+#include "system/aspect_ratio.h"
 
 namespace ttyd {
 
@@ -64,7 +65,7 @@ VkPipelineLayout g_astc_layout = VK_NULL_HANDLE;
 VkPipeline g_astc_pipeline = VK_NULL_HANDLE;
 
 constexpr u32 kTargetBuffer = 10;
-constexpr u32 kFlagCompressible = 0x8, kFlagLinear = 0x10, kFlagLayoutBits = 0x2 | 0x10 | 0x20 | 0x40 | 0x200;
+constexpr u32 kFlagDisplay = 0x1, kFlagCompressible = 0x8, kFlagLinear = 0x10, kFlagLayoutBits = 0x2 | 0x10 | 0x20 | 0x40 | 0x200;
 constexpr u32 kLastBcId = 80;  // ids above this with a block larger than one texel are ASTC
 
 // ---- the NVN format enum -------------------------------------------------------------------------------------------------------------
@@ -423,6 +424,10 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     img->scale = vk_scaled_texture_scale(t, info, vk_resolution_scale());
     img->nvn_width = std::max(t.width, 1u);
     img->nvn_height = (t.target == 0 || t.target == 3) ? 1 : std::max(t.height, 1u);
+    // The window's textures (DISPLAY) the game makes at the start, 1920x1080 in both modes, and never again; at 21:9 (system/aspect_ratio.h) it draws a picture of 2560x1080 into them and sets
+    // that as the crop. So their images are as wide as that picture, which every size and region of theirs is measured against (the game's viewports, scissors and clears, the render area),
+    // and only the crop of them is ever shown, copied or written out: the 16:9 picture is the same picture in a wider image.
+    if ((t.flags & kFlagDisplay) && t.target == 1) img->nvn_width = std::max(img->nvn_width, aspect_ratio_wide_width(img->nvn_height));
     img->width = img->nvn_width * img->scale;
     img->height = img->nvn_height * img->scale;
     img->depth = t.target == 2 ? std::max(t.depth, 1u) : 1;
@@ -737,13 +742,15 @@ bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overw
 }  // namespace
 
 u32 vk_scaled_texture_scale(const NvnTexture& t, const VkFormatInfo& info, u32 n) {
-    constexpr u32 kFlagDisplay = 0x1, kTarget2D = 1;
+    constexpr u32 kTarget2D = 1;
     if (n <= 1) return 1;
     if (!(t.flags & (kFlagCompressible | kFlagDisplay)) || t.target != kTarget2D || t.samples > 1 || (t.flags & kFlagLinear)) return 1;
     if (info.compressed || info.astc || vk_format_is_integer(info.format)) return 1;
     if (t.width < 64) return 1;
     const s64 skew = 16 * s64{t.height} - 9 * s64{t.width};  // 16:9 within a texel
-    return skew >= -16 && skew <= 16 ? n : 1;
+    if (skew >= -16 && skew <= 16) return n;
+    const s64 wide_skew = 64 * s64{t.height} - 27 * s64{t.width};  // the targets the game makes at 21:9 (system/aspect_ratio.h), 64:27 within a texel of height
+    return wide_skew >= -64 && wide_skew <= 64 ? n : 1;
 }
 
 VkScaleStats& vk_scale_stats() {

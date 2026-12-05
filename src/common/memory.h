@@ -15,4 +15,13 @@ struct MemoryUse {
 // Reads the counters from the operating system (all zero where they are unavailable).
 MemoryUse memory_use();
 
+// The memory region that contains `address` (VirtualQuery on Windows; the guest-probe diagnostics scan with it): where it starts, how big it is, whether it is committed and readable
+// (not guard or no-access pages), and the operating system's protect and type words. False past the end of the address space or where the query is unavailable.
+struct HostRegion {
+    u64 base = 0, size = 0;
+    bool readable = false;
+    u32 protect = 0, type = 0;
+};
+bool host_region(u64 address, HostRegion& out);
+
 }  // namespace ttyd

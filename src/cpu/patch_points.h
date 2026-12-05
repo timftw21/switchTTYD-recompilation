@@ -36,6 +36,39 @@ inline constexpr PatchPoint kPatchPoints[] = {
     // releases the lock and reuses the current picture without counting a miss.
     {"main", 0x9530c8, "movie_unpaced_next_picture"},
     {"main", 0x953594, "movie_unpaced_empty_queue"},
+    // system/aspect_ratio.cpp. The graphics manager (x0 of the apply task) keeps the wanted render size at +12432 (width) and +12436 (height); the docked setter (main 0x30ee08), the handheld
+    // one (0x30ed1c) and the one that picks by the manager's docked flag (+0x7458, 0x30eef8) store it, and the apply task re-creates the screen targets when it differs from the current one
+    // (+12424, +12428). Before `str w8, [x19, #12432]` w8 is the width and w9 the height.
+    {"main", 0x30eed4, "aspect_ratio_docked_size"},
+    {"main", 0x30ede8, "aspect_ratio_handheld_size"},
+    {"main", 0x30f088, "aspect_ratio_mode_size"},
+    // The apply task (main 0x30e3a0). At its entry (x0 the manager), where a requested ratio is taken. At its `bl 0x916510` that resizes the output set, w1 is the width and w2 the height;
+    // at its `blr x8` that is nvnWindowSetCrop(window, 0, 0, w, h), w3 is the width and w4 the height.
+    {"main", 0x30e3a0, "aspect_ratio_apply"},
+    {"main", 0x30e4c0, "aspect_ratio_output_size"},
+    {"main", 0x30e78c, "aspect_ratio_window_crop"},
+    // The function (main 0x30fb68) that fills in the viewport and the scissor of a pass into the output set and of the final copy into the window: 3840x2160, docked 1920x1080 or handheld
+    // 1280x720, the record at manager + 22896 + 0x50 * the pass (float width +22920, float height +22924, int width +22952, int height +22956). Before its `fmov s0, w11` the float width is
+    // stored, w9 is the int width and w10 the int height.
+    {"main", 0x30fc48, "aspect_ratio_output_viewport"},
+    // The scenes that draw into the output set (the UI among them) take their viewport from their width and height getters (virtual slots, main 0x331554 and 0x3315a4: 3840x2160, docked
+    // 1920x1080, handheld 1280x720, or a size the scene was given). Before the width's `scvtf s0, w8` at 0x33159c, w8 is the width.
+    {"main", 0x33159c, "aspect_ratio_scene_width"},
+    // The lens builders. The perspective one (main 0x23c304) loads the aspect with `ldr s2, [x19, #32]` at 0x23c484: s2 after it. The orthographic one (0x23bf84) reads left, right, bottom and
+    // top three times: at the `fsub s6, s1, s0` that follows the first two loads (s0 left, s1 right, x0 the lens), at the same instruction after the second (x22 and x23 point at bottom and
+    // top), and before the `ldp s4, s5, [x19]` of the third (s0 top, s1 bottom, s2 left, s3 right).
+    {"main", 0x23c488, "aspect_ratio_lens"},
+    {"main", 0x23bfcc, "aspect_ratio_ortho_first"},
+    {"main", 0x23c064, "aspect_ratio_ortho_second"},
+    {"main", 0x23c15c, "aspect_ratio_ortho_frustum"},
+    // The lenses of the cameras (gfx::cam::Viewproj, the base of gfx::Camera, wld::cam::MainCamera and wld::cam::Manager): the constructor (0x23fef8) stores x20, the lens, at +512 with
+    // `str x20, [x19, #512]`. The destructors of the three classes free it (each has the base's destructor inlined): at their entries x0 is the object. gfx::Camera's (0x24832c, and
+    // 0x248488 which deletes the object too), wld::cam::MainCamera's (0x3cadac) and wld::cam::Manager's (0x3ccf70); the deleting ones of the other two call these.
+    {"main", 0x240018, "aspect_ratio_lens_made"},
+    {"main", 0x24832c, "aspect_ratio_camera_destroyed"},
+    {"main", 0x248488, "aspect_ratio_camera_deleted"},
+    {"main", 0x3cadac, "aspect_ratio_main_camera_destroyed"},
+    {"main", 0x3ccf70, "aspect_ratio_camera_manager_destroyed"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 

@@ -71,6 +71,8 @@ constexpr const char* kScalings[] = {"fit", "integer", "stretch"};
 const std::string kScalingLabels[] = {"Fit", "Integer", "Stretch"};
 constexpr const char* kFilters[] = {"linear", "nearest"};
 const std::string kFilterLabels[] = {"Linear", "Nearest"};
+constexpr const char* kAspectRatios[] = {"16:9", "21:9"};  // by aspect_ratio_name (system/aspect_ratio.h)
+const std::string kAspectRatioLabels[] = {"16:9 (the game's own)", "21:9 (ultrawide)"};
 constexpr const char* kTextSpeeds[] = {"default", "fast", "faster", "instant"};
 const std::string kTextSpeedLabels[] = {"Default (the game's own)", "Fast (2x)", "Faster (4x)", "Instant"};
 const std::string kAnisotropicLabels[] = {"The game's own", "2x", "4x", "8x", "16x"};  // by enhancement_anisotropic_filtering_levels(): 0, 2, 4, 8, 16 (the device's limit, which clamps at run time, is not known here)
@@ -753,6 +755,11 @@ void SettingsUi::page_enhancements() {
                    "Sharper textures on surfaces seen at an angle, such as floors. The game uses 4x on some surfaces; this raises the others to the level you pick and never lowers the game's. Applies at once, and the GPU cost is small.",
                    aniso, kAnisotropicLabels))
         e.anisotropic_filtering = levels[static_cast<size_t>(aniso)];
+    int ratio = index_of(kAspectRatios, e.aspect_ratio);
+    if (row_choice("aspect_ratio", "Aspect ratio",
+                   "21:9 shows more of the world to the left and right of the 16:9 picture on an ultrawide screen (docked 2560 by 1080, handheld 1706 by 720); the menus and text stay as designed in the middle. Applies at once.",
+                   ratio, kAspectRatioLabels))
+        e.aspect_ratio = kAspectRatios[ratio];
     int speed = index_of(kTextSpeeds, e.text_speed);
     if (row_choice("text_speed", "Text speed", "How fast message text appears. Pauses written into the text keep their length. Applies at once.", speed, kTextSpeedLabels))
         e.text_speed = kTextSpeeds[speed];

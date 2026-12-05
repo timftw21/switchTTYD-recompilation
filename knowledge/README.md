@@ -1401,3 +1401,67 @@ The half-speed trace around steps 6237–6242 matched 351 sampled c7 sprite and 
 A later 180-frame uncapped harbor capture measured 130.12 fps, with 6.41 ms median and 13.24 ms p99 intervals. It included 45 updates. The busiest CPU thread took 5.44 ms per frame and GPU work took 4.85 ms at the median. An earlier 180-frame run of the route measured 159.24 fps with about ten fewer draws per frame. Neither reached the 360 fps target.
 
 Pipe entry and exit remain open. The shared pipe script changes actor position, animation, depth handling, shadows and camera state. The Rogueport square and its basement return were identified in the map-link records. The reported vertex explosions were not captured in a completed pipe traversal before manual testing, and no pipe-specific fix was made.
+
+## Aspect ratio (2026-12-05)
+
+- **What the enhancement is** (`src/system/aspect_ratio.{h,cpp}`, setting `enhancements.aspect_ratio`: 16:9 the default, 21:9; 16:9 while Original is on; `run --aspect-ratio`, `--aspect-ratio-at <present>:<ratio>`;
+  a row on the Enhancements page; applies at once). 21:9 is exactly 64:27 at the output: docked 2560x1080, handheld 1706x720, a 2134x900 (handheld 1536x648) G-buffer; a width is
+  `2 * round(height * 32 / 27)` (576 gives 1366, 648 1536, 720 1706, 864 2048, 900 2134, 1080 2560, 2160 5120). The vertical field of view is the game's (Hor+). Seventeen patch points
+  (`src/cpu/patch_points.h`); at 16:9 every handler returns before touching anything: the no-input boot at presents 60, 100 and 243 is byte for byte the build before.
+- **Facts the patches rest on (all main module offsets; M1's findings plus these).** The graphics manager's wanted render size (+12432 width, +12436 height) is stored by **three**
+  functions, not two: the docked setter 0x30ee08 (store at 0x30eed4), the handheld setter 0x30ed1c (0x30ede8) and the chooser 0x30eef8 (0x30f088), which picks by the docked flag +0x7458 and
+  runs again a few presents after the start; the manager's constructors (0x309990, 0x30a0bc) set current and wanted to 1600x900 with one 64-bit store. Patching the first two only
+  left the G-buffer at 1600x900 under a widened lens: the chooser put 1600 back at present 4 and the apply task re-created every set at it. The apply task 0x30e3a0 runs every frame (also
+  once at the end of start-up): it resizes the output set with `bl 0x916510` at 0x30e4c0 (w1 width, w2 height) when the wanted size differs from the current one, and calls
+  nvnWindowSetCrop(window, 0, 0, w, h) through `blr x8` at 0x30e78c on **every** frame (w3, w4; the crop is the picture inside the window's 1920x1080 textures).
+- **The viewports are separate constants.** 0x30fb68 fills a viewport and scissor record at manager + 22896 + 0x50 * pass (float width +22920, float height +22924, int width +22952, int
+  height +22956) for the filter pass, the AA pass and the copy into the window: 3840x2160, 1920x1080 docked or 1280x720 handheld. The UI pass is not one of them: the scene render loop
+  (0x24109c, called from 0x331138) makes each scene's viewport from the scene's width and height getters (vtable slots, 0x331554 and 0x3315a4: 3840, 1920 or 1280 wide by the docked flag,
+  or a size the scene was given). With only the render sizes, the output set and the crop patched, the UI and the copy still drew into 1920x1080 of a 2560x1080 image: the picture came out
+  squeezed to 0.5625 of its width, the left 1080 columns of 2560.
+- **What each patch does** (handler in `aspect_ratio.cpp`; `values_changed` in the report counts it):
+  `aspect_ratio_docked_size` 0x30eed4, `_handheld_size` 0x30ede8, `_mode_size` 0x30f088: before `str w8, [x19, #12432]` w8 is the width, w9 the height; a 16:9 pair gets the wide width.
+  `_output_size` 0x30e4c0 (w1, w2) and `_window_crop` 0x30e78c (w3, w4) do the same for the output set and the crop. `_output_viewport` 0x30fc48 (before `fmov s0, w11`): w9 and w10 are the
+  scissor's int width and height, the viewport's float width was stored by the game just before; the handler writes the wide width to w9 and to that float. `_scene_width` 0x33159c
+  (before `scvtf s0, w8` in the width getter): the width of 3840, 1920 or 1280 becomes the wide one of its 16:9 height. `_lens` 0x23c488 (the instruction after `ldr s2, [x19, #32]` in the
+  perspective lens builder 0x23c304): when s2 is exactly 16/9 (0x3fe38e39) it becomes 64/27; the lens object keeps 16/9, so offscreen cameras (0x335ea4 copies fov and aspect from it) and a
+  later switch back follow; the culling frustum (tail call 0x1f2d9c) is built from the same register. `_ortho_first` 0x23bfcc, `_ortho_second` 0x23c064, `_ortho_frustum` 0x23c15c: the
+  orthographic builder 0x23bf84 reads left, right, bottom and top **three** times (projection, matrix products, culling extents handed to 0x1f33f4); when they are exactly -960, 960, -540,
+  540 the two UI cameras' left and right become -1280 and 1280 in each read (registers; bottom and top from memory in the first two), so the 1920x1080 canvas keeps its scale and sits
+  centred. The lens objects' memory is never written.
+- **The live switch.** `aspect_ratio_set` (the play host, `--aspect-ratio-at`) stores an atomic; every handler follows `applied`, which only the apply task changes. `_apply` 0x30e3a0 (entry,
+  x0 the manager): when the requested ratio differs it puts the new wanted width in +12432 (a 16:9 width becomes the wide one of its height; the wide one becomes height * 16 / 9 again) and
+  builds every known camera lens again, in the same call; the task goes on, sees wanted != current and re-creates the render sets, the output set and the post-effect chain by the path
+  M1 found for message 30, and sets the crop. Message 30 is not used (it would run the setters again, which are patched the same way). The lenses are rebuilt from native code: `guest_call`
+  (`system/native.h`) on main + 0x23c304 (lens+40 byte 1, perspective) or + 0x23bf84 (0, orthographic) with the lens in x0, the whole `Context` saved first and put back after (the builders
+  change the caller-saved registers and a patch point is between two instructions of the apply task), under the registry's lock. First frame after a request already has the new size
+  and the new lenses: with a request after present 905, 906 is 2560x1080 and complete, no frame with a stretched picture.
+- **The registry of lenses is needed, and was measured.** Hits of the builders per present (counts of 40 or 25 presents, 16:9): the perspective builder 3 a present in the title, the field
+  and the pause menu; the orthographic one 6, 1.9 and 1.8, but only 18 of the 2,406 orthographic builds of a 1,010-present run had the canvas extents (the UI cameras, built when a scene
+  makes them): the game does not rebuild its UI lenses every frame. So the lenses are recorded when the camera constructor 0x23fef8 stores its lens (`str x20, [x19, #512]` at 0x240018) and
+  forgotten when a destructor frees it. **Which destructors matters:** `gfx::cam::Viewproj`'s own (0x240110, 0x2401b4) are never run (0 hits in 1,010 presents); its three users
+  (`gfx::Camera` 0x24832c and the deleting 0x248488, `wld::cam::MainCamera` 0x3cadac, `wld::cam::Manager` 0x3ccf70; their deleting destructors call these, except Camera's) have the
+  base destructor inlined. Registering only the first two left dangling lenses: the first live switch rebuilt one, wrote through a null matrix pointer in 0x23c17c's caller (memory fault at
+  0x20). With the four entry points: 106 lenses made and 59 freed in 1,010 presents, 47 known at the end, 5 switches rebuilt 235 lenses (5 switches in 1,015 presents, none stopped);
+  `run --lifetime-check count` over the same run: 0 stale slots, 0 uses of dead objects.
+- **Back end.** The game's window textures (NVN DISPLAY, 1920x1080 in both modes) are made once; their VkImages are as wide as the widest picture (`max(NVN width, wide width of the NVN
+  height)` times the resolution scale: 2560x1080, 5120x2160 at 2x), and that width is the image's `nvn_width`, so default viewports, scissors, clears and render areas are not clamped to
+  1920. Only the crop is shown, screenshot, copied into the flip ring (the copy is now the crop's region, not the image) and captured. The rule that scales the screen-sized targets at
+  resolution scale 2 to 4 (`vk_scaled_texture_scale`) also takes 64:27 within a texel of height, |64 h - 27 w| <= 64, from the sizes the game makes at 21:9 (survey, docked and handheld, GPU-written
+  targets: 2134x900 -18, 2560x1080 0, 1066x450 +18, 532x224 -28, 266x112 -14, 132x56 +20; 1536x648 0, 1706x720 +18, 768x324 0, 384x162 0, 192x80 -64, 96x40 -32; the nearest target that is not
+  the screen's is 8x8 at 296, the 32x32 probes at 1184, the 256x256 at 9472). F9 captures take images up to 10240 wide (the 21:9 output at 4x).
+- **Measured (RTX 5060 Ti, `s2.txt` with the pinned save, `--gpu-frame-timing`, 1x):** GPU busy median in the field (presents 905 to 955) 3.28 ms at 16:9 and 3.68 at 21:9 (+12 %, p99 3.59 and
+  3.86), title 5.42 and 6.05, pause menu 0.72 and 0.80; peak VRAM 3,273 and 3,324 MiB (+51 MiB: the wider targets; the window images are wide in both). Five switches in a run do not grow VRAM
+  (peak 3,273 MiB). 21:9 at resolution scale 2: pictures of 5120x2160 (docked) and 3412x1440 (handheld), no mixed pass or dispatch, 1,006 MiB of scaled images at the peak.
+  Validation core over a run with five live changes: 0 errors, 0 warnings. 16:9 `s2.txt` frames compare with the earlier ones at 40.8 to 49.5 dB (animation phase; the scenes also shift by
+  tens of presents from run to run, M1's note).
+- **What 21:9 looks like now** (screenshots at presents 400, 560, 700, 920 and 1000): the world is Hor+ with no stretching (Mario and the pipe keep their size, a third more of the world across the picture); the pause menu, the file select cards, the dialogue box and text are the canvas, unstretched, centred in 2560x1080; the title's curtains fill the whole width; the map-name banner
+  is right-anchored to the canvas edge (x 2240), not the screen's. Not yet done (the next milestone): the **menu dim** (canvas x +-970) and the **dialogue backdrop** (x +-960, a capture of the
+  scene) cover only the centre 1920 columns, leaving the sides undimmed or showing the 3D scene behind the book; **two label strips ("(mad jump)", "(mad Ring)", mirrored) at the left edge** in
+  the field, pause and dialogue frames are UI parked just outside the 16:9 canvas that the wider canvas now shows; **world-to-screen** (main 0x2403bc and its 57 callers turn NDC into canvas
+  units with 960 and 540: balloons, battle UI, marks sit at 0.75 of their screen x from the centre); the **fixed-size capture targets** (the screen-transition captures at 1600x900, the
+  named pass made at 0x35981c with 1920x1080 through 0x30be10, two 1920x1080 textures at 0x384b94, the resizes at 0x364a1c and 0x386ed8, the getters 0x331554 and 0x3315a4 for the
+  scenes with a size of their own); **HUD edge anchoring**; and the battle stage's edges. The 3840x2160 branches (5120 wide) are patched by the same rule and were never run.
+- **Unsure.** The consumers of the culling frustum were not enumerated (the frustum comes from the same lens, and the 3D shows no popping at the sides in the field and the opening scene,
+  from a handful of frames). Shadow maps have their own lenses and are unchanged. Whether anything reads the 16:9 wanted width of +12432 between a switch and the next apply was not
+  checked beyond the 30 readers M1 listed (the pictures after a switch are complete).

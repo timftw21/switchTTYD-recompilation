@@ -39,6 +39,7 @@ struct FrameCaptureRequest {
     u64 present = 0;                  // 0: the next frame; else the present whose work is captured (the frame `--screenshots <present>` shows)
     double probe_u = -1, probe_v = -1;  // the probed pixel as a fraction of the picture (top-left origin); negative: the centre
     bool deep = false;                // also a preview of the region each command changed (draws/ folder)
+    bool vertices = false;            // also the first 256 bytes of each draw's vertex streams and index buffer, in the command's uniform_buffers list as "vertex stream N" and "index buffer" (run --frame-capture-vertices)
     std::string trigger;              // "F9", "run --frame-capture", "script"
     std::string context;              // what the player's side knows (window, display, settings), as text lines
 };
@@ -51,6 +52,7 @@ void vk_framecap_first_submit(VkQueueData& queue);
 u64 vk_framecap_completed_present();
 bool vk_framecap_busy();       // armed, recording or writing
 bool vk_framecap_recording();  // the commands being recorded belong to the captured frame (the recording thread)
+bool vk_framecap_vertex_heads();  // the capture being recorded asked for the vertex and index buffer heads (FrameCaptureRequest::vertices)
 
 // ---- the hooks (the recording thread, under the submit lock) ------------------------------------------------------------------------------
 

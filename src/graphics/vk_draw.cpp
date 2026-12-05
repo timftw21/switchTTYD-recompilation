@@ -2842,6 +2842,22 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
             j.end_object();
         }
     j.end_array();
+    // run --frame-capture-vertices: the heads of the vertex streams and the index buffer, read back like a uniform buffer (the capture lists them under "uniform_buffers" as "vertex stream N" and "index buffer")
+    if (draw && vk_framecap_vertex_heads()) {
+        auto head = [&](std::string label, u64 address, u64 size) {
+            const NvnPool* pool = size ? nvn_pool_at_gpu(address) : nullptr;
+            if (!pool || address - pool->gpu_base + std::min<u64>(size, 256) > pool->size) return;
+            const VkBufferRange range = vk_resolve(address, std::min<u64>(size, 256), "the frame capture's read of a vertex or index buffer");
+            gpu_use_note(range.pool->use, q, vk_queue_open_value(q));
+            uniforms.push_back({std::move(label), range.buffer, range.offset, size, address});
+        };
+        for (u32 s = 0; s < d.stream_count && s < 32; ++s)
+            if (d.vertex_buffer[s].bound) head(std::format("vertex stream {}", s), d.vertex_buffer[s].address, d.vertex_buffer[s].size);
+        if (draw->indexed) {
+            const u64 index_bytes = draw->index_type == 1 ? 2 : draw->index_type == 2 ? 4 : 1;
+            head("index buffer", draw->index_address + u64{draw->first} * index_bytes, u64{draw->count} * index_bytes);
+        }
+    }
     j.key("storage_buffers").begin_array();
     for (size_t s = 0; s < stages.size(); ++s)
         for (u32 i = 0; i < 16; ++i) {

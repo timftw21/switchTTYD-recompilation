@@ -856,8 +856,8 @@ void throttle(VkQueueData& q) {
 void record_sampled(VkQueueData& q, NvnTexture& t) {
     Recording& rec = *g_rec;
     VkImageRec& img = vk_texture_image(t);
-    // (8192, not 4096: a 4x internal resolution makes the game's 1600 by 900 targets 6400 by 3600)
-    if (!img.initialized || img.samples != VK_SAMPLE_COUNT_1_BIT || img.width > 8192 || img.height > 8192) {
+    // (10240, not 4096: a 4x internal resolution makes the game's 1600 by 900 targets 6400 by 3600, and its 21:9 output, the window's images included, 10240 by 4320)
+    if (!img.initialized || img.samples != VK_SAMPLE_COUNT_1_BIT || img.width > 10240 || img.height > 10240) {
         ++rec.sampled_skipped;
         return;
     }
@@ -1606,6 +1606,7 @@ std::string vk_framecap_status() {
 
 bool vk_framecap_busy() { return g_phase.load(std::memory_order_acquire) != Phase::Idle; }
 bool vk_framecap_recording() { return g_phase.load(std::memory_order_relaxed) == Phase::Recording; }
+bool vk_framecap_vertex_heads() { return g_rec && g_rec->request.vertices; }
 
 u64 vk_framecap_completed_present() { return g_completed_present.load(std::memory_order_acquire); }
 

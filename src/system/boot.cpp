@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,7 @@
 #include "system/log.h"
 #include "system/selftest.h"
 #include "system/native.h"
+#include "system/platform_config.h"
 #include "system/platform_state.h"
 #include "system/save_tree.h"
 
@@ -411,6 +413,7 @@ struct Ending {
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu).field("time_scale", g_run.options.time_scale_milli / 1000.0);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
+    aspect_ratio_report(json);
     // the text-speed enhancement (system/text_speed.h): the speed at the end and the characters the game revealed (each passes its patch point once)
     if (const u64 characters = patch_point_hits(patch_point_index("text_speed_character_cost")))
         json.key("text_speed").begin_object().field("speed", text_speed_name(text_speed_get())).field("characters_revealed", characters).end_object();
@@ -444,8 +447,95 @@ struct Ending {
 
 // The graphics layer presented a frame: the controller takes the state the input script has for the next one. With the frame-rate enhancement the script counts game steps instead
 // (run_step_begins), so that one script plays at every rate.
+namespace {
+
+// run --guest-scan / --guest-peek: guest memory read after a present (a diagnostic; the guest keeps running, so a hit may be mid-update).
+std::string probe_word_line(u64 address, s64 relative, u32 bits) {
+    float f;
+    std::memcpy(&f, &bits, 4);
+    std::string line = std::format("  {:+5d}  {:08x}  {:>14.6g}", relative, bits, f);
+    if (address % 8 == 0) {
+        u64 q;
+        std::memcpy(&q, reinterpret_cast<const void*>(address), 8);
+        if (q >= 0x10'0000'0000ull && q < 0x10'0000'0000ull + 0x261'0000ull) line += std::format("   qword main+0x{:x}", q - 0x10'0000'0000ull);
+        else if (q >= 0x1'0000'0000ull && q < 0x7f'ffff'ffffull && (q & 7) == 0) line += std::format("   qword 0x{:x}", q);
+    }
+    return line;
+}
+
+void run_guest_probe(const RunOptions::GuestProbe& probe, const fs::path& file) {
+    std::string out = std::format("== present {}: {}\n", probe.present, probe.scan ? "scan" : std::format("peek 0x{:x} {} bytes", probe.address, probe.bytes));
+    HostRegion region;
+    if (!probe.scan) {
+        if (host_region(probe.address, region) && region.readable) {
+            const u64 end = std::min<u64>(probe.address + probe.bytes, region.base + region.size);
+            for (u64 a = probe.address & ~3ull; a + 4 <= end; a += 4) {
+                u32 w;
+                std::memcpy(&w, reinterpret_cast<const void*>(a), 4);
+                out += std::format("0x{:x}{}\n", a, probe_word_line(a, static_cast<s64>(a - probe.address), w));
+            }
+        } else out += "  not committed or not readable\n";
+    } else {
+        const u64 count = probe.pattern.size();
+        u64 hits = 0, scanned = 0;
+        for (u64 at = layout::kArenaBase; at < layout::kArenaEnd;) {
+            if (!host_region(at, region)) break;
+            const u64 base = region.base, size = region.size;
+            at = base + size;
+            if (!region.readable || size < count * 4) continue;
+            scanned += size;
+            const u32* words = reinterpret_cast<const u32*>(base);
+            const u64 n = size / 4;
+            for (u64 i = 0; i + count <= n && hits < 40; ++i) {
+                bool match = true;
+                for (u64 k = 0; match && k < count; ++k) {
+                    const auto& p = probe.pattern[k];
+                    if (p.kind == 0) match = words[i + k] == p.bits;
+                    else if (p.kind == 1) {
+                        float a, b;
+                        std::memcpy(&a, &words[i + k], 4);
+                        std::memcpy(&b, &p.bits, 4);
+                        match = std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(b));
+                    }
+                }
+                if (!match) continue;
+                ++hits;
+                const u64 hit = base + i * 4;
+                out += std::format("hit {} at 0x{:x} (region 0x{:x}, {} KiB, protect 0x{:x}, type 0x{:x})\n", hits, hit, base, size / 1024, region.protect, region.type);
+                const s64 from = -static_cast<s64>(std::min<u64>(probe.context, i)), to = static_cast<s64>(std::min<u64>(probe.context + count, n - i));
+                for (s64 k = from; k < to; ++k) out += std::format("{}\n", probe_word_line(hit + k * 4, k, words[i + k]));
+                i += count - 1;
+            }
+        }
+        out += std::format("scanned {} MiB, {} hit(s){}\n", scanned >> 20, hits, hits >= 40 ? " (stopped at 40)" : "");
+    }
+    try {
+        fs::create_directories(file.parent_path());
+        FILE* f = std::fopen(file.string().c_str(), "ab");
+        if (f) {
+            std::fwrite(out.data(), 1, out.size(), f);
+            std::fclose(f);
+        }
+    } catch (...) {
+    }
+    std::println(stderr, "run: guest probe at present {}: written to {}", probe.present, file.string());
+}
+
+}  // namespace
+
 void run_presented(u64 presents) {
     if (!frame_rate_on()) input_script_after_present(presents);
+    // run --operation-mode-at: the console is docked or undocked after the present; nn::oe posts OperationModeChanged (30) to a game that asked for it
+    for (const auto& [present, docked] : g_run.options.operation_mode_at)
+        if (present == presents) {
+            oe_set_operation_mode(docked);
+            std::println(stderr, "run: operation mode is now {} (present {})", docked ? "docked" : "handheld", presents);
+        }
+    for (const auto& probe : g_run.options.guest_probes)
+        if (probe.present == presents) run_guest_probe(probe, g_run.paths.local / "reports" / "guest-probe.txt");
+    // run --aspect-ratio-at: the ratio is requested after the present, through the call ttyd's play host makes when the settings change (the game applies it at its next apply task)
+    for (const auto& [present, ratio] : g_run.options.aspect_ratio_at)
+        if (present == presents) aspect_ratio_set(ratio);
     // run --anisotropic-filtering-at: the level is set after the present, through the call ttyd's play host makes when the settings change (so the present's own work, and its screenshot, are at the old one)
     for (const auto& [present, level] : g_run.options.anisotropic_filtering_at)
         if (present == presents) vk_set_anisotropic_filtering(level);
@@ -634,6 +724,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         // the text-speed enhancement (system/text_speed.h): its patch point's handler, before guest code runs; at Default it changes nothing
         text_speed_install();
         text_speed_set(options.text_speed);
+        aspect_ratio_install(options.aspect_ratio);  // the aspect-ratio enhancement's patch points (system/aspect_ratio.h), with the ratio the game starts in; at 16:9 they change nothing
         nvn.shader_guard = options.shader_guard;
         nvn.shader_guard_dir = paths.local / "shaders-guard";
         nvn.screenshots = options.screenshots;
@@ -666,6 +757,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             request.root = paths.local / "debug";
             request.present = options.frame_capture;
             request.deep = options.frame_capture_deep;
+            request.vertices = options.frame_capture_vertices;
             request.probe_u = options.frame_probe_u;
             request.probe_v = options.frame_probe_v;
             request.trigger = std::format("run --frame-capture {}", options.frame_capture);

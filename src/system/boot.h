@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "install/install.h"
+#include "system/aspect_ratio.h"
 #include "system/text_speed.h"
 
 namespace ttyd {
@@ -52,6 +53,8 @@ struct RunOptions {
     TextSpeed text_speed = TextSpeed::Default;  // --text-speed default|fast|faster|instant (or the settings' enhancement): system/text_speed.h
     u32 anisotropic_filtering = 0;  // --anisotropic-filtering <0|2|4|8|16> (or the settings' enhancement): the anisotropic-filtering enhancement's level at the start; 0 is the game's own anisotropy everywhere (graphics/vk_draw.h, nvn_enums.h)
     std::vector<std::pair<u32, u32>> anisotropic_filtering_at;  // --anisotropic-filtering-at <present>:<level>[,...] (a test of the live change): after that present the level is set, as ttyd's play host sets it when the settings change
+    AspectRatio aspect_ratio = AspectRatio::Ratio16x9;  // --aspect-ratio 16:9|21:9 (or the settings' enhancement): the aspect-ratio enhancement's ratio at the start; 16:9 is the game as it shipped (system/aspect_ratio.h)
+    std::vector<std::pair<u32, AspectRatio>> aspect_ratio_at;  // --aspect-ratio-at <present>:<ratio>[,...] (a test of the live change): after that present the ratio is requested, as ttyd's play host requests it when the settings change
     u32 resolution_scale = 1;  // --resolution-scale <n> (or the settings' enhancement): the internal-resolution enhancement, 1 to 4 times the game's screen-sized render targets; 1 is the game as it shipped (graphics/vk_texture.h)
     bool frame_interpolation = true;  // --interpolation on|off: with a frame rate above 30, whether the back end draws the steps between the game's states
     u32 present_interval = 0;  // --present-interval <n>: the window flips every n vblanks of its virtual clock whatever the game set (an experiment; 0: the game's own)
@@ -91,6 +94,17 @@ struct RunOptions {
     u32 dump_targets = 0;      // --dump-targets <present>: every image a pass wrote in that present's work, to data/local/runs/latest/targets (0: off)
     u32 frame_capture = 0;     // --frame-capture <present>: the frame capture F9 takes in ttyd (graphics/vk_framecap.h), of that present's work, to data/local/debug
     bool frame_capture_deep = false;  // --frame-capture-deep: also a preview of each command's changed region
+    bool frame_capture_vertices = false;  // --frame-capture-vertices: also the first 256 bytes of each draw's vertex streams and index buffer (the command's "uniform_buffers": "vertex stream N", "index buffer")
+    std::vector<std::pair<u32, bool>> operation_mode_at;  // --operation-mode-at <present>:handheld|docked[,...]: after that present the platform's mode changes and nn::oe posts OperationModeChanged (30), as when the console is docked or undocked (a diagnostic)
+    struct GuestProbe {   // --guest-scan / --guest-peek: guest memory read after a present, into data/local/reports/guest-probe.txt (a diagnostic)
+        struct Word { u32 bits = 0; u8 kind = 0; };  // kind 0: exactly bits; 1: a float within 1e-4 (relative) of bits; 2: any word
+        u32 present = 0;
+        bool scan = false;            // scan every committed, readable page of the arena for the pattern; else dump [address, address + bytes)
+        std::vector<Word> pattern;
+        u64 address = 0, bytes = 0;
+        u32 context = 24;             // words shown on each side of a scan hit
+    };
+    std::vector<GuestProbe> guest_probes;
     double frame_probe_u = -1, frame_probe_v = -1;  // --frame-probe <u>,<v>: the pixel followed through the frame, as fractions of the picture (default: the centre)
     u32 perf_capture = 0, perf_capture_frames = 150;  // --perf-capture <present>[:<frames>]: the performance capture F10 takes (diagnostics/perf.h), from that present
     std::vector<std::pair<u32, u32>> texture_survey;  // --texture-survey 1180-1183,1500: windows of presents (inclusive) the texture survey records commands for (graphics/vk_survey.h)

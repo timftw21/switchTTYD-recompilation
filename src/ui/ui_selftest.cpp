@@ -50,6 +50,26 @@ int ui_selftest(JsonWriter& result) {
               e == "3840x2160 at 0,0" && f == "1280x720 at 320,180" && g == "1280x720 at 0,0" && h == "3840x2160 at 0,0");
     }
 
+    {  // the aspect-ratio enhancement's pictures (21:9 is 2560x1080 docked, 1706x720 handheld): the crop is the picture, so a wide frame fills a wide window, bars a 16:9 one by the sides or the top and bottom
+        auto place = [](u32 crop_w, u32 crop_h, u32 scale, const char* scaling, u32 window_w, u32 window_h) {
+            PresentedFrame frame;
+            frame.crop[2] = crop_w;
+            frame.crop[3] = crop_h;
+            frame.scale = scale;
+            DisplayConfig config;
+            config.scaling = scaling;
+            s32 position[2] = {}, size[2] = {};
+            picture_rectangle(frame, config, window_w, window_h, position, size);
+            return std::format("{}x{} at {},{}", size[0], size[1], position[0], position[1]);
+        };
+        const std::string a = place(2560, 1080, 1, "fit", 2560, 1080), b = place(2560, 1080, 1, "integer", 2560, 1440), c = place(1706, 720, 1, "integer", 2560, 1440);
+        const std::string d = place(1920, 1080, 1, "fit", 2560, 1080), e = place(5120, 2160, 2, "integer", 2560, 1080), f = place(2560, 1080, 1, "fit", 1920, 1080);
+        check(std::format("a 21:9 frame (2560x1080) fills a 2560x1080 window ({}), shows at {} by whole multiples in 2560x1440 and as {} for the handheld 1706x720; a 16:9 frame in the 21:9 window is {} (bars at the sides), a 2x 21:9 frame "
+                          "is {} (the game's own size) and a 21:9 frame fits a 16:9 window as {}",
+                          a, b, c, d, e, f),
+              a == "2560x1080 at 0,0" && b == "2560x1080 at 0,180" && c == "1706x720 at 427,360" && d == "1920x1080 at 320,0" && e == "2560x1080 at 0,0" && f == "1920x810 at 0,135");
+    }
+
     IMGUI_CHECKVERSION();
 
     ImGui::CreateContext();

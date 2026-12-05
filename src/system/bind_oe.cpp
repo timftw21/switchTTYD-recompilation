@@ -14,6 +14,7 @@
 // PopNotificationMessage until one arrives; the SDK's PopNotificationMessage waits on AM's message event (sdk 0x39bc30), and so
 // does the native one.
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -51,8 +52,10 @@ struct Oe {
     u64 messages_popped = 0;
 } g_oe;
 
-u32 operation_mode() { return platform_config().docked ? kOperationConsole : kOperationHandheld; }
-u32 performance_mode() { return platform_config().docked ? kPerformanceBoost : kPerformanceNormal; }
+std::atomic<int> g_mode_override{-1};  // run --operation-mode-at: the console's mode after a live change (-1: the platform's)
+bool docked_now() { const int o = g_mode_override.load(); return o >= 0 ? o == static_cast<int>(kOperationConsole) : platform_config().docked; }
+u32 operation_mode() { return docked_now() ? kOperationConsole : kOperationHandheld; }
+u32 performance_mode() { return docked_now() ? kPerformanceBoost : kPerformanceNormal; }
 
 // AM's queue: operation, performance and resume messages exist only while the application asked for them.
 void post_locked(OeMessage message) {
@@ -79,6 +82,12 @@ u32 pop_locked() {
 void oe_post_message(OeMessage message) {
     std::lock_guard lock(g_oe.lock);
     post_locked(message);
+}
+
+void oe_set_operation_mode(bool docked) {
+    g_mode_override = static_cast<int>(docked ? kOperationConsole : kOperationHandheld);
+    std::lock_guard lock(g_oe.lock);
+    post_locked(OeMessage::OperationModeChanged);
 }
 
 void oe_report(JsonWriter& json) {

@@ -39,4 +39,21 @@ MemoryUse memory_use() {
     return use;
 }
 
+bool host_region(u64 address, HostRegion& out) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof info)) return false;
+    out.base = reinterpret_cast<u64>(info.BaseAddress);
+    out.size = info.RegionSize;
+    out.protect = info.Protect;
+    out.type = info.Type;
+    out.readable = info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+    return true;
+#else
+    (void)address;
+    (void)out;
+    return false;
+#endif
+}
+
 }  // namespace ttyd
