@@ -45,7 +45,7 @@ struct DisplaySettings {
     u32 window_width = 1280, window_height = 720;  // the window's client size when it is not fullscreen
     bool fullscreen = false;                       // borderless desktop fullscreen
     bool vsync = true;                             // FIFO presentation; off: the lowest-latency mode the surface has
-    std::string scaling = "fit";                   // fit (largest size that keeps the 16:9 picture), integer (whole multiples of the game's size) or stretch
+    std::string scaling = "fit";                   // fit (largest size that keeps the picture's aspect: 16:9, or the wider 21:9 of the aspect-ratio enhancement), integer (whole multiples of the game's size) or stretch
     std::string filter = "linear";                 // linear or nearest
 };
 

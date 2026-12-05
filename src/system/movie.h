@@ -18,6 +18,8 @@
 namespace ttyd {
 
 bool movie_picture_due(u64 renderer, s64 pts_us);
+// Whether the game took a decoded video picture in the last quarter of a second (any thread): a movie is showing, 16:9 content that the aspect-ratio enhancement keeps in black bars at 21:9.
+bool movie_video_showing();
 
 struct MovieProbeOptions {
     u32 threads = 3;  // the decoder's threads (frame and slice threading); 1 decodes on the calling thread

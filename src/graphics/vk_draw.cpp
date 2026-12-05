@@ -40,6 +40,7 @@
 #include "graphics/vk_state.h"
 #include "graphics/vk_survey.h"
 #include "graphics/vk_texture.h"
+#include "system/movie.h"
 
 namespace ttyd {
 
@@ -2869,6 +2870,24 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
     return j.text();
 }
 
+// The game's movies are 16:9 pictures: at 21:9 (system/aspect_ratio.h) the window's picture is wider, and what the game draws behind a movie, which it covers entirely at 16:9, would show at the
+// sides. The last draw of a frame copies the output picture into the window's texture (a DISPLAY texture) with a viewport as wide as the picture: while a movie is showing
+// (movie_video_showing) the bars beyond the picture's 16:9 centre are cleared to black after it, so the movie keeps its shape and the sides are black (DESIGN.txt section 12).
+void pillarbox_movie(VkCommandBuffer cb, const VkQueueData& q, const DrawState& d) {
+    const RecordState& r = *q.record;
+    constexpr u32 kFlagDisplay = 0x1;
+    if (r.colors.empty() || !r.colors[0].texture || !(r.colors[0].texture->flags & kFlagDisplay) || !movie_video_showing()) return;
+    const s64 width = static_cast<s64>(d.viewport[0][2]), height = static_cast<s64>(d.viewport[0][3]);
+    const s64 bar = (width - height * 16 / 9) / 2;  // pixels of the game's picture on each side
+    if (bar <= 0 || r.pass_scale == 0) return;
+    VkClearAttachment clear{};
+    clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    clear.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    const u32 scale = r.pass_scale, bar_pixels = static_cast<u32>(bar) * scale, picture_height = static_cast<u32>(height) * scale;
+    VkClearRect rects[2] = {{{{0, 0}, {bar_pixels, picture_height}}, 0, 1}, {{{static_cast<s32>((static_cast<u32>(width) - static_cast<u32>(bar)) * scale), 0}, {bar_pixels, picture_height}}, 0, 1}};
+    vkCmdClearAttachments(cb, 1, &clear, 2, rects);
+}
+
 }  // namespace
 
 void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words) {
@@ -3095,6 +3114,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vkCmdDraw(cb, draw.count, draw.instance_count, draw.first, draw.base_instance);
     }
     vk_framecap_query_end(cb);
+    pillarbox_movie(cb, q, d);
     vk_count(kVcDraws);
     (void)r;
 }

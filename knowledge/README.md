@@ -1406,7 +1406,7 @@ Pipe entry and exit remain open. The shared pipe script changes actor position, 
 
 - **What the enhancement is** (`src/system/aspect_ratio.{h,cpp}`, setting `enhancements.aspect_ratio`: 16:9 the default, 21:9; 16:9 while Original is on; `run --aspect-ratio`, `--aspect-ratio-at <present>:<ratio>`;
   a row on the Enhancements page; applies at once). 21:9 is exactly 64:27 at the output: docked 2560x1080, handheld 1706x720, a 2134x900 (handheld 1536x648) G-buffer; a width is
-  `2 * round(height * 32 / 27)` (576 gives 1366, 648 1536, 720 1706, 864 2048, 900 2134, 1080 2560, 2160 5120). The vertical field of view is the game's (Hor+). Seventeen patch points
+  `2 * round(height * 32 / 27)` (576 gives 1366, 648 1536, 720 1706, 864 2048, 900 2134, 1080 2560, 2160 5120). The vertical field of view is the game's (Hor+). Seventeen patch points at first, thirty-one now (M3, below)
   (`src/cpu/patch_points.h`); at 16:9 every handler returns before touching anything: the no-input boot at presents 60, 100 and 243 is byte for byte the build before.
 - **Facts the patches rest on (all main module offsets; M1's findings plus these).** The graphics manager's wanted render size (+12432 width, +12436 height) is stored by **three**
   functions, not two: the docked setter 0x30ee08 (store at 0x30eed4), the handheld setter 0x30ed1c (0x30ede8) and the chooser 0x30eef8 (0x30f088), which picks by the docked flag +0x7458 and
@@ -1455,13 +1455,100 @@ Pipe entry and exit remain open. The shared pipe script changes actor position, 
   (peak 3,273 MiB). 21:9 at resolution scale 2: pictures of 5120x2160 (docked) and 3412x1440 (handheld), no mixed pass or dispatch, 1,006 MiB of scaled images at the peak.
   Validation core over a run with five live changes: 0 errors, 0 warnings. 16:9 `s2.txt` frames compare with the earlier ones at 40.8 to 49.5 dB (animation phase; the scenes also shift by
   tens of presents from run to run, M1's note).
-- **What 21:9 looks like now** (screenshots at presents 400, 560, 700, 920 and 1000): the world is Hor+ with no stretching (Mario and the pipe keep their size, a third more of the world across the picture); the pause menu, the file select cards, the dialogue box and text are the canvas, unstretched, centred in 2560x1080; the title's curtains fill the whole width; the map-name banner
-  is right-anchored to the canvas edge (x 2240), not the screen's. Not yet done (the next milestone): the **menu dim** (canvas x +-970) and the **dialogue backdrop** (x +-960, a capture of the
-  scene) cover only the centre 1920 columns, leaving the sides undimmed or showing the 3D scene behind the book; **two label strips ("(mad jump)", "(mad Ring)", mirrored) at the left edge** in
-  the field, pause and dialogue frames are UI parked just outside the 16:9 canvas that the wider canvas now shows; **world-to-screen** (main 0x2403bc and its 57 callers turn NDC into canvas
-  units with 960 and 540: balloons, battle UI, marks sit at 0.75 of their screen x from the centre); the **fixed-size capture targets** (the screen-transition captures at 1600x900, the
-  named pass made at 0x35981c with 1920x1080 through 0x30be10, two 1920x1080 textures at 0x384b94, the resizes at 0x364a1c and 0x386ed8, the getters 0x331554 and 0x3315a4 for the
-  scenes with a size of their own); **HUD edge anchoring**; and the battle stage's edges. The 3840x2160 branches (5120 wide) are patched by the same rule and were never run.
-- **Unsure.** The consumers of the culling frustum were not enumerated (the frustum comes from the same lens, and the 3D shows no popping at the sides in the field and the opening scene,
-  from a handful of frames). Shadow maps have their own lenses and are unchanged. Whether anything reads the 16:9 wanted width of +12432 between a switch and the next apply was not
-  checked beyond the 30 readers M1 listed (the pictures after a switch are complete).
+- **M3: what the UI does at 21:9 now (2026-12-05).** Fourteen more patch points (31 in the enhancement), a native signal and one back-end draw; at 16:9 every handler returns before touching anything (the boot frames 60,
+  100 and 243 are still byte for byte the build before). What was found, and what each point does:
+  - **The projection family.** `gfx::cam::Viewproj` has three functions that turn a world position into NDC at x1: main `0x2403bc` (57 callers), its copy `0x2404ec` (only wrappers `0x2ca7c0` and `0x2ca8d0`, the
+    `0x2cab00` test and the camera follow `0x56bbb8` call it) and `0x24061c`, which clips to the near plane first (msg::Message `0x29bbd4` slot 2 and `0x29d484`, `0x29ec98`, `0x2a1d10`, `0x2a3ce4`). The callers
+    that place something turn the NDC into canvas units inline, `x = 1920 * 0.5 * ndc.x` or `960 * ndc.x + 960`, `y = 540 - 540 * ndc.y` (or the same with 1080); at 21:9 that is 0.75 of the true position.
+    `aspect_ratio_ndc_view` (0x2404dc, before `str q2, [x1]`), `_ndc_clip_a` (0x24085c, `str q2, [x1]`) and `_ndc_clip_b` (0x2408e4, `str q3, [x1]`) multiply the stored x by 4/3 when `x30` (the caller's return
+    address, which the function does not change: no frame) is in a sorted table of 40 return addresses, and `x * 960` then is the 21:9 canvas position. A table of call sites (not of functions) because a function
+    can both convert and test. The table was made by reading every call site's use of the result (classification below); the clip paths are the ones the message windows take (904 hits in the prologue, none
+    through `_clip_a`).
+  - **Classification of the 57 + 6 + 5 callers** (call site, what the result is used for): *converts and places (scaled, in the table)*: `ui::hud::Balloon` 0x6a1d00 (balloon tail target, then clamped), `msg::Message`
+    windows (0x29bbd4 two sites, 0x29d484, 0x29ec98, 0x2a3ce4), `ui::hud::PartySelect` 0x9b0e94, `wld::btl::ui::` `UIStatusIcon` 0x78bbe0, `UIRingCommand` 0x7ccd54 (4), `UIEnemyName` 0x7d899c (2), `UIEnemyHP` 0x7dbce0,
+    `UITimingA` 0x7e57a0, `UIMonosiriTarget` 0x7e8ad8 (2), `UIElementAP` 0x7f1364, `UIShotTarget` 0x80da2c (2), `UITimingWide` 0x81fe4c, `UIZubastar` 0x832914, `UIAcrobat` 0x833eb0, `UIDamage` 0x83da9c (3),
+    `UIAudienceAttack` 0x86c57c, `UIUpDown` 0x86d298, `UIGuard` 0xabe0f8, and the helpers 0x7d06e0 (2), 0x7ffe44 (5), 0x833138, 0x86d618, 0x762d00; *on-screen tests, left alone* (the wide lens makes |ndc| <= 1 the
+    wide picture): 0x413008, `0x42e4b8` (4, +-1.2), 0x5d8a10 (2), 0x2ca9d0, 0x2cab00, 0x403bbc (4: the result is compared with the input to see that it was written), 0x454c1c and 0x6d7220 (tests and counts in canvas
+    units against +-980, +-1010, +-960: the unscaled value is the right one); *y only*: 0x28b014, 0x61aa00, 0x68e5e0, 0x4cbc20, 0x834c1c, 0x2a1d10; *result unused*: the five field managers' slot 5
+    (0x522004, 0x54950c, 0x557cf8, 0x55baac, 0x569070; the out buffer is a std::string slot later), 0x4201b0, 0x420b78, 0x439088, 0x96e820; *screen-relative, left alone*: the 3D sound pan 0x3bfacc (canvas
+    back to +-1), 0x365444 and `gfx::EventDistortionFilter` 0x967358 (UV), the effect emitters 0x92fb80 and 0x930d7c (pixels of the render size, which is the wide one), 0x979610 (a 608x480 monitor); *pair
+    compares*: 0x6a1740 and 0x6a2274 (which side the balloon tail is on: relative); *wrappers without callers*: 0x2ca5b0, 0x2ca6c0; *left, with evidence*: `fade::FadeSubModel` 0x231164 and 0x231e7c (the
+    iris's centre: converts, then clamps x to 100..1820 and y to 100..980 in the 0..1920 canvas, 0x2313c0 and 0x2320f4), 0x98e550 (stores a canvas position and a UV, no caller found), 0x9e01c0 (clamps to
+    bounds a script gives).
+  - **Clamps that keep a placed element on the screen** (the canvas edges less a margin; the margin is the game's): `aspect_ratio_balloon_limit` 0x6a1f3c (`fmax s0, s1, s0`: s0 -850 and, in w8 for the `fmov s1, w8`
+    that follows, 850, become +-1170), `_damage_limit` 0x83dc10 and `_judgement_limit` 0x7ff910 (before `fadd s10, s0, s1` / `fadd s8, s0, s1`: s1 -960 and s2 960 become +-1280; the margins are the
+    `DAMAGE_UI_LIMIT_SCREEN_LEFT_RIGHT` and `NICE_LIMIT_SCREEN_LEFT_RIGHT` parameters), `_message_visible_left`/`_right` 0x29c130/0x29c140 (w9, the on-screen test of a message window's anchor),
+    `_message_limit` 0x29d7a8 (`fadd s2, s8, s2`: s2 -960, s3 960) and `_message_limit_left`/`_right` 0x2a3ec0/0x2a3ecc (`fmaxnm`/`fminnm s0, s0, s2`). HUD-like: they follow the wide screen. Not clamps of
+    the canvas but of something else: `PartySelect`'s +-1420 and 240..-440 stay.
+  - **UI parked off the 16:9 canvas.** The two mirrored label strips (the part of them the wider canvas showed read "UPad (mad jump)" and "UPad (mad Ring)"; shown, they are the hints "Partner Hint" and "Partner Ring") are `Unit_Status_Key` models bound to the locators `Lct_KeyAssign_1` (0, -260) and `Lct_KeyAssign_2` (0,
+    -192) of `Info_Status` (the status bar's layout; module 0x969820, created at 0x968eb0): the layout `ui/cmn/Unit_Status_Key.bfres` has its bone `Base` at x = -1235 in `Unit_Status_Key_Hide` (the sprite is
+    550 wide, so -1510..-960: parked just outside the canvas) and `_L_In` slides it to -700, `_M_In` to -880. They are anchored to the left edge, so `aspect_ratio_ui_locator` (0x2eba54, the locator-bound
+    models' node matrix store in `ui::UI::Update` 0x2eafe8: x22 the map node whose key has the locator's name at +160, x19 the ui::UI whose registry name is the char* at +48) adds -320 to the x of their
+    translation: parked flush with the wide picture's edge (still hidden), and when the hints show they slide in to that edge (checked: the hints "Partner Hint" and "Partner Ring" after the status bar
+    appears at about present 1360 of the pinned save's route). Other parked elements the layouts have between 960 and 1280 (the new-mail popup at +500, the key sheet's text sliding in from 1650, the
+    battle menu's -1370, the sort window's -1500): not seen in any frame yet, listed in the F survey below.
+  - **Full-canvas fills.** The menu dim is the model `Fade` (registry name; layout `ui/cmn/Fade.bfres`, a plate of +-970 x +-550 half-float vertices and an 8x8 BC4 texture, z -200; the same plate is in
+    `IS_Logo`, `Nin_Logo`, `Screen_Flash` and `StaffCredit_BG`): `aspect_ratio_ui_node` (0x2eb770, the root model's node matrix store: v6, v17, v4 the axes' images, v0 the translation) multiplies the x of
+    all four by 4/3 for `Fade` and `Screen_Flash`, so the plate covers +-1293 (the models contain nothing else). `ui_node` is idempotent (the node matrix is rebuilt from scratch each time it runs). The
+    opening book (and every movie: `opening.webm`, `ending.webm`, `evt_*.webm`) is a 16:9 video drawn on the `Movie` model (z -100) over a 3D scene the game keeps rendering behind it: at 21:9 the
+    scene showed at the sides. `movie_video_showing` (src/system/bind_movie.cpp: a decoded video picture was taken in the last 250 ms) and, in the Vulkan back end, the last draw of a frame into a
+    DISPLAY texture (`pillarbox_movie`, vk_draw.cpp) clear the bars beyond the picture's 16:9 centre to black with `vkCmdClearAttachments`: the movie keeps its shape (pictures are never stretched) and the
+    window texture itself has the bars, so screenshots, F9 and the flip ring agree. The logos, the file select's stage and a scene change in flight showed the output set's own clear colour at the
+    sides, gray (0.5, 0.5, 0.5, 1): `aspect_ratio_output_clear` (0x30e1c0, the `bl 0x1ff320` of the render task 0x30dcac that clears the set at manager + 12384; the colour is in s0 to s3) makes it black.
+    Still not covered at 21:9 (seen in screenshots of the routes): the red curtain of the file select and of the scene-change wipe (`OFF_d_maku_center`, 154 bones, built from pieces at +-864 and further, spans only the
+    16:9 canvas; the field shows beside it during a wipe), the iris/circle fade (centred on a world point by `fade::FadeSubModel`: see the converters left above) and the pipe/door transitions that
+    use it, and the 1600x900 transition capture targets (`capture_r10g10b10a2` at 0x35981c: not seen to be used in the routes taken).
+- **HUD edge anchoring: survey only, nothing implemented (2026-12-05; static, from the layouts and the code).** Every UI position is data in canvas units in the game's own layout files
+  (`ui/**/*.bfres.zst`, Switch BFRES v9: a skeleton of bones and `FSKA` animations); the code holds 960 only in clamps and conversions. A `ui::UI` (embedded at owner + 112 in every `ui::hud::*` class,
+  constructor 0x2e96e8) has its registry name at +48 (a row of `wld::fld::data::s_uiModelData`: 329 rows of name, directory, layout file, text-pane property table); the c10 of a pane is its bone chain
+  times the node matrix that `ui::UI::Update` 0x2eafe8 writes every frame (0x2eb770 for the root model, 0x2eba54 for models bound to a locator: both used above); battle layers (`wld::btl::ui::UILayer`,
+  vtable 0xedc870 slot 7 = 0x6ae69c) have their own copy of the loop (the locator children's translation is `fadd v3.4s, v3.4s, v4.4s` at 0x6ae8f4 and 0x6ae96c). Elements, their edge and where the number is:
+  the map-name banner is `ui::hud::Caption` (ctor 0x991fe0, tick 0x992ae8; **not** `Telop`, which is the script's `OpenTelop` banner, ctor 0x992f64, tick 0x993548, layout `Info_Place`, side chosen by
+  posIndex at [obj+508] at 0x9936fc and 0x9938e8): layout `Info_Place_Sub`, bone `Base` (960, -460), text `Txt_Place` (-20, 0) sliding in from +150 (bottom-right); `Info_Status` (module 0x969820): `Lct_Hp_MAR` -787,
+  `Lct_Hp_Party` -456, `Lct_Fp` -125, `SpSkill` 278, `Sp` 604, `Coin` 823 and `Icon_Coin` 735 under `Pos` (0, 484) (top, full width: both edges in one model); `KpaUI`'s `Info_Status_Key` IO (-732, -410)
+  (bottom left D-pad hint, ctor 0x9a3c08) and `Info_kpa` texts at -920 and +920 (both edges, root panes); `Skip`/`Status` `Info_System_Key` (960, -505) (bottom-right key sheet, ctor 0x9b6a94); `Incoming`
+  `Info_NewMail` (710, 330), `PuniCounter` `Info_Puni` (-730, 370), `Timer` `Info_Timer` (756, -320); the pause menu's `MainMenu_Common` arrows `Pos_Key_L/R` (-885, 454) and (885, 454), the hints `Txt_Key_Select`
+  (-791, -374) and `Txt_Key_Close` (786, -374) in the `MainMenu_*` models; the battle `Command_Layout` (`KeyAssign` 1154, `Starpoint` 867, `Minislot` 779, `TargetName` 670 and 1175 on the right,
+  `Num_Audience` -760 and `SelectSkill_IO` -410 on the left; used by `UIMessage` 0x789e78, `UIBreakSlot` 0x796130, `UIRingCommand` 0x7cbed0, `UICommandList` 0x7d0f74, `UIAudience` 0x7dc82c, `UIStarPoint`
+  0x7dd144, `UIHelpAC` 0x7eded8, `UIKeyAssign` 0x826c8c). Proposed ways, in order of cost: **(A)** a table name -> dx at 0x2eb770 (add dx to the x of v0, the translation: idempotent, the matrix is rebuilt
+  each frame) moves a whole single-sided model: `Info_Place_Sub` +320, `Info_Place` +-320 (by posIndex), `Info_System_Key` +320, `Info_Status_Key` -320, `Info_NewMail` +320, `Info_Puni` -320, `Info_Timer` +320,
+  `Wdw_Sort` -320; **(B)** the same keyed by (ui, locator name) at 0x2eba54 for the locator children (the status bar's HP and key units; a parent's shift moves its locator children, so B uses net
+  values); **(C)** 0x6ae8f4 and 0x6ae96c for battle locator children; **(D)** for models with both sides in one skeleton (the status bar's coins, `KpaUI`, the pause arrows, the battle `Command_Layout`):
+  patch the layout after the game decompresses it (`fs::DecompedCacheFile` slot 2, 0x93dfbc; the file layout is in the survey: bone translation x at +0x54 of the 0x60-byte bone, `FSKA` curve offsets) or
+  find a per-bone hook (none found). Scroll-list scissors (`ui::UI::Update` tail 0x2ebd70..0x2ebe30) add 960 and 540 and clamp to 1920 and 1080 and need 1280 and 2560 at 21:9; the script globals
+  `M_UI_RENDER_WIDTH` and `M_FULL_RENDER_WIDTH` are rodata ints at 0xd19430..0xd1943c (1920, 1080, 1920, 1080) read by an unknown set of scripts. Method A is already proven by `Fade` (scaling) and
+  `Unit_Status_Key` (B, a shift).
+- **The registry of lenses is validated before each rebuild (M3).** `lens_valid` (aspect_ratio.cpp) checks that the lens is readable memory, that its back-pointers are a camera's (the constructor 0x23fef8 stores
+  camera + 16 and + 80 at lens + 48 and + 56 and camera + 144 and + 208 at + 64 and + 72, and the camera stores the lens at +512: `[[lens+48] - 16 + 512] == lens` and `[lens+64] == camera + 144`) and that the camera's
+  vtable is one of the four the constructor's callers give (the base 0xebb1f0, `gfx::Camera` 0xebb220, `wld::cam::MainCamera` 0xecb240, `wld::cam::Manager` 0xecb390: the only callers of 0x23fef8 are
+  the three constructors 0x247c4c, 0x3ca8fc and 0x3cce30). A lens that fails is dropped and counted (`aspect_ratio.lenses_dropped` in the run report): a camera freed through a path the destructors'
+  points do not see has its first bytes overwritten by the allocator. Live switches: 0 dropped in every run (5 switches, 47 lenses, 235 rebuilds). The window textures (NVN DISPLAY, ids 1 and 2) are
+  only drawn into (the last draw of a frame) and presented: `run --texture-survey` over 1,110 presents (342,158 commands) of the pinned save's route at 21:9 has, for each, 555 `color_target` and 555
+  `present_source` uses and nothing else (no sample, copy, readback or upload), so their images being wider than their NVN size matters to nothing but the flip and the screenshots.
+- **Measured (M3).** The prologue of a new game at 21:9 (5,000 presents, `--time-scale 3`): `_ndc_view` 7,885 hits (4,763 scaled: all the balloon's), `_ndc_clip_b` 904 of 904 scaled (the message windows,
+  `_clip_a` none), `_balloon_limit` 4,763, `_message_limit_left` and `_right` 7, `_ui_node` 30,303 hits and 3 changes (`Fade`), `_ui_locator` 33,604 and 9,530 changes (the strips); the speech balloons' tails
+  and the windows sit on the speakers as at 16:9 (side by side at presents 3,700, 3,900, 4,500 and 4,700: the tail tip is the same distance from Peach's and the rat's heads). A live switch run
+  (the pinned save's route with the pause menu opened at present 1040: five switches through the field and the pause menu): Vulkan validation core 0 errors and 0 warnings, `--lifetime-check count` 0 stale slots and 0 uses of dead objects; a run with three switches
+  during the opening movie: validation 0 and 0 (the bars follow each switch). Self-tests: `ttyd-tool selftest` 246 of 246, `run --selftest platform` exit 0, `ttyd.exe --selftest-ui` 12 of 12. 16:9: the boot
+  frames 60, 100 and 243 are byte for byte the same as before M2.
+- **A battle at 21:9: not reached (M3).** From the pinned save the room is closed: the gate on the right (the iron fence) and the pipe on the left block Mario (he walked 300 and 600 presents to either side
+  and stopped at both), and a new game (File 2 selected with `Right` once the file select is ready, then A every 48 presents) reaches the harbor of gor_00 at about present 6,300 with control, where the dock's
+  right end is the water (game over); walking left and up from there for 450 and 250 presents brought Mario to the dock's far end without an encounter. The first battle (the Crump battle) is 18,500
+  presents into that route in an earlier run (above), with a script that was not kept. So the battle display's behaviour at 21:9 rests on the code: the 40 call sites above (damage numbers, enemy HP and name,
+  command ring, timing, target, icons, guard, acrobat), their two clamps (`_damage_limit`, `_judgement_limit`) and the balloons' and message windows' behaviour in the prologue (checked), not on a captured
+  battle frame; the stage's sides (does the wider view show past the set) are also unseen.
+- **What 21:9 looks like now (M3; presents 20 and 140 the logos, 300 and 400 the opening movie, 940 the field, 1080 the pause menu of the pinned save's route, and the prologue):** the world is Hor+
+  with no stretching; the pause menu, the file select cards, the dialogue box and text are the canvas, unstretched, centred in 2560x1080 (the file select and the title as before: the title's curtains
+  fill the width, the file select's stage is black beside the 1920 canvas); the menu dim covers the whole picture; the movie is the 16:9 picture between black bars; the logos have black sides; the
+  strips are gone from the field, pause and dialogue frames and slide in to the left edge; balloons, message windows and the tails follow their speakers; the map-name banner is still right-anchored to the
+  16:9 canvas edge (x 2240), and the status bar, the D-pad hint and the key strips' text sit in the middle 1920 columns. **Left:** HUD edge anchoring (survey above); the cinema bars of the cutscenes
+  (the `Trans_Cinema` layout: bars at (0, +-540) with +-960 plates, driven by `CinemaIn`/`CinemaOut` through flags the natives 0x8715c0 and 0x871690 set at +512 and +513 of a global manager, not a root
+  `ui::UI` of the registry) stop at the 16:9 canvas edges, so the world shows beside them in a cutscene (seen in the first scenes of a new game); the red curtain of the file select and the scene change
+  wipe (`OFF_d_maku_center`); the iris/circle fade centred on a world point (converters left above, with the clamp 100..1820 and 100..980 of 0x2313c0 and 0x2320f4 to widen to -220..2140 with the
+  converter); the 1600x900 transition captures; the battle stage's sides; whether anything else is parked between 960 and 1280. The 3840x2160 branches (5120 wide) are patched by the same rule and
+  were never run.
+- **Unsure.** The consumers of the culling frustum were not enumerated (the frustum comes from the same lens, and the 3D shows no popping at the sides in the field, the opening scene and the
+  prologue town). Shadow maps have their own lenses and are unchanged. Whether anything reads the 16:9 wanted width of +12432 between a switch and the next apply was not checked beyond the 30 readers M1
+  listed (the pictures after a switch are complete). The classification of the call sites is by reading each one's use of the result (a table of 40 sites out of 68): a converter missed would sit at
+  0.75 of its place, one wrongly scaled at 1.33 (only the balloons and the message windows were seen). Models that are written once (a node matrix is rebuilt only when `ui::UI::Update` runs for
+  a visible model) keep the ratio they were made at until their next update: `Fade` was seen being updated each time it is shown.

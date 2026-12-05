@@ -4,10 +4,14 @@
 
 #include <atomic>
 #include <bit>
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <set>
+#include <string_view>
 
+#include "common/memory.h"
 #include "cpu/dispatch_hook.h"
 #include "cpu/patch_points.h"
 #include "system/native.h"
@@ -25,13 +29,17 @@ std::atomic<u64> g_live_changes{0};
 bool wide() { return g_applied.load(std::memory_order_relaxed) == static_cast<u32>(AspectRatio::Ratio21x9); }
 
 // The patch points of this file (cpu/patch_points.h has their addresses and what each instruction does).
-enum Point : u32 { kDockedSize, kHandheldSize, kModeSize, kOutputSize, kWindowCrop, kOutputViewport, kSceneWidth, kLens, kOrthoFirst, kOrthoSecond, kOrthoFrustum, kLensMade, kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed, kApply, kPointCount };
+enum Point : u32 { kDockedSize, kHandheldSize, kModeSize, kOutputSize, kWindowCrop, kOutputViewport, kSceneWidth, kLens, kOrthoFirst, kOrthoSecond, kOrthoFrustum, kLensMade, kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed, kApply,
+             kNdcView, kNdcClipA, kNdcClipB, kBalloonLimit, kDamageLimit, kJudgementLimit, kMessageVisibleLeft, kMessageVisibleRight, kMessageLimit, kMessageLimitLeft, kMessageLimitRight, kUiNode, kUiLocator, kOutputClear, kPointCount };
 constexpr u32 kIndex[kPointCount] = {
     patch_point_index("aspect_ratio_docked_size"),   patch_point_index("aspect_ratio_handheld_size"), patch_point_index("aspect_ratio_mode_size"), patch_point_index("aspect_ratio_output_size"), patch_point_index("aspect_ratio_window_crop"), patch_point_index("aspect_ratio_output_viewport"), patch_point_index("aspect_ratio_scene_width"),
     patch_point_index("aspect_ratio_lens"),          patch_point_index("aspect_ratio_ortho_first"),   patch_point_index("aspect_ratio_ortho_second"), patch_point_index("aspect_ratio_ortho_frustum"),
     patch_point_index("aspect_ratio_lens_made"),
     patch_point_index("aspect_ratio_camera_destroyed"), patch_point_index("aspect_ratio_camera_deleted"), patch_point_index("aspect_ratio_main_camera_destroyed"), patch_point_index("aspect_ratio_camera_manager_destroyed"),
-    patch_point_index("aspect_ratio_apply")};
+    patch_point_index("aspect_ratio_apply"),
+    patch_point_index("aspect_ratio_ndc_view"),      patch_point_index("aspect_ratio_ndc_clip_a"),       patch_point_index("aspect_ratio_ndc_clip_b"),   patch_point_index("aspect_ratio_balloon_limit"), patch_point_index("aspect_ratio_damage_limit"),
+    patch_point_index("aspect_ratio_judgement_limit"), patch_point_index("aspect_ratio_message_visible_left"), patch_point_index("aspect_ratio_message_visible_right"), patch_point_index("aspect_ratio_message_limit"),
+    patch_point_index("aspect_ratio_message_limit_left"), patch_point_index("aspect_ratio_message_limit_right"), patch_point_index("aspect_ratio_ui_node"), patch_point_index("aspect_ratio_ui_locator"), patch_point_index("aspect_ratio_output_clear")};
 std::atomic<u64> g_changed[kPointCount];  // how often the point's handler changed a register or the game's memory
 
 bool is_16_9(u32 width, u32 height) { return u64{width} * 9 == u64{height} * 16; }
@@ -132,7 +140,7 @@ void ortho_frustum(Context& c) {
 // constructor (0x23fef8) stores its lens and forgotten when the destructors of the classes made from it (each frees it) run. A change of ratio builds each of them again.
 std::mutex g_lens_lock;
 std::set<u64> g_lenses;
-std::atomic<u64> g_lenses_rebuilt{0};
+std::atomic<u64> g_lenses_rebuilt{0}, g_lenses_dropped{0};
 
 constexpr u64 kPerspectiveBuilder = 0x23c304, kOrthoBuilder = 0x23bf84;  // main; the lens' type byte (+40) says which one built it last: 1 perspective, 0 orthographic
 
@@ -149,13 +157,43 @@ void lens_freed(Context& c) {
     g_lenses.erase(lens);
 }
 
+// The vtables (main offsets) a gfx::cam::Viewproj has: its own (0xebb1f0, which its constructor stores first) and those of the three classes made from it, gfx::Camera (0xebb220),
+// wld::cam::MainCamera (0xecb240) and wld::cam::Manager (0xecb390): the only callers of the constructor are theirs (0x247c4c, 0x3ca8fc, 0x3cce30).
+constexpr u64 kCameraVtables[] = {0xebb1f0, 0xebb220, 0xecb240, 0xecb390};
+constexpr u64 kCameraSize = 520;  // up to and including the lens pointer (+512)
+
+bool readable(u64 address, u64 size) {
+    HostRegion region;
+    return address >= 0x10000 && host_region(address, region) && region.readable && address + size <= region.base + region.size;
+}
+
+// Whether a recorded lens is still a camera's: the lens keeps pointers to the matrices inside its camera (the constructor 0x23fef8 stores camera + 16 and + 80 at +48 and +56, + 144 and + 208
+// at +64 and +72), the camera points back at the lens (+512), and its vtable is one of the camera classes'. A lens whose camera was freed through a path the destructors' patch points do not see
+// fails this, as the camera's first bytes (the vtable) are the allocator's once freed.
+bool lens_valid(u64 lens, u64 main_base) {
+    if (!readable(lens, 80)) return false;
+    const u64 camera = *reinterpret_cast<const u64*>(lens + 48) - 16;
+    if (!readable(camera, kCameraSize) || *reinterpret_cast<const u64*>(camera + 512) != lens || *reinterpret_cast<const u64*>(lens + 64) != camera + 144) return false;
+    const u64 vtable = *reinterpret_cast<const u64*>(camera);
+    for (const u64 known : kCameraVtables)
+        if (vtable == main_base + known) return true;
+    return false;
+}
+
 // Runs the builder that last built each lens again, from the native code at a patch point: the builders are translated functions that take the lens in x0 and change the caller-saved
-// registers, so every register the game holds there (the context as it is) is put back after.
+// registers, so every register the game holds there (the context as it is) is put back after. A lens that is not a camera's any more (lens_valid) is dropped instead.
 void rebuild_lenses(Context& c) {
     const Context game = c;
     const u64 main_base = guest_module_base("main");
     std::lock_guard lock(g_lens_lock);
-    for (const u64 lens : g_lenses) {
+    for (auto it = g_lenses.begin(); it != g_lenses.end();) {
+        const u64 lens = *it;
+        if (!lens_valid(lens, main_base)) {
+            it = g_lenses.erase(it);
+            g_lenses_dropped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        ++it;
         const bool perspective = *reinterpret_cast<const u8*>(lens + 40) == 1;
         guest_call(c, main_base + (perspective ? kPerspectiveBuilder : kOrthoBuilder), {lens});
         g_lenses_rebuilt.fetch_add(1, std::memory_order_relaxed);
@@ -181,6 +219,143 @@ void apply(Context& c) {
     }
     rebuild_lenses(c);
     g_live_changes.fetch_add(1, std::memory_order_relaxed);
+}
+
+// ---- world to screen ------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// gfx::cam::Viewproj projects a world position to NDC (x, y, z at x1; ±1 across the picture) with main 0x2403bc and, clipping the position to the near plane first, 0x24061c. (0x2404ec is a copy
+// of the first that wrappers and a camera test call.) Most callers turn the NDC into canvas units at once, x = ndc.x * 960 (centre origin, or + 960 from the left edge) as `1920 * 0.5 * ndc.x`
+// or `960 * ndc.x`, and place something there: speech balloons and message windows, the battle UI (damage numbers, enemy HP, command ring, targets, icons, action commands), the party
+// selector. At 21:9 the picture is 2560 canvas units wide, so a world point at ndc.x is at 1280 * ndc.x: for those callers (the table, found by reading each one: knowledge/README.md) the
+// stored x is scaled by 4/3, and everything they do with the result is right unchanged. The callers that only test or use the NDC are left alone, since ±1 is the wide picture's edge too:
+// on-screen tests (in NDC or in canvas units), the sound pan, the effect emitters' render-size pixel positions, the callers that use y only or throw the result away.
+constexpr float kWideNdcScale = kWideCanvasHalfWidth / kCanvasHalfWidth;
+// The addresses after the calls (main offsets, sorted) of those callers: 0x2403bc's, then 0x24061c's (0x29c00c and 0x29c250 are msg::Message's, 0x29d754, 0x29f0e4 and 0x2a3e74 its neighbours').
+constexpr u32 kConverters[] = {
+    0x29c00c, 0x29c250, 0x29d754, 0x29f0e4, 0x2a3e74, 0x6a1ebc, 0x762d4c, 0x78c1fc, 0x7cd42c, 0x7cd498, 0x7cd698, 0x7cd9e4, 0x7d0800, 0x7d087c, 0x7d8b70, 0x7d8e64, 0x7dbffc, 0x7e583c,
+    0x7e8b70, 0x7e8d4c, 0x7f177c, 0x80036c, 0x80050c, 0x8007b0, 0x80093c, 0x800b9c, 0x80dabc, 0x80db4c, 0x81ff58, 0x832bd0, 0x833710, 0x833f18, 0x83dcc4, 0x83ddac, 0x83de08, 0x86c808,
+    0x86d39c, 0x86dc78, 0x9b1054, 0xabe22c,
+};
+
+// At main 0x2404dc (0x2403bc), 0x24085c and 0x2408e4 (0x24061c), before the `str q2, [x1]` (q3 at the last) that stores the NDC: v2 (v3) holds it, and x30 is still the caller's return address
+// (none of the functions has a frame).
+void scale_ndc(Context& c, Point point, unsigned vector_register) {
+    if (!wide()) return;
+    static const u64 main_base = guest_module_base("main");
+    const u64 offset = c.x[30] - main_base;
+    if (offset > 0xFFFFFFFFull || !std::binary_search(std::begin(kConverters), std::end(kConverters), static_cast<u32>(offset))) return;
+    set_float(c.v[vector_register], float_of(c.v[vector_register][0]) * kWideNdcScale);
+    g_changed[point].fetch_add(1, std::memory_order_relaxed);
+}
+void ndc_view(Context& c) { scale_ndc(c, kNdcView, 2); }
+void ndc_clip_a(Context& c) { scale_ndc(c, kNdcClipA, 2); }
+void ndc_clip_b(Context& c) { scale_ndc(c, kNdcClipB, 3); }
+
+// ---- screen limits --------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The code that keeps a placed element on the screen clamps its canvas x to the canvas edges (±960) less a margin. At 21:9 the screen is the wide canvas: each of those edges (a float or the
+// bits of one in a register) becomes ±1280; the margin is the game's. A register that holds anything else is left alone.
+bool widen_edge(float& value, bool right) {
+    if (value != (right ? kCanvasHalfWidth : -kCanvasHalfWidth)) return false;
+    value = right ? kWideCanvasHalfWidth : -kWideCanvasHalfWidth;
+    return true;
+}
+void widen_edge_register(Context& c, Point point, unsigned vector_register, bool right) {
+    if (!wide()) return;
+    float value = float_of(c.v[vector_register][0]);
+    if (!widen_edge(value, right)) return;
+    set_float(c.v[vector_register], value);
+    g_changed[point].fetch_add(1, std::memory_order_relaxed);
+}
+void widen_edge_bits(Context& c, Point point, unsigned general_register, bool right) {
+    if (!wide()) return;
+    float value = std::bit_cast<float>(static_cast<u32>(c.x[general_register]));
+    if (!widen_edge(value, right)) return;
+    c.x[general_register] = std::bit_cast<u32>(value);
+    g_changed[point].fetch_add(1, std::memory_order_relaxed);
+}
+// Both edges are in registers: the left in the first, the right in the second.
+void widen_edges(Context& c, Point point, unsigned left_register, unsigned right_register) {
+    if (!wide()) return;
+    float left = float_of(c.v[left_register][0]), right = float_of(c.v[right_register][0]);
+    if (!widen_edge(left, false) || !widen_edge(right, true)) return;
+    set_float(c.v[left_register], left);
+    set_float(c.v[right_register], right);
+    g_changed[point].fetch_add(1, std::memory_order_relaxed);
+}
+
+// At main 0x6a1f3c, before the `fmax s0, s1, s0` of the balloon update (0x6a1d00): s1 is its canvas x, s0 the lower limit, -850 (960 less 110); the upper limit, 850, is in w8 for the `fmov s1, w8`
+// that follows. The limits become ±1170, 110 inside the wide canvas.
+void balloon_limit(Context& c) {
+    if (!wide() || float_of(c.v[0][0]) != -850.0f || static_cast<u32>(c.x[8]) != std::bit_cast<u32>(850.0f)) return;
+    set_float(c.v[0], -1170.0f);
+    c.x[8] = std::bit_cast<u32>(1170.0f);
+    g_changed[kBalloonLimit].fetch_add(1, std::memory_order_relaxed);
+}
+// At main 0x83dc10 (UIDamage's update) and 0x7ff910 (UIAC's, the judgement texts), before `fadd s10, s0, s1` / `fadd s8, s0, s1`: s1 is -960 and s2 960; the limits are these less the game's
+// margins (DAMAGE_UI_LIMIT_SCREEN_LEFT_RIGHT, NICE_LIMIT_SCREEN_LEFT_RIGHT).
+void damage_limit(Context& c) { widen_edges(c, kDamageLimit, 1, 2); }
+void judgement_limit(Context& c) { widen_edges(c, kJudgementLimit, 1, 2); }
+// msg::Message's update (0x29bbd4) tests whether its window's anchor is on the screen: before the two `fmov s0, w9` at 0x29c130 and 0x29c140, w9 is -960 and 960 as bits.
+void message_visible_left(Context& c) { widen_edge_bits(c, kMessageVisibleLeft, 9, false); }
+void message_visible_right(Context& c) { widen_edge_bits(c, kMessageVisibleRight, 9, true); }
+// Two message window functions clamp the window's x: 0x29d484 before `fadd s2, s8, s2` (s2 -960, s3 960, s8 the margin) and 0x2a3ce4 before `fmaxnm s0, s0, s2` (s2 -960) and before
+// `fminnm s0, s0, s2` (s2 960).
+void message_limit(Context& c) { widen_edges(c, kMessageLimit, 2, 3); }
+void message_limit_left(Context& c) { widen_edge_register(c, kMessageLimitLeft, 2, false); }
+void message_limit_right(Context& c) { widen_edge_register(c, kMessageLimitRight, 2, true); }
+
+// ---- UI models -------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// ui::UI::Update (main 0x2eafe8) writes each UI model's node matrix every frame: four vectors, the images of the x, y and z axes and the translation, which the model's bones and panes (their c10)
+// are placed by. A ui::UI is named (the registry name, a char* at +48: "Fade", "Info_Status"). At 0x2eb770 (the root model: x19 the UI, v6, v17, v4 the axes, v0 the translation, before they are
+// stored at x9 + 64) and at 0x2eba54 (a model bound to a locator of the root: x22 the map node, whose key object has the locator's name at +160; v16, v17, v4, v0) this is the place to move or widen
+// a whole model: x of all four vectors times s widens it about the canvas centre, and adding to x of the translation moves it.
+const char* ui_name(const Context& c) { return reinterpret_cast<const char*>(*reinterpret_cast<const u64*>(c.x[19] + 48)); }
+bool name_is(const char* name, std::string_view expected) { return name && std::strncmp(name, expected.data(), expected.size()) == 0 && name[expected.size()] == 0; }
+void scale_x(V128& reg, float scale) { set_float(reg, float_of(reg[0]) * scale); }
+
+// Flat plates that cover the 16:9 canvas (±970 by ±550 vertices, an 8x8 texture): the menu dim and the screen flash, which are a model of nothing else. At 21:9 they cover the wide canvas.
+bool is_flat_plate(const char* name) { return name_is(name, "Fade") || name_is(name, "Screen_Flash"); }
+
+void ui_node(Context& c) {
+    if (!wide()) return;
+    const char* name = ui_name(c);
+    if (!is_flat_plate(name)) return;
+    for (const unsigned reg : {6u, 17u, 4u, 0u}) scale_x(c.v[reg], kWideNdcScale);
+    g_changed[kUiNode].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Model bound to a locator of another: the two key strips of Unit_Status_Key on the status layout's Lct_KeyAssign_1 and _2 are parked at x -1235 (550 wide, so right edge -960, just outside the
+// 16:9 canvas) while hidden and slide in from there. They are anchored to the left edge: at 21:9 they move 320 with it, so they stay hidden, and slide in to the wide picture's edge.
+struct LocatorShift {
+    std::string_view ui, locator;
+    float shift;
+};
+constexpr LocatorShift kLocatorShifts[] = {{"Info_Status", "Lct_KeyAssign_1", -(kWideCanvasHalfWidth - kCanvasHalfWidth)}, {"Info_Status", "Lct_KeyAssign_2", -(kWideCanvasHalfWidth - kCanvasHalfWidth)}};
+void ui_locator(Context& c) {
+    if (!wide()) return;
+    const u64 key = *reinterpret_cast<const u64*>(c.x[22] + 32);
+    if (!key) return;
+    const char* locator = reinterpret_cast<const char*>(*reinterpret_cast<const u64*>(key + 160));
+    const char* name = ui_name(c);
+    for (const LocatorShift& shift : kLocatorShifts)
+        if (name_is(name, shift.ui) && name_is(locator, shift.locator)) {
+            set_float(c.v[0], float_of(c.v[0][0]) + shift.shift);
+            g_changed[kUiLocator].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+}
+
+// ---- the sides of a 16:9 picture -------------------------------------------------------------------------------------------------------------------------------------------
+
+// At main 0x30e1c0, the `bl 0x1ff320` of the render task (0x30dcac) that clears the output set (the picture the UI draws into and the window shows) to the colour the set holds, which is gray
+// (0.5, 0.5, 0.5, 1) in s0 to s3. The game draws a whole 16:9 picture over it, so it is never seen; at 21:9 the sides of what the game draws only in a 16:9 picture (the logos, the file select's
+// stage, a scene change in flight) show it, so it is black there: the sides the game never draws (DESIGN.txt section 12).
+void output_clear(Context& c) {
+    if (!wide() || float_of(c.v[0][0]) != 0.5f || float_of(c.v[1][0]) != 0.5f || float_of(c.v[2][0]) != 0.5f) return;
+    for (const unsigned reg : {0u, 1u, 2u}) set_float(c.v[reg], 0.0f);
+    g_changed[kOutputClear].fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -215,6 +390,20 @@ void aspect_ratio_install(AspectRatio initial) {
     patch_point_set(kIndex[kLensMade], &lens_made);
     for (const Point point : {kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed}) patch_point_set(kIndex[point], &lens_freed);
     patch_point_set(kIndex[kApply], &apply);
+    patch_point_set(kIndex[kNdcView], &ndc_view);
+    patch_point_set(kIndex[kNdcClipA], &ndc_clip_a);
+    patch_point_set(kIndex[kNdcClipB], &ndc_clip_b);
+    patch_point_set(kIndex[kBalloonLimit], &balloon_limit);
+    patch_point_set(kIndex[kDamageLimit], &damage_limit);
+    patch_point_set(kIndex[kJudgementLimit], &judgement_limit);
+    patch_point_set(kIndex[kMessageVisibleLeft], &message_visible_left);
+    patch_point_set(kIndex[kMessageVisibleRight], &message_visible_right);
+    patch_point_set(kIndex[kMessageLimit], &message_limit);
+    patch_point_set(kIndex[kMessageLimitLeft], &message_limit_left);
+    patch_point_set(kIndex[kMessageLimitRight], &message_limit_right);
+    patch_point_set(kIndex[kUiNode], &ui_node);
+    patch_point_set(kIndex[kUiLocator], &ui_locator);
+    patch_point_set(kIndex[kOutputClear], &output_clear);
 }
 
 void aspect_ratio_set(AspectRatio ratio) { g_requested.store(static_cast<u32>(ratio), std::memory_order_release); }
@@ -228,7 +417,7 @@ void aspect_ratio_report(JsonWriter& json) {
         std::lock_guard lock(g_lens_lock);
         json.field("lenses_known", g_lenses.size());
     }
-    json.field("lens_rebuilds", g_lenses_rebuilt.load());
+    json.field("lens_rebuilds", g_lenses_rebuilt.load()).field("lenses_dropped", g_lenses_dropped.load());
     json.key("patch_points").begin_array();
     for (u32 i = 0; i < kPointCount; ++i) {
         json.begin_object().field("name", kPatchPoints[kIndex[i]].name).field("hits", patch_point_hits(kIndex[i]));

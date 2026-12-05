@@ -69,6 +69,31 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0x248488, "aspect_ratio_camera_deleted"},
     {"main", 0x3cadac, "aspect_ratio_main_camera_destroyed"},
     {"main", 0x3ccf70, "aspect_ratio_camera_manager_destroyed"},
+    // World to screen. gfx::cam::Viewproj's functions that project a world position to NDC store the vec3 at x1 with `str q2, [x1]`: 0x2403bc at 0x2404dc and 0x24061c (near-plane clipped) at 0x24085c,
+    // and with `str q3, [x1]` at 0x2408e4. Before them the NDC is in v2 (v3) and x30 is still the caller's return address: the callers that turn the NDC into canvas units with 960 get its x
+    // scaled by 4/3 at 21:9 (system/aspect_ratio.cpp has the table of those callers).
+    {"main", 0x2404dc, "aspect_ratio_ndc_view"},
+    {"main", 0x24085c, "aspect_ratio_ndc_clip_a"},
+    {"main", 0x2408e4, "aspect_ratio_ndc_clip_b"},
+    // Screen limits (the canvas edges less margins) of what those callers place. The balloon update (main 0x6a1d00) clamps its x with `fmax s0, s1, s0` at 0x6a1f3c (s1 the x, s0 the lower limit
+    // -850; the upper limit 850 is in w8). UIDamage's update (0x83da9c) and UIAC's (0x7ff7a0) form `fadd s10, s0, s1` (0x83dc10) and `fadd s8, s0, s1` (0x7ff910) from s1 -960 and s2 960. msg::Message's
+    // update (0x29bbd4) tests its anchor against -960 and 960 held in w9 before `fmov s0, w9` at 0x29c130 and 0x29c140; 0x29d484 forms its window limits `fadd s2, s8, s2` at 0x29d7a8 (s2 -960,
+    // s3 960); 0x2a3ce4 clamps with `fmaxnm s0, s0, s2` (0x2a3ec0, s2 -960) and `fminnm s0, s0, s2` (0x2a3ecc, s2 960).
+    {"main", 0x6a1f3c, "aspect_ratio_balloon_limit"},
+    {"main", 0x83dc10, "aspect_ratio_damage_limit"},
+    {"main", 0x7ff910, "aspect_ratio_judgement_limit"},
+    {"main", 0x29c130, "aspect_ratio_message_visible_left"},
+    {"main", 0x29c140, "aspect_ratio_message_visible_right"},
+    {"main", 0x29d7a8, "aspect_ratio_message_limit"},
+    {"main", 0x2a3ec0, "aspect_ratio_message_limit_left"},
+    {"main", 0x2a3ecc, "aspect_ratio_message_limit_right"},
+    // UI models. ui::UI::Update (main 0x2eafe8) writes a model's node matrix (four vectors: the axes' images and the translation) at x9 + 64 every frame: at 0x2eb770 for the root model
+    // (`stp q6, q17, [x9, #64]`: x19 the ui::UI, whose registry name is a char* at +48; v6, v17, v4 the axes, v0 the translation) and at 0x2eba54 for a model bound to a locator of the root
+    // (`stp q16, q17, [x9, #64]`: x22 the locator map's node, v16, v17, v4, v0).
+    {"main", 0x2eb770, "aspect_ratio_ui_node"},
+    {"main", 0x2eba54, "aspect_ratio_ui_locator"},
+    // The render task (main 0x30dcac) clears the output set with `bl 0x1ff320` at 0x30e1c0 (the first target of the set at manager + 12384), its clear colour, gray, in s0 to s3.
+    {"main", 0x30e1c0, "aspect_ratio_output_clear"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 

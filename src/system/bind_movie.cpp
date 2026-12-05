@@ -84,6 +84,9 @@ double wall_seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
+// The time (wall seconds) of the last decoded video picture the game took: the game is showing a movie (movie_video_showing).
+std::atomic<double> g_last_video_taken{-1.0};
+
 void note_activity() {
     const double cpu = host_process_cpu_seconds(), wall = wall_seconds();
     if (g_stats.first_cpu < 0) {
@@ -768,6 +771,7 @@ void dec_get_output_buffer(Context& c) {  // (int index, Buffer*): the decoded b
         std::lock_guard stats(g_stats.lock);
         d.published = d.record;
         note_activity();
+        if (d.video) g_last_video_taken.store(wall_seconds(), std::memory_order_relaxed);
         if (!d.video) {
             g_stats.audio_rate = d.track.sample_rate;
             g_stats.audio_samples_taken += frame.data.size() / (2ull * static_cast<u64>(std::max(d.track.channels, 1)));
@@ -877,6 +881,11 @@ void init_vtables() {
 }
 
 }  // namespace
+
+bool movie_video_showing() {
+    const double taken = g_last_video_taken.load(std::memory_order_relaxed);
+    return taken >= 0 && wall_seconds() - taken < 0.25;
+}
 
 bool movie_picture_due(u64 renderer, s64 pts_us) {
     const u64 player = ld<u64>(renderer + 1560);
