@@ -125,7 +125,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Frame rate:** 60, 120, 144, 165 or 240 Hz, or Match display. The game still runs 30 steps a second, and the frames between steps are interpolated.
   - **Resolution:** 2×, 3× or 4× internal resolution.
   - **Anisotropic filtering:** 2× to 16×.
-  - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; speech balloons and message windows follow the characters, the menu dimming covers the whole picture, and movies keep their 16:9 picture between black bars. The HUD's edges (map name, status bar, button hints), the cutscene bars, the curtain wipes and the iris fade are not widened yet, and the battle display (placed by the same conversion) has not been seen in a battle at 21:9.
+  - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; speech balloons and message windows follow the characters, the menu dimming covers the whole picture, and movies keep their 16:9 picture between black bars. The map name, the button hints and the other one-sided HUD keep to their screen edge (the status bar and the menus stay centred), the cutscene bars and the curtain wipes cover the whole picture (the curtain is stretched 4/3), and scroll lists and the pause menu's pages are right. Not seen at 21:9 yet: the iris fade and the battle transitions, and the battle display (placed by the same conversion), which has not been seen in a battle.
   - **Text speed:** fast, faster or instant.
 - **Advanced:** an on-screen statistics overlay, diagnostics, and restoring every default.
 

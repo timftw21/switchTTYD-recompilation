@@ -94,6 +94,18 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0x2eba54, "aspect_ratio_ui_locator"},
     // The render task (main 0x30dcac) clears the output set with `bl 0x1ff320` at 0x30e1c0 (the first target of the set at manager + 12384), its clear colour, gray, in s0 to s3.
     {"main", 0x30e1c0, "aspect_ratio_output_clear"},
+    // The scroll lists' scissor: ui::UI::Update's tail (0x2ebd70..0x2ebe30) turns the two corner nodes' world positions (v0 and v2 after `ldr q2, [x9, #208]` and `ldr q0, [x8, #208]`, lane 0 the x)
+    // into a rectangle of a 1920 by 1080 reference space; the point is at 0x2ebd70, before the first use of them.
+    {"main", 0x2ebd70, "aspect_ratio_scissor_nodes"},
+    // fade::FadeSubModel (the fades made from a model of their own: the cutscene bars, the curtains, the iris). Its placement function 0x231e7c (run when the fade starts, and each tick of 0x230ed4)
+    // ends at 0x2321d0 (`ldrb w9, [x8, #1728]`) whichever way it set the translation: x19 is the fade (name char* at +88, model at +168), whose model's node matrix (+1704) gets a wider x axis.
+    // The iris centre's clamps to 100 .. 1820 of the 0 .. 1920 canvas are `fmaxnm s2, s0, s1` (s1 100) and `fminnm s2, s2, s3` (s3 1820) at 0x2313c0 and 0x2313c8 (0x231164, the start) and at
+    // 0x2320f4 and 0x2320fc (0x231e7c).
+    {"main", 0x2321d0, "aspect_ratio_fade_model"},
+    {"main", 0x2313c0, "aspect_ratio_iris_left_start"},
+    {"main", 0x2313c8, "aspect_ratio_iris_right_start"},
+    {"main", 0x2320f4, "aspect_ratio_iris_left_place"},
+    {"main", 0x2320fc, "aspect_ratio_iris_right_place"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 

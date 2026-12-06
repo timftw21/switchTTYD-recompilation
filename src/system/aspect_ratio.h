@@ -1,9 +1,9 @@
 #pragma once
 // The aspect-ratio enhancement (an enhancement: off by default, and 16:9 while the Original switch is on, system/settings.h). 16:9 is the game as shipped; 21:9 is ultrawide, exactly
 // 64:27 at the output (docked 2560x1080, handheld 1706x720), and shows more of the world to the sides (the vertical field of view is the game's: Hor+) with the game's 1920x1080 canvas
-// of menus, text and the HUD centred in it (knowledge/README.md, "Aspect ratio"). Native patch points (cpu/patch_points.h) widen the render sizes, the output set and the window crop,
+// of menus, text and the status bar centred in it (knowledge/README.md, "Aspect ratio"). Native patch points (cpu/patch_points.h) widen the render sizes, the output set and the window crop,
 // and the 3D and the UI cameras' lenses; what the game places by a world position (balloons, message windows, the battle display) follows the wide canvas, and the UI models that cover the 16:9
-// canvas or hide just outside it are widened or moved; the back end keeps the window's textures wide enough for either picture (graphics/vk_texture.h) and puts black bars beside a movie
+// canvas or hide just outside it are widened or moved (the menu dim, the cutscene bars and the curtain wipes, the pause menu's parked pages), the HUD the game anchors to a screen edge (the map name, the button hints) moves to the same edge of the wider picture, and a scroll list's clip follows the canvas; the back end keeps the window's textures wide enough for either picture (graphics/vk_texture.h) and puts black bars beside a movie
 // (graphics/vk_draw.cpp). The ratio changes at once, both ways:
 // the game's per-frame apply task (main 0x30e3a0) takes a requested ratio, makes the game re-create its screen targets at the new size, and has every camera lens built again.
 

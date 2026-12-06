@@ -4,16 +4,21 @@
 
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <algorithm>
 #include <cstring>
+#include <format>
 #include <iterator>
+#include <map>
 #include <mutex>
-#include <set>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/memory.h"
 #include "cpu/dispatch_hook.h"
 #include "cpu/patch_points.h"
+#include "graphics/nvn.h"
 #include "system/native.h"
 
 namespace ttyd {
@@ -30,7 +35,7 @@ bool wide() { return g_applied.load(std::memory_order_relaxed) == static_cast<u3
 
 // The patch points of this file (cpu/patch_points.h has their addresses and what each instruction does).
 enum Point : u32 { kDockedSize, kHandheldSize, kModeSize, kOutputSize, kWindowCrop, kOutputViewport, kSceneWidth, kLens, kOrthoFirst, kOrthoSecond, kOrthoFrustum, kLensMade, kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed, kApply,
-             kNdcView, kNdcClipA, kNdcClipB, kBalloonLimit, kDamageLimit, kJudgementLimit, kMessageVisibleLeft, kMessageVisibleRight, kMessageLimit, kMessageLimitLeft, kMessageLimitRight, kUiNode, kUiLocator, kOutputClear, kPointCount };
+             kNdcView, kNdcClipA, kNdcClipB, kBalloonLimit, kDamageLimit, kJudgementLimit, kMessageVisibleLeft, kMessageVisibleRight, kMessageLimit, kMessageLimitLeft, kMessageLimitRight, kUiNode, kUiLocator, kOutputClear, kScissorNodes, kFadeModel, kIrisLeftStart, kIrisRightStart, kIrisLeftPlace, kIrisRightPlace, kPointCount };
 constexpr u32 kIndex[kPointCount] = {
     patch_point_index("aspect_ratio_docked_size"),   patch_point_index("aspect_ratio_handheld_size"), patch_point_index("aspect_ratio_mode_size"), patch_point_index("aspect_ratio_output_size"), patch_point_index("aspect_ratio_window_crop"), patch_point_index("aspect_ratio_output_viewport"), patch_point_index("aspect_ratio_scene_width"),
     patch_point_index("aspect_ratio_lens"),          patch_point_index("aspect_ratio_ortho_first"),   patch_point_index("aspect_ratio_ortho_second"), patch_point_index("aspect_ratio_ortho_frustum"),
@@ -39,7 +44,8 @@ constexpr u32 kIndex[kPointCount] = {
     patch_point_index("aspect_ratio_apply"),
     patch_point_index("aspect_ratio_ndc_view"),      patch_point_index("aspect_ratio_ndc_clip_a"),       patch_point_index("aspect_ratio_ndc_clip_b"),   patch_point_index("aspect_ratio_balloon_limit"), patch_point_index("aspect_ratio_damage_limit"),
     patch_point_index("aspect_ratio_judgement_limit"), patch_point_index("aspect_ratio_message_visible_left"), patch_point_index("aspect_ratio_message_visible_right"), patch_point_index("aspect_ratio_message_limit"),
-    patch_point_index("aspect_ratio_message_limit_left"), patch_point_index("aspect_ratio_message_limit_right"), patch_point_index("aspect_ratio_ui_node"), patch_point_index("aspect_ratio_ui_locator"), patch_point_index("aspect_ratio_output_clear")};
+    patch_point_index("aspect_ratio_message_limit_left"), patch_point_index("aspect_ratio_message_limit_right"), patch_point_index("aspect_ratio_ui_node"), patch_point_index("aspect_ratio_ui_locator"), patch_point_index("aspect_ratio_output_clear"), patch_point_index("aspect_ratio_scissor_nodes"),
+    patch_point_index("aspect_ratio_fade_model"), patch_point_index("aspect_ratio_iris_left_start"), patch_point_index("aspect_ratio_iris_right_start"), patch_point_index("aspect_ratio_iris_left_place"), patch_point_index("aspect_ratio_iris_right_place")};
 std::atomic<u64> g_changed[kPointCount];  // how often the point's handler changed a register or the game's memory
 
 bool is_16_9(u32 width, u32 height) { return u64{width} * 9 == u64{height} * 16; }
@@ -137,17 +143,32 @@ void ortho_frustum(Context& c) {
 // ---- the camera lenses the game has, and the apply task --------------------------------------------------------------------------------------------------------------------------
 
 // The lens objects of the game's cameras (gfx::cam::Viewproj, +512), which the builders only run for when a camera is made or its field of view changes: recorded when the camera's
-// constructor (0x23fef8) stores its lens and forgotten when the destructors of the classes made from it (each frees it) run. A change of ratio builds each of them again.
+// constructor (0x23fef8) stores its lens (with the present it was made at) and forgotten when the destructors of the classes made from it (each frees it) run. A change of ratio builds
+// each of them again.
 std::mutex g_lens_lock;
-std::set<u64> g_lenses;
-std::atomic<u64> g_lenses_rebuilt{0}, g_lenses_dropped{0};
+std::map<u64, u64> g_lenses;  // lens -> the present it was recorded at
+std::atomic<u64> g_lenses_rebuilt{0}, g_lenses_dropped{0}, g_lenses_spanning{0};  // (spanning: lenses whose camera lies in two host regions, which the check accepted)
+
+// A lens the registry held that is not a camera's lens (lens_check): the first few are kept for the run report (aspect_ratio.dropped_lenses_detail), which says what the memory held.
+enum class LensCheck : u32 { Valid, LensUnreadable, CameraUnreadable, CameraDoesNotHoldLens, MatricesNotTheCameras, UnknownVtable };
+constexpr std::string_view kLensCheckNames[] = {"valid", "lens_unreadable", "camera_unreadable", "camera_does_not_hold_lens", "matrices_not_the_cameras", "unknown_vtable"};
+struct DroppedLens {
+    u64 lens = 0, camera = 0;
+    LensCheck check = LensCheck::Valid;
+    u64 camera_lens = 0, lens_matrix = 0, vtable = 0;  // what the memory held: [camera + 512], [lens + 64], [camera]
+    HostRegion camera_region;                          // the host region (base, size, readable) of the camera's first byte
+    u64 made_present = 0, present = 0;                 // when the lens was recorded and when it was dropped
+};
+std::vector<DroppedLens> g_dropped;
+constexpr size_t kDroppedKept = 8;
 
 constexpr u64 kPerspectiveBuilder = 0x23c304, kOrthoBuilder = 0x23bf84;  // main; the lens' type byte (+40) says which one built it last: 1 perspective, 0 orthographic
 
 // At main 0x240018, `str x20, [x19, #512]` in the constructor: x20 is the lens.
 void lens_made(Context& c) {
+    const u64 present = nvn_present_count();
     std::lock_guard lock(g_lens_lock);
-    g_lenses.insert(c.x[20]);
+    g_lenses[c.x[20]] = present;
 }
 // At the entry of the destructors of gfx::Camera, wld::cam::MainCamera and wld::cam::Manager (cpu/patch_points.h): x0 is the camera, whose lens they free. The lock is held through a
 // rebuild, so a lens is never freed under one.
@@ -162,33 +183,65 @@ void lens_freed(Context& c) {
 constexpr u64 kCameraVtables[] = {0xebb1f0, 0xebb220, 0xecb240, 0xecb390};
 constexpr u64 kCameraSize = 520;  // up to and including the lens pointer (+512)
 
-bool readable(u64 address, u64 size) {
-    HostRegion region;
-    return address >= 0x10000 && host_region(address, region) && region.readable && address + size <= region.base + region.size;
+// How many host regions the range [address, address + size) lies in when every byte of it can be read, 0 when any cannot. A region is what VirtualQuery reports, and it ends where a mapping
+// does: the guest's heap is mapped in pieces (the lens the registry dropped, in 3 of 22 runs of the live-switch command, was a camera's each of the two times its detail was recorded: 520 bytes that began in the last page of one
+// view and ended in the next, both readable), and an object that crosses from one into the next is as readable as any, so each region it touches is checked.
+u32 readable_regions(u64 address, u64 size) {
+    if (address < 0x10000) return 0;
+    u32 regions = 0;
+    for (const u64 end = address + size; address < end; ++regions) {
+        HostRegion region;
+        if (!host_region(address, region) || !region.readable) return 0;
+        address = region.base + region.size;
+    }
+    return regions;
 }
+bool readable(u64 address, u64 size) { return readable_regions(address, size) != 0; }
 
 // Whether a recorded lens is still a camera's: the lens keeps pointers to the matrices inside its camera (the constructor 0x23fef8 stores camera + 16 and + 80 at +48 and +56, + 144 and + 208
 // at +64 and +72), the camera points back at the lens (+512), and its vtable is one of the camera classes'. A lens whose camera was freed through a path the destructors' patch points do not see
-// fails this, as the camera's first bytes (the vtable) are the allocator's once freed.
-bool lens_valid(u64 lens, u64 main_base) {
-    if (!readable(lens, 80)) return false;
-    const u64 camera = *reinterpret_cast<const u64*>(lens + 48) - 16;
-    if (!readable(camera, kCameraSize) || *reinterpret_cast<const u64*>(camera + 512) != lens || *reinterpret_cast<const u64*>(lens + 64) != camera + 144) return false;
-    const u64 vtable = *reinterpret_cast<const u64*>(camera);
+// fails this, as the camera's first bytes (the vtable) are the allocator's once freed. The first check that fails is returned, with what the memory held (detail).
+LensCheck lens_check(u64 lens, u64 main_base, DroppedLens& detail) {
+    detail.lens = lens;
+    if (!readable(lens, 80)) return LensCheck::LensUnreadable;
+    detail.camera = *reinterpret_cast<const u64*>(lens + 48) - 16;
+    detail.lens_matrix = *reinterpret_cast<const u64*>(lens + 64);
+    const u32 regions = readable_regions(detail.camera, kCameraSize);
+    if (!regions) {
+        host_region(detail.camera, detail.camera_region);
+        return LensCheck::CameraUnreadable;
+    }
+    if (regions > 1) g_lenses_spanning.fetch_add(1, std::memory_order_relaxed);
+    detail.camera_lens = *reinterpret_cast<const u64*>(detail.camera + 512);
+    detail.vtable = *reinterpret_cast<const u64*>(detail.camera);
+    if (detail.camera_lens != lens) return LensCheck::CameraDoesNotHoldLens;
+    if (detail.lens_matrix != detail.camera + 144) return LensCheck::MatricesNotTheCameras;
     for (const u64 known : kCameraVtables)
-        if (vtable == main_base + known) return true;
-    return false;
+        if (detail.vtable == main_base + known) return LensCheck::Valid;
+    return LensCheck::UnknownVtable;
+}
+
+// A guest address for the report: a main offset (main+0x...) when it is in the module's image, else the address as it is.
+std::string address_text(u64 address, u64 main_base) {
+    if (main_base && address >= main_base && address - main_base < 0x4000000) return std::format("main+0x{:x}", address - main_base);
+    return std::format("0x{:x}", address);
 }
 
 // Runs the builder that last built each lens again, from the native code at a patch point: the builders are translated functions that take the lens in x0 and change the caller-saved
-// registers, so every register the game holds there (the context as it is) is put back after. A lens that is not a camera's any more (lens_valid) is dropped instead.
+// registers, so every register the game holds there (the context as it is) is put back after. A lens that is not a camera's any more (lens_check) is dropped instead.
 void rebuild_lenses(Context& c) {
     const Context game = c;
     const u64 main_base = guest_module_base("main");
     std::lock_guard lock(g_lens_lock);
     for (auto it = g_lenses.begin(); it != g_lenses.end();) {
-        const u64 lens = *it;
-        if (!lens_valid(lens, main_base)) {
+        const u64 lens = it->first;
+        DroppedLens detail;
+        const LensCheck check = lens_check(lens, main_base, detail);
+        if (check != LensCheck::Valid) {
+            detail.check = check;
+            detail.made_present = it->second;
+            detail.present = nvn_present_count();
+            if (g_dropped.size() < kDroppedKept) g_dropped.push_back(detail);
             it = g_lenses.erase(it);
             g_lenses_dropped.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -230,9 +283,10 @@ void apply(Context& c) {
 // stored x is scaled by 4/3, and everything they do with the result is right unchanged. The callers that only test or use the NDC are left alone, since ±1 is the wide picture's edge too:
 // on-screen tests (in NDC or in canvas units), the sound pan, the effect emitters' render-size pixel positions, the callers that use y only or throw the result away.
 constexpr float kWideNdcScale = kWideCanvasHalfWidth / kCanvasHalfWidth;
-// The addresses after the calls (main offsets, sorted) of those callers: 0x2403bc's, then 0x24061c's (0x29c00c and 0x29c250 are msg::Message's, 0x29d754, 0x29f0e4 and 0x2a3e74 its neighbours').
+// The addresses after the calls (main offsets, sorted) of those callers: 0x2403bc's (0x2312dc and 0x231f5c place the iris fade's centre on Mario), then 0x24061c's (0x29c00c and 0x29c250 are
+// msg::Message's, 0x29d754, 0x29f0e4 and 0x2a3e74 its neighbours').
 constexpr u32 kConverters[] = {
-    0x29c00c, 0x29c250, 0x29d754, 0x29f0e4, 0x2a3e74, 0x6a1ebc, 0x762d4c, 0x78c1fc, 0x7cd42c, 0x7cd498, 0x7cd698, 0x7cd9e4, 0x7d0800, 0x7d087c, 0x7d8b70, 0x7d8e64, 0x7dbffc, 0x7e583c,
+    0x2312dc, 0x231f5c, 0x29c00c, 0x29c250, 0x29d754, 0x29f0e4, 0x2a3e74, 0x6a1ebc, 0x762d4c, 0x78c1fc, 0x7cd42c, 0x7cd498, 0x7cd698, 0x7cd9e4, 0x7d0800, 0x7d087c, 0x7d8b70, 0x7d8e64, 0x7dbffc, 0x7e583c,
     0x7e8b70, 0x7e8d4c, 0x7f177c, 0x80036c, 0x80050c, 0x8007b0, 0x80093c, 0x800b9c, 0x80dabc, 0x80db4c, 0x81ff58, 0x832bd0, 0x833710, 0x833f18, 0x83dcc4, 0x83ddac, 0x83de08, 0x86c808,
     0x86d39c, 0x86dc78, 0x9b1054, 0xabe22c,
 };
@@ -318,21 +372,85 @@ void scale_x(V128& reg, float scale) { set_float(reg, float_of(reg[0]) * scale);
 // Flat plates that cover the 16:9 canvas (±970 by ±550 vertices, an 8x8 texture): the menu dim and the screen flash, which are a model of nothing else. At 21:9 they cover the wide canvas.
 bool is_flat_plate(const char* name) { return name_is(name, "Fade") || name_is(name, "Screen_Flash"); }
 
+// HUD that the game anchors to the left or the right edge of its 16:9 canvas, one side only (a layout with both sides in one model, the status bar, is left centred, as are the menus and the
+// battle HUD): at 21:9 the whole model moves to the same edge of the wider picture, so its distance from the screen edge is the game's. The shift is added to the x of the translation row,
+// which the game rebuilds from scratch each frame, so it is never accumulated, and the children bound to the model's locators (whose matrices come from this one) move with it. Each model is
+// named by its registry name: the map-name banner (ui::hud::Caption), the key sheet at the bottom right (Skip, Status), the new-mail popup (Incoming), the timer (Timer), the D-pad hint at the
+// bottom left (KpaUI's Info_Status_Key, when it is a root model of its own: in the field it is bound to the status bar's locator, below) and the puni counter (PuniCounter).
+constexpr float kEdgeShift = kWideCanvasHalfWidth - kCanvasHalfWidth;  // the wide canvas reaches 320 units further than the game's
+struct EdgeShift {
+    std::string_view name;
+    float shift;
+};
+constexpr EdgeShift kEdgeShifts[] = {{"Info_Place_Sub", kEdgeShift}, {"Info_System_Key", kEdgeShift}, {"Info_NewMail", kEdgeShift}, {"Info_Timer", kEdgeShift}, {"Info_Status_Key", -kEdgeShift}, {"Info_Puni", -kEdgeShift}};
+// ui::hud::Telop (the script's OpenTelop banner, layout "Info_Place": the ui::UI is embedded at +112 of the object, the vtable main 0xef3480) slides in from the right unless its posIndex
+// (+508: 1 is the left, anything else, 3 by default, the right: main 0x9936fc and 0x9938e8) says the left.
+constexpr u64 kTelopVtable = 0xef3480;
+float telop_shift(const Context& c) {
+    static const u64 main_base = guest_module_base("main");
+    const u64 owner = c.x[19] - 112;
+    if (!readable(owner, 512) || *reinterpret_cast<const u64*>(owner) != main_base + kTelopVtable) return 0.0f;
+    return *reinterpret_cast<const u32*>(owner + 508) == 1 ? -kEdgeShift : kEdgeShift;
+}
+
+// The pause menu's pages are root models too (MainMenu_Mario, _Party, _Item, _Badge, _Log, _Setting and their units MainMenu_Item_Unit and the like; not the Journal's sub-pages, whose x is
+// the scroll of a map or a list): the game's code slides the page being shown in from 1920 to the side to 0 and the page it replaces from 0 to -+1920, where it stays. The pages are 1780 wide, so a page parked there is outside the 16:9 canvas (from 1030) and, at
+// 21:9, 250 units of it show at the edge. The x of such a model is pushed out beyond 900 from the centre, by up to 320 at 1920 (a place 1920 away is 2240 away, 1350 from its page's near
+// edge), and is the game's inside: the page at rest, and the units at their own offsets from it, are where the game puts them.
+constexpr float kPageInner = 900.0f, kPageOuter = 1920.0f;
+bool is_menu_page(const char* name) {
+    if (!name || std::strncmp(name, "MainMenu_", 9) != 0) return false;
+    const std::string_view rest(name + 9);
+    for (const std::string_view page : {"Mario", "Party", "Item", "Badge", "Log", "Setting"})
+        if (rest == page) return true;
+    return rest.ends_with("_Unit");
+}
+float page_push(float x) {
+    const float distance = std::abs(x);
+    if (distance <= kPageInner) return x;
+    const float push = (std::min(distance, kPageOuter) - kPageInner) / (kPageOuter - kPageInner) * kEdgeShift;
+    return x < 0 ? x - push : x + push;
+}
+
 void ui_node(Context& c) {
     if (!wide()) return;
     const char* name = ui_name(c);
-    if (!is_flat_plate(name)) return;
-    for (const unsigned reg : {6u, 17u, 4u, 0u}) scale_x(c.v[reg], kWideNdcScale);
+    if (is_menu_page(name)) {
+        const float x = float_of(c.v[0][0]), pushed = page_push(x);
+        if (pushed == x) return;
+        set_float(c.v[0], pushed);
+        g_changed[kUiNode].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (is_flat_plate(name)) {
+        for (const unsigned reg : {6u, 17u, 4u, 0u}) scale_x(c.v[reg], kWideNdcScale);
+        g_changed[kUiNode].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    float shift = 0.0f;
+    if (name_is(name, "Info_Place"))
+        shift = telop_shift(c);
+    else
+        for (const EdgeShift& edge : kEdgeShifts)
+            if (name_is(name, edge.name)) {
+                shift = edge.shift;
+                break;
+            }
+    if (shift == 0.0f) return;
+    set_float(c.v[0], float_of(c.v[0][0]) + shift);
     g_changed[kUiNode].fetch_add(1, std::memory_order_relaxed);
 }
 
-// Model bound to a locator of another: the two key strips of Unit_Status_Key on the status layout's Lct_KeyAssign_1 and _2 are parked at x -1235 (550 wide, so right edge -960, just outside the
-// 16:9 canvas) while hidden and slide in from there. They are anchored to the left edge: at 21:9 they move 320 with it, so they stay hidden, and slide in to the wide picture's edge.
+// Model bound to a locator of another. The two key strips of Unit_Status_Key on the status layout's Lct_KeyAssign_1 and _2 are parked at x -1235 (550 wide, so right edge -960, just outside the
+// 16:9 canvas) while hidden and slide in from there. They are anchored to the left edge: at 21:9 they move 320 with it, so they stay hidden, and slide in to the wide picture's edge. The D-pad
+// hint at the bottom left of the field (Info_Status_Key: the four page names around a D-pad, IO at (-732, -410)) is the model on Lct_Key; it too is anchored to the left edge. The status bar
+// itself (Info_Status), whose locators these are, stays centred: its HP, FP, SP and coin units are spread over the whole 1920.
+constexpr float kLeftEdge = -(kWideCanvasHalfWidth - kCanvasHalfWidth);
 struct LocatorShift {
     std::string_view ui, locator;
     float shift;
 };
-constexpr LocatorShift kLocatorShifts[] = {{"Info_Status", "Lct_KeyAssign_1", -(kWideCanvasHalfWidth - kCanvasHalfWidth)}, {"Info_Status", "Lct_KeyAssign_2", -(kWideCanvasHalfWidth - kCanvasHalfWidth)}};
+constexpr LocatorShift kLocatorShifts[] = {{"Info_Status", "Lct_KeyAssign_1", kLeftEdge}, {"Info_Status", "Lct_KeyAssign_2", kLeftEdge}, {"Info_Status", "Lct_Key", kLeftEdge}};
 void ui_locator(Context& c) {
     if (!wide()) return;
     const u64 key = *reinterpret_cast<const u64*>(c.x[22] + 32);
@@ -346,6 +464,82 @@ void ui_locator(Context& c) {
             return;
         }
 }
+
+// ---- scroll lists ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// A scrolling list is clipped by a gfx::models::ScissorObj (vtable main 0xef1fb0), whose rectangle the game keeps in a 1920 by 1080 reference space (ints at +1576 to +1588) and maps onto
+// its scene's target by the target's width over 1920 and height over 1080 (0x9618a0, in its update). ui::UI::Update's tail (main 0x2ebd70 to 0x2ebe30) makes the rectangle from the
+// world positions of the list's two corner nodes (the locators Lct_ScissorTop and Lct_ScissorBottom, in canvas units, centre origin) by adding 960 and 540 and clamping it to 0 .. 1920 and
+// 0 .. 1080. At 21:9 the target is 2560 by 1080 for a canvas of 2560 by 1080 units: the mapping stretches the reference space 4/3 across it, but the canvas is not stretched, so a canvas x is
+// at 0.75 * x + 960 in the reference space (x + 1280 pixels), not at x + 960 (1.33 * x + 1280). Before the first use of the corners' x (main 0x2ebd70, v0 and v2 hold the two corner nodes'
+// translation rows, lane 0 the x) both are scaled by 0.75; the clamps then are the target's edges, and the handheld target (1706 by 720) maps the same way. Everything else that has a
+// ScissorObj (message windows and the like) keeps adding 960 to a canvas x and is left alone: their rectangle is 4/3 as wide as the window, about its centre.
+void scissor_nodes(Context& c) {
+    if (!wide()) return;
+    scale_x(c.v[0], 1.0f / kWideNdcScale);
+    scale_x(c.v[2], 1.0f / kWideNdcScale);
+    g_changed[kScissorNodes].fetch_add(1, std::memory_order_relaxed);
+}
+
+// ---- fades -------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// fade::FadeSubModel (vtable main 0xeb9f88) is every fade the game makes from a model of its own, named in data/param/data_param_fade.elf: the cutscene's black bars (cinema_out, cinema_in
+// and the _2d pair: ui/cmn/Trans_Cinema), the red curtain of a scene change and of the file select (OFF_d_maku_down and _up, OFF_d_maku_center_*: ui/cmn/OFF_d_maku_*), the iris (mario_out,
+// spot_out and so on), the battle start (btl_start_*), the pipe (OFF_dokan_*). Its model is not a ui::UI of the registry: the fade (x19; the fade's name is the char* at +88 and its model, a
+// 2368-byte object like a UI's root model, the pointer at +168) places it by three properties of the model's, the translation (+1720, "SetTranslateVec3": 0x231e7c sets it every tick),
+// the rotation (+1712) and the node matrix (+1704, "SetMtx43", which a ui::UI writes every frame and nothing writes for a fade: the model's own default). The bars and the curtain are drawn
+// for the 16:9 canvas, +-960 wide, from the centre: at 21:9 the world shows beside them. Both are flat, so the node matrix's x axis is made 4/3 as long (the same as the menu dim) and
+// they cover the wide canvas: the bars, which are black, are as they were; the curtain's pieces are 4/3 as wide. The fade that follows Mario (the iris: a circle must stay one) is not scaled.
+std::atomic<bool> g_fade_widened{false};  // a fade model's matrix was widened (a switch back to 16:9 puts the ones still alive back)
+// The names of the fades that ran at 21:9 (the report's fade_names_seen: which of the game's fades a run met, the iris among them), kept without allocating on the game thread.
+constexpr u32 kFadeNamesKept = 24, kFadeNameLength = 32;
+char g_fade_names[kFadeNamesKept][kFadeNameLength];
+std::atomic<u32> g_fade_name_count{0};
+void note_fade(const char* name) {
+    const u32 count = g_fade_name_count.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < count; ++i)
+        if (std::strncmp(g_fade_names[i], name, kFadeNameLength - 1) == 0) return;
+    if (count >= kFadeNamesKept) return;
+    std::strncpy(g_fade_names[count], name, kFadeNameLength - 1);
+    g_fade_name_count.store(count + 1, std::memory_order_release);
+}
+bool fade_covers_screen(const char* name) {
+    if (!name) return false;
+    const std::string_view text(name);
+    return text.starts_with("cinema_") || text.starts_with("OFF_d_maku");
+}
+// At main 0x2321d0, in 0x231e7c (FadeSubModel's placement, run when the fade starts and on each tick): x19 the fade, the end of the function, whichever way the translation was set.
+void fade_model(Context& c) {
+    if (!wide() && !g_fade_widened.load(std::memory_order_relaxed)) return;
+    const u64 fade = c.x[19];
+    const char* name = *reinterpret_cast<const char* const*>(fade + 88);
+    if (name && wide()) note_fade(name);
+    if (!fade_covers_screen(name)) return;
+    const u64 model = *reinterpret_cast<const u64*>(fade + 168);
+    if (!model) return;
+    const u64 node = *reinterpret_cast<const u64*>(model + 1704);
+    if (!node) return;
+    float* axis_x = reinterpret_cast<float*>(node + 64);  // the node matrix's first row (the x axis's image), x
+    const float want = wide() ? kWideNdcScale : 1.0f;
+    if (*axis_x == want || (*axis_x != 1.0f && *axis_x != kWideNdcScale)) return;
+    *axis_x = want;
+    **reinterpret_cast<u8**>(node + 40) = 1;  // the model's dirty flag, as every write of a property sets it
+    if (wide()) g_fade_widened.store(true, std::memory_order_relaxed);
+    g_changed[kFadeModel].fetch_add(1, std::memory_order_relaxed);
+}
+
+// The iris fade (fade::FadeSubModel again: 0x231164 when it starts, 0x231e7c on each tick) puts its centre on Mario's screen position, which it makes from the NDC like the converters above
+// (the two call sites are in that table) and clamps to 100 .. 1820 across the 0 .. 1920 canvas, 100 inside each edge. At 21:9 the canvas reaches 320 further each way: before the fmaxnm
+// (0x2313c0, 0x2320f4: s1 is 100) and the fminnm (0x2313c8, 0x2320fc: s3 is 1820) the limits become -220 and 2140.
+void iris_limit(Context& c, Point point, unsigned vector_register, float game, float wide_limit) {
+    if (!wide() || float_of(c.v[vector_register][0]) != game) return;
+    set_float(c.v[vector_register], wide_limit);
+    g_changed[point].fetch_add(1, std::memory_order_relaxed);
+}
+void iris_left_start(Context& c) { iris_limit(c, kIrisLeftStart, 1, 100.0f, 100.0f - kEdgeShift); }
+void iris_right_start(Context& c) { iris_limit(c, kIrisRightStart, 3, 1820.0f, 1820.0f + kEdgeShift); }
+void iris_left_place(Context& c) { iris_limit(c, kIrisLeftPlace, 1, 100.0f, 100.0f - kEdgeShift); }
+void iris_right_place(Context& c) { iris_limit(c, kIrisRightPlace, 3, 1820.0f, 1820.0f + kEdgeShift); }
 
 // ---- the sides of a 16:9 picture -------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -404,6 +598,12 @@ void aspect_ratio_install(AspectRatio initial) {
     patch_point_set(kIndex[kUiNode], &ui_node);
     patch_point_set(kIndex[kUiLocator], &ui_locator);
     patch_point_set(kIndex[kOutputClear], &output_clear);
+    patch_point_set(kIndex[kScissorNodes], &scissor_nodes);
+    patch_point_set(kIndex[kFadeModel], &fade_model);
+    patch_point_set(kIndex[kIrisLeftStart], &iris_left_start);
+    patch_point_set(kIndex[kIrisRightStart], &iris_right_start);
+    patch_point_set(kIndex[kIrisLeftPlace], &iris_left_place);
+    patch_point_set(kIndex[kIrisRightPlace], &iris_right_place);
 }
 
 void aspect_ratio_set(AspectRatio ratio) { g_requested.store(static_cast<u32>(ratio), std::memory_order_release); }
@@ -417,7 +617,33 @@ void aspect_ratio_report(JsonWriter& json) {
         std::lock_guard lock(g_lens_lock);
         json.field("lenses_known", g_lenses.size());
     }
-    json.field("lens_rebuilds", g_lenses_rebuilt.load()).field("lenses_dropped", g_lenses_dropped.load());
+    {
+        json.key("fade_names_seen").begin_array();
+        const u32 count = g_fade_name_count.load(std::memory_order_acquire);
+        for (u32 i = 0; i < count; ++i) json.value(std::string_view(g_fade_names[i]));
+        json.end_array();
+    }
+    json.field("lens_rebuilds", g_lenses_rebuilt.load()).field("lenses_dropped", g_lenses_dropped.load()).field("lens_checks_spanning_regions", g_lenses_spanning.load());
+    {
+        // The first eight lenses the registry dropped: each lens and its camera (main+0x... in the module's image, else the address), the check that failed, what [camera + 512], [lens + 64]
+        // and the camera's first word (the vtable) held, the host region the camera's first byte lies in, and the presents the lens was recorded and dropped at.
+        std::lock_guard lock(g_lens_lock);
+        const u64 main_base = guest_module_base("main");
+        json.key("dropped_lenses_detail").begin_array();
+        for (const DroppedLens& d : g_dropped)
+            json.begin_object()
+                .field("lens", address_text(d.lens, main_base))
+                .field("camera", address_text(d.camera, main_base))
+                .field("check", kLensCheckNames[static_cast<u32>(d.check)])
+                .field("camera_lens", address_text(d.camera_lens, main_base))
+                .field("lens_matrix", address_text(d.lens_matrix, main_base))
+                .field("vtable", address_text(d.vtable, main_base))
+                .field("made_present", d.made_present)
+                .field("present", d.present)
+                .field("camera_region", std::format("0x{:x}+0x{:x} readable {}", d.camera_region.base, d.camera_region.size, d.camera_region.readable))
+                .end_object();
+        json.end_array();
+    }
     json.key("patch_points").begin_array();
     for (u32 i = 0; i < kPointCount; ++i) {
         json.begin_object().field("name", kPatchPoints[kIndex[i]].name).field("hits", patch_point_hits(kIndex[i]));

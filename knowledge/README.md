@@ -1406,7 +1406,7 @@ Pipe entry and exit remain open. The shared pipe script changes actor position, 
 
 - **What the enhancement is** (`src/system/aspect_ratio.{h,cpp}`, setting `enhancements.aspect_ratio`: 16:9 the default, 21:9; 16:9 while Original is on; `run --aspect-ratio`, `--aspect-ratio-at <present>:<ratio>`;
   a row on the Enhancements page; applies at once). 21:9 is exactly 64:27 at the output: docked 2560x1080, handheld 1706x720, a 2134x900 (handheld 1536x648) G-buffer; a width is
-  `2 * round(height * 32 / 27)` (576 gives 1366, 648 1536, 720 1706, 864 2048, 900 2134, 1080 2560, 2160 5120). The vertical field of view is the game's (Hor+). Seventeen patch points at first, thirty-one now (M3, below)
+  `2 * round(height * 32 / 27)` (576 gives 1366, 648 1536, 720 1706, 864 2048, 900 2134, 1080 2560, 2160 5120). The vertical field of view is the game's (Hor+). Seventeen patch points at first, thirty-one after M3, thirty-seven now (M4, below)
   (`src/cpu/patch_points.h`); at 16:9 every handler returns before touching anything: the no-input boot at presents 60, 100 and 243 is byte for byte the build before.
 - **Facts the patches rest on (all main module offsets; M1's findings plus these).** The graphics manager's wanted render size (+12432 width, +12436 height) is stored by **three**
   functions, not two: the docked setter 0x30ee08 (store at 0x30eed4), the handheld setter 0x30ed1c (0x30ede8) and the chooser 0x30eef8 (0x30f088), which picks by the docked flag +0x7458 and
@@ -1495,10 +1495,10 @@ Pipe entry and exit remain open. The shared pipe script changes actor position, 
     DISPLAY texture (`pillarbox_movie`, vk_draw.cpp) clear the bars beyond the picture's 16:9 centre to black with `vkCmdClearAttachments`: the movie keeps its shape (pictures are never stretched) and the
     window texture itself has the bars, so screenshots, F9 and the flip ring agree. The logos, the file select's stage and a scene change in flight showed the output set's own clear colour at the
     sides, gray (0.5, 0.5, 0.5, 1): `aspect_ratio_output_clear` (0x30e1c0, the `bl 0x1ff320` of the render task 0x30dcac that clears the set at manager + 12384; the colour is in s0 to s3) makes it black.
-    Still not covered at 21:9 (seen in screenshots of the routes): the red curtain of the file select and of the scene-change wipe (`OFF_d_maku_center`, 154 bones, built from pieces at +-864 and further, spans only the
+    Not covered at 21:9 in M3 (the curtain and the cutscene bars are since M4, below): the red curtain of the file select and of the scene-change wipe (`OFF_d_maku_center`, 154 bones, built from pieces at +-864 and further, spans only the
     16:9 canvas; the field shows beside it during a wipe), the iris/circle fade (centred on a world point by `fade::FadeSubModel`: see the converters left above) and the pipe/door transitions that
     use it, and the 1600x900 transition capture targets (`capture_r10g10b10a2` at 0x35981c: not seen to be used in the routes taken).
-- **HUD edge anchoring: survey only, nothing implemented (2026-12-05; static, from the layouts and the code).** Every UI position is data in canvas units in the game's own layout files
+- **HUD edge anchoring: the survey (M3; static, from the layouts and the code; M4 implemented A and the D-pad hint's locator, below).** Every UI position is data in canvas units in the game's own layout files
   (`ui/**/*.bfres.zst`, Switch BFRES v9: a skeleton of bones and `FSKA` animations); the code holds 960 only in clamps and conversions. A `ui::UI` (embedded at owner + 112 in every `ui::hud::*` class,
   constructor 0x2e96e8) has its registry name at +48 (a row of `wld::fld::data::s_uiModelData`: 329 rows of name, directory, layout file, text-pane property table); the c10 of a pane is its bone chain
   times the node matrix that `ui::UI::Update` 0x2eafe8 writes every frame (0x2eb770 for the root model, 0x2eba54 for models bound to a locator: both used above); battle layers (`wld::btl::ui::UILayer`,
@@ -1515,14 +1515,14 @@ Pipe entry and exit remain open. The shared pipe script changes actor position, 
   `Wdw_Sort` -320; **(B)** the same keyed by (ui, locator name) at 0x2eba54 for the locator children (the status bar's HP and key units; a parent's shift moves its locator children, so B uses net
   values); **(C)** 0x6ae8f4 and 0x6ae96c for battle locator children; **(D)** for models with both sides in one skeleton (the status bar's coins, `KpaUI`, the pause arrows, the battle `Command_Layout`):
   patch the layout after the game decompresses it (`fs::DecompedCacheFile` slot 2, 0x93dfbc; the file layout is in the survey: bone translation x at +0x54 of the 0x60-byte bone, `FSKA` curve offsets) or
-  find a per-bone hook (none found). Scroll-list scissors (`ui::UI::Update` tail 0x2ebd70..0x2ebe30) add 960 and 540 and clamp to 1920 and 1080 and need 1280 and 2560 at 21:9; the script globals
+  find a per-bone hook (none found). Scroll-list scissors (`ui::UI::Update` tail 0x2ebd70..0x2ebe30) add 960 and 540 and clamp to 1920 and 1080 of a reference space that the target scales (M4 below: the corners' x times 0.75 at 21:9); the script globals
   `M_UI_RENDER_WIDTH` and `M_FULL_RENDER_WIDTH` are rodata ints at 0xd19430..0xd1943c (1920, 1080, 1920, 1080) read by an unknown set of scripts. Method A is already proven by `Fade` (scaling) and
   `Unit_Status_Key` (B, a shift).
 - **The registry of lenses is validated before each rebuild (M3).** `lens_valid` (aspect_ratio.cpp) checks that the lens is readable memory, that its back-pointers are a camera's (the constructor 0x23fef8 stores
   camera + 16 and + 80 at lens + 48 and + 56 and camera + 144 and + 208 at + 64 and + 72, and the camera stores the lens at +512: `[[lens+48] - 16 + 512] == lens` and `[lens+64] == camera + 144`) and that the camera's
   vtable is one of the four the constructor's callers give (the base 0xebb1f0, `gfx::Camera` 0xebb220, `wld::cam::MainCamera` 0xecb240, `wld::cam::Manager` 0xecb390: the only callers of 0x23fef8 are
   the three constructors 0x247c4c, 0x3ca8fc and 0x3cce30). A lens that fails is dropped and counted (`aspect_ratio.lenses_dropped` in the run report): a camera freed through a path the destructors'
-  points do not see has its first bytes overwritten by the allocator. Live switches: 0 dropped in every run (5 switches, 47 lenses, 235 rebuilds). The window textures (NVN DISPLAY, ids 1 and 2) are
+  points do not see has its first bytes overwritten by the allocator. Live switches: 0 dropped in the runs made then (5 switches, 47 lenses, 235 rebuilds); M4 found that in about one run in seven it was not 0, and why (below). The window textures (NVN DISPLAY, ids 1 and 2) are
   only drawn into (the last draw of a frame) and presented: `run --texture-survey` over 1,110 presents (342,158 commands) of the pinned save's route at 21:9 has, for each, 555 `color_target` and 555
   `present_source` uses and nothing else (no sample, copy, readback or upload), so their images being wider than their NVN size matters to nothing but the flip and the screenshots.
 - **Measured (M3).** The prologue of a new game at 21:9 (5,000 presents, `--time-scale 3`): `_ndc_view` 7,885 hits (4,763 scaled: all the balloon's), `_ndc_clip_b` 904 of 904 scaled (the message windows,
@@ -1541,13 +1541,64 @@ Pipe entry and exit remain open. The shared pipe script changes actor position, 
   with no stretching; the pause menu, the file select cards, the dialogue box and text are the canvas, unstretched, centred in 2560x1080 (the file select and the title as before: the title's curtains
   fill the width, the file select's stage is black beside the 1920 canvas); the menu dim covers the whole picture; the movie is the 16:9 picture between black bars; the logos have black sides; the
   strips are gone from the field, pause and dialogue frames and slide in to the left edge; balloons, message windows and the tails follow their speakers; the map-name banner is still right-anchored to the
-  16:9 canvas edge (x 2240), and the status bar, the D-pad hint and the key strips' text sit in the middle 1920 columns. **Left:** HUD edge anchoring (survey above); the cinema bars of the cutscenes
+  16:9 canvas edge (x 2240), and the status bar, the D-pad hint and the key strips' text sit in the middle 1920 columns (M4 anchors them to the edges, below). **Left in M3:** HUD edge anchoring (survey above); the cinema bars of the cutscenes
   (the `Trans_Cinema` layout: bars at (0, +-540) with +-960 plates, driven by `CinemaIn`/`CinemaOut` through flags the natives 0x8715c0 and 0x871690 set at +512 and +513 of a global manager, not a root
   `ui::UI` of the registry) stop at the 16:9 canvas edges, so the world shows beside them in a cutscene (seen in the first scenes of a new game); the red curtain of the file select and the scene change
   wipe (`OFF_d_maku_center`); the iris/circle fade centred on a world point (converters left above, with the clamp 100..1820 and 100..980 of 0x2313c0 and 0x2320f4 to widen to -220..2140 with the
   converter); the 1600x900 transition captures; the battle stage's sides; whether anything else is parked between 960 and 1280. The 3840x2160 branches (5120 wide) are patched by the same rule and
   were never run.
-- **Unsure.** The consumers of the culling frustum were not enumerated (the frustum comes from the same lens, and the 3D shows no popping at the sides in the field, the opening scene and the
+- **M4: the dropped lens, scroll lists, fades, HUD edges (2026-12-05).** Six more patch points (37 in the enhancement); at 16:9 every handler returns before touching anything (the boot frames 60, 100
+  and 243 are byte for byte the build before). What was found and done:
+  - **The registry dropped a live camera's lens in about one run in seven (and why).** The live-switch command (`run --headless --frames 1015 --save <pinned> --inputs s2.txt --vk-validation core
+    --aspect-ratio-at 905:21:9,925:16:9,940:21:9,990:16:9,1002:21:9`) reported `lenses_dropped 1` (46 lenses, 230 rebuilds, not 47 and 235) in 3 of 22 runs, at the first switch (present 905, inside the
+    scene change), the other runs 0: a timing difference between runs, not a different scene. The run report now has `aspect_ratio.dropped_lenses_detail` (the first eight: lens, camera, the check that
+    failed, [camera + 512], [lens + 64], the vtable, the host region of the camera's first byte, the present it was recorded and dropped at). The two runs that carried it: camera `0x206096fe00` and
+    `0x2061e5fe00`, lens + 64 = camera + 144 (the constructor's pointer), check `camera_unreadable`, made at presents 441 and 501. In the second the camera's first byte was in a host region of one page
+    (`0x2061e5f000` + 0x1000, read-write, MEM_MAPPED) and its last byte (+ 519) in the next, `0x2061e60000` + 0x10000, also readable, and the camera's own fields read with a check of their own
+    were a live one: vtable main + 0xebb220 (`gfx::Camera`) and [camera + 512] equal to the lens. So it was **not** a stale lens (a camera freed by a path no destructor hook sees: that one has no
+    vtable of a camera) but **a live camera the check wrongly rejected**: `readable()` (M3) wanted the 520 bytes inside **one** `VirtualQuery` region, and the guest's heap is mapped in pieces, a
+    camera that crosses the 64 KiB boundary of two views is in two regions. `readable_regions()` now walks the regions the range touches (all must be readable); the camera was no fifth class and
+    no lens caught between the base constructor and the derived one (the cameras of both records were complete: vtable, back-pointers and lens all as a finished camera's). The report counts `lens_checks_spanning_regions` (cameras accepted that lie in two regions) beside `lenses_dropped`. After the fix, 20 runs of the same command: every one 47 lenses, 235 rebuilds, 0 dropped,
+    validation core 0 errors and 0 warnings, and 3 of the 20 (4, 10, 18) accepted a camera that lay in two regions (5 checks, one a switch): the ones that dropped a lens before.
+  - **Scroll lists.** The two corner nodes of a list's rectangle (the locators `Lct_ScissorTop` and `Lct_ScissorBottom`) become a rectangle of a **1920 by 1080 reference space** in
+    `ui::UI::Update`'s tail (0x2ebd70..0x2ebe30: x + 960, y + 540, clamped to 0..1920 and 0..1080), which the `gfx::models::ScissorObj` (vtable 0xef1fb0; update 0x9618a0, ints at +1576..+1588) maps
+    onto its scene's target by width / 1920 and height / 1080 into pixels (+1552..+1564). At 21:9 the target is 2560 wide for a canvas of 2560 units: the scale is 4/3 across it but the canvas is not
+    stretched, so a canvas x is at 0.75 * x + 960 in the reference space, not at x + 960: the survey's "960 -> 1280 and 1920 -> 2560" would be 4/3 off again. `aspect_ratio_scissor_nodes` (0x2ebd70,
+    before the corners' x are first used; v0 and v2 lane 0) scales both by 0.75. Measured (probe, since removed): the Gear list's corners are x -534.5 and 803.8, which are the pixels 745 and 2084 at
+    2560 wide (x + 1280; the panel is 780..2050, the margin the game's own, 425..1764 against 460..1730 at 16:9); before, they mapped to 567 and 2351 (178 pixels past the panel on the left, 267 on the
+    right, wider about the centre). Handheld (1706 by 720) maps by the same ratio. The other ScissorObj users (message windows and the like) keep adding 960 to a canvas x and are 4/3 as wide as their
+    window about its centre: harmless, left alone. The Gear, Badges and Journal pages of the pinned save at 21:9, docked and handheld, scroll and clip as at 16:9.
+  - **The pause menu's neighbouring pages (found while checking the lists).** The pages are root models (`MainMenu_Mario`, `_Party`, `_Item`, `_Badge`, `_Log`, `_Setting`, and units such as
+    `MainMenu_Item_Unit`): the game slides the page being shown in from +-1920 to 0 and the one it replaces to -+1920, where it stays, 1780 wide. At 16:9 a parked page is outside the canvas (from
+    1030 on); at 21:9 250 units of it showed at the left edge on every page but the first (the Party page beside Gear, and so on). `aspect_ratio_ui_node` pushes the x of the six page roots and the `_Unit` models
+    (not the Journal's sub-pages: their x is a map's or a list's scroll) outward beyond 900, by up to 320 at 1920 (a parked page is 2240 away, 1350 from its near edge), and leaves the page at rest and the units at their offsets from it where they are; the sheets
+    no longer show at either edge (docked and handheld, every page of the pinned save). Not looked at: the Journal's sub-pages sliding in.
+  - **The fades.** Every fade made from a model of its own is a `fade::FadeSubModel` (vtable main 0xeb9f88), which `data/param/data_param_fade.elf` lists (88-byte rows: name, FADE_OUT / FADE_IN,
+    Color or Model, scene, model file, animations): the cutscene bars (`cinema_out`, `cinema_in`, and the `_2d` pair, `ui/cmn/Trans_Cinema`), the iris (`mario_*`: `Trans_MAR`; `spot_*` and
+    `world_link_*`: `Trans_Circle`), `OFF_d_maku_*` (`OFF_d_maku_down` and `_up`: `OFF_d_maku_up_down`; `OFF_d_maku_center_*`: the red curtain), `btl_start_*` (`Trans_Battle`), `OFF_f_*`
+    (`Trans_Part`), `OFF_map_*`, `OFF_dokan_*` (the pipe, `Capt_DokanMove`), `local_link_*` and the wipes (`Trans_Vertical`), `gameover_*`, `telescope_*` and `flash_*`. They are not in the UI
+    registry: the cinema manager (0x3e35c0, which `CinemaIn` and `CinemaOut` flag) starts them by name through the fade manager's start (0x22e814, type 2), the model is the 2368-byte object at
+    fade + 168 (the same class as a UI's root model) and its placement is 0x231e7c (when the fade starts, and each tick of slot 2, 0x230ed4), which sets the model's "SetTranslateVec3" property
+    (+1720) and leaves the node matrix ("SetMtx43", +1704, which a `ui::UI` rewrites each frame) as the model was made. `aspect_ratio_fade_model` (0x2321d0, the function's end; x19 the fade,
+    name char* at +88) makes the node matrix's x axis 4/3 as long for the names `cinema_*` and `OFF_d_maku*`, and the dirty flag is set as every property write does: the bars (flat black,
+    +-960 plates) cover the wide canvas as they were, the curtain's pieces and folds are 4/3 as wide (its 17 strips a side reach -968, the valance's 9 pieces +-864: nothing outside the 16:9
+    canvas to place beyond, so a stretch is the only way; folds and tassels look right side by side with 16:9). A switch back to 16:9 puts the ones still alive back to 1.
+    The iris (the `[fade + 132]` path of 0x231164 and 0x231e7c: Mario's position through the projection at 0x2312dc and 0x231f5c, which are in the converter table now, then clamped to 100..1820 at
+    0x2313c0, 0x2313c8, 0x2320f4 and 0x2320fc, which become -220 and 2140): **not reached** (the new points hit 0 times in the runs made; the fades the prologue of a new game and the pinned save's scene change meet at 21:9 are `OFF_d_maku_center_*` and `cinema_out_2d`); the plate and a circle's shape were not touched (a circle
+    must stay one), so whether the iris plate covers the wide picture is unknown. Not touched either, unseen: `btl_start_*`, `OFF_f_*`, `Trans_Vertical`, `gameover_*`, `telescope_*`, `flash_*`,
+    `OFF_map_*`, `OFF_dokan_*`. The report's `fade_names_seen` lists the fades a run met at 21:9.
+  - **HUD edges.** `aspect_ratio_ui_node` (0x2eb770) adds +-320 to the x of the translation row of the single-sided models, by registry name: `Info_Place_Sub` (the map-name banner) +320,
+    `Info_System_Key` +320, `Info_NewMail` +320, `Info_Timer` +320, `Info_Status_Key` -320, `Info_Puni` -320, and `Info_Place` (the Telop) by its posIndex (at +508 of the owner, which is the UI's address less 112 and has the vtable 0xef3480): 1 is -320, any other +320; the status bar (`Info_Status`), the menus and windows and the battle HUD stay centred. A root shift moves the locator children of
+    the model with it (their matrices come from the model's). **The D-pad hint in the field is not `Info_Status_Key` as a root:** it is the model bound to the status bar's locator `Lct_Key`
+    (found by logging the (name, locator) pairs that 0x2eba54 sees), so `aspect_ratio_ui_locator` shifts it -320 with the two key strips (`Lct_KeyAssign_1` and `_2`). Seen at 21:9 (docked
+    2560 and handheld 1706 wide): the map-name banner flush with the right edge (it slides in from there), the D-pad hint and the two strips flush with the left edge at the same distance from it as
+    at 16:9, the status bar centred; and a live switch both ways (16:9, 21:9, 16:9, 21:9 at presents 1330, 1385, 1440: the elements are where the ratio puts them each
+    time, validation core 0 and 0). Not seen in any frame (so unverified): `Info_Place` (Telop, either side), `Info_System_Key`, `Info_NewMail`, `Info_Timer`, `Info_Puni`, `Info_Status_Key` as a root.
+  - **A battle: still not reached (M4, three runs).** From the pinned save: Left for 600 presents (Mario stops at the pipe's base, as in M3), a Down press (the D-pad shortcuts of the field: Down opens the
+    Journal, so it is not an "enter the pipe" press here) and Right for 300 (Mario stops at the iron gate). The battle display, the 40 converters' placement and the stage's sides stay unseen.
+  - **Verified (M4).** The no-input boot at presents 60, 100 and 243 at 16:9 is byte for byte the baseline (every `values_changed` 0), `ttyd-tool selftest` 246 of 246, `run --headless --selftest platform`
+    exit 0, the live-switch command above 5 changes, 47 lenses, 235 rebuilds, 0 dropped, validation 0 and 0, peak private 5.06 GB.
+- **Unsure.** (M4: the iris plate and the battle transitions at 21:9, the Journal's sub-pages' slide, the Telop and the other one-sided HUD that no frame showed, and whether the 4/3 curtain is the way you would want it.) The consumers of the culling frustum were not enumerated (the frustum comes from the same lens, and the 3D shows no popping at the sides in the field, the opening scene and the
   prologue town). Shadow maps have their own lenses and are unchanged. Whether anything reads the 16:9 wanted width of +12432 between a switch and the next apply was not checked beyond the 30 readers M1
   listed (the pictures after a switch are complete). The classification of the call sites is by reading each one's use of the result (a table of 40 sites out of 68): a converter missed would sit at
   0.75 of its place, one wrongly scaled at 1.33 (only the balloons and the message windows were seen). Models that are written once (a node matrix is rebuilt only when `ui::UI::Update` runs for
