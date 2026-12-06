@@ -155,6 +155,58 @@ int ui_selftest(JsonWriter& result) {
         check("the mouse picks the row it moves onto, and it stays picked after the mouse leaves", first != 0 && hovered != 0 && hovered != first && g.NavId == hovered,
               std::format("first {:08x}, under the mouse {:08x}, after it left {:08x}", first, hovered, g.NavId));
     }
+    {  // Restart game asks first with the safe answer picked: Enter on it keeps playing; Left then Enter answers Restart, which the host takes once
+        ImGuiContext& g = *ImGui::GetCurrentContext();
+        auto press = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true);
+            frame();
+            io.AddKeyEvent(key, false);
+            frame();
+            frame();
+        };
+        auto asking = [&] { return g.NavWindow && std::string_view(g.NavWindow->Name) == "Restart the game?"; };
+        const bool before = ui.take_restart();
+        ui.ask_restart();
+        for (int i = 0; i < 4; ++i) frame();
+        const bool asked = asking();
+        ImGuiWindow* question = ImGui::FindWindowByName("Restart the game?");
+        const bool safe_picked = question && g.NavId == question->GetID("no");  // the mouse moved last (above): as when a click asks the question
+        press(ImGuiKey_Enter);
+        const bool still_asking = asking(), taken_on_enter = ui.take_restart(), kept = !still_asking && !taken_on_enter;
+        const std::string focus_after_enter = g.NavWindow ? g.NavWindow->Name : "(none)";
+        ui.ask_restart();
+        for (int i = 0; i < 4; ++i) frame();
+        const bool asked_again = asking();
+        press(ImGuiKey_LeftArrow);
+        press(ImGuiKey_Enter);
+        const bool restart = ui.take_restart(), once = !ui.take_restart();
+        check("Restart game asks first with Keep playing picked, the first Enter keeps playing (even after the mouse), and Restart (Left, Enter) is taken once",
+              !before && asked && safe_picked && kept && asked_again && restart && once && !asking(),
+              std::format("asked {}, Keep playing picked {}; after Enter still asking {}, restart taken {}, focus {}; asked again {}, restart taken {}, taken once {}, window after: {}", asked, safe_picked, still_asking,
+                          taken_on_enter, focus_after_enter, asked_again, restart, once, g.NavWindow ? g.NavWindow->Name : "(none)"));
+    }
+    {  // a setting read only at start says so and offers the restart on its page: the frame rate (with the Original switch off)
+        Settings started = settings;
+        started.enhancements.original = false;
+        SettingsUi pending_ui(started, kAllLanguages, {}, {});
+        pending_ui.set_open(true);
+        pending_ui.open_page(5);
+        auto draw_pending = [&] {
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            pending_ui.draw();
+            ImGui::Render();
+            return ImGui::GetDrawData()->TotalVtxCount;
+        };
+        for (int i = 0; i < 3; ++i) draw_pending();
+        const int plain = draw_pending();
+        pending_ui.script_edit([](Settings& s) { s.enhancements.frame_rate = s.enhancements.frame_rate == 60 ? 120 : 60; });
+        for (int i = 0; i < 2; ++i) draw_pending();
+        const int with_restart = draw_pending();
+        check("a changed frame rate adds the restart note and the Restart game row to the Enhancements page (more drawn)", with_restart > plain, std::format("{} vertices, then {}", plain, with_restart));
+        Settings unused;
+        pending_ui.take_changes(unused);
+    }
     Settings taken;
     check("looking at the pages changes nothing", !ui.take_changes(taken) && taken == settings);
     ui.set_open(false);

@@ -32,6 +32,10 @@ struct PlayHost {
     virtual bool pump() = 0;
     // The run is ending: stops the display thread and the audio, and writes the host's own numbers into the run report (inside an object the caller opened).
     virtual void stopping(JsonWriter& report) = 0;
+    // After pump said false: whether the player asked to restart the game rather than closed the window (the report's end says which).
+    virtual bool restarting() const { return false; }
+    // Last, once the run report is written and just before the process ends (on the thread that ends the run): a restart starts the game again here.
+    virtual void exiting() {}
 };
 
 struct RunOptions {

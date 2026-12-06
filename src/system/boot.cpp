@@ -440,6 +440,10 @@ struct Ending {
     report_watchdog_phase("standard output");
     std::print("{}", text);
     std::fflush(stdout);
+    if (g_run.options.host) {
+        report_watchdog_phase("the play host's exit (a restart starts the game again)");
+        g_run.options.host->exiting();
+    }
     std::_Exit(end.expected ? 0 : 1);
 }
 
@@ -809,8 +813,9 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             finish(end);
         }
         if (options.host && !options.host->pump()) {
-            end.reason = "window_closed";
-            end.message = "the player closed the window";
+            const bool restart = options.host->restarting();
+            end.reason = restart ? "restart" : "window_closed";
+            end.message = restart ? "the player restarted the game (Restart game): ttyd starts again" : "the player closed the window";
             end.expected = true;
             finish(end);
         }

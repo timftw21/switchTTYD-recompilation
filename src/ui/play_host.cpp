@@ -3,9 +3,19 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <format>
 #include <print>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "diagnostics/perf.h"
 #include "graphics/vk_draw.h"
@@ -18,6 +28,63 @@
 namespace ttyd {
 
 namespace {
+
+// How many times Restart game started this run's ttyd again in a row (TTYD_RESTARTS, which each restart passes on one higher): 0 for a ttyd the player started.
+u32 restarts_before() {
+    const char* text = std::getenv("TTYD_RESTARTS");
+    return text ? static_cast<u32>(std::strtoul(text, nullptr, 10)) : 0;
+}
+
+// Starts ttyd again for Restart game: the same executable, command line and working folder (relative paths such as data/user/settings.json mean the same), with TTYD_RESTARTS one
+// higher and TTYD_ARENA_ATTEMPT cleared (the arena's own restarts, cpu/arena.h, count from 0 again). Windows: a new process that this one does not wait for; Linux: execv replaces this
+// process, so it returns only when that failed. False with the reason.
+bool start_again(std::string& error) {
+    const std::string restarts = std::to_string(restarts_before() + 1);
+#ifdef _WIN32
+    SetEnvironmentVariableA("TTYD_RESTARTS", restarts.c_str());
+    SetEnvironmentVariableA("TTYD_ARENA_ATTEMPT", nullptr);
+    std::wstring self(32768, L'\0');
+    self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
+    if (self.empty()) {
+        error = std::format("GetModuleFileName failed (error {})", GetLastError());
+        return false;
+    }
+    std::wstring command = GetCommandLineW();
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+        error = std::format("CreateProcess failed (error {})", GetLastError());
+        return false;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+#else
+    setenv("TTYD_RESTARTS", restarts.c_str(), 1);
+    unsetenv("TTYD_ARENA_ATTEMPT");
+    std::vector<std::string> args;
+    if (std::FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+        std::string all;
+        for (int ch; (ch = std::fgetc(f)) != EOF;) all += static_cast<char>(ch);
+        std::fclose(f);
+        for (size_t at = 0; at < all.size();) {
+            args.emplace_back(all.c_str() + at);
+            at += args.back().size() + 1;
+        }
+    }
+    if (args.empty()) {
+        error = "/proc/self/cmdline could not be read";
+        return false;
+    }
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    execv("/proc/self/exe", argv.data());
+    error = std::format("execv failed: {}", std::strerror(errno));
+    return false;
+#endif
+}
 
 const char* pad_button_name(SDL_GamepadButton button) {
     switch (button) {
@@ -365,6 +432,15 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
             ui_->open_page(std::atoi(words[2].c_str()));
             return "page " + words[2];
         }
+        if (words[1] == "restart") {
+            ui_->ask_restart();
+            return "the settings window asks to restart the game";
+        }
+    }
+    if (verb == "restart") {
+        if (restarts_before() > 0) return "skipped: this ttyd was itself restarted (a scripted session restarts once)";
+        restart_.store(true, std::memory_order_release);
+        return "the game restarts";
     }
     if (verb == "debug" && words.size() >= 2) {
         if (words[1] == "perf") return request_perf_capture(words.size() >= 3 ? static_cast<u32>(std::atoi(words[2].c_str())) : 150, "script");
@@ -494,6 +570,8 @@ bool PlayHostImpl::pump() {
     if (ui_ && display_) display_->set_overlay_active(ui_->is_open());
     Settings changed;
     if (ui_ && ui_->take_changes(changed)) apply_settings(changed);
+    if (ui_ && ui_->take_restart()) restart_.store(true, std::memory_order_release);
+    if (restart_.load(std::memory_order_acquire)) return false;  // the run ends as a closed window does (stopping saves the settings), then exiting starts ttyd again
     const auto now = std::chrono::steady_clock::now();
     if (dirty_ && now - last_save_ >= std::chrono::milliseconds(500)) {
         if (!settings_save(settings_path_, settings_)) std::println(stderr, "play: the settings could not be saved to {}", display(settings_path_));
@@ -535,11 +613,21 @@ void PlayHostImpl::stopping(JsonWriter& report) {
     if (dirty_) saved = settings_save(settings_path_, settings_);
     report.field("settings_file", display(settings_path_)).field("settings_saved_at_stop", dirty_ ? saved : true);
     report.field("pumps", pumps_).field("window_events", events_).field("gamepads", static_cast<u64>(pad_count));
+    report.field("restarts_before_this_run", restarts_before()).field("restarting", restart_.load());
     if (!script_.empty()) {
         report.key("script").begin_array();
         for (const std::string& line : script_log_) report.value(line);
         report.end_array();
     }
+}
+
+void PlayHostImpl::exiting() {
+    if (!restart_.load(std::memory_order_acquire)) return;
+    std::println(stderr, "play: restarting: starting ttyd again (restart {})", restarts_before() + 1);
+    std::fflush(stderr);
+    std::string error;
+    if (!start_again(error)) std::println(stderr, "play: the game could not be started again: {}", error);
+    std::fflush(stderr);
 }
 
 

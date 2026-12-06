@@ -12,6 +12,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -42,6 +43,7 @@ public:
     //   set display.fullscreen|display.vsync|audio.mute true|false      set display.scaling fit|integer|stretch      set display.filter linear|nearest
     //   set display.window <w>x<h>      set audio.volume <0 to 1>      ui open|close      ui page <0 to 6>      capture keyboard|gamepad <target>      mark <label>      note <text>      quit
     //   debug frame [deep] [<u>,<v>]   a frame capture (as F9; the probe at that fraction of the picture)      debug perf [<frames>]   a performance capture (as F10)
+    //   ui restart   the settings window asks Restart the game? (as choosing Restart game)      restart   restarts at once (as answering yes); a restarted process skips it, so a session restarts once
     // `set` edits the settings window's working copy and is taken and applied as a widget's edit is; `capture` starts the rebinding the Rebind button starts (the next key goes to it).
     // `mark` writes the display's and the audio's numbers since the last mark. Every step is logged to stderr and listed in the run's report. False with the reason for a bad file.
     bool set_script(const fs::path& path, std::string& error);
@@ -56,8 +58,13 @@ public:
     void game_starting() override;
     bool pump() override;
     void stopping(JsonWriter& report) override;
+    bool restarting() const override { return restart_.load(std::memory_order_acquire); }
+    // Restart game: the settings window's Restart game (or the script's `restart`) ends the run as closing the window does, the settings saved, and here, once the run report is written,
+    // ttyd starts again with its command line and working folder (Windows: a new process, then this one ends; Linux: execv). A failure is written to stderr: the game then just closes.
+    void exiting() override;
 
 private:
+    std::atomic<bool> restart_{false};
     void poll_events(bool& keep_running);
     void open_gamepad(SDL_JoystickID id);
     void update_controller();

@@ -134,13 +134,13 @@ constexpr PageInfo kPages[SettingsUi::kPageCount] = {
      "Which of your keys and buttons press the game's buttons. Choose a binding's key to rebind it: the next key, button or stick direction you press takes its place (Escape cancels)."},
     {"Enhancements", "Enhancements", IM_COL32(243, 154, 61, 255),
      "Changes to the game's own code. They are off by default, and every one of them stays off while Original is on."},
-    {"", "Advanced", IM_COL32(165, 139, 211, 255), "Diagnostics, the settings file's notes, and restoring every default."},
+    {"", "Advanced", IM_COL32(165, 139, 211, 255), "Diagnostics, the settings file's notes, restoring every default, and restarting the game."},
 };
 
 }  // namespace
 
 SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes)
-    : working_(initial), started_frame_rate_(enhancement_frame_rate(initial)), started_resolution_scale_(enhancement_resolution_scale(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
+    : working_(initial), started_(initial), started_frame_rate_(enhancement_frame_rate(initial)), started_resolution_scale_(enhancement_resolution_scale(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     for (const std::string& code : languages_) language_labels_.push_back(language_label(code));
     device_labels_.push_back("Default device");
     device_labels_.insert(device_labels_.end(), devices_.begin(), devices_.end());
@@ -194,6 +194,13 @@ bool SettingsUi::take_changes(Settings& out) {
     std::lock_guard lock(lock_);
     out = working_;
     return std::exchange(changed_, false);
+}
+
+void SettingsUi::ask_restart() {
+    std::lock_guard lock(lock_);
+    ask_restart_ = true;
+    open_page_ = kPageCount - 1;
+    set_open(true);
 }
 
 Settings SettingsUi::current() const {
@@ -561,6 +568,82 @@ void SettingsUi::row_restore(const char* section) {
     }
 }
 
+// Restart game: the host ends the run (saving the settings, as closing the window does) and starts ttyd again with the same command line, so the settings read only at start take effect.
+void SettingsUi::row_restart() {
+    constexpr const char* kQuestion = "Restart the game?";
+    if (row_button("restart", "Restart game", "Closes the game and starts it again with the settings as they are now, for those read only at start. Progress since your last save is lost. It asks first.") ||
+        std::exchange(ask_restart_, false))
+        ImGui::OpenPopup(kQuestion);
+    if (confirm_popup(kQuestion, "The game closes and starts again with the settings as they are now. Progress since your last save is lost.", "Restart", "Keep playing"))
+        restart_requested_.store(true, std::memory_order_release);
+}
+
+std::string SettingsUi::restart_pending(int page) const {
+    std::vector<const char*> what;
+    const Settings& w = working_;
+    switch (page) {
+    case 0:
+        if (w.game.game_dir != started_.game.game_dir) what.push_back("the game files");
+        if (w.game.keys_dir != started_.game.keys_dir) what.push_back("the keys");
+        break;
+    case 2:
+        if (w.platform.docked != started_.platform.docked) what.push_back("the play mode");
+        if (w.platform.language != started_.platform.language) what.push_back("the language");
+        break;
+    case 3:
+        if (w.audio.device != started_.audio.device) what.push_back("the output");
+        break;
+    case 5:
+        if (enhancement_frame_rate(w) != started_frame_rate_) what.push_back("the frame rate");
+        if (enhancement_resolution_scale(w) != started_resolution_scale_) what.push_back("the resolution");
+        break;
+    case kPageCount - 1:
+        if (w.advanced.vk_validation != started_.advanced.vk_validation) what.push_back("validation");
+        if (w.advanced.robust_images != started_.advanced.robust_images) what.push_back("robust images");
+        break;
+    default: break;
+    }
+    std::string text;
+    for (size_t i = 0; i < what.size(); ++i) text += std::string(i == 0 ? "" : i + 1 == what.size() ? " and " : ", ") + what[i];
+    return text;
+}
+
+bool SettingsUi::confirm_popup(const char* id, const char* text, const char* yes, const char* no) {
+    const float s = s_;
+    bool chosen = false;
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(560 * s, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 24 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 20 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.5f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(20 * s, 18 * s));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(250, 250, 252, 255));
+    ImGui::PushStyleColor(ImGuiCol_Border, pal_.pill_edge);
+    ImGui::PushStyleColor(ImGuiCol_Text, kInk);
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 90));
+    push_font(kTextHelp * s);
+    if (ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoDecoration)) {
+        ImGui::TextWrapped("%s", text);
+        const float w = 240 * s;
+        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 2 * w - 20 * s) * 0.5f);
+        if (ImGui::IsWindowAppearing()) {  // the safe answer starts picked, with ImGui's cursor shown, so Enter or A answers at once even when a click asked the question
+            ImGui::SetKeyboardFocusHere(1);
+            ImGui::SetNavCursorVisible(true);
+        }
+        if (small_pill("yes", yes, ImVec2(w, 50 * s))) {
+            chosen = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (small_pill("no", no, ImVec2(w, 50 * s))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::PopFont();
+    ImGui::PopStyleColor(4);
+    ImGui::PopStyleVar(4);
+    return chosen;
+}
+
 bool SettingsUi::small_pill(const char* id, const char* label, ImVec2 size) {
     const float s = s_;
     const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + size.x, a.y + size.y);
@@ -579,6 +662,7 @@ void SettingsUi::page_game() {
              working_.game.game_dir);
     row_text("keys_dir", "Keys", "The folder with the console keys. Empty: the Keys folder inside the game files folder. Read when ttyd starts.", working_.game.keys_dir);
     row_restore("game");
+    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::page_display() {
@@ -623,6 +707,7 @@ void SettingsUi::page_console() {
     if (row_choice("language", "Language", "The game's language. Read when the game starts: a change takes effect at the next start.", language, language_labels_) && !languages_.empty())
         working_.platform.language = languages_[static_cast<size_t>(language)];
     row_restore("platform");
+    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::page_audio() {
@@ -634,6 +719,7 @@ void SettingsUi::page_audio() {
         if (devices_[i] == a.device) device = static_cast<int>(i) + 1;
     if (row_choice("device", "Output", "Where the sound plays. Read when ttyd starts.", device, device_labels_)) a.device = device == 0 ? std::string() : devices_[static_cast<size_t>(device - 1)];
     row_restore("audio");
+    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::bindings(const char* title, std::vector<BindingEntry>& list, bool gamepad) {
@@ -769,6 +855,7 @@ void SettingsUi::page_enhancements() {
     }
     ImGui::EndDisabled();
     row_restore("enhancements");
+    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::page_advanced() {
@@ -783,37 +870,13 @@ void SettingsUi::page_advanced() {
     for (const SettingsNote& n : notes_) notes.push_back(n.field + ": " + n.message);
     row_lines(notes, "Read without a note.");
     row_restore("advanced");
-    if (row_button("restore_all", "Restore all defaults", "Puts every setting back to its default, the controls included. It asks first.")) ImGui::OpenPopup("Restore all defaults?");
-
-    const float s = s_;
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(560 * s, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 24 * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 20 * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.5f * s);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(20 * s, 18 * s));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(250, 250, 252, 255));
-    ImGui::PushStyleColor(ImGuiCol_Border, pal_.pill_edge);
-    ImGui::PushStyleColor(ImGuiCol_Text, kInk);
-    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(0, 0, 0, 90));
-    push_font(kTextHelp * s);
-    if (ImGui::BeginPopupModal("Restore all defaults?", nullptr, ImGuiWindowFlags_NoDecoration)) {
-        ImGui::TextWrapped("Every setting goes back to its default, the controls included.");
-        const float w = 240 * s;
-        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 2 * w - 20 * s) * 0.5f);
-        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(1);  // the safe answer, Keep my settings, starts picked
-        if (small_pill("restore", "Restore", ImVec2(w, 50 * s))) {
-            settings_restore_defaults(working_, "all", supported_languages_);
-            mark_changed();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (small_pill("keep", "Keep my settings", ImVec2(w, 50 * s))) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
+    constexpr const char* kRestoreAll = "Restore all defaults?";
+    if (row_button("restore_all", "Restore all defaults", "Puts every setting back to its default, the controls included. It asks first.")) ImGui::OpenPopup(kRestoreAll);
+    if (confirm_popup(kRestoreAll, "Every setting goes back to its default, the controls included.", "Restore", "Keep my settings")) {
+        settings_restore_defaults(working_, "all", supported_languages_);
+        mark_changed();
     }
-    ImGui::PopFont();
-    ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar(4);
+    row_restart();
 }
 
 // ---- the window ------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -914,9 +977,8 @@ void SettingsUi::draw_help(ImDrawList* dl) {
     const float pad = 24 * s, wrap = b.x - a.x - 2 * pad;
     const char* about = help_ ? help_ : kPages[page_].about;
     float size = kTextHelp * s;
-    std::string warning;
-    if (page_ == 5 && enhancement_frame_rate(working_) != started_frame_rate_) warning = "Close the game and start it again to apply this frame rate.";
-    if (page_ == 5 && enhancement_resolution_scale(working_) != started_resolution_scale_) warning += std::string(warning.empty() ? "" : " ") + "Close the game and start it again to apply this resolution.";
+    const std::string pending = restart_pending(page_);
+    const std::string warning = pending.empty() ? std::string() : std::format("Restart the game to apply {}: Restart game, below, starts it again.", pending);
     // the text shrinks a little rather than leave the box
     for (int i = 0; i < 4; ++i) {
         const float h = theme::text_size(f_, size, about, wrap).y + (warning.empty() ? 0.0f : theme::text_size(f_, size, warning, wrap).y + 6 * s);
