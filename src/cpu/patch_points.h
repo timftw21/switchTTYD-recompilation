@@ -28,8 +28,8 @@ inline constexpr PatchPoint kPatchPoints[] = {
     // tests (cbz w8 and cbnz w8) precede the dequeue, texture rotation and end-of-stream handling.
     {"main", 0x9530ac, "movie_check_reuse"},
     {"main", 0x9530b4, "movie_draw_current"},
-    // The drawing list's c10 buffer has one ring per item. At 0x3a3f70 x22 points
-    // to the item record, before the renderer selects its current ring allocation.
+    // At 0x3a3f70 x22 points to a visible decal slot, just before its c10
+    // buffer is selected. The decal writer records the source on that buffer.
     {"main", 0x3a3f70, "render_item_uniform"},
     // Unpaced movie playback: the video queue lock is held. The first branch
     // routes an early picture to the empty-queue path. Its EOF test then
@@ -116,6 +116,18 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0x86a240, "opening_skip_stop"},
     {"main", 0x9b71cc, "opening_skip_skip_update"},
     {"main", 0x953910, "opening_skip_movie_destroy"},
+    // msg::Message rebuilds its main and secondary glyph lists from a parsed
+    // prefix. x0 is the writer immediately before it clears the glyph count.
+    {"main", 0x297768, "message_primary_glyphs"},
+    {"main", 0x297860, "message_secondary_glyphs"},
+    // Both 48-byte instance records have been written. The output slot at
+    // batch+0x628 advances here, while x26 still identifies the source item.
+    {"main", 0x3897e0, "visible_instance_written"},
+    // The text renderer advances effect state and then emits four 72-byte
+    // vertices per glyph into x23. At the last point all quad positions are final.
+    {"main", 0x275610, "text_effect_decay"},
+    {"main", 0x275638, "text_effect_tick"},
+    {"main", 0x276274, "text_vertices_ready"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 

@@ -40,6 +40,12 @@ u64 vk_interp_ticks();
 // A draw begins with its key, source binding identities within this pass and the ticks spent computing them.
 void vk_interp_draw_begin(u64 key, u64 geometry, u64 sources, u64 key_ticks);
 
+struct VertexAnimationBlend {
+    float previous_phase = 0;
+    float previous_weight = 0;
+};
+VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits);
+
 // The command buffer's ring the blended copies go into (SlotData's): `used` advances; `generation` changes whenever the slot is opened again.
 struct InterpRing {
     u8* mapped = nullptr;
@@ -69,7 +75,15 @@ private:
 };
 // A graphics stage's uniform buffer (bank 3 and up) of the draw begun last: `host` is its guest memory (CPU-visible pool), `bytes` the size the draw binds. A blended copy is
 // written at an offset aligned to the ring's alignment and the ring's use advances past it, aligned again.
-InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, u64 model_owner);
+struct ShapePose;
+struct InterpProducer {
+    u64 owner = 0;
+    const ShapePose* shape = nullptr;
+    std::span<const u32> instances;
+    bool batch_palette = false;
+    bool stencil_volume = false;
+};
+InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, InterpProducer producer);
 // What the draw begun last binds for a bank instead of the guest's memory (the words in the ring), or null: for --trace-commands.
 const u32* vk_interp_shown(u32 nvn_stage, u32 bank);
 // The display slot the layer timed the pass being recorded by (for --trace-commands).

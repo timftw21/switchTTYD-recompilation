@@ -23,18 +23,20 @@ namespace ttyd {
 
 namespace {
 
-u64 phase_palette_owner(const Context& c, u64 gpu_address) {
+u64 phase_palette_owner(const Context& c, u64 gpu_address, u64 bytes) {
     const u64 skeleton = frame_rate_palette_skeleton(c);
     // The native palette constructor builds one 0x48-byte record per entry
     // in the skeleton's byte-sized buffer count at offset 10.
-    if (!skeleton || ld<u8>(skeleton + 10) < 2) return 0;
+    if (!skeleton || ld<u8>(skeleton + 10) != 2 || !bytes || ld<u64>(skeleton + 0x48) != bytes) return 0;
+    const u64 resource = ld<u64>(skeleton);
+    if (!resource || 48u * (ld<u16>(resource + 0x3a) + ld<u16>(resource + 0x3c)) != bytes) return 0;
     const u64 records = ld<u64>(skeleton + 64);
     if (!records) return 0;
     const u64 first_storage = ld<u64>(records + 8), second_storage = ld<u64>(records + 0x48 + 8);
     if (!first_storage || !second_storage) return 0;
     const auto* first = nvn_object_at<NvnBuffer>(first_storage);
     const auto* second = nvn_object_at<NvnBuffer>(second_storage);
-    if (!first || !second || first->size < kPhaseAnchoredPaletteBytes || second->size < kPhaseAnchoredPaletteBytes) return 0;
+    if (!first || !second || first->size < bytes || second->size < bytes) return 0;
     const u64 a = first->pool->gpu_base + first->offset, b = second->pool->gpu_base + second->offset;
     if (a == b || (gpu_address != a && gpu_address != b)) return 0;
     // Both records outlive a step. Use creation IDs so a recycled skeleton or
@@ -79,16 +81,19 @@ NVN_COMMAND(BindTextures, "iiia2")
 static const u32 nvn_opcode_BindUniformBuffer = nvn_command_register("BindUniformBuffer", "iiqq");
 NVN_FN(CommandBufferBindUniformBuffer) {
     u64 owner = 0;
-    if (arg32(c, 1) == 0) {
-        if (arg32(c, 2) == 7) owner = frame_rate_model_owner(c);
-        if (arg32(c, 2) == 5 && arg(c, 4) == kPhaseAnchoredPaletteBytes) owner = phase_palette_owner(c, arg(c, 3));
-    }
-    record_command(c, nvn_opcode_BindUniformBuffer, "iiqq", owner);
+    if (arg32(c, 1) <= 1 && arg32(c, 2) == 7) owner = frame_rate_model_owner(c);
+    if (arg32(c, 1) == 0 && arg32(c, 2) == 5) owner = phase_palette_owner(c, arg(c, 3), arg(c, 4));
+    std::span<const std::byte> extra;
+    ShapePose pose;
+    if (owner && arg32(c, 1) == 0 && arg32(c, 2) == 7 && frame_rate_shape_binding(c, owner, pose))
+        extra = std::as_bytes(std::span(&pose, 1));
+    if (arg32(c, 2) == 9 || arg32(c, 2) == 10) extra = std::as_bytes(frame_rate_instance_binding(c, owner));
+    record_command(c, nvn_opcode_BindUniformBuffer, "iiqq", owner, extra);
 }
 static const u32 nvn_opcode_BindUniformBuffers = nvn_command_register("BindUniformBuffers", "iiia4");
 NVN_FN(CommandBufferBindUniformBuffers) {
     const u32 first = arg32(c, 2);
-    const bool binds_model = arg32(c, 1) == 0 && first <= 7 && arg32(c, 3) > 7 - first;
+    const bool binds_model = arg32(c, 1) <= 1 && first <= 7 && arg32(c, 3) > 7 - first;
     record_command(c, nvn_opcode_BindUniformBuffers, "iiia4", binds_model ? frame_rate_model_owner(c) : 0);
 }
 NVN_COMMAND(BindVertexAttribState, "ia1")

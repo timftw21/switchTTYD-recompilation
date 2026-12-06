@@ -606,7 +606,7 @@ u32 Tx::render_param(u32 index) {
     if (!render_params) {
         // The block covers words 0 to 10: the alpha test (0, 1), the render target height and y flip (2, 3), the resolution scale of the run and of the pass (6, 7), the hang guard's buffer
         // address (8, 9: only with the hang guard) and the sub-dispatch offset (10). Words 4 and 5 (the draw's base vertex and instance) and the tessellation levels are read by no module.
-        const u32 words = 11;
+        const u32 words = options.vertex_animation ? kVatWeightPush + 1 : 11;
         const u32 block = m.type_struct(std::vector<u32>(words, t_u32));
         m.decorate(block, spv::Decoration::Block);
         for (u32 i = 0; i < words; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});

@@ -26,6 +26,7 @@
 // run --inputs scripts count game steps (update passes) while the enhancement is on (system/input.h), so the same script plays at every rate.
 
 #include <functional>
+#include <span>
 #include <string_view>
 
 #include "common/json.h"
@@ -33,6 +34,8 @@
 namespace ttyd {
 
 struct Context;
+struct NvnBuffer;
+struct ShapePose;
 
 constexpr u32 kFrameRateBase = 30;  // the game's own rate
 constexpr u32 kFrameRateMax = 360;  // the benchmark's target; the largest rate the options take
@@ -78,7 +81,10 @@ bool frame_rate_interpolating();      // the enhancement is on and interpolation
 // The render producer's model and part, when this call is known to bind their uniform;
 // zero lets the renderer use its ordinary draw identity.
 u64 frame_rate_model_owner(const Context& c);
-inline constexpr u32 kPhaseAnchoredPaletteBytes = 0x60;
+u64 frame_rate_decal_upload_owner(const Context& c);
+void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer);
+bool frame_rate_shape_binding(const Context& c, u64& owner, ShapePose& pose);
+std::span<const u32> frame_rate_instance_binding(const Context& c, u64& owner);
 u64 frame_rate_palette_skeleton(const Context& c);
 
 // The pass being recorded, valid on a guest thread from the start of the render task until it presents (nvnQueuePresentTexture advances the number; the decision at the end of the
@@ -93,6 +99,7 @@ double frame_rate_pass_anchor();      // the pass's nominal slot, where it would
 double frame_rate_step_slots();       // r: the step period in display periods (n H / 60, from the game's present interval n; round(H / 30) without a display clock)
 double frame_rate_display_period_ns();  // d: the display period in nanoseconds of host time (a --time-scale run has them shorter); 1 without a display clock
 double frame_rate_step_period_ns();     // T = r d
+double frame_rate_step_fraction();     // current presentation within this update, including its display-slot lead
 
 // Uncapped movie interpolation uses the scheduled step and samples guest time once per render pass.
 // An epoch of zero selects the ordinary display-slot or pass-count basis. A different nonzero epoch

@@ -187,6 +187,42 @@ Request scaled_fetch(Tx& t, const Request& r) {
     return out;
 }
 
+// An animation frame can occupy several rows. Keep the vertex's own atlas UV
+// (generic attribute 8) in both lookups, and blend the decoded samples.
+u32 blend_vertex_animation(Tx& t, const Request& r, u32 current, bool rotation) {
+    const u32 weight_bits = t.render_param(kVatWeightPush);
+    const u32 start = t.m.current_label(), sample = t.m.new_id(), merge = t.m.new_id();
+    const u32 active = t.ine(weight_bits, t.c0);
+    t.m.selection_merge(merge);
+    t.m.branch_conditional(active, sample, merge);
+    t.m.label(sample);
+    Request prior = r;
+    prior.coords[1] = t.fadd(t.bits_to_f(t.input_component(0x104)), t.bits_to_f(t.render_param(kVatPhasePush)));
+    const u32 previous = emit_typed(t, prior);
+    u32 endpoint = previous;
+    if (rotation) {
+        // q and -q describe the same rotation. Keep the short arc between them.
+        const u32 dot = t.m.op(spv::Op::OpDot, t.t_f32, {current, previous});
+        const u32 opposite = t.m.op(spv::Op::OpFOrdLessThan, t.t_bool, {dot, t.f_zero});
+        endpoint = t.m.op(spv::Op::OpSelect, t.t_v4f32, {opposite, t.m.op(spv::Op::OpFNegate, t.t_v4f32, {previous}), previous});
+    }
+    const u32 weight = t.bits_to_f(weight_bits);
+    const u32 delta = t.m.op(spv::Op::OpFSub, t.t_v4f32, {endpoint, current});
+    u32 blended = t.m.op(spv::Op::OpFAdd, t.t_v4f32, {current, t.m.op(spv::Op::OpVectorTimesScalar, t.t_v4f32, {delta, weight})});
+    if (rotation) {
+        const u32 length2 = t.m.op(spv::Op::OpDot, t.t_f32, {blended, blended});
+        const u32 positive = t.m.op(spv::Op::OpFOrdGreaterThan, t.t_bool, {length2, t.f_zero});
+        const u32 divisor = t.m.op(spv::Op::OpSelect, t.t_f32, {positive, length2, t.f_one});
+        blended = t.m.op(spv::Op::OpVectorTimesScalar, t.t_v4f32, {blended, t.ext(GLSLstd450InverseSqrt, t.t_f32, {divisor})});
+    }
+    const u32 at_previous = t.m.op(spv::Op::OpFOrdEqual, t.t_bool, {weight, t.f_one});
+    blended = t.m.op(spv::Op::OpSelect, t.t_v4f32, {at_previous, previous, blended});
+    const u32 end = t.m.current_label();
+    t.m.branch(merge);
+    t.m.label(merge);
+    return t.m.op(spv::Op::OpPhi, t.t_v4f32, {current, start, blended, end});
+}
+
 u32 emit(Tx& t, const Request& r) {
     if (r.fetch && (r.dim == D2 || r.dim == D2A) && r.offsets.empty()) {
         const Request scaled = scaled_fetch(t, r);  // once, before the typed variants: the scale does not depend on the numeric type of the view
@@ -198,7 +234,13 @@ u32 emit(Tx& t, const Request& r) {
             t.result.iface.depth_compare_slots |= 1u << ((at->second - 0x20) / 8);
         return emit_typed(t, r);  // depth comparisons always sample a floating-point depth aspect
     }
-    return typed_access(t, r.handle, t.t_v4f32, [&] { return emit_typed(t, r); });
+    const u32 current = typed_access(t, r.handle, t.t_v4f32, [&] { return emit_typed(t, r); });
+    if (t.options.vertex_animation && !r.fetch && !r.gather && r.dim == D2) {
+        const auto at = t.c2_static_offsets.find(r.handle);
+        if (at != t.c2_static_offsets.end() && (at->second == 0x20 + 8 * kVatPositionSlot || at->second == 0x20 + 8 * kVatRotationSlot))
+            return blend_vertex_animation(t, r, current, at->second == 0x20 + 8 * kVatRotationSlot);
+    }
+    return current;
 }
 
 // Packed offsets: 4-bit signed fields, one per coordinate, from one register (bit 0 x, bit 4 y, bit 8 z): constants when the register holds a known immediate (the usual case),

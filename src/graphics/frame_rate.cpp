@@ -23,6 +23,7 @@
 #include "cpu/guest.h"
 #include "cpu/patch_points.h"
 #include "graphics/nvn.h"
+#include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
 #include "system/movie.h"
 
@@ -78,11 +79,13 @@ std::atomic<double> g_hz{static_cast<double>(kFrameRateBase)};
 std::atomic<bool> g_interpolate{false}, g_paced{true};
 u64 g_uniform_main = 0;  // installed before the guest threads start
 u64 g_palette_main = 0;
-thread_local u64 g_render_item = 0;  // renderer workers can record different item lists concurrently
+thread_local u64 g_decal_owner = 0;  // carried from the buffer selection to both shader binds on this worker
+thread_local NvnBuffer* g_instance_buffer = nullptr;
 std::atomic<u32> g_nominal_passes{1}, g_fixed_passes{1};
 std::atomic<double> g_step_slots{1.0};                // r
 std::atomic<u64> g_pass_number{0};                    // presents so far: the number of the pass being recorded until it presents
 std::atomic<u32> g_index{0};
+std::atomic<double> g_update_anchor{0.0};
 std::atomic<u64> g_pass_slot{0};
 std::atomic<double> g_pass_anchor{0.0};   // the pass's nominal slot: where it would be if the step clock were exact (its planned slot less the update pass's rounding to a slot)
 std::atomic<double> g_pass_due{0.0};      // the step due time the pass was chosen against (an update pass: its own; a render-only pass: the next step's)
@@ -137,6 +140,7 @@ void set_pass(bool update, u32 index, u64 slot, double due) {
     g_index.store(index, std::memory_order_relaxed);
     g_pass_slot.store(slot, std::memory_order_relaxed);
     g_pass_anchor.store(anchor, std::memory_order_relaxed);
+    if (update) g_update_anchor.store(anchor, std::memory_order_relaxed);
 }
 
 // The render task has returned: close its pass and decide the next one.
@@ -288,7 +292,19 @@ void movie_unpaced_next_picture(Context& c) {
 void movie_unpaced_empty_queue(Context& c) { c.x[8] = 1; }
 
 void capture_render_item(Context& c) {
-    g_render_item = c.x[22] + 4240;  // this item's uniform ring, selected by main 0x3a3f78
+    // Follow the same ring selection and NVN buffer as the address getter at
+    // 0x3a3f8c. Visible-list slots move when a preceding decal is culled.
+    const u64 ring = c.x[22] + 0x1090;
+    const u64 storage = ld<u64>(ring + 0x18 + 0x48 * ld<u32>(ring));
+    const auto* buffer = storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
+    g_decal_owner = buffer ? buffer->decal_owner.load(std::memory_order_relaxed) : 0;
+}
+
+void capture_visible_instance(Context& c) {
+    if (!g_instance_buffer || c.x[20] != g_instance_buffer->pool->memory + g_instance_buffer->offset) return;
+    const u32 slot = ld<u32>(c.x[19] + 0x628);
+    if (slot == g_instance_buffer->visible_instances.size() && slot < 512)
+        g_instance_buffer->visible_instances.push_back(static_cast<u32>((c.x[26] - 0x50) / 0xb0));
 }
 
 }  // namespace
@@ -312,6 +328,7 @@ void frame_rate_install(double hz, bool interpolate, bool paced) {
     g_uniform_main = frame_rate_interpolating() ? base : 0;
     g_palette_main = hz > kFrameRateBase ? base : 0;
     patch_point_set(patch_point_index("render_item_uniform"), g_uniform_main ? &capture_render_item : nullptr);
+    patch_point_set(patch_point_index("visible_instance_written"), g_uniform_main ? &capture_visible_instance : nullptr);
     if (hz <= kFrameRateBase) return;
     patch_point_set(patch_point_index("movie_check_reuse"), paced ? &movie_reuse_picture : &movie_note_render);
     patch_point_set(patch_point_index("movie_draw_current"), paced ? &movie_reuse_picture : nullptr);
@@ -328,13 +345,89 @@ u64 frame_rate_palette_skeleton(const Context& c) {
     return g_palette_main && c.x[30] - g_palette_main == 0x2669c0 ? ld<u64>(c.x[20] + 1592) : 0;
 }
 
+u64 frame_rate_decal_upload_owner(const Context& c) {
+    // The writer walks the source model's 0xe0-byte decal records in x22.
+    // Only visible records get a slot. BufferMap returns that slot's storage.
+    return g_uniform_main && c.x[30] - g_uniform_main == 0x3a0c74 ? c.x[22] : 0;
+}
+
+void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer) {
+    if (c.x[30] - g_uniform_main == 0x389588) {
+        buffer.visible_instances.clear();
+        buffer.visible_instances.reserve(512);
+        g_instance_buffer = &buffer;
+        return;
+    }
+    if (c.x[30] - g_uniform_main != 0x1f5d10) return;
+    // ShapeObj::CalcBlock writes the first three rows of x21, transposed,
+    // into the selected record. The model alternates its two slots at 0x265570.
+    const u64 shape = c.x[19], records = ld<u64>(shape + 0x20), selected = c.x[20];
+    const u32 slots = ld<u8>(shape + 0xf);
+    if (!records || !slots || slots > 2 || (selected != records && !(slots == 2 && selected == records + 0x48))) return;
+    const u64 previous_record = slots == 1 || selected != records ? records : records + 0x48;
+    const u64 storage = ld<u64>(previous_record + 8);
+    const auto* other = storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
+    const u64 step = frame_rate_step_number();
+    if (step != buffer.pose_step) {
+        buffer.has_previous_pose = other && other->pose_step && other->pose_step + 1 == step;
+        if (buffer.has_previous_pose) buffer.pose.previous = other->pose.current;
+    }
+    for (u32 r = 0; r < 3; ++r)
+        for (u32 col = 0; col < 4; ++col)
+            buffer.pose.current[4 * r + col] = ld<u32>(c.x[21] + 16 * col + 4 * r);
+    buffer.pose_step = step;
+}
+
+bool frame_rate_shape_binding(const Context& c, u64& owner, ShapePose& pose) {
+    if (!g_uniform_main || c.x[30] - g_uniform_main != 0x26672c || c.x[4] != 0x100) return false;
+    const u64 shape = ld<u64>(c.x[23] + 0x640) + 0x70 * u64{static_cast<u32>(c.x[19])};
+    const u32 slot = ld<u32>(c.x[23] + 0x840);
+    const u64 records = ld<u64>(shape + 0x20);
+    if (!records || slot >= ld<u8>(shape + 0xf)) return false;
+    const u64 storage = ld<u64>(records + 0x48 * slot + 8);
+    const auto* buffer = storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
+    if (!buffer || !buffer->pose_step || buffer->pool->gpu_base + buffer->offset != c.x[3]) return false;
+    const u64 first_storage = ld<u64>(records + 8);
+    const auto* first = first_storage ? nvn_object_at<NvnBuffer>(first_storage) : nullptr;
+    if (!first) return false;
+    owner = first->id;
+    pose.current = buffer->pose.current;
+    pose.previous = buffer->has_previous_pose && frame_rate_step_number() - buffer->pose_step <= 1 ? buffer->pose.previous : pose.current;
+    return true;
+}
+
+std::span<const u32> frame_rate_instance_binding(const Context& c, u64& owner) {
+    if (!g_uniform_main) return {};
+    u64 batch;
+    switch (c.x[30] - g_uniform_main) {
+        case 0x389c8c: case 0x389ca4: case 0x389ce4: case 0x389cfc: batch = c.x[20]; break;
+        case 0x389de8: case 0x389e00: case 0x389e40: case 0x389e58: batch = c.x[22]; break;
+        default: return {};
+    }
+    const auto buffer_at = [&](u32 ring, u32 slot) {
+        const u64 storage = ld<u64>(batch + ring + 0x18 + 0x48 * slot);
+        return storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
+    };
+    const u32 matrix_slot = ld<u32>(batch + 0x640), parameter_slot = ld<u32>(batch + 0x6e0);
+    if (matrix_slot > 1 || parameter_slot > 1) return {};
+    const auto* matrices = buffer_at(0x640, matrix_slot);
+    const auto* bound = c.x[2] == 9 ? matrices : buffer_at(0x6e0, parameter_slot);
+    if (!matrices || !bound || bound->pool->gpu_base + bound->offset != c.x[3] ||
+        matrices->visible_instances.size() != ld<u32>(batch + 0x628)) return {};
+    const auto* first = buffer_at(0x640, 0);
+    if (!first) return {};
+    owner = first->id;
+    return matrices->visible_instances;
+}
+
 u64 frame_rate_model_owner(const Context& c) {
     if (!g_uniform_main) return 0;
+    if (static_cast<u32>(c.x[1]) == 1) return c.x[30] - g_uniform_main == 0x3a3fdc ? g_decal_owner : 0;
     switch (c.x[30] - g_uniform_main) {
         case 0x26672c:  // main 0x2665c8 keeps the model in x23 and its part index in w19 across the call to model vtable slot 168
             return c.x[23] ^ (u64{static_cast<u32>(c.x[19])} * 0x9e3779b97f4a7c15ull);
-        case 0x3a3fc0:  // the vertex c10 bind of the indexed drawing list
-            return g_render_item;
+        case 0x3a3fc0:  // the decal's vertex c10 bind precedes its pixel c10 bind
+            return g_decal_owner;
         case 0x1d95dc:  // main 0x1d9594 selects a rotating buffer from the object in x21
             return c.x[21];
         case 0x9e8254:  // main 0x9e8200 selects the uniform ring of the object in x25
@@ -367,6 +460,15 @@ double frame_rate_pass_anchor() { return g_paced.load(std::memory_order_relaxed)
 double frame_rate_step_slots() { return g_step_slots.load(std::memory_order_relaxed); }
 double frame_rate_display_period_ns() { return g_paced.load(std::memory_order_relaxed) && frame_rate_on() ? nvn_display_slot_seconds() * 1e9 : 1.0; }
 double frame_rate_step_period_ns() { return frame_rate_step_slots() * frame_rate_display_period_ns(); }
+
+double frame_rate_step_fraction() {
+    if (frame_rate_movie_interpolation_epoch()) {
+        const double elapsed = double(guest_cntpct()) - double(g_movie_interpolation_anchor.load(std::memory_order_relaxed));
+        return std::clamp(elapsed / double(g_movie_interpolation_period.load(std::memory_order_relaxed)), 0.0, 1.0);
+    }
+    const double elapsed = double(frame_rate_pass_expected_slot()) - g_update_anchor.load(std::memory_order_relaxed) + 1.0;
+    return std::clamp(elapsed / frame_rate_step_slots(), 0.0, 1.0);
+}
 
 u64 frame_rate_movie_interpolation_epoch() { return g_movie_interpolation_epoch.load(std::memory_order_acquire); }
 

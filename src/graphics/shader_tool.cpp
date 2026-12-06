@@ -569,6 +569,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         std::string group = "-";
         std::string module_hash{};
         bool bindless = false;
+        bool vertex_animation = false;
     };
     std::vector<Row> rows;
     std::map<std::string, Queue> queue;
@@ -684,6 +685,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         TranslateOptions topt;
         row.bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
         topt.draw_formats = true;
+        topt.vertex_animation = row.vertex_animation = stage.kind == ShaderKind::Vertex && blob.file == "shaders/vat.bfsha.zst";
         topt.consumer_locations = consumer_locations;
         topt.cache_salt = options.salt;
         topt.hang_guard = options.hang_guard;
@@ -835,6 +837,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         };
         if (r.iface.depth_compare_slots) flags = std::format("depth_compare={:x}", r.iface.depth_compare_slots);
         flag(r.bindless, "bindless");
+        flag(r.vertex_animation, "vertex_animation");
         flag(r.iface.writes_depth, "writes_depth");
         flag(r.iface.writes_sample_mask, "writes_sample_mask");
         flag(r.iface.kills, "kills");
@@ -860,6 +863,10 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         };
         auto words = r.iface.uniform_float_words;
         auto opaque = r.iface.uniform_opaque_words;
+        if (r.vertex_animation) {
+            opaque.push_back((kVatBank << 14) + kVatCountWord);
+            opaque.push_back((kVatBank << 14) + kVatFrameWord);
+        }
         std::sort(words.begin(), words.end());
         words.erase(std::unique(words.begin(), words.end()), words.end());
         std::sort(opaque.begin(), opaque.end());

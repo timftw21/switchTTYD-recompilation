@@ -321,7 +321,11 @@ NVN_FN(BufferGetAddress) {
 
 // void* nvnBufferMap(const NVNbuffer*): the CPU address of the buffer's first byte, null when the pool is not CPU-visible (sdk 0x443fa0)
 NVN_FN(BufferMap) {
-    const NvnBuffer* buffer = nvn_object_at<NvnBuffer>(arg(c, 0));
+    NvnBuffer* buffer = nvn_object_at<NvnBuffer>(arg(c, 0));
+    if (frame_rate_interpolating()) {
+        buffer->decal_owner.store(frame_rate_decal_upload_owner(c), std::memory_order_relaxed);
+        frame_rate_buffer_upload(c, *buffer);
+    }
     set_result(c, buffer->pool->cpu_visible && !buffer->pool->virtual_pool ? buffer->pool->memory + buffer->offset : 0);
 }
 

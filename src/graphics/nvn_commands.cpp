@@ -88,10 +88,11 @@ u32 nvn_command_count() { return static_cast<u32>(command_table().size()); }
 //   T  the SetRenderTargets block (colour textures, their views, the depth texture and its view; see below)
 //   S  the command buffer's copy row stride and image stride (nvnCommandBufferSetCopyRowStride and SetCopyImageStride), two words, no register
 // Two passes over the spec: the first counts the words (so one check makes room), the second writes.
-void record_command(Context& c, u32 opcode, const char* spec, u64 model_owner) {
+void record_command(Context& c, u32 opcode, const char* spec, u64 metadata, std::span<const std::byte> extra) {
     NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
     unsigned next_int = 1, next_fp = 0;
-    u32 total_words = model_owner ? 3 : 1, last_int = 0;
+    const u32 extra_words = static_cast<u32>((extra.size() + sizeof(u32) - 1) / sizeof(u32));
+    u32 total_words = 1 + (metadata ? 2 : 0) + extra_words, last_int = 0;
     u64 last_quad = 0;
     for (const char* s = spec; *s;) {
         const char kind = *s++;
@@ -174,9 +175,14 @@ void record_command(Context& c, u32 opcode, const char* spec, u64 model_owner) {
     }
     // Keep the optional producer identity with the recorded bind through queue submission,
     // nested command buffers and command copies. The header includes these two words.
-    if (model_owner) {
-        *out++ = static_cast<u32>(model_owner);
-        *out++ = static_cast<u32>(model_owner >> 32);
+    if (metadata) {
+        *out++ = static_cast<u32>(metadata);
+        *out++ = static_cast<u32>(metadata >> 32);
+    }
+    if (!extra.empty()) {
+        if (extra.size() % sizeof(u32)) out[extra_words - 1] = 0;
+        std::memcpy(out, extra.data(), extra.size_bytes());
+        out += extra_words;
     }
     cmd.cursor = out;
     ++cmd.commands_recorded;

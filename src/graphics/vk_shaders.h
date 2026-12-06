@@ -31,6 +31,7 @@ struct ShaderRow {
     // The stage names a texture by a handle in a register (the bindless forms of TEX, TLD, TLD4, TXD, TXQ and TMML): a handle from the game's own data, not from bank 2, so a draw
     // with it makes the global arrays hold the whole texture and sampler pools (vk_draw.cpp bind_pools). Recorded during offline translation.
     bool bindless = false;
+    bool vertex_animation = false;
     u32 input_locations = 0;   // vertex: bit n is generic attribute n read by the stage
     u32 depth_compare_slots = 0;
     std::string module_hash;

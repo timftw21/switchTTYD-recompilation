@@ -9,6 +9,7 @@
 // pointer is at +8.
 
 #include <atomic>
+#include <array>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -58,10 +59,19 @@ struct NvnPool : NvnHeader {
     std::atomic<VkPoolData*> vk_ready{nullptr};
 };
 
+struct ShapePose {
+    std::array<u32, 12> previous{}, current{};
+};
+
 struct NvnBuffer : NvnHeader {
     NvnBuffer() : NvnHeader(NvnKind::Buffer) {}
     NvnPool* pool = nullptr;
     u64 offset = 0, size = 0;
+    std::atomic<u64> decal_owner{0};  // source record of the decal uploaded into this buffer
+    u64 pose_step = 0;
+    bool has_previous_pose = false;
+    ShapePose pose;
+    std::vector<u32> visible_instances;  // source ordinals in this compacted batch
 };
 
 // ---- textures and samplers ---------------------------------------------------------------------------------------------------------

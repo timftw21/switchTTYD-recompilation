@@ -369,6 +369,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         row->hash = std::string(f[c_hash]);
         row->module_hash = f[c_module];
         row->bindless = f[c_flags].find("bindless") != std::string_view::npos;
+        row->vertex_animation = f[c_flags].find("vertex_animation") != std::string_view::npos;
         if (f[c_flags].starts_with("depth_compare="))
             row->depth_compare_slots = static_cast<u32>(std::strtoul(std::string(f[c_flags].substr(14)).c_str(), nullptr, 16));
         const std::string_view kind = f[c_kind];
@@ -445,6 +446,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 if (!shader_blob_to_stage(blob, stage, error)) fail("probe stage {}: {}", blob.hash, error);
                 TranslateOptions opt;
                 opt.draw_formats = true;
+                opt.vertex_animation = (*it)->vertex_animation;
                 for (const auto& row : s.rows)
                     if (row->kind == ShaderKind::Pixel || row->kind == ShaderKind::TessEval) opt.consumer_locations |= row->input_locations;
                 opt.hang_guard = options.shader_guard;
