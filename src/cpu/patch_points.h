@@ -106,6 +106,16 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0x2313c8, "aspect_ratio_iris_right_start"},
     {"main", 0x2320f4, "aspect_ratio_iris_left_place"},
     {"main", 0x2320fc, "aspect_ratio_iris_right_place"},
+    // system/opening_skip.cpp. The opening movie after a new file is played by the title script with mov::Playback(webm, disable_audio) (a script native, entry main 0x869ec0: x0 the movie's name as
+    // a std::string) and polled every frame with mov::IsPlaying() (0x86a140, no arguments; at 0x86a1a0 w19 holds its result, 1 while a movie plays); the script ends it with mov::Stop() (0x86a240,
+    // which unbinds and destroys every movie: the manager's 0x953bc8 and 0x953910 for each). ui::hud::Skip's update (slot 2, entry 0x9b71cc, x0 the object) runs every frame while the
+    // game's skip prompt exists, hidden or shown; 0x953910 (x0 a movie) is the destruction of one.
+    {"main", 0x869ec0, "opening_skip_playback"},
+    {"main", 0x86a140, "opening_skip_is_playing"},
+    {"main", 0x86a1a0, "opening_skip_is_playing_result"},
+    {"main", 0x86a240, "opening_skip_stop"},
+    {"main", 0x9b71cc, "opening_skip_skip_update"},
+    {"main", 0x953910, "opening_skip_movie_destroy"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 

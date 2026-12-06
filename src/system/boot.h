@@ -54,6 +54,7 @@ struct RunOptions {
     u32 frames = 1;          // --frames <n>: stop after n presents (exit 0, reason frames_done); --until first-present is --frames 1
     u32 frame_rate = 30;       // --frame-rate <hz> (or the settings' enhancement): the frame-rate enhancement, a whole number of Hz from 30 to 360; 30 is the game as it shipped; 0 (the settings' "Match display") is resolved by the window to frame_rate_exact before the run starts (graphics/frame_rate.h)
     double frame_rate_exact = 0;  // the exact display rate (143.98) that "Match display" resolved to: when above 0 it is the rate, and frame_rate is its rounding
+    bool skippable_opening = true;  // --skippable-opening on|off: the opening movie of a new file takes the game's skip prompt and Plus (system/opening_skip.h). Not an enhancement: on in ttyd always, and by default in a run; off is the game as it shipped (accuracy runs)
     TextSpeed text_speed = TextSpeed::Default;  // --text-speed default|fast|faster|instant (or the settings' enhancement): system/text_speed.h
     u32 anisotropic_filtering = 0;  // --anisotropic-filtering <0|2|4|8|16> (or the settings' enhancement): the anisotropic-filtering enhancement's level at the start; 0 is the game's own anisotropy everywhere (graphics/vk_draw.h, nvn_enums.h)
     std::vector<std::pair<u32, u32>> anisotropic_filtering_at;  // --anisotropic-filtering-at <present>:<level>[,...] (a test of the live change): after that present the level is set, as ttyd's play host sets it when the settings change

@@ -225,6 +225,7 @@ add_library(ttyd_core STATIC
     src/system/memory.cpp
     src/system/movie.cpp
     src/system/platform_config.cpp
+    src/system/opening_skip.cpp
     src/system/save_tree.cpp
     src/system/selftest.cpp
     src/system/settings.cpp

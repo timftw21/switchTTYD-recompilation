@@ -67,7 +67,7 @@ struct DecoderRecord {
 
 struct MovieStats {
     std::mutex lock;
-    u64 extractors = 0, extractor_packets = 0, decoders = 0;
+    u64 extractors = 0, extractors_destroyed = 0, extractor_packets = 0, decoders = 0;
     std::vector<DecoderRecord> finished;
     std::vector<struct DecoderState*> live;  // decoders that exist now (their records are read for the report)
     // Audio and video, as the game consumed them: when a video frame is taken, how much audio the game has already taken (in seconds of sound) against the frame's time.
@@ -355,7 +355,11 @@ void free_guest_object(Context& c, GuestObject* object, u32 entry) {
 }
 
 void extractor_destroy(Context& c, GuestObject* o) {
-    if (o->impl) delete reinterpret_cast<ExtractorState*>(o->impl);
+    if (o->impl) {
+        delete reinterpret_cast<ExtractorState*>(o->impl);
+        std::lock_guard lock(g_stats.lock);
+        ++g_stats.extractors_destroyed;
+    }
     o->impl = 0;
     (void)c;
 }
@@ -946,7 +950,7 @@ void movie_report(JsonWriter& json) {
     json.field("allocate", std::format("0x{:016x}", g_movie.allocate)).field("free", std::format("0x{:016x}", g_movie.release));
     json.field("reallocate", std::format("0x{:016x}", g_movie.reallocate)).field("user_data", std::format("0x{:016x}", g_movie.user_data));
     json.field("core_mask_set", g_movie.core_mask_set).field("core_mask", g_movie.core_mask);
-    json.field("extractors", g_stats.extractors).field("decoders", g_stats.decoders);
+    json.field("extractors", g_stats.extractors).field("extractors_destroyed", g_stats.extractors_destroyed).field("decoders", g_stats.decoders).field("decoders_destroyed", static_cast<u64>(g_stats.finished.size()));
     json.key("decoder_runs").begin_array();
     for (const DecoderRecord& r : g_stats.finished) {
         json.begin_object().field("kind", r.video ? "video" : "audio").field("type", r.type).field("packets_sent", r.packets).field("frames_decoded", r.frames).field("buffers_taken", r.frames_taken);

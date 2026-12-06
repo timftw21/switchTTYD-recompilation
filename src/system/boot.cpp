@@ -48,6 +48,7 @@
 #include "system/log.h"
 #include "system/selftest.h"
 #include "system/native.h"
+#include "system/opening_skip.h"
 #include "system/platform_config.h"
 #include "system/platform_state.h"
 #include "system/save_tree.h"
@@ -414,6 +415,7 @@ struct Ending {
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu).field("time_scale", g_run.options.time_scale_milli / 1000.0);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
     aspect_ratio_report(json);
+    opening_skip_report(json);
     // the text-speed enhancement (system/text_speed.h): the speed at the end and the characters the game revealed (each passes its patch point once)
     if (const u64 characters = patch_point_hits(patch_point_index("text_speed_character_cost")))
         json.key("text_speed").begin_object().field("speed", text_speed_name(text_speed_get())).field("characters_revealed", characters).end_object();
@@ -728,6 +730,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         // the text-speed enhancement (system/text_speed.h): its patch point's handler, before guest code runs; at Default it changes nothing
         text_speed_install();
         text_speed_set(options.text_speed);
+        opening_skip_install(options.skippable_opening);  // the skip prompt and button of the opening movie after a new file (system/opening_skip.h); off: no handler is installed
         aspect_ratio_install(options.aspect_ratio);  // the aspect-ratio enhancement's patch points (system/aspect_ratio.h), with the ratio the game starts in; at 16:9 they change nothing
         nvn.shader_guard = options.shader_guard;
         nvn.shader_guard_dir = paths.local / "shaders-guard";

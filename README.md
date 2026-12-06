@@ -129,6 +129,8 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Text speed:** fast, faster or instant.
 - **Advanced:** an on-screen statistics overlay, diagnostics, restoring every default, and **Restart game**, which also appears on any page where a setting that is read only at start has been changed.
 
+One behaviour differs from the Switch version and has no setting: the opening movie that plays after a new file on a fresh save shows the game's own skip prompt at the bottom right and ends when you press **+** (Enter, M or Start), where the Switch version offers no way to skip it.
+
 ## Controls
 
 Controllers use the Switch's button positions: the right face button is **A** and the bottom one is **B**.

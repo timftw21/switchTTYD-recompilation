@@ -20,6 +20,7 @@
 #include "cpu/patch_points.h"
 #include "graphics/nvn.h"
 #include "system/native.h"
+#include "system/opening_skip.h"
 
 namespace ttyd {
 
@@ -437,6 +438,8 @@ void ui_node(Context& c) {
                 break;
             }
     if (shift == 0.0f) return;
+    // The skip prompt of the opening movie stays at the 16:9 picture's right edge: the movie has black bars beyond it, drawn over the HUD (the prompt of a cutscene is anchored to the wide edge).
+    if (name_is(name, "Info_System_Key") && opening_skip_prompt_showing()) return;
     set_float(c.v[0], float_of(c.v[0][0]) + shift);
     g_changed[kUiNode].fetch_add(1, std::memory_order_relaxed);
 }

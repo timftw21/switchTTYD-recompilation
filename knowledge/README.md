@@ -664,8 +664,10 @@ Addresses are sdk offsets unless they name main.
     presents, and stops by name on (or counts) any later use.
   - `run --time-scale <x>` runs the guest's clock x times as fast (counter,
     sleeps, waits, vblank, audio, movie sync). Inputs keyed by present land
-    on the same scenes from about present 600. The opening movie cannot be
-    skipped by input, and at 4 most of its presents are late.
+    on the same scenes from about present 600. The opening movie of a new
+    file takes Plus (and the boot's short opening takes A) to end early
+    ("Opening skip", below; `run --skippable-opening off` is the game as it
+    shipped), and at 4 most of its presents are late.
   - `shader --check-enc` builds words from envytools' bit positions and
     compares the translation with models of each instruction's intent. It
     disagrees on forms the game does not use: `BAR.SYNC n` for n > 0 is read
@@ -1603,3 +1605,53 @@ Pipe entry and exit remain open. The shared pipe script changes actor position, 
   listed (the pictures after a switch are complete). The classification of the call sites is by reading each one's use of the result (a table of 40 sites out of 68): a converter missed would sit at
   0.75 of its place, one wrongly scaled at 1.33 (only the balloons and the message windows were seen). Models that are written once (a node matrix is rebuilt only when `ui::UI::Update` runs for
   a visible model) keep the ratio they were made at until their next update: `Fade` was seen being updated each time it is shown.
+
+## Opening skip (2026-12-05)
+
+- **What plays, and when (found by probing the script natives, not by reading scripts).** `opening.webm` (108.5 s, 3,256 pictures: the storybook with its narration) is played by one script, the
+  title script `evt_title` (`script/wld/fld/evt/evt_title`, run from the demo map `dmo_00`), through the native `mov::Playback(const string& webm, bool disable_audio)` (main 0x869ec0; the movie's name
+  is "opening"), polled every frame with `mov::IsPlaying()` (0x86a140) and ended with `mov::Stop()` (0x86a240). No other script calls `Playback` for it; `Playback` is also the ending's
+  (`aaa_00_Epilogue`), and the Tec monitors use the `Prepare`/`Start` family. Two entries, told apart by the title sequence (an int at +18856 of the game global, `GetTitleSeq`/`SetTitleSeq`,
+  natives 0x656650 and 0x656710): (1) **after a new file on a console with no save yet** (title sequence 0): logos, title, file select, File 1, then the movie from about present 985, an in-engine scene
+  of Peach in Rogueport, then the prologue's house, letter, map and boat. Nothing reads the controller during the movie (A pressed every 48 presents for 3,000 presents did nothing; `IsTrigA` is polled only
+  from 704 to 748, the file select), so it cannot be skipped. (2) **At boot when a save exists** (title sequence 1): the same movie as the short opening, before the title; the game's own loop
+  ends it on A (at any time; a white fade follows within about 30 presents, then the title), by some other read of the pad than `IsTrigA` (0 hits). A press of Plus or B does nothing there. With a save, a new file
+  (File 2 of the pinned save) shows no movie at all: the new-game routes of the earlier milestones (File 2 chosen with Right, A every 48 presents) never reach it: they run the boot opening, skipped by their first A at present 400, then the house.
+  An empty save directory reaches it (`run --save <empty folder>`, A every 48 presents from present 700). Idling at the title (3,400 presents, no input) plays no movie.
+- **The game's own skip prompt, `ui::hud::Skip`** (vtable 0xef5c30, size 464; slots: 0 destructor 0x9b6ca0, 1 deleting 0x9b6e10, 2 update 0x9b71cc, 3 0x9b6f94, 6 a `ret`). The HUD manager (global at
+  main + 0xf0c3d8 -> pointer; the Skip object is at +176) makes it once, in its create-everything function 0x6a35e8 (called from 0x3e3f4c), so it exists from boot (its update runs every frame from
+  present 228); the script native `CreateSkip` (0x9846f0) makes it again if it is missing and `DestroySkip` (0x984890) marks it dead (+32) and clears the pointer. Its constructor 0x9b6a94 finds the
+  layout row for `Info_System_Key` in the HUD's model table (the layout's name is the string at 0xcd7d2d). **It reads no button.** Slot 2 calls slot 3, which, once the layout has loaded (+64 is set),
+  hides the models (bit 2 of the flags at +104 of each model in the vector at +216, bit 1 of those at +400 and +408), then `ui::UI::Update` (0x2eafe8). `SkipOn` (script native 0x984510) calls 0x9b704c:
+  it clears those hide bits, plays the layout's animations `Info_System_Key_On` and `Info_System_Key_TypeS`, and sets the pane `Txt_Key` to the message `Info_Skip` (in `ui.msbt`: the Plus
+  button's glyph and "Skip"); `SkipOff` (0x9845e0) sets the bits again. The sheet is at (960, -505) of the canvas, bottom right (the aspect-ratio code moves it to the wide edge at 21:9).
+- **Who uses it: the game's event-skip framework, in script** (`script/wld/fld/helper/helper_evt_skip`, about 300 scripts carry its names: field events of most maps, the battle systems and the player's attacks,
+  `evt_gameover` (which also calls `CreateSkip`/`DestroySkip`), the ship events, the tou_* arena maps...). A skippable event calls `helper::evt_skip::StartSkipCtrl(...)` with callbacks and a `<event>_SkipFadeout`, `_SkipMain` and `_SkipAbort`
+  of its own; the framework (`run_ctrl`) shows the prompt with `ui::hud::SkipOn()`, polls **`hid::IsTrigPlus()` (main 0x8789d0): Plus, pressed, not held** (the top bit of the byte at +1016 of the controller
+  state, global at main + 0xf0c3e0; +1008 is the held byte read by `IsButtonPlus`, +1012 the repeat, +1020 the release), and on a press fades out, aborts the event's threads except the exempted ones,
+  stops the sound (`DoneSkip`, `StartSkipPoint`, `StopAfterSkip`), closes messages and runs the event's own `_SkipMain`, which puts the world where the event would have left it; then `SkipOff()`. I
+  did not run such an event (no route of mine passes one): this is from the natives' code and the scripts' strings. The prologue has none (the new-game route through 9,000 presents, with Plus pulsed
+  every 317 presents, called none of `IsTrigPlus`, `SkipOn`, `SkipOff`, `CreateSkip`, `DestroySkip`).
+- **What the opening got** (`src/system/opening_skip.{h,cpp}`; six patch points appended in cpu/patch_points.h; `run --skippable-opening on|off`, on by default in a run, always on in ttyd, no setting). With
+  the title sequence at 0 when `Playback("opening")` is entered (0x869ec0: x0 the std::string): `skip_update` (0x9b71cc, the Skip object's update, entry: x0 the object) runs every frame; once the object's
+  layout is loaded (+64) it shows the prompt with the method SkipOn calls (0x9b704c, through `guest_call`, the Context saved and put back), and reads Plus from the controller state as `IsTrigPlus` does (an
+  edge of the held byte counts too: the script's poll skips a frame in a dozen, and `IsTrigPlus` is true for one frame). The request is carried out at the script's next poll, `is_playing` (0x86a140, entry): the
+  prompt is hidden by the stores of `SkipOff`, and the game's own native `mov::Stop()` is called (nested in the poll: the same call the script makes about 150 frames after leaving the movie): its manager
+  unbinds every movie from its textures (0x953bc8) and destroys it (0x953910), which ends the decoders, the extractor, the event threads and the AudioOut. The poll then finds no movie, and the script's
+  wait loop ends and goes on: a white fade (the game's own, as after A at boot), the Rogueport scene, the script's `Stop()` 77 to 150 frames later (a no-op: the vector is empty). `is_playing_result`
+  (0x86a1a0, w19 the result), `stop` (0x86a240) and `movie_destroy` (0x953910) only keep the prompt and the report in step. **The script's loop never sees `IsPlaying` false at the natural end**: its
+  own timeline ends the movie (last poll at present 3,970 to 4,081 in four runs; the movie would end at about 4,240; the script's `Stop` destroys it at 4,116 to 4,228, 136 to 148 frames after the last poll) and crossfades to the Rogueport scene while the
+  decoders still run. So the prompt follows the polling (the longest gap between two polls in a movie is 22 frames; hidden after 36 unpolled frames, shown again if polling resumes). The boot's short
+  opening (title sequence 1) is not touched: it has its own skip, which destroys the movie at the scene change (`mov::Stop()` is not called there), and Plus would land in the Peach scene rather than at the title.
+  The 21:9 HUD shift of `Info_System_Key` (+320, M4) is skipped while the opening's prompt is up, since the movie's black bars (`pillarbox_movie`) would paint over the wide edge.
+- **Measured (an empty save folder, `--time-scale 3`; every number from the run reports).** Prompt up from present 985 (the layout is loaded at boot; the first update after Playback), through the
+  whole movie, 1 show, hidden 36 frames after the script's last poll; Plus at present 1003, 1503 (also held for 60), 3903: skips at 1004, 1504, 3904; each left 1 extractor made and destroyed and 2 decoders made
+  and destroyed (the movie report's new `extractors_destroyed` and `decoders_destroyed`; the natural run: the same), threads unchanged against a no-movie run (36, the same three `undefined` ones); the AudioOut's frames played at the skip and at the script's `Stop` differ by 0 to
+  819 frames over eight runs (48,000 a second: at most 17 ms): the sound ends with the skip; the scene after is the Rogueport square of the natural run (Peach enters, the same balloons), its
+  camera about a second apart. `--vk-validation core`: 0 errors, 0 warnings (39 info messages, loader and cache); `--lifetime-check count`: 0 stale slots, 0 uses of dead objects; 16:9 and 21:9 shown.
+  `--skippable-opening off` (nothing installed) or on without a Plus: the no-input boot at presents 60, 100 and 243 is byte for byte the baseline either way; the pinned-save new-game route reaches the same
+  scenes on and off; the option off ignores Plus and plays the movie out.
+- **Unsure / not done.** The game's own skippable events were not run, so what the prompt does around a press there (shown from the start of the event, as here, or after a first press; one press or two) is read from the
+  script's names and natives. Whether music or ambience that the script's timeline would have changed at the movie's end is the same after a skip was not compared (only the movie's own sound and the picture
+  were). The skip lands after the narration with the white fade rather than the natural crossfade. The poll-gap rule (36 frames) rests on a longest gap of 22 in every natural run (four). Plus is Enter, M or the
+  controller's Start by default (a rebound Plus follows); A is not accepted. The title-sequence test (0) is what tells a new file's opening from the boot's: a path that plays it with another value is left as shipped.

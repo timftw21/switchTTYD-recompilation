@@ -147,6 +147,9 @@ commands:
                                 game's present interval, 2); the pass that follows the render task is the step's update (every task of the main loop runs) when its planned
                                 flip is at or past the due time, else a render-only pass (only the render task runs), so a pass the machine cannot fit is the first thing
                                 dropped. Unpaced gameplay draws round(hz/30) passes per step outside movie playback. The report gives update and presentation rates and dropped slots
+               --skippable-opening on|off  the opening movie after a new file shows the game's skip prompt (ui::hud::Skip, bottom right) and ends when Plus is pressed (default on; off is the game as it
+                                shipped, which has no way to skip it: accuracy runs and the scripted inputs written for it). The report's opening_skip says what each opening movie of the run got
+                                (src/system/opening_skip.h)
                --text-speed default|fast|faster|instant  the text-speed enhancement (never in accuracy runs): message text appears 2x, 4x as fast, or a page at once
                                 (src/system/text_speed.h); default is the game as it shipped. The report's text_speed counts the characters revealed
                --resolution-scale <n>  the internal-resolution enhancement (never in accuracy runs): 1 (the game as it shipped), 2, 3 or 4 times the width and height of the screen-sized
@@ -617,6 +620,7 @@ int main(int argc, char** argv) {
             run_options.frame_rate = static_cast<u32>(hz);
         }
         else if (arg == "--interpolation" && (display(value) == "on" || display(value) == "off")) run_options.frame_interpolation = display(value) == "on";
+        else if (arg == "--skippable-opening" && (display(value) == "on" || display(value) == "off")) run_options.skippable_opening = display(value) == "on";
         else if (arg == "--aspect-ratio") {
             if (!aspect_ratio_parse(display(value), run_options.aspect_ratio)) {
                 std::print(stderr, "--aspect-ratio takes 16:9 (the game as it is) or 21:9 (got {})\n{}", display(value), kUsage);
