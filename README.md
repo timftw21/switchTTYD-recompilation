@@ -127,7 +127,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Anisotropic filtering:** 2× to 16×.
   - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; speech balloons and message windows follow the characters, the menu dimming covers the whole picture, and movies keep their 16:9 picture between black bars. The map name, the button hints and the other one-sided HUD keep to their screen edge (the status bar and the menus stay centred), the cutscene bars and the curtain wipes cover the whole picture (the curtain is stretched 4/3), and scroll lists and the pause menu's pages are right. Not seen at 21:9 yet: the iris fade and the battle transitions, and the battle display (placed by the same conversion), which has not been seen in a battle.
   - **Text speed:** fast, faster or instant.
-- **Advanced:** an on-screen statistics overlay, diagnostics, and restoring every default.
+- **Advanced:** an on-screen statistics overlay, diagnostics, restoring every default, and **Restart game**, which also appears on any page where a setting that is read only at start has been changed.
 
 ## Controls
 
