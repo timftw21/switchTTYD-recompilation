@@ -8,6 +8,9 @@
 //   ttyd --selftest-audio-game           the game's own audio renderer through that path, in one process (src/ui/audio_game_test.h)
 //   ttyd --selftest-ui                   the settings window through Dear ImGui's frame calls, with no renderer (src/ui/ui_selftest.h)
 //
+// Started from a terminal it prints there and the terminal waits for it; started from Explorer or a shortcut it has no console window, and its standard error goes to
+// data/local/reports/ttyd-stderr.txt (leave_own_console, resources/ttyd.manifest).
+//
 // Written for the first GPU session: building it is checked, running a window is not (the GPU is off limits until the driver has been reset). The run's report is written to
 // data/local/reports/run.json when the window closes or the game stops, as the headless run's is.
 
@@ -15,9 +18,16 @@
 #include <imgui.h>
 
 #include <cmath>
+#include <cstdio>
 #include <print>
 #include <string>
 #include <string_view>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
 
 #include "common/file.h"
 #include "common/json.h"
@@ -66,9 +76,47 @@ int run_audio_selftest(const fs::path& wav) {
     return code;
 }
 
+#ifdef _WIN32
+bool is_console(HANDLE handle) {
+    DWORD mode = 0;
+    return handle && handle != INVALID_HANDLE_VALUE && GetConsoleMode(handle, &mode);
+}
+
+// Points a standard stream at a file and the process's standard handle at the same file, so a direct write to the handle (GetStdHandle) lands there too.
+void reopen_standard(FILE* stream, DWORD which, const char* path, const char* mode) {
+    if (!std::freopen(path, mode, stream)) return;
+    if (stream != stdin) setvbuf(stream, nullptr, _IONBF, 0);
+    SetStdHandle(which, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream))));
+}
+
+// No console window unless a terminal started ttyd. ttyd is a console program, so a terminal (cmd, PowerShell, Windows Terminal, a script) waits for it and shows its output, and
+// a parent that redirects the output gets it, as before. Started from Explorer or a shortcut: on Windows 11 24H2 and later the manifest's consoleAllocationPolicy "detached"
+// (resources/ttyd.manifest) starts it without a console; on earlier Windows the console made for this process alone (no other process is attached to it: it is not a terminal's)
+// is let go at once, after a brief flash. Output that then has nowhere to go is kept: the standard error (the play: lines, errors) in data/local/reports/ttyd-stderr.txt, the
+// standard output (the run report, which run.json also holds) in NUL, so that neither writes through a stale console handle that a file opened later could reuse.
+void leave_own_console() {
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE), err = GetStdHandle(STD_ERROR_HANDLE), in = GetStdHandle(STD_INPUT_HANDLE);
+    const bool out_console = is_console(out), err_console = is_console(err), in_console = is_console(in);
+    DWORD processes[2] = {};
+    const bool own = GetConsoleWindow() != nullptr && GetConsoleProcessList(processes, 2) == 1;
+    if (own) FreeConsole();
+    auto nowhere = [&](HANDLE handle, bool was_console) { return !handle || handle == INVALID_HANDLE_VALUE || (own && was_console); };
+    if (nowhere(err, err_console)) {
+        std::error_code ignored;
+        fs::create_directories("data/local/reports", ignored);
+        reopen_standard(stderr, STD_ERROR_HANDLE, "data/local/reports/ttyd-stderr.txt", "w");
+    }
+    if (nowhere(out, out_console)) reopen_standard(stdout, STD_OUTPUT_HANDLE, "NUL", "w");
+    if (nowhere(in, in_console)) reopen_standard(stdin, STD_INPUT_HANDLE, "NUL", "r");
+}
+#else
+void leave_own_console() {}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    leave_own_console();
     bool selftest_audio = false, selftest_audio_game = false, selftest_ui = false;
     fs::path wav, settings_path = "data/user/settings.json", game_override, keys_override, script_path;  // --script: a test aid, not in the usage (play_host.h)
     for (int i = 1; i < argc; ++i) {

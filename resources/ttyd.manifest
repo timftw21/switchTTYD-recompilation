@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- ttyd.exe is a console program, so a terminal that starts it waits for it and shows what it prints. consoleAllocationPolicy "detached" (Windows 11 24H2, build 26100, and later;
+     earlier Windows ignore it) gives it no console window of its own when it is started from Explorer or a shortcut: it uses a console only when its parent has one. src/play.cpp
+     lets go of a console made for it alone on earlier Windows. -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>
+    </windowsSettings>
+  </application>
+</assembly>

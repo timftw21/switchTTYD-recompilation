@@ -289,7 +289,7 @@ if(WIN32)
     add_custom_command(TARGET ttyd POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/bin/SDL3.dll" "$<TARGET_FILE_DIR:ttyd>")
     # The project icon (resources/ttyd.svg is its source): the executable's first icon, which SDL also gives the window and the taskbar.
     enable_language(RC)
-    target_sources(ttyd PRIVATE resources/ttyd.rc)
+    target_sources(ttyd PRIVATE resources/ttyd.rc resources/ttyd.manifest)  # the manifest: no console window unless a terminal started it (resources/ttyd.manifest)
     set_property(SOURCE resources/ttyd.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ttyd.ico")  # the resource compiler's scan misses it
     target_include_directories(ttyd PRIVATE resources)
 endif()

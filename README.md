@@ -155,6 +155,8 @@ Game saves are in `data\user\save\` and settings in `data\user\settings.json`. *
 
 F9 and F10 each write a folder to `data\local\debug\` with a `summary.txt`. To report a rendering bug, point the mouse at the wrong pixel and press F9. To report a slowdown, press F10 while it happens. Then attach the folder's `summary.txt` to your issue. The captures can contain pieces of the game's data, so never attach anything else from them.
 
+Started from Explorer or a shortcut, `ttyd.exe` opens no terminal window and writes its log to `data\local\reports\ttyd-stderr.txt`. Started from a terminal, it prints the log there as before.
+
 ## Development and credits
 
 The game's code is translated ahead of time into native C++23 and compiled with Clang. There is no CPU emulator or interpreter at run time. Nintendo SDK and system calls are bound to native implementations. The NVN graphics API runs on Vulkan 1.3, with the game's Maxwell shaders translated to SPIR-V ahead of time.
