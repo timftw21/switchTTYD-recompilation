@@ -29,6 +29,12 @@ namespace ttyd {
 
 namespace {
 
+// Whether the game is silent: Mute, or Mute on focus loss while another window is in front.
+bool muted_for(const AudioSettings& audio, bool focused) { return audio.mute || (audio.mute_on_focus_loss && !focused); }
+
+// The mouse cursor hides over the window once the mouse has been still this long (no movement, button or wheel), and shows again when it moves.
+constexpr auto kCursorIdle = std::chrono::seconds(3);
+
 // How many times Restart game started this run's ttyd again in a row (TTYD_RESTARTS, which each restart passes on one higher): 0 for a ttyd the player started.
 u32 restarts_before() {
     const char* text = std::getenv("TTYD_RESTARTS");
@@ -174,6 +180,7 @@ bool PlayHostImpl::init_window(std::string& error) {
         for (int i = 0; i < count; ++i) open_gamepad(ids[i]);
         SDL_free(ids);
     }
+    focused_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;  // a window that opens behind another (the system may refuse it the focus) starts unfocused; the focus events follow
     return true;
 }
 
@@ -238,7 +245,7 @@ void PlayHostImpl::open_audio_for_game() {
     config.channels = static_cast<u32>(wanted >> 32);
     config.rate = static_cast<u32>(wanted & 0xFFFFFFFFu);
     config.volume = settings_.audio.volume;
-    config.mute = settings_.audio.mute;
+    config.mute = muted_for(settings_.audio, focused_);
     config.device = settings_.audio.device;
     std::string error;
     if (!audio_->open(config, error)) {
@@ -278,6 +285,12 @@ void PlayHostImpl::poll_events(bool& keep_running) {
     while (SDL_PollEvent(&event)) {
         ++events_;
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) keep_running = false;
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            focused_ = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+            if (audio_) audio_->set_mute(muted_for(settings_.audio, focused_));
+        }
+        if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL)
+            last_mouse_ = std::chrono::steady_clock::now();
         if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
             open_gamepad(event.gdevice.which);
         } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
@@ -464,6 +477,7 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
     if (verb == "capture" && words.size() >= 3 && ui_) return ui_->script_capture(words[2], words[1] == "gamepad") ? "waiting for a key for " + words[2] : "no binding for " + words[2];
     if (verb == "mark") {
         std::string out = words.size() > 1 ? words[1] : "";
+        out += std::format(" | focus {} | cursor {} | muted {}", focused_ ? "yes" : "no", display_ && display_->cursor_hidden() ? "hidden" : "shown", muted_for(settings_.audio, focused_) ? "yes" : "no");
         if (display_) {
             const DisplayStats d = display_->stats();
             out += std::format(" | window {} {}x{} {} | swapchains {} (out of date {}) presented {} dropped {}", (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) ? "fullscreen" : "windowed", d.width, d.height, d.present_mode,
@@ -487,6 +501,7 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
             if (field == "display.fullscreen" && flag(value, b)) s.display.fullscreen = b;
             else if (field == "display.vsync" && flag(value, b)) s.display.vsync = b;
             else if (field == "audio.mute" && flag(value, b)) s.audio.mute = b;
+            else if (field == "audio.mute_on_focus_loss" && flag(value, b)) s.audio.mute_on_focus_loss = b;
             else if (field == "display.scaling" && (value == "fit" || value == "integer" || value == "stretch")) s.display.scaling = value;
             else if (field == "display.filter" && (value == "linear" || value == "nearest")) s.display.filter = value;
             else if (field == "audio.volume") s.audio.volume = std::clamp(static_cast<float>(std::atof(value.c_str())), 0.0f, 1.0f);
@@ -529,7 +544,7 @@ void PlayHostImpl::apply_settings(const Settings& s) {
     if (display_) display_->set_config({s.display.scaling, s.display.filter, s.display.vsync});
     if (audio_) {
         audio_->set_volume(s.audio.volume);
-        audio_->set_mute(s.audio.mute);
+        audio_->set_mute(muted_for(s.audio, focused_));
     }
     aspect_ratio_set(enhancement_aspect_ratio(s));  // so does the aspect ratio (16:9, the game's own, while the Original switch is on): the game applies it at its next apply task, a few presents later
     text_speed_set(enhancement_text_speed(s));  // the text-speed enhancement applies at once (Default while the Original switch is on)
@@ -573,6 +588,7 @@ bool PlayHostImpl::pump() {
     if (ui_ && ui_->take_restart()) restart_.store(true, std::memory_order_release);
     if (restart_.load(std::memory_order_acquire)) return false;  // the run ends as a closed window does (stopping saves the settings), then exiting starts ttyd again
     const auto now = std::chrono::steady_clock::now();
+    if (display_) display_->set_cursor_hidden(now - last_mouse_ >= kCursorIdle);
     if (dirty_ && now - last_save_ >= std::chrono::milliseconds(500)) {
         if (!settings_save(settings_path_, settings_)) std::println(stderr, "play: the settings could not be saved to {}", display(settings_path_));
         dirty_ = false;

@@ -80,6 +80,9 @@ public:
     void set_config(const DisplayConfig& config);  // any thread: the next pass uses it
     void push_event(const SDL_Event& event);        // the main thread: the thread's ImGui sees it
     void set_overlay_active(bool active) { overlay_active_.store(active, std::memory_order_relaxed); }
+    // Any thread: hides the mouse cursor over the window (the host, after a few still seconds): the overlay's ImGui then asks its SDL backend for no cursor, as it sets the cursor each pass.
+    void set_cursor_hidden(bool hidden) { cursor_hidden_.store(hidden, std::memory_order_relaxed); }
+    bool cursor_hidden() const { return cursor_hidden_.load(std::memory_order_relaxed); }
     DisplayStats stats() const;
     // Where the game's picture was drawn in the swap chain by the last pass (x, y, width, height in pixels); false before the first.
     bool picture_rect(s32 out[4]) const;
@@ -156,6 +159,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> finished_{true};  // the thread has left run()
     std::atomic<bool> overlay_active_{false};
+    std::atomic<bool> cursor_hidden_{false};
 
     mutable std::mutex stats_lock_;
     DisplayStats stats_;

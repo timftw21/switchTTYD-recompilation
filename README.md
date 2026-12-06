@@ -119,7 +119,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
 - **Game Files:** where your NSPs and keys are.
 - **Display:** fullscreen, vertical sync, window size, scaling and filtering.
 - **Console:** docked or handheld mode, and the game's language.
-- **Audio:** volume, mute and the output device.
+- **Audio:** volume, mute, mute on focus loss (silent while another window is in front) and the output device.
 - **Controls:** rebind keys, controller buttons and stick directions.
 - **Enhancements:** off by default, and all of them stay off while **Original** is on.
   - **Frame rate:** 60, 120, 144, 165 or 240 Hz, or Match display. The game still runs 30 steps a second, and the frames between steps are interpolated.

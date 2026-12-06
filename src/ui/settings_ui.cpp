@@ -714,6 +714,7 @@ void SettingsUi::page_audio() {
     AudioSettings& a = working_.audio;
     row_volume("volume", "Volume", "The game's volume. Left and Right change it in steps of 5%; the mouse can drag it.", a.volume);
     row_toggle("mute", "Mute", "Silences the game without changing the volume.", a.mute);
+    row_toggle("mute_focus", "Mute on focus loss", "Silences the game while another window is in front of it, and brings the sound back when you return to the game.", a.mute_on_focus_loss);
     int device = 0;
     for (size_t i = 0; i < devices_.size(); ++i)
         if (devices_[i] == a.device) device = static_cast<int>(i) + 1;

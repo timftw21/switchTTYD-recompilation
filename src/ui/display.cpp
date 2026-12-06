@@ -619,6 +619,7 @@ void Display::pass(bool new_frame, bool may_skip) {
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
     if (overlay_) overlay_();
+    if (cursor_hidden_.load(std::memory_order_relaxed)) ImGui::SetMouseCursor(ImGuiMouseCursor_None);  // after the overlay, whose widgets set the cursor they want: the backend hides it at the next pass
     ImGui::Render();
 
     Slot& slot = slots_[slot_next_];

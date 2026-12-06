@@ -7,6 +7,7 @@
 //   audio thread (SDL's): audio_output.cpp's callback, fed by the ring the SDK renderer's thread fills
 //
 // Keys: F1 or the gamepad's Guide button opens and closes the settings window; while it is open the game's controller is released. Closing the window ends the run.
+// The mouse cursor hides over the window after 3 still seconds and shows when the mouse moves; with Mute on focus loss the game is silent while another window is in front.
 // Debugging (written to data/local/debug, the progress shown bottom left): F9 captures the next frame whole (graphics/vk_framecap.h; the pixel under the mouse is followed through
 // it), Shift+F9 also keeps a preview of what each command changed; F10 starts a 5-second performance capture (diagnostics/perf.h) and ends it early when pressed again.
 
@@ -108,6 +109,8 @@ private:
     HostInput last_input_;
     bool controller_sent_ = false;
     bool docked_ = true;
+    bool focused_ = true;  // the window has the keyboard focus (SDL's focus events): Mute on focus loss silences the game while it does not
+    std::chrono::steady_clock::time_point last_mouse_ = std::chrono::steady_clock::now();  // the mouse's last movement, button or wheel: the cursor hides after a few still seconds
 
     struct ScriptStep {
         double at = 0;

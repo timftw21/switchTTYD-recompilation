@@ -3,7 +3,7 @@
 // tests. Plain C++, no SDL and no Dear ImGui; the headless tool and the self-test use it as it is.
 //
 // What it holds: where the game files and keys are, the display (window size, fullscreen, vsync, scaling and filter), the console's mode (docked or handheld) and language, the audio
-// (volume, mute, device), the remapped controls (a binding list for the keyboard and one for the gamepad, in the names of input.h), the enhancements behind one Original switch
+// (volume, mute, mute on focus loss, device), the remapped controls (a binding list for the keyboard and one for the gamepad, in the names of input.h), the enhancements behind one Original switch
 // (all off by default: the frame rate is the first) and the advanced diagnostics.
 //
 // Rules the file follows (settings_load):
@@ -57,6 +57,7 @@ struct PlatformSettings {
 struct AudioSettings {
     float volume = 1.0f;  // 0 to 1
     bool mute = false;
+    bool mute_on_focus_loss = false;  // silences the game while its window is not the focused one (another window is in front), and brings it back on return
     std::string device;   // a playback device's name; empty: the default
 };
 

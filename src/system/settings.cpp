@@ -98,7 +98,7 @@ TextSpeed enhancement_text_speed(const Settings& settings) {
 bool Settings::operator==(const Settings& o) const {
     return game.game_dir == o.game.game_dir && game.keys_dir == o.game.keys_dir && display.window_width == o.display.window_width && display.window_height == o.display.window_height &&
            display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
-           platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.device == o.audio.device &&
+           platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.mute_on_focus_loss == o.audio.mute_on_focus_loss && audio.device == o.audio.device &&
            input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed && enhancements.resolution_scale == o.enhancements.resolution_scale && enhancements.anisotropic_filtering == o.enhancements.anisotropic_filtering && enhancements.aspect_ratio == o.enhancements.aspect_ratio &&
            advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
 }
@@ -243,7 +243,7 @@ std::string settings_to_json(const Settings& s) {
     json.key("display").begin_object().field("window_width", s.display.window_width).field("window_height", s.display.window_height).field("fullscreen", s.display.fullscreen);
     json.field("vsync", s.display.vsync).field("scaling", s.display.scaling).field("filter", s.display.filter).end_object();
     json.key("platform").begin_object().field("docked", s.platform.docked).field("language", s.platform.language).end_object();
-    json.key("audio").begin_object().field("volume", std::round(static_cast<double>(s.audio.volume) * 100.0) / 100.0).field("mute", s.audio.mute).field("device", s.audio.device).end_object();
+    json.key("audio").begin_object().field("volume", std::round(static_cast<double>(s.audio.volume) * 100.0) / 100.0).field("mute", s.audio.mute).field("mute_on_focus_loss", s.audio.mute_on_focus_loss).field("device", s.audio.device).end_object();
     auto write_list = [&](const char* name, const std::vector<BindingEntry>& list) {
         json.key(name).begin_array();
         for (const BindingEntry& b : list) json.begin_object().field("source", b.source).field("target", b.target).end_object();
@@ -374,6 +374,7 @@ bool settings_from_json(std::string_view text, u32 supported_languages, Settings
         Reader r{notes, "audio"};
         r.real(*o, "volume", s.audio.volume);
         r.boolean(*o, "mute", s.audio.mute);
+        r.boolean(*o, "mute_on_focus_loss", s.audio.mute_on_focus_loss);
         r.text(*o, "device", s.audio.device);
         r.unknown(*o);
     }
@@ -488,7 +489,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
     // defaults
     check("settings: the defaults are docked, en-US, windowed 1280x720 with vsync, full volume, the Original switch on and no enhancement on",
           defaults.platform.docked && defaults.platform.language == "en-US" && defaults.display.window_width == 1280 && defaults.display.window_height == 720 && !defaults.display.fullscreen &&
-              defaults.display.vsync && defaults.audio.volume == 1.0f && !defaults.audio.mute && defaults.enhancements.original && defaults.enhancements.enabled.empty() && enhancement_names().empty() &&
+              defaults.display.vsync && defaults.audio.volume == 1.0f && !defaults.audio.mute && !defaults.audio.mute_on_focus_loss && defaults.enhancements.original && defaults.enhancements.enabled.empty() && enhancement_names().empty() &&
               defaults.enhancements.frame_rate == 30 && enhancement_frame_rate(defaults) == 30 && !enhancement_enabled(defaults, "anything") && !defaults.advanced.show_overlay && !defaults.advanced.vk_validation && defaults.advanced.robust_images);
     check("settings: the default controls are input.h's keyboard and gamepad lists", defaults.input.is_default() && defaults.input.keyboard.size() == default_keyboard_bindings().size() && defaults.input.gamepad.size() == default_gamepad_bindings().size());
     check("settings: a game without en-US starts in its first language", settings_defaults(kJapaneseOnly).platform.language == "ja");
@@ -511,7 +512,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.game.keys_dir = "D:/keys";
         s.display = {1920, 1080, true, false, "integer", "nearest"};
         s.platform = {false, "ja"};
-        s.audio = {0.35f, true, "Speakers (Realtek)"};
+        s.audio = {0.35f, true, true, "Speakers (Realtek)"};
         s.input.keyboard.push_back({"key:P", "A"});
         s.input.gamepad.erase(s.input.gamepad.begin());
         s.enhancements.original = false;
@@ -533,7 +534,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
     // bad input never throws and always falls back to the field's default with a note that names it
     {
         const char* bad = R"({"display":{"window_width":-5,"window_height":"tall","fullscreen":3,"scaling":"zoom","filter":"cubic","vsync":false},
-            "audio":{"volume":7,"mute":"yes","device":5},"platform":{"language":"xx","docked":false},
+            "audio":{"volume":7,"mute":"yes","mute_on_focus_loss":2,"device":5},"platform":{"language":"xx","docked":false},
             "input":{"keyboard":[{"source":"key:W","target":"nonsense"},{"source":"pad:zzz","target":"A"},{"source":"key:P","target":"A"},{"source":"key:P","target":"A"},{"x":1}],"gamepad":"none"},
             "enhancements":{"original":false,"enabled":{"nothing_yet":true},"frame_rate":45},"advanced":{"show_overlay":1,"extra":true},"game":[],"bogus":1})";
         Settings s;
@@ -541,11 +542,11 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         const bool parsed = settings_from_json(bad, kAll, s, notes);
         check("settings: out-of-range and wrong-type values fall back to their defaults and say so, and the valid ones next to them are kept",
               parsed && s.display.window_width == 1280 && s.display.window_height == 720 && !s.display.fullscreen && s.display.scaling == "fit" && s.display.filter == "linear" && !s.display.vsync &&
-                  s.audio.volume == 1.0f && !s.audio.mute && s.audio.device.empty() && s.platform.language == "en-US" && !s.platform.docked && !s.enhancements.original && s.enhancements.enabled.empty() && s.enhancements.frame_rate == 30 &&
+                  s.audio.volume == 1.0f && !s.audio.mute && !s.audio.mute_on_focus_loss && s.audio.device.empty() && s.platform.language == "en-US" && !s.platform.docked && !s.enhancements.original && s.enhancements.enabled.empty() && s.enhancements.frame_rate == 30 &&
                   !s.advanced.show_overlay);
         check("settings: each of them has a note naming the field",
               has_note(notes, "display.window_width") && has_note(notes, "display.window_height") && has_note(notes, "display.fullscreen") && has_note(notes, "display.scaling") && has_note(notes, "display.filter") &&
-                  has_note(notes, "audio.volume") && has_note(notes, "audio.mute") && has_note(notes, "audio.device") && has_note(notes, "platform.language") && has_note(notes, "input.keyboard") &&
+                  has_note(notes, "audio.volume") && has_note(notes, "audio.mute") && has_note(notes, "audio.mute_on_focus_loss") && has_note(notes, "audio.device") && has_note(notes, "platform.language") && has_note(notes, "input.keyboard") &&
                   has_note(notes, "input.gamepad") && has_note(notes, "enhancements.enabled.nothing_yet") && has_note(notes, "enhancements.frame_rate") && has_note(notes, "advanced.show_overlay") && has_note(notes, "advanced.extra") && has_note(notes, "game") &&
                   has_note(notes, "bogus"));
         check("settings: of a remapped list the bad bindings are dropped and the good one stays (once)",
