@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "common/bytes.h"
@@ -28,6 +29,7 @@ struct VkTexData;
 struct VkQueueData;
 struct VkFlipRing;  // vk_queue.h: the images a window's flips are made of with the frame-rate enhancement
 struct ShaderRow;
+struct NvnBuffer;
 
 // The object kinds the report counts.
 enum class NvnKind : u8 { Device, Queue, MemoryPool, Buffer, Texture, TexturePool, Sampler, SamplerPool, Program, Sync, Event, Window, CommandBuffer, Count };
@@ -57,6 +59,8 @@ struct NvnPool : NvnHeader {
     // `vk` once vk_pool_data has found it complete (made, its contents in place): what a command's lookup reads without taking vk_resources.cpp's lock. Stored under the lock, cleared by
     // vk_pool_destroy; null before a command first uses the pool.
     std::atomic<VkPoolData*> vk_ready{nullptr};
+    std::mutex pose_lock;
+    std::unordered_map<u64, NvnBuffer*> pose_buffers;  // live shape and skeleton uploads by pool offset
 };
 
 struct ShapePose {
@@ -68,9 +72,13 @@ struct NvnBuffer : NvnHeader {
     NvnPool* pool = nullptr;
     u64 offset = 0, size = 0;
     std::atomic<u64> decal_owner{0};  // source record of the decal uploaded into this buffer
+    bool shape_uniform = false;
     u64 pose_step = 0;
     bool has_previous_pose = false;
     ShapePose pose;
+    u32 palette_owner = 0;  // creation ID of this skeleton's first buffer
+    u64 palette_bytes = 0, palette_step = 0;
+    std::vector<u32> previous_palette;
     std::vector<u32> visible_instances;  // source ordinals in this compacted batch
 };
 

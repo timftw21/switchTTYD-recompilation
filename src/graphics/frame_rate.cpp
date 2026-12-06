@@ -339,12 +339,6 @@ void frame_rate_install(double hz, bool interpolate, bool paced) {
     if (base) dispatch_set_site_hook(base + kMainLoopTaskCall, &scheduler_task);
 }
 
-u64 frame_rate_palette_skeleton(const Context& c) {
-    // The model binder takes its double-buffered skinning palette from the
-    // skeleton at model+1592. Only the recording thread reads that object.
-    return g_palette_main && c.x[30] - g_palette_main == 0x2669c0 ? ld<u64>(c.x[20] + 1592) : 0;
-}
-
 u64 frame_rate_decal_upload_owner(const Context& c) {
     // The writer walks the source model's 0xe0-byte decal records in x22.
     // Only visible records get a slot. BufferMap returns that slot's storage.
@@ -352,13 +346,52 @@ u64 frame_rate_decal_upload_owner(const Context& c) {
 }
 
 void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer) {
-    if (c.x[30] - g_uniform_main == 0x389588) {
+    // The skeleton writer at main 0x1fc244 maps its selected slot before
+    // writing the new matrices. This is also the last chance to read a pose
+    // the game is about to replace in-place.
+    if (g_palette_main && c.x[30] - g_palette_main == 0x1fc27c) {
+        const u64 skeleton = c.x[19], records = ld<u64>(skeleton + 64), resource = ld<u64>(skeleton);
+        const u32 slots = ld<u8>(skeleton + 10), selected = static_cast<u32>(c.x[20]);
+        const u64 bytes = ld<u64>(skeleton + 72);
+        if (!records || !resource || selected >= slots || !bytes || bytes > buffer.size ||
+            bytes != 48u * (ld<u16>(resource + 58) + ld<u16>(resource + 60))) return;
+        const auto slot_at = [&](u32 index) {
+            const u64 storage = ld<u64>(records + 0x48 * u64{index} + 8);
+            return storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
+        };
+        const auto* first = slot_at(0);
+        if (!first || slot_at(selected) != &buffer || !buffer.pool->cpu_visible || buffer.pool->virtual_pool) return;
+        const u64 step = frame_rate_step_number();
+        const std::lock_guard lock(buffer.pool->pose_lock);
+        if (buffer.palette_step != step || buffer.palette_owner != first->id || buffer.palette_bytes != bytes) {
+            const bool reused = buffer.palette_owner == first->id && buffer.palette_step + 1 == step;
+            const auto* previous = reused ? &buffer : slot_at(selected ? selected - 1 : slots - 1);
+            buffer.previous_palette.clear();
+            if (frame_rate_interpolating() && previous && previous->palette_owner == first->id &&
+                previous->palette_bytes == bytes && previous->palette_step + 1 == step) {
+                const auto* words = reinterpret_cast<const u32*>(previous->pool->memory + previous->offset);
+                buffer.previous_palette.assign(words, words + bytes / sizeof(u32));
+            }
+            buffer.palette_step = step;
+            buffer.palette_bytes = bytes;
+            buffer.palette_owner = first->id;
+            buffer.pool->pose_buffers[buffer.offset] = &buffer;
+        }
+        return;
+    }
+    if (g_uniform_main && c.x[30] - g_uniform_main == 0x389588) {
         buffer.visible_instances.clear();
         buffer.visible_instances.reserve(512);
         g_instance_buffer = &buffer;
         return;
     }
-    if (c.x[30] - g_uniform_main != 0x1f5d10) return;
+    if (!g_palette_main || c.x[30] - g_palette_main != 0x1f5d10) return;
+    if (!buffer.shape_uniform && buffer.size >= 0x100) {
+        const std::lock_guard lock(buffer.pool->pose_lock);
+        buffer.shape_uniform = true;
+        buffer.pool->pose_buffers[buffer.offset] = &buffer;
+    }
+    if (!g_uniform_main) return;
     // ShapeObj::CalcBlock writes the first three rows of x21, transposed,
     // into the selected record. The model alternates its two slots at 0x265570.
     const u64 shape = c.x[19], records = ld<u64>(shape + 0x20), selected = c.x[20];
@@ -461,13 +494,18 @@ double frame_rate_step_slots() { return g_step_slots.load(std::memory_order_rela
 double frame_rate_display_period_ns() { return g_paced.load(std::memory_order_relaxed) && frame_rate_on() ? nvn_display_slot_seconds() * 1e9 : 1.0; }
 double frame_rate_step_period_ns() { return frame_rate_step_slots() * frame_rate_display_period_ns(); }
 
-double frame_rate_step_fraction() {
-    if (frame_rate_movie_interpolation_epoch()) {
-        const double elapsed = double(guest_cntpct()) - double(g_movie_interpolation_anchor.load(std::memory_order_relaxed));
+double frame_rate_step_fraction_at(double sample, bool movie_clock) {
+    if (movie_clock) {
+        const double elapsed = sample - double(g_movie_interpolation_anchor.load(std::memory_order_relaxed));
         return std::clamp(elapsed / double(g_movie_interpolation_period.load(std::memory_order_relaxed)), 0.0, 1.0);
     }
-    const double elapsed = double(frame_rate_pass_expected_slot()) - g_update_anchor.load(std::memory_order_relaxed) + 1.0;
+    const double elapsed = sample - g_update_anchor.load(std::memory_order_relaxed) + 1.0;
     return std::clamp(elapsed / frame_rate_step_slots(), 0.0, 1.0);
+}
+
+double frame_rate_step_fraction() {
+    const bool movie = frame_rate_movie_interpolation_epoch() != 0;
+    return frame_rate_step_fraction_at(movie ? double(guest_cntpct()) : double(frame_rate_pass_expected_slot()), movie);
 }
 
 u64 frame_rate_movie_interpolation_epoch() { return g_movie_interpolation_epoch.load(std::memory_order_acquire); }

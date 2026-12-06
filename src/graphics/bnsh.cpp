@@ -59,6 +59,7 @@ BnshInfo bnsh_parse(const u8* bnsh, u64 size) {
             BnshStage s;
             s.variation = v;
             s.slot = slot;
+            s.program_offset = program;
             s.stage_offset = stage;
             s.control_offset = load<u64>(bnsh + stage + 8);
             s.code_offset = load<u64>(bnsh + stage + 0x10);

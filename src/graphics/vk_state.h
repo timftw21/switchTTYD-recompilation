@@ -39,7 +39,6 @@ struct StageBinding {
     u64 model_owner = 0;      // model part or decal that supplied this stage's c10
     ShapePose shape_pose;
     bool has_shape_pose = false;
-    u64 palette_owner = 0;    // creation IDs of vertex c8's two rotating palette buffers
     struct BatchBinding {
         u64 owner = 0;
         std::vector<u32> instances;

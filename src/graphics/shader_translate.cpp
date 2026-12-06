@@ -204,6 +204,10 @@ u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
         c2_static_ids.insert(word);  // a handle the runtime wrote at this offset and checked (the bounds hardening trusts it)
         c2_static_offsets[word] = byte_offset;  // where it was read (TranslateOptions::unsigned_textures names slots by offset)
     }
+    if (options.particle.bank && bank == options.particle.bank && byte_offset == 4 * kParticleTimeWord) {
+        const u32 rewind = render_param(kParticleRewindPush);
+        return sel(ine(rewind, c0), f_to_bits(fsub(bits_to_f(word), bits_to_f(rewind))), word);
+    }
     return word;
 }
 
@@ -330,6 +334,19 @@ u32 Tx::io_var(std::map<u32, Io>& table, u32 location, bool input, bool flat, bo
 
 // ALD [address]: one 32-bit word of an attribute (vertex stage inputs, and the system values both stages read).
 u32 Tx::input_component(u32 address) {
+    const u32 current = native_input_component(address);
+    const auto& particle = options.particle;
+    const u32 position = 0x80 + 16 * particle.position;
+    if (particle.bank && address >= position && address < position + 12) {
+        const u32 delta = native_input_component(0x80 + 16 * particle.delta + address - position);
+        const u32 rewind = render_param(kParticleRewindPush);
+        const u32 sampled = fsub(bits_to_f(current), fmul(bits_to_f(delta), bits_to_f(rewind)));
+        return sel(ine(rewind, c0), f_to_bits(sampled), current);
+    }
+    return current;
+}
+
+u32 Tx::native_input_component(u32 address) {
     const Attr a = classify_attribute(address);
     ShaderInterface& iface = result.iface;
     switch (a.kind) {
@@ -606,7 +623,7 @@ u32 Tx::render_param(u32 index) {
     if (!render_params) {
         // The block covers words 0 to 10: the alpha test (0, 1), the render target height and y flip (2, 3), the resolution scale of the run and of the pass (6, 7), the hang guard's buffer
         // address (8, 9: only with the hang guard) and the sub-dispatch offset (10). Words 4 and 5 (the draw's base vertex and instance) and the tessellation levels are read by no module.
-        const u32 words = options.vertex_animation ? kVatWeightPush + 1 : 11;
+        const u32 words = options.particle.bank ? kParticleRewindPush + 1 : options.vertex_animation ? kVatWeightPush + 1 : 11;
         const u32 block = m.type_struct(std::vector<u32>(words, t_u32));
         m.decorate(block, spv::Decoration::Block);
         for (u32 i = 0; i < words; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});

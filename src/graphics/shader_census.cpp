@@ -674,6 +674,7 @@ void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(c
         b.bnsh = v.bnsh;
         b.bnsh_size = v.bnsh_size;
         b.record_offset = v.stage.stage_offset;
+        b.program_offset = v.stage.program_offset;
         b.variation = v.stage.variation;
         visit(b);
         return true;

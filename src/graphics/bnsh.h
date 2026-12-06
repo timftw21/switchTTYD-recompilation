@@ -27,6 +27,7 @@ const char* bnsh_slot_name(u32 slot);       // "vertex", "tess_control", "tess_e
 struct BnshStage {
     u32 variation = 0;
     u32 slot = 0;
+    u64 program_offset = 0;
     u64 stage_offset = 0;    // the stage record itself
     u64 control_offset = 0;
     u64 code_offset = 0;

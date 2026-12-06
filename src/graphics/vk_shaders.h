@@ -32,6 +32,7 @@ struct ShaderRow {
     // with it makes the global arrays hold the whole texture and sampler pools (vk_draw.cpp bind_pools). Recorded during offline translation.
     bool bindless = false;
     bool vertex_animation = false;
+    ParticleShaderInputs particle;
     u32 input_locations = 0;   // vertex: bit n is generic attribute n read by the stage
     u32 depth_compare_slots = 0;
     std::string module_hash;

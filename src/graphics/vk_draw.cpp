@@ -336,6 +336,7 @@ struct VertexInputEntry {
 struct PaletteAnchor {
     u64 owner, address;
     size_t first_word, word_count;
+    bool has_previous = false;
     bool ambiguous = false;
     const SlotData* copied_slot = nullptr;
     u64 copied_generation = 0, copied_offset = 0;
@@ -1564,11 +1565,35 @@ const StagePlan& stage_plan(const ShaderRow& row, u32 nvn_stage, bool compute, c
     return *plan;
 }
 
+// Rigid shapes and weighted meshes share vertex shaders. A rigid draw can
+// inherit another model's c8 but selects its own c10 transform exclusively.
+// Read the same influence count as the shader, from a native shape upload.
+bool uses_rigid_shape(const StageBinding& binding) {
+    const BufferRange& shape = binding.uniform[7];  // vertex c10
+    if (!shape.bound || shape.size != 0x100 || !binding.shader || !(binding.shader->banks & (1u << 10))) return false;
+    NvnPool* pool = nvn_pool_at_gpu(shape.address);
+    if (!pool || !pool->cpu_visible || pool->virtual_pool) return false;
+    const u64 offset = shape.address - pool->gpu_base;
+    const std::lock_guard lock(pool->pose_lock);
+    const auto it = pool->pose_buffers.find(offset);
+    if (it == pool->pose_buffers.end() || !it->second->shape_uniform) return false;
+    u32 influences;
+    std::memcpy(&influences, reinterpret_cast<const void*>(pool->memory + offset + 48), sizeof influences);
+    return influences == 0;
+}
+
 // The native renderer submits a previously recorded skeleton slot on update
 // passes. An extra pass can already pick up the next slot. Keep the same raw
 // endpoint through this step while that slot and its contents remain valid.
-PaletteAnchor* select_palette_anchor(VkQueueData& q, u64 owner, u64& address, const VkBufferRange& range, size_t bytes) {
-    if (!range.pool->host_visible || !range.pool->pool || bytes % sizeof(u32)) return nullptr;
+PaletteAnchor* select_palette_anchor(VkQueueData& q, const StageBinding& binding, u64 view_key, u64 address, const VkBufferRange& range, size_t bytes) {
+    NvnPool* pool = range.pool->pool;
+    if (!range.pool->host_visible || !pool || uses_rigid_shape(binding)) return nullptr;
+    const std::lock_guard lock(pool->pose_lock);
+    const auto upload = pool->pose_buffers.find(range.offset);
+    if (upload == pool->pose_buffers.end() || upload->second->palette_bytes != bytes) return nullptr;
+    const NvnBuffer& buffer = *upload->second;
+    InterpHash consumer{view_key};
+    consumer.add(buffer.palette_owner);
     QueueDraw& queue = queue_draw(q);
     const u64 step = frame_rate_step_number();
     if (queue.palette_step != step) {
@@ -1576,27 +1601,27 @@ PaletteAnchor* select_palette_anchor(VkQueueData& q, u64 owner, u64& address, co
         queue.palette_anchors.clear();
         queue.palette_words.clear();
     }
-    auto found = std::find_if(queue.palette_anchors.begin(), queue.palette_anchors.end(), [&](const PaletteAnchor& a) { return a.owner == owner; });
+    auto first = std::find_if(queue.palette_anchors.begin(), queue.palette_anchors.end(), [&](const PaletteAnchor& a) { return a.owner == consumer.value; });
     const size_t words = bytes / sizeof(u32);
-    const auto* source = reinterpret_cast<const u32*>(range.pool->pool->memory + range.offset);
-    if (frame_rate_pass_index() == 0) {
-        if (found == queue.palette_anchors.end()) {
-            queue.palette_anchors.push_back({owner, address, queue.palette_words.size(), words});
-            queue.palette_words.insert(queue.palette_words.end(), source, source + words);
-        } else if (found->address != address || found->word_count != words || std::memcmp(&queue.palette_words[found->first_word], source, bytes)) {
-            found->ambiguous = true;
-        }
-        return nullptr;
+    const auto* source = reinterpret_cast<const u32*>(pool->memory + range.offset);
+    if (first != queue.palette_anchors.end()) {
+        if (frame_rate_pass_index() && !first->ambiguous && first->word_count == words) return &*first;
+        const auto match = std::find_if(first, queue.palette_anchors.end(), [&](const PaletteAnchor& a) {
+            return a.owner == consumer.value && a.address == address && a.word_count == words &&
+                   !std::memcmp(queue.palette_words.data() + a.first_word, source, bytes);
+        });
+        if (match != queue.palette_anchors.end()) return &*match;
+        first->ambiguous = true;
     }
-    if (found == queue.palette_anchors.end() || found->ambiguous || found->word_count != words) return nullptr;
-    if (found->address == address && !std::memcmp(source, &queue.palette_words[found->first_word], bytes)) return nullptr;
-    address = found->address;
-    return &*found;
+    const bool has_previous = step - buffer.palette_step <= 1 && buffer.previous_palette.size() == words;
+    queue.palette_anchors.push_back({consumer.value, address, queue.palette_words.size(), words, has_previous});
+    queue.palette_words.insert(queue.palette_words.end(), source, source + words);
+    if (has_previous) queue.palette_words.insert(queue.palette_words.end(), buffer.previous_palette.begin(), buffer.previous_palette.end());
+    return &queue.palette_anchors.back();
 }
 
-// A slot held for an extra render can become writable by the next game update
-// while the GPU is still using that render's descriptors. Retain one snapshot in
-// the submission's ring when interpolation did not already make its own copy.
+// Even an exact endpoint in the same native slot can be overwritten while the
+// GPU is still reading it. Keep one copy per submission until its fence signals.
 bool copy_palette_anchor(PaletteAnchor& anchor, const u32* words, SlotData& slot, u64 alignment, VkDescriptorBufferInfo& info) {
     const u64 bytes = anchor.word_count * sizeof(u32);
     if (anchor.copied_slot != &slot || anchor.copied_generation != slot.generation) {
@@ -1607,7 +1632,7 @@ bool copy_palette_anchor(PaletteAnchor& anchor, const u32* words, SlotData& slot
         }
         std::memcpy(slot.ring_mapped + offset, words, bytes);
         slot.ring_used = (offset + bytes + alignment - 1) & ~(alignment - 1);
-        vmaFlushAllocation(vk().vma, slot.ring_allocation, offset, bytes);
+        if (!slot.ring_coherent) vmaFlushAllocation(vk().vma, slot.ring_allocation, offset, bytes);
         anchor.copied_slot = &slot;
         anchor.copied_generation = slot.generation;
         anchor.copied_offset = offset;
@@ -1616,9 +1641,20 @@ bool copy_palette_anchor(PaletteAnchor& anchor, const u32* words, SlotData& slot
     return true;
 }
 
+// Leave space for the vertex palette before any optional blends use the
+// rest of this submission. Its descriptor can need an exact copy on any pass.
+u64 palette_reserve(const StageBinding& stage, const Globals& g) {
+    const auto& binding = stage.uniform[5];
+    if (!binding.bound || !stage.shader || !(stage.shader->banks & (1u << 8)) || !frame_rate_on()) return 0;
+    const u64 bytes = std::min(binding.size, g.max_uniform_range);
+    // The skeleton resource has two 16-bit counts of 48-byte matrices.
+    if (bytes > 2ull * UINT16_MAX * 48 || bytes % 48) return 0;
+    return (bytes + g.min_uniform_alignment - 1) & ~(g.min_uniform_alignment - 1);
+}
+
 // `groups`: a dispatch's group counts (x, y, z), which a compute stage reads from c0[0x200], [0x204] and [0x208]: the grid size (the pattern in the game's code is `group y * c0[0x200] +
 // group x`, the linear index of a workgroup; it is the only meaning of the word that fits every read, and the runtime does not give any other word of c0 a value).
-VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nvn_stage, const ShaderRow& row, const StageMasks& masks, const u32* groups = nullptr, const VertexFormats* vertex = nullptr, u64* palette_address = nullptr, u64 palette_consumer = 0, u64 view_key = 0, VertexAnimationBlend* animation = nullptr) {
+VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nvn_stage, const ShaderRow& row, const StageMasks& masks, const u32* groups = nullptr, const VertexFormats* vertex = nullptr, u64* palette_address = nullptr, u64 view_key = 0, VertexAnimationBlend* animation = nullptr) {
     (void)c;
     Globals& g = globals();
     SlotData& slot = slot_data(q);
@@ -1797,6 +1833,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     add(0, {ring, c0_offset, kC0Bytes});
     add(2, {ring, c2_offset, kC2Bytes});
     const bool interpolating = vk_interp_on();
+    const u64 palette_space = interpolating && nvn_stage == 0 ? palette_reserve(binding, g) : 0;
     for (u32 k = 0; k < plan.bank_count; ++k) {
         const u32 bank = plan.banks[k];
         VkDescriptorBufferInfo info{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
@@ -1809,8 +1846,9 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                 vk_stop("BindUniformBuffer", std::format("stage {} ({}) reads bank c{} (uniform buffer {}), bound at 0x{:x}+0x{:x} at present {}, and that address is in no memory pool ({})", row.hash.substr(0, 12),
                                                          shader_kind_name(row.kind), bank, bank - 3, u.address, u.size, vk_diag_present_now(), nvn_describe_address(u.address)));
             const VkBufferRange native = range;
-            const u64 palette_owner = nvn_stage == 0 && bank == 8 ? palette_consumer : 0;
-            PaletteAnchor* anchor = palette_owner ? select_palette_anchor(q, palette_owner, address, range, range_size) : nullptr;
+            PaletteAnchor* anchor = nvn_stage == 0 && bank == 8 && frame_rate_on() ? select_palette_anchor(q, binding, view_key, address, range, range_size) : nullptr;
+            const u64 palette_owner = anchor ? anchor->owner : 0;
+            if (anchor) address = anchor->address;
             const u32* anchor_words = anchor ? &queue_draw(q).palette_words[anchor->first_word] : nullptr;
             if (range.offset % g.min_uniform_alignment != 0) vk_stop("draw", std::format("uniform buffer {} of stage {} is at pool offset 0x{:x}, not a multiple of the device's {}-byte uniform buffer alignment", bank - 3, nvn_stage, range.offset, g.min_uniform_alignment));
             gpu_use_note(native.pool->use, q, value);
@@ -1818,9 +1856,11 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
             const bool compute_camera = groups && bank == kInterpCameraBank && range_size == kInterpCameraBytes && !plan.interp[k].indirect;
             if (interpolating && (!groups || compute_camera) && range.pool->host_visible && range.pool->pool) {
                 // The frame-rate enhancement: the draw binds the words of this buffer between the game's last two states (vk_interpolate.h), in the ring, when they are not the game's own.
-                InterpRing interp_ring{slot.ring_mapped, &slot.ring_used, kRingBytes - 5 * kBankBytes, g.min_uniform_alignment, slot.ring_allocation, &slot, slot.generation};
+                const u64 capacity = kRingBytes - 5 * kBankBytes - (bank < 8 ? palette_space : 0);
+                InterpRing interp_ring{slot.ring_mapped, &slot.ring_used, capacity, g.min_uniform_alignment, slot.ring_allocation, &slot, slot.generation};
                 InterpProducer producer;
                 producer.owner = bank == 10 ? binding.model_owner : palette_owner;
+                if (anchor && anchor->has_previous) producer.previous_palette = anchor_words + anchor->word_count;
                 if (bank == 10 && binding.has_shape_pose) {
                     InterpHash shape{view_key};
                     shape.add(binding.model_owner);
@@ -1838,7 +1878,21 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                     producer.batch_palette = true;
                 }
                 producer.stencil_volume = bank == 10 && range_size == 96 && (d.depth_stencil[0] & 4) && q.record->colors.empty();
+                producer.depth_view = !groups && bank == kInterpCameraBank && q.record->colors.empty();
                 const u32* source = anchor ? anchor_words : reinterpret_cast<const u32*>(range.pool->pool->memory + range.offset);
+                if (animation && bank == row.particle.bank && range_size >= (kParticleStepWord + 1) * sizeof(u32)) {
+                    const auto& attr = d.attrib[row.particle.position];
+                    const auto& positions = d.vertex_buffer[attr.stream];
+                    if (attr.format && d.stream[attr.stream].divisor == 1 && positions.bound) {
+                        if (const NvnPool* pool = nvn_pool_at_gpu(positions.address)) {
+                            InterpHash stream;
+                            stream.add(pool->id);
+                            stream.add(positions.address + attr.offset);
+                            animation->particle_rewind = vk_interp_particle_rewind(stream.value, source[kParticleTimeWord],
+                                                                                  std::bit_cast<float>(source[kParticleStepWord]));
+                        }
+                    }
+                }
                 constexpr u32 vat_slots = (1u << kVatPositionSlot) | (1u << kVatRotationSlot);
                 if (animation && row.vertex_animation && bank == kVatBank && range_size >= (kVatFrameWord + 1) * sizeof(u32) &&
                     !((masks.unsigned_mask | masks.signed_mask) & vat_slots)) {
@@ -2287,7 +2341,6 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
                 stage.has_shape_pose = words == 9 + sizeof(ShapePose) / sizeof(u32);
                 if (stage.has_shape_pose) std::memcpy(&stage.shape_pose, at + 9, sizeof(ShapePose));
             }
-            if (at[1] == 0 && at[2] == 5) d.stage[0].palette_owner = words == 9 ? u64_of(at + 7) : 0;
             if (at[1] <= 1 && (at[2] == 9 || at[2] == 10)) {
                 auto& batch = d.stage[at[1]].batch[at[2] - 9];
                 batch.owner = words >= 9 ? u64_of(at + 7) : 0;
@@ -2301,7 +2354,6 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
             if (at[1] >= kNvnStages) break;
             const bool uniform = kind == S::BindUniformBuffers;
             for (u32 i = 0; i < at[3]; ++i) bind_range(uniform ? d.stage[at[1]].uniform : d.stage[at[1]].storage, at[2] + i, u64_of(at + 4 + 4 * i), u64_of(at + 6 + 4 * i), uniform ? "uniform buffer" : "storage buffer");
-            if (uniform && at[1] == 0 && at[2] <= 5 && at[3] > 5 - at[2]) d.stage[0].palette_owner = 0;
             if (uniform && at[1] <= 1) {
                 for (u32 index : {9u, 10u})
                     if (at[2] <= index && at[3] > index - at[2]) d.stage[at[1]].batch[index - 9].owner = 0;
@@ -2571,6 +2623,7 @@ void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, 
     push[10] = sub_offset;
     push[kVatPhasePush] = std::bit_cast<u32>(animation.previous_phase);
     push[kVatWeightPush] = std::bit_cast<u32>(animation.previous_weight);
+    push[kParticleRewindPush] = std::bit_cast<u32>(animation.particle_rewind);
     const u64 guard = vk_diag_guard_address();  // the shader guard's flag buffer (a diagnostic: 0 when off)
     push[8] = static_cast<u32>(guard);
     push[9] = static_cast<u32>(guard >> 32);
@@ -3016,10 +3069,9 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     // Static geometry streams distinguish meshes that share an index pattern and material. The
     // game's CPU-visible and virtual streams can rotate while rendering, so only their layout is included.
     InterpHash key;
-    u64 geometry_key = 0, key_ticks = 0, palette_consumer = 0, view_key = 0;
-    const u64 palette_owner = vertex.banks & (1u << 8) ? d.stage[0].palette_owner : 0;
+    u64 geometry_key = 0, key_ticks = 0, view_key = 0;
     const u64 key_started = interpolating ? vk_interp_ticks() : 0;
-    if (interpolating || palette_owner) {
+    if (interpolating || ((vertex.banks & (1u << 8)) && frame_rate_on())) {
         key.add(q.index);
         const auto add_target = [&](const Target& target) {
             if (!target.texture) {
@@ -3036,13 +3088,6 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         for (const Target& target : r.colors) add_target(target);
         add_target(r.depth);
         view_key = key.value;
-    }
-    if (palette_owner) {
-        // The original caster can use a different update's pose from the
-        // visible draw of this skeleton. Each render consumer holds its own.
-        InterpHash palette = key;
-        palette.add(palette_owner);
-        palette_consumer = palette.value;
     }
     if (interpolating) {
         for (const ShaderRow* row : rows) key.add(reinterpret_cast<u64>(row));
@@ -3112,7 +3157,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     for (size_t s = 0; s < rows.size(); ++s) {
         PerfScope zone(PerfZone::VkDescriptors);
         const u32 stage = nvn_stage_of_kind(rows[s]->kind);
-        const VkDescriptorSet set = build_stage_set(c, q, d, stage, *rows[s], masks[s], nullptr, rows[s] == &vertex ? &formats : nullptr, &palette_address, palette_consumer, view_key, &animation);
+        const VkDescriptorSet set = build_stage_set(c, q, d, stage, *rows[s], masks[s], nullptr, rows[s] == &vertex ? &formats : nullptr, &palette_address, view_key, &animation);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
     }
     push_parameters(cb, q, shadow, d, draw.base_vertex, draw.base_instance, true, q.record->pass_scale, 0, animation);
@@ -3356,7 +3401,9 @@ bool vk_draw_slot_full(VkQueueData& q) {
     constexpr u32 kMostSetsPerCommand = 5;  // a draw builds one per stage it runs (vertex, tessellation, pixel: 3 at most), a dispatch one
     for (u32 kind = 0; kind < kShaderKindCount; ++kind)
         if (kSetCapacity[kind] && s.set_next[kind] + 1 > kSetCapacity[kind]) return true;  // a draw takes one set of a kind at most
-    return s.sets_used + kMostSetsPerCommand > kSetsPerSlot || s.ring_used + kMostSetsPerCommand * kBankBytes + (vk_interp_on() ? kBlendReserve : 0) > kRingBytes;
+    const u64 palette = palette_reserve(q.record->draw.stage[0], globals());
+    const u64 reserve = (vk_interp_on() ? kBlendReserve : 0) + (palette ? palette + kBankBytes : 0);
+    return s.sets_used + kMostSetsPerCommand > kSetsPerSlot || s.ring_used + kMostSetsPerCommand * kBankBytes + reserve > kRingBytes;
 }
 
 void vk_draw_state_invalidate(VkQueueData& q) {

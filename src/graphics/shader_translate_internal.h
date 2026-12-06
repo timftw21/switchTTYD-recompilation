@@ -164,6 +164,7 @@ struct Tx {
 
     // ---- stage I/O (shader_translate.cpp) --------------------------------------------------------------------------------------------------
     u32 input_component(u32 byte_address);     // ALD [a]: the value of one 32-bit attribute word
+    u32 native_input_component(u32 byte_address);
     void output_component(u32 byte_address, u32 value_f_bits);
     u32 interpolated(u32 byte_address, u32 mode, u32 sample_mode, u32 rb_bits);
     u32 imap_value(u32 location, u32 component) const;  // the pixel program header's map of generic inputs: 0 none, 1 constant, 2 perspective, 3 screen-linear

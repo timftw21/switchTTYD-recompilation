@@ -85,7 +85,6 @@ u64 frame_rate_decal_upload_owner(const Context& c);
 void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer);
 bool frame_rate_shape_binding(const Context& c, u64& owner, ShapePose& pose);
 std::span<const u32> frame_rate_instance_binding(const Context& c, u64& owner);
-u64 frame_rate_palette_skeleton(const Context& c);
 
 // The pass being recorded, valid on a guest thread from the start of the render task until it presents (nvnQueuePresentTexture advances the number; the decision at the end of the
 // render task sets the rest for the next pass):
@@ -100,6 +99,7 @@ double frame_rate_step_slots();       // r: the step period in display periods (
 double frame_rate_display_period_ns();  // d: the display period in nanoseconds of host time (a --time-scale run has them shorter); 1 without a display clock
 double frame_rate_step_period_ns();     // T = r d
 double frame_rate_step_fraction();     // current presentation within this update, including its display-slot lead
+double frame_rate_step_fraction_at(double sample, bool movie_clock);  // use the render pass's existing clock sample
 
 // Uncapped movie interpolation uses the scheduled step and samples guest time once per render pass.
 // An epoch of zero selects the ordinary display-slot or pass-count basis. A different nonzero epoch

@@ -463,7 +463,7 @@ void begin_pass(State& s, u64 pass, u64 movie_epoch) {
     }
     s.pass_index = frame_rate_pass_index();
     s.step = frame_rate_step_number();
-    s.fraction = static_cast<float>(frame_rate_step_fraction());
+    s.fraction = static_cast<float>(frame_rate_step_fraction_at(s.sample_time, movie_epoch != 0));
     ++s.counters.passes;
     s.cache.new_pass();
     s.previous_cameras.swap(s.graphics_cameras);
@@ -756,6 +756,19 @@ bool full_camera_layout(const u32* words) {
     return matrix_matches(multiply(lens, read_matrix(words, 3)), read_matrix(words + kViewProjection), 2e-5) &&
            matrix_matches(multiply(lens, inverse_lens), kIdentity, 2e-4) &&
            matrix_matches(multiply(read_matrix(words + kViewWords, 3), inverse_lens), read_matrix(words + kInverseViewProjection), 5e-4);
+}
+
+// A shadow-map caster puts the light's complete projection in the clip field.
+// Its view, inverse view and lens are identities, and its duplicate view is
+// empty. Real scene cameras also draw depth passes, with a populated view.
+bool projection_only_view(const u32* words) {
+    for (u32 i = 0; i < kMatrixWords; ++i) {
+        const float identity = i % 5 == 0 ? 1.f : 0.f;
+        if (as_float(words[kLens + i]) != identity) return false;
+        if (i < kViewWords && (as_float(words[i]) != identity || as_float(words[kViewWords + i]) != identity ||
+                               as_float(words[kDuplicateView + i]) != 0.f)) return false;
+    }
+    return true;
 }
 
 double dot3(const std::array<double, 4>& a, const std::array<double, 4>& b) {
@@ -1183,7 +1196,7 @@ void sample_producer(State& s, const InterpProducer& producer, u32 bank, u64 key
         sample_records(s, key, raw, 12, 12, previous, 0xfff, true, s.scratch.data());
     } else if (bank == 8) {
         const u32 stride = producer.batch_palette ? 16 : 12;
-        sample_records(s, key, raw, n, stride, nullptr, 0xffff, true, s.scratch.data());
+        sample_records(s, key, raw, n, stride, producer.previous_palette, 0xffff, true, s.scratch.data());
     } else {
         // The source ordinals are recorded before the producer advances the
         // compacted output slot. Each page of the matrix bank uses this order.
@@ -1223,6 +1236,18 @@ VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits) 
     return {phase - std::floor(phase), 1.f - s.fraction};
 }
 
+float vk_interp_particle_rewind(u64 stream_key, u32 clock_bits, float tick_size) {
+    State& s = state();
+    Entry& e = pose_endpoints(s, mix(stream_key, 0x7061727469636c65ull), &clock_bits, 1, 1, nullptr, false);
+    const float clock = as_float(clock_bits), previous = as_float(e.from()[0]);
+    const float elapsed = clock - previous;
+    // A paused emitter keeps its last displacement. Only rewind time the
+    // emitter actually advanced, and never reach past the recorded update.
+    if (e.ambiguous || e.cur()[0] != clock_bits || !(elapsed > 0 && tick_size > 0) || (elapsed > tick_size && previous + tick_size != clock) ||
+        !std::isfinite(elapsed) || !std::isfinite(tick_size)) return 0;
+    return std::min(elapsed, tick_size) * (1.f - s.fraction);
+}
+
 InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, InterpProducer producer) {
     const u64 started = ticks();
     State& s = state();
@@ -1244,6 +1269,7 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layou
         return finish();
     }
     const bool compute = nvn_stage == kComputeStage;
+    if (producer.depth_view && bytes == kInterpCameraBytes && projection_only_view(host)) return finish();
     if (shadow_coordinates(s, bank, bytes, host, producer.stencil_volume)) return finish();
     const bool typed = model_owner && ((bank == 10 && producer.shape && n >= 12) ||
                        (bank == 8 && n % (producer.batch_palette ? 16 : 12) == 0) ||

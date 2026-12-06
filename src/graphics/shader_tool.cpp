@@ -543,6 +543,30 @@ struct Queue {
     u64 instances = 0;
 };
 
+// BNSH indexes the names in each stage's reflection dictionary into one
+// shared array of binding locations (attributes first, uniform blocks fourth).
+int reflected_binding(const ShaderBlob& blob, u32 group, std::string_view name) {
+    const auto fits = [&](u64 at, u64 size) { return at <= blob.bnsh_size && size <= blob.bnsh_size - at; };
+    const auto ptr = [&](u64 at) { return load<u64>(blob.bnsh + at); };
+    if (!blob.bnsh || !fits(blob.program_offset, 0x80)) return -1;
+    const u64 stages = ptr(blob.program_offset + 0x78);
+    if (!stages || !fits(stages, 8 * (blob.slot + 1))) return -1;
+    const u64 stage = ptr(stages + 8 * blob.slot);
+    if (!stage || !fits(stage, 0x50)) return -1;
+    const u64 dict = ptr(stage + 8 * group), slots = ptr(stage + 0x38);
+    if (!dict || !slots || !fits(dict, 24) || load<u32>(blob.bnsh + dict) != 0x4349445f) return -1;
+    const u32 count = load<u32>(blob.bnsh + dict + 4);
+    const u64 first = group ? load<u32>(blob.bnsh + stage + 0x24 + group * 4) : 0;
+    if (!fits(dict + 24, u64{count} * 16) || !fits(slots, (first + count) * 4)) return -1;
+    for (u32 i = 0; i < count; ++i) {
+        const u64 string = ptr(dict + 32 + u64{i} * 16);
+        if (fits(string, 2 + name.size()) && load<u16>(blob.bnsh + string) == name.size() &&
+            !std::memcmp(blob.bnsh + string + 2, name.data(), name.size()))
+            return load<s32>(blob.bnsh + slots + (first + i) * 4);
+    }
+    return -1;
+}
+
 }  // namespace
 
 int command_shader_translate(const InstallPaths& paths, const ShaderOptions& options, JsonWriter& result) {
@@ -570,6 +594,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         std::string module_hash{};
         bool bindless = false;
         bool vertex_animation = false;
+        ParticleShaderInputs particle;
+        bool shadow_block = false;
     };
     std::vector<Row> rows;
     std::map<std::string, Queue> queue;
@@ -686,6 +712,14 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         row.bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
         topt.draw_formats = true;
         topt.vertex_animation = row.vertex_animation = stage.kind == ShaderKind::Vertex && blob.file == "shaders/vat.bfsha.zst";
+        if (stage.kind == ShaderKind::Vertex && blob.file.ends_with(".ptcl.zst")) {
+            const int pos = reflected_binding(blob, 0, "sysLocalPosAttr");
+            const int delta = reflected_binding(blob, 0, "sysLocalDiffAttr");
+            const int block = reflected_binding(blob, 3, "sysEmitterDynamicUniformBlock");
+            if (pos >= 0 && pos < 32 && delta >= 0 && delta < 32 && block >= 0 && block < 15)
+                topt.particle = row.particle = {static_cast<u32>(pos), static_cast<u32>(delta), static_cast<u32>(block + 3)};
+        }
+        row.shadow_block = reflected_binding(blob, 3, "Shadow") == 1;
         topt.consumer_locations = consumer_locations;
         topt.cache_salt = options.salt;
         topt.hang_guard = options.hang_guard;
@@ -838,6 +872,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         if (r.iface.depth_compare_slots) flags = std::format("depth_compare={:x}", r.iface.depth_compare_slots);
         flag(r.bindless, "bindless");
         flag(r.vertex_animation, "vertex_animation");
+        if (r.particle.bank) flags += std::format("{}particle={}:{}:{}", flags.empty() ? "" : ",", r.particle.position, r.particle.delta, r.particle.bank);
         flag(r.iface.writes_depth, "writes_depth");
         flag(r.iface.writes_sample_mask, "writes_sample_mask");
         flag(r.iface.kills, "kills");
@@ -863,6 +898,14 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         };
         auto words = r.iface.uniform_float_words;
         auto opaque = r.iface.uniform_opaque_words;
+        if (r.particle.bank) {
+            opaque.push_back((r.particle.bank << 14) + kParticleTimeWord);
+            opaque.push_back((r.particle.bank << 14) + kParticleStepWord);
+        }
+        if (r.shadow_block) {
+            for (u32 matrix : kShadowProjections)
+                for (u32 i = 0; i < 16; ++i) opaque.push_back((4u << 14) + matrix + i);
+        }
         if (r.vertex_animation) {
             opaque.push_back((kVatBank << 14) + kVatCountWord);
             opaque.push_back((kVatBank << 14) + kVatFrameWord);

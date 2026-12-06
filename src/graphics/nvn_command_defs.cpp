@@ -21,31 +21,6 @@
 
 namespace ttyd {
 
-namespace {
-
-u64 phase_palette_owner(const Context& c, u64 gpu_address, u64 bytes) {
-    const u64 skeleton = frame_rate_palette_skeleton(c);
-    // The native palette constructor builds one 0x48-byte record per entry
-    // in the skeleton's byte-sized buffer count at offset 10.
-    if (!skeleton || ld<u8>(skeleton + 10) != 2 || !bytes || ld<u64>(skeleton + 0x48) != bytes) return 0;
-    const u64 resource = ld<u64>(skeleton);
-    if (!resource || 48u * (ld<u16>(resource + 0x3a) + ld<u16>(resource + 0x3c)) != bytes) return 0;
-    const u64 records = ld<u64>(skeleton + 64);
-    if (!records) return 0;
-    const u64 first_storage = ld<u64>(records + 8), second_storage = ld<u64>(records + 0x48 + 8);
-    if (!first_storage || !second_storage) return 0;
-    const auto* first = nvn_object_at<NvnBuffer>(first_storage);
-    const auto* second = nvn_object_at<NvnBuffer>(second_storage);
-    if (!first || !second || first->size < bytes || second->size < bytes) return 0;
-    const u64 a = first->pool->gpu_base + first->offset, b = second->pool->gpu_base + second->offset;
-    if (a == b || (gpu_address != a && gpu_address != b)) return 0;
-    // Both records outlive a step. Use creation IDs so a recycled skeleton or
-    // buffer address has to establish a fresh anchor.
-    return (u64{first->id} << 32) | second->id;
-}
-
-}  // namespace
-
 // The opcode is given out when the program starts (static initialisation is single-threaded), so recording never touches the table.
 #define NVN_COMMAND(name, spec)                                              \
     static const u32 nvn_opcode_##name = nvn_command_register(#name, spec);  \
@@ -82,7 +57,6 @@ static const u32 nvn_opcode_BindUniformBuffer = nvn_command_register("BindUnifor
 NVN_FN(CommandBufferBindUniformBuffer) {
     u64 owner = 0;
     if (arg32(c, 1) <= 1 && arg32(c, 2) == 7) owner = frame_rate_model_owner(c);
-    if (arg32(c, 1) == 0 && arg32(c, 2) == 5) owner = phase_palette_owner(c, arg(c, 3), arg(c, 4));
     std::span<const std::byte> extra;
     ShapePose pose;
     if (owner && arg32(c, 1) == 0 && arg32(c, 2) == 7 && frame_rate_shape_binding(c, owner, pose))

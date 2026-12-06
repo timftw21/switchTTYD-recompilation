@@ -370,6 +370,14 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         row->module_hash = f[c_module];
         row->bindless = f[c_flags].find("bindless") != std::string_view::npos;
         row->vertex_animation = f[c_flags].find("vertex_animation") != std::string_view::npos;
+        if (const size_t at = f[c_flags].find("particle="); at != std::string_view::npos) {
+            auto& p = row->particle;
+            if (std::sscanf(std::string(f[c_flags].substr(at + 9)).c_str(), "%u:%u:%u", &p.position, &p.delta, &p.bank) != 3 ||
+                p.position >= 32 || p.delta >= 32 || p.bank < 3 || p.bank >= 18) {
+                why = std::format("invalid particle inputs for shader {}; run {}", f[c_hash], translate);
+                return false;
+            }
+        }
         if (f[c_flags].starts_with("depth_compare="))
             row->depth_compare_slots = static_cast<u32>(std::strtoul(std::string(f[c_flags].substr(14)).c_str(), nullptr, 16));
         const std::string_view kind = f[c_kind];
@@ -447,6 +455,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 TranslateOptions opt;
                 opt.draw_formats = true;
                 opt.vertex_animation = (*it)->vertex_animation;
+                opt.particle = (*it)->particle;
                 for (const auto& row : s.rows)
                     if (row->kind == ShaderKind::Pixel || row->kind == ShaderKind::TessEval) opt.consumer_locations |= row->input_locations;
                 opt.hang_guard = options.shader_guard;
