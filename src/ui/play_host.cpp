@@ -477,7 +477,16 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
     if (verb == "capture" && words.size() >= 3 && ui_) return ui_->script_capture(words[2], words[1] == "gamepad") ? "waiting for a key for " + words[2] : "no binding for " + words[2];
     if (verb == "mark") {
         std::string out = words.size() > 1 ? words[1] : "";
-        out += std::format(" | focus {} | cursor {} | muted {}", focused_ ? "yes" : "no", display_ && display_->cursor_hidden() ? "hidden" : "shown", muted_for(settings_.audio, focused_) ? "yes" : "no");
+        out += std::format(" | focus {} | cursor {} | muted {}", focused_ ? "yes" : "no", SDL_CursorVisible() ? "shown" : "hidden", muted_for(settings_.audio, focused_) ? "yes" : "no");
+#ifdef _WIN32
+        {  // what the screen shows: the system's cursor (none while hidden) and whether the mouse is over this window (otherwise the cursor is another window's)
+            CURSORINFO info{};
+            info.cbSize = sizeof info;
+            const HWND own = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+            if (GetCursorInfo(&info))
+                out += std::format(" | system cursor {} (mouse over the window: {})", (info.flags & CURSOR_SHOWING) && info.hCursor ? "showing" : "none", own && GetAncestor(WindowFromPoint(info.ptScreenPos), GA_ROOT) == own ? "yes" : "no");
+        }
+#endif
         if (display_) {
             const DisplayStats d = display_->stats();
             out += std::format(" | window {} {}x{} {} | swapchains {} (out of date {}) presented {} dropped {}", (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) ? "fullscreen" : "windowed", d.width, d.height, d.present_mode,
@@ -588,7 +597,9 @@ bool PlayHostImpl::pump() {
     if (ui_ && ui_->take_restart()) restart_.store(true, std::memory_order_release);
     if (restart_.load(std::memory_order_acquire)) return false;  // the run ends as a closed window does (stopping saves the settings), then exiting starts ttyd again
     const auto now = std::chrono::steady_clock::now();
-    if (display_) display_->set_cursor_hidden(now - last_mouse_ >= kCursorIdle);
+    if (const bool hide = now - last_mouse_ >= kCursorIdle; hide != cursor_hidden_) {  // on this thread, which owns the window: on Windows a cursor change made on another thread does not show
+        if (hide ? SDL_HideCursor() : SDL_ShowCursor()) cursor_hidden_ = hide;
+    }
     if (dirty_ && now - last_save_ >= std::chrono::milliseconds(500)) {
         if (!settings_save(settings_path_, settings_)) std::println(stderr, "play: the settings could not be saved to {}", display(settings_path_));
         dirty_ = false;

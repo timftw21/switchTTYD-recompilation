@@ -111,6 +111,7 @@ private:
     bool docked_ = true;
     bool focused_ = true;  // the window has the keyboard focus (SDL's focus events): Mute on focus loss silences the game while it does not
     std::chrono::steady_clock::time_point last_mouse_ = std::chrono::steady_clock::now();  // the mouse's last movement, button or wheel: the cursor hides after a few still seconds
+    bool cursor_hidden_ = false;  // pump hid the cursor (SDL_HideCursor, on the main thread)
 
     struct ScriptStep {
         double at = 0;

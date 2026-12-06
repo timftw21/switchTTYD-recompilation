@@ -418,7 +418,9 @@ void Display::init_imgui() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;  // the settings are ours (data/user/settings.json); the window layout is not worth a file
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    // NoMouseCursorChange: the cursor is the main thread's (play_host.cpp hides it when the mouse is still). On Windows a cursor change takes effect only on the thread that owns the
+    // window, so the backend's per-pass SDL_ShowCursor and SDL_SetCursor from this thread changed nothing on screen and would undo a hide the main thread makes.
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NoMouseCursorChange;
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     const float scale = std::max(SDL_GetWindowDisplayScale(window_), 1.0f);
@@ -619,7 +621,6 @@ void Display::pass(bool new_frame, bool may_skip) {
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
     if (overlay_) overlay_();
-    if (cursor_hidden_.load(std::memory_order_relaxed)) ImGui::SetMouseCursor(ImGuiMouseCursor_None);  // after the overlay, whose widgets set the cursor they want: the backend hides it at the next pass
     ImGui::Render();
 
     Slot& slot = slots_[slot_next_];
