@@ -15,10 +15,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <print>
 #include <set>
 #include <thread>
-
 #include "diagnostics/perf.h"
 #include "graphics/nvn.h"
 #include "graphics/nvn_internal.h"
@@ -28,6 +28,15 @@
 #include "graphics/vk_png.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_state.h"
+
+#ifdef _WIN32
+#include <io.h>
+#define NOUSER
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace ttyd {
 
@@ -73,6 +82,7 @@ struct Write {
 struct GpuImage {
     ImageInfo info;
     VkOwnedBuffer shadow, owner;
+    bool initial_pending = false;
     u32 probe_x = ~0u, probe_y = ~0u;  // memory coordinates of the probe in this image
 };
 
@@ -107,10 +117,41 @@ struct PassRec {
     ImageKey depth;
 };
 
+struct Recording;
+struct ReadbackSpan { u64 source, file, bytes; };
+struct ReadbackPage {
+    VkOwnedBuffer buffer;
+    u64 used = 0;
+    std::vector<ReadbackSpan> spans;
+    std::atomic<bool> busy{false};
+    ~ReadbackPage() { vk_destroy_buffer(buffer); }
+};
+
+enum class JobType : u8 { Start, Page, Baseline, Undefined, After, Final, Owner, Presented, Sampled, Uniform, Stats, Finish };
+struct Job {
+    JobType type = JobType::After;
+    std::shared_ptr<ReadbackPage> page;
+    u64 bytes = 0;
+    u64 file_offset = 0;
+    const u8* data = nullptr;  // file-backed pixels, valid while producing the bundle
+    ImageInfo info;
+    Region region;
+    u32 command = 0;
+    s32 slot = -1;  // After (deep): the command's slot in the stats buffer
+    VkFormat decoded_format = VK_FORMAT_UNDEFINED;  // Sampled through a blit: the format of the bytes
+    std::shared_ptr<Recording> rec;
+};
+
 // What the recording thread keeps for the frame; handed to the writer whole with the Finish job.
 struct Recording {
     FrameCaptureRequest request;
     fs::path dir;
+    std::vector<Job> snapshots;
+    std::array<std::shared_ptr<ReadbackPage>, 4> pages{};
+    ReadbackPage* page = nullptr;
+    VkQueueData* page_queue = nullptr;
+    u32 next_page = 0;
+    std::atomic<u32> pending_pages{1};  // the final submission and all of its readback pages
     u64 frame = 0;           // the present that shows the captured work
     std::string started_at;  // local time
     Clock::time_point started{};
@@ -126,13 +167,13 @@ struct Recording {
     ImageKey window_key;
     bool window_known = false;
     u64 readback_bytes = 0, diffed_bytes = 0;
-    u64 readback_limit = 64ull << 20;
+    u64 readback_limit = 32ull << 20, spool_size = 0, stats_offset = 0, batch_diff_bytes = 0;
     double frame_ms = 0;  // the captured frame's recording, start to end (the game waits that long)
     u32 sampled_written = 0, sampled_skipped = 0;
     u32 uniform_reads = 0, uniform_unread = 0;  // uniform buffer heads read back, and those without a buffer
     // the GPU diff
     std::map<ImageKey, GpuImage> gpu;
-    VkOwnedBuffer stats;  // kSlots x 16 words, host-visible: read once the frame's work is done
+    VkOwnedBuffer stats;  // device-local counters, only the used slots are downloaded
     VkOwnedBuffer scratch;
     u32 slots_used = 0, slots_dropped = 0;
 };
@@ -152,28 +193,66 @@ std::shared_ptr<Recording> g_rec;  // the recording thread's while recording
 
 // ---- the writer thread ----------------------------------------------------------------------------------------------------------------------
 
-enum class JobType : u8 { Start, Baseline, Undefined, After, Final, Owner, Presented, Sampled, Uniform, Finish };
-struct Job {
-    JobType type = JobType::After;
-    VkOwnedBuffer buffer;
-    u64 bytes = 0;
-    ImageInfo info;
-    Region region;
-    u32 command = 0;
-    s32 slot = -1;  // After (deep): the command's slot in the stats buffer
-    std::string label;
-    u64 address = 0, size = 0;
-    VkImage temp_image = VK_NULL_HANDLE;  // a blit's intermediate image, destroyed with the job
-    VmaAllocation temp_allocation = nullptr;
-    VkFormat decoded_format = VK_FORMAT_UNDEFINED;  // Sampled through a blit: the format of the bytes
-    std::shared_ptr<Recording> rec;
-};
-
 std::mutex g_writer_lock;
 std::condition_variable g_writer_cv;
 std::deque<Job> g_jobs;
 bool g_writer_started = false;
-std::atomic<u64> g_in_flight{0};
+
+// Completed transfers go straight to a temporary file so the game can reuse
+// staging memory while the capture writer still has a frame of PNGs to encode.
+class CaptureSpool {
+    std::FILE* file_ = nullptr;
+    const u8* view_ = nullptr;
+    size_t length_ = 0;
+    u64 cursor_ = 0;
+public:
+    explicit CaptureSpool(const fs::path& dir) {
+        const auto path = dir / "readback.tmp";
+#ifdef _WIN32
+        file_ = _wfopen(path.c_str(), L"w+bxTD");
+#else
+        file_ = std::fopen(path.c_str(), "w+bx");
+        if (file_) ::unlink(path.c_str());
+#endif
+        if (!file_) fail("cannot open capture scratch file in {}", display(dir));
+    }
+    ~CaptureSpool() {
+#ifdef _WIN32
+        if (view_) UnmapViewOfFile(view_);
+#else
+        if (view_) munmap(const_cast<u8*>(view_), length_);
+#endif
+        std::fclose(file_);
+    }
+    void write(u64 offset, const void* bytes, size_t n) {
+        if (offset != cursor_) {
+#ifdef _WIN32
+            if (_fseeki64(file_, static_cast<s64>(offset), SEEK_SET)) fail("capture scratch seek failed");
+#else
+            if (fseeko(file_, static_cast<off_t>(offset), SEEK_SET)) fail("capture scratch seek failed");
+#endif
+        }
+        if (std::fwrite(bytes, 1, n, file_) != n) fail("capture scratch write failed (disk full?)");
+        cursor_ = offset + n;
+    }
+    const u8* map(size_t length) {
+        if (std::fflush(file_)) fail("capture scratch flush failed (disk full?)");
+        if (!length) return nullptr;
+        length_ = length;
+#ifdef _WIN32
+        const auto mapping = CreateFileMappingW(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file_))), nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (mapping) {
+            view_ = static_cast<const u8*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, length));
+            CloseHandle(mapping);
+        }
+#else
+        void* p = mmap(nullptr, length, PROT_READ, MAP_SHARED, fileno(file_), 0);
+        if (p != MAP_FAILED) view_ = static_cast<const u8*>(p);
+#endif
+        if (!view_) fail("cannot map the capture scratch file");
+        return view_;
+    }
+};
 
 void push_job(Job job) {
     {
@@ -252,7 +331,7 @@ struct SampledOut {
 
 struct WriterCapture {
     fs::path dir;
-    bool flip = true, deep = false;
+    bool flip = true;
     double probe_u = 0.5, probe_v = 0.5;
     std::map<ImageKey, ImageState> images;
     std::map<u32, std::vector<CmdResult>> results;
@@ -260,7 +339,6 @@ struct WriterCapture {
     std::vector<SampledOut> sampled;
     u32 presented_w = 0, presented_h = 0;
     std::string presented_png;
-    u64 jobs = 0;
 };
 WriterCapture g_w;  // the writer thread's
 
@@ -290,66 +368,52 @@ std::array<float, 4> probe_value(const ImageState& s, const u8* bytes) {
     return v;
 }
 
-// The preview of `bytes` (width x rows texels of the image's format) as RGB, top row first.
-bool preview_rgb(const ImageInfo& info, const texel::Desc& desc, const u8* bytes, std::vector<u8>& rgb, bool flip, double* mins = nullptr, double* maxs = nullptr, double* means = nullptr, u64* nan = nullptr, u64* inf = nullptr) {
-    const u32 w = info.width, h = info.rows();
-    const bool is_float = desc.kind == texel::Kind::Float;
-    const u32 ch = std::max(desc.channels, 1u);
-    rgb.assign(u64{w} * h * 3, 0);
-    double lo[4], hi[4], sum[4] = {};
-    u64 counted[4] = {};
-    for (u32 c = 0; c < 4; ++c) {
-        lo[c] = 1e300;
-        hi[c] = -1e300;
-    }
-    for (u32 y = 0; y < h; ++y)
-        for (u32 x = 0; x < w; ++x) {
-            const u64 from = u64{flip && info.slices == 1 ? h - 1 - y : y} * w + x, to = u64{y} * w + x;
+// Preview rows are converted, measured and compressed in picture order.
+void write_preview(const fs::path& path, const ImageInfo& info, const texel::Desc& desc, const u8* bytes, bool flip,
+                   double* mins = nullptr, double* maxs = nullptr, double* means = nullptr, u64* nan = nullptr, u64* inf = nullptr,
+                   u64 stride = 0) {
+    const u32 ch = desc.channels;
+    if (!stride) stride = u64{info.width} * desc.bytes;
+    std::array<double, 4> lo, hi, sum{};
+    lo.fill(1e300);
+    hi.fill(-1e300);
+    u64 counted[4]{};
+    vk_png_write_rows(path, info.width, info.rows(), 3, 2, [&](u32 y, std::span<u8> rgb) {
+        const u8* row = bytes + (flip && info.slices == 1 ? info.rows() - 1 - y : y) * stride;
+        for (u32 x = 0; x < info.width; ++x) {
             float v[4];
-            texel::decode_one(info.format, desc, bytes + from * desc.bytes, v);
+            texel::decode_one(info.format, desc, row + size_t{x} * desc.bytes, v);
             bool has_nan = false;
             for (u32 c = 0; c < ch; ++c) {
-                if (std::isnan(v[c])) {
-                    has_nan = true;
-                    if (nan) ++*nan;
-                    continue;
+                if (std::isnan(v[c])) { has_nan = true; if (nan) ++*nan; }
+                else if (std::isinf(v[c])) { if (inf) ++*inf; }
+                else if (mins) {
+                    lo[c] = std::min<double>(lo[c], v[c]);
+                    hi[c] = std::max<double>(hi[c], v[c]);
+                    sum[c] += v[c];
+                    ++counted[c];
                 }
-                if (std::isinf(v[c])) {
-                    if (inf) ++*inf;
-                    continue;
-                }
-                lo[c] = std::min<double>(lo[c], v[c]);
-                hi[c] = std::max<double>(hi[c], v[c]);
-                sum[c] += v[c];
-                ++counted[c];
             }
             for (u32 c = 0; c < 3; ++c) {
                 const u32 source = ch == 1 ? 0 : c;
-                rgb[3 * to + c] = source < ch ? texel::preview_byte(v[source], desc.kind, is_float) : 0;
-            }
-            if (has_nan) {
-                rgb[3 * to] = 255;
-                rgb[3 * to + 1] = 0;
-                rgb[3 * to + 2] = 255;
+                rgb[3 * x + c] = has_nan ? (c == 1 ? 0 : 255) : source < ch ? texel::preview_byte(v[source], desc.kind, desc.kind == texel::Kind::Float) : 0;
             }
         }
-    for (u32 c = 0; c < ch && c < 4; ++c) {
-        if (mins) mins[c] = counted[c] ? lo[c] : 0;
-        if (maxs) maxs[c] = counted[c] ? hi[c] : 0;
-        if (means) means[c] = counted[c] ? sum[c] / static_cast<double>(counted[c]) : 0;
+    });
+    if (mins) for (u32 c = 0; c < ch; ++c) {
+        mins[c] = counted[c] ? lo[c] : 0;
+        maxs[c] = counted[c] ? hi[c] : 0;
+        means[c] = counted[c] ? sum[c] / static_cast<double>(counted[c]) : 0;
     }
-    return true;
 }
 
-// The stored bytes, losslessly, as a PNG of 1 to 4 channels (8 and 16 bytes per texel are 2 and 4 RGBA pixels per texel), top row first.
 bool write_raw(const fs::path& path, const ImageInfo& info, const u8* bytes, bool flip) {
-    const u32 w = info.width, h = info.rows(), bpt = info.bpt;
-    const u32 channels = bpt <= 4 ? bpt : 4, scale = bpt <= 4 ? 1 : bpt / 4;
-    if (bpt == 0 || (bpt > 4 && bpt % 4 != 0)) return false;
-    std::vector<u8> out(u64{w} * h * bpt);
-    const u64 row = u64{w} * bpt;
-    for (u32 y = 0; y < h; ++y) std::memcpy(out.data() + u64{y} * row, bytes + u64{flip && info.slices == 1 ? h - 1 - y : y} * row, row);
-    return vk_png_write_channels(path, w * scale, h, channels, out.data(), 1);
+    const u32 bpt = info.bpt, channels = std::min(bpt, 4u);
+    if (!bpt || bpt % channels) return false;
+    vk_png_write_rows(path, info.width * (bpt / channels), info.rows(), channels, 1, [&](u32 y, std::span<u8> row) {
+        std::memcpy(row.data(), bytes + (flip && info.slices == 1 ? info.rows() - 1 - y : y) * row.size(), row.size());
+    });
+    return true;
 }
 
 std::array<u8, 3> owner_colour(u32 command) {
@@ -363,32 +427,31 @@ std::array<u8, 3> owner_colour(u32 command) {
 
 void write_owner(const fs::path& preview, const fs::path& raw, const ImageState& s, const u32* words, bool flip) {
     const u32 w = s.info.width, h = s.info.rows();
-    std::vector<u8> rgb(u64{w} * h * 3), lo(u64{w} * h * 2);
-    for (u32 y = 0; y < h; ++y)
-        for (u32 x = 0; x < w; ++x) {
-            const u64 from = u64{flip && s.info.slices == 1 ? h - 1 - y : y} * w + x, to = u64{y} * w + x;
-            const u16 o = static_cast<u16>(std::min(words[from], 0xffffu));
-            const auto c = owner_colour(o);
-            rgb[3 * to] = c[0];
-            rgb[3 * to + 1] = c[1];
-            rgb[3 * to + 2] = c[2];
-            lo[2 * to] = static_cast<u8>(o & 0xFF);
-            lo[2 * to + 1] = static_cast<u8>(o >> 8);
-        }
-    vk_png_write_channels(preview, w, h, 3, rgb.data(), 2);
-    vk_png_write_channels(raw, w, h, 2, lo.data(), 1);
+    auto write = [&](const fs::path& path, u32 channels) {
+        vk_png_write_rows(path, w, h, channels, 1, [&](u32 y, std::span<u8> row) {
+            const u32* src = words + u64{flip && s.info.slices == 1 ? h - 1 - y : y} * w;
+            for (u32 x = 0; x < w; ++x) {
+                const u16 o = static_cast<u16>(std::min(src[x], 0xffffu));
+                if (channels == 2) {
+                    row[2*x] = static_cast<u8>(o);
+                    row[2*x+1] = static_cast<u8>(o >> 8);
+                } else std::ranges::copy(owner_colour(o), row.begin() + 3*x);
+            }
+        });
+    };
+    write(preview, 3);
+    write(raw, 2);
 }
 
 void writer_baseline(Job& job, bool defined) {
     ImageState& s = image_state(job.info);
     if (!defined) return;
-    const auto* bytes = static_cast<const u8*>(job.buffer.mapped);
+    const auto* bytes = job.data;
     s.initial_defined = true;
     if (s.decodable) {
-        std::vector<u8> rgb;
-        preview_rgb(s.info, s.desc, bytes, rgb, g_w.flip);
         const fs::path path = g_w.dir / "images" / (s.output.name + "-initial.png");
-        if (vk_png_write_channels(path, s.info.width, s.info.rows(), 3, rgb.data(), 2)) s.output.initial_png = display(path);
+        write_preview(path, s.info, s.desc, bytes, g_w.flip);
+        s.output.initial_png = display(path);
     }
     if (s.probe_in) s.probe_initial = probe_value(s, bytes);
 }
@@ -397,14 +460,13 @@ void writer_baseline(Job& job, bool defined) {
 void writer_final(Job& job) {
     ImageState& s = image_state(job.info);
     auto& o = s.output;
-    const auto* bytes = static_cast<const u8*>(job.buffer.mapped);
+    const auto* bytes = job.data;
     s.probe_final = probe_value(s, bytes);
     const auto dir = g_w.dir / "images";
     if (s.decodable) {
-        std::vector<u8> rgb;
-        preview_rgb(s.info, s.desc, bytes, rgb, g_w.flip, o.min, o.max, o.mean, &o.nan, &o.inf);
         const auto png = dir / (o.name + ".png");
-        if (vk_png_write_channels(png, s.info.width, s.info.rows(), 3, rgb.data(), 2)) o.png = display(png);
+        write_preview(png, s.info, s.desc, bytes, g_w.flip, o.min, o.max, o.mean, &o.nan, &o.inf);
+        o.png = display(png);
     }
     const auto raw = dir / (o.name + ".raw.png");
     if (write_raw(raw, s.info, bytes, g_w.flip)) o.raw_png = display(raw);
@@ -413,7 +475,7 @@ void writer_final(Job& job) {
 // The command that last changed each texel (32-bit words on the GPU, 16 bits here).
 void writer_owner(Job& job) {
     ImageState& s = image_state(job.info);
-    const u32* words = static_cast<const u32*>(job.buffer.mapped);
+    const u32* words = reinterpret_cast<const u32*>(job.data);
     s.probe_owner = static_cast<u16>(std::min(words[u64{s.probe_y} * s.info.width + s.probe_x], 0xffffu));
     const auto dir = g_w.dir / "images";
     const auto preview = dir / (s.output.name + "-owner.png"), raw = dir / (s.output.name + "-owner.raw.png");
@@ -423,27 +485,23 @@ void writer_owner(Job& job) {
 }
 
 // Shift+F9: the region a command changed, as it was right after it (the region read back, cropped to the box the GPU diff found).
-void writer_deep(Job& job) {
-    if (!job.rec || !job.rec->stats.mapped || job.slot < 0) return;
-    vmaInvalidateAllocation(vk().vma, job.rec->stats.allocation, u64{static_cast<u32>(job.slot)} * kSlotWords * 4, kSlotWords * 4);
-    const u32* st = static_cast<const u32*>(job.rec->stats.mapped) + u64{static_cast<u32>(job.slot)} * kSlotWords;
+void writer_deep(Job& job, const u32* stats) {
+    if (!stats || job.slot < 0) return;
+    const u32* st = stats + u64{static_cast<u32>(job.slot)} * kSlotWords;
     if (st[0] == 0) return;
     texel::Desc desc;
     if (!texel::describe(job.info.format, desc) || job.info.slices != 1) return;
     const Region rg = job.region;
-    const u32 x0 = std::max(st[1], rg.x), y0 = std::max(st[2], rg.y), x1 = std::min(st[3], rg.x + rg.w - 1), y1 = std::min(st[4], rg.y + rg.h - 1);
+    const u32 x0 = std::max(~st[1], rg.x), y0 = std::max(~st[2], rg.y), x1 = std::min(st[3], rg.x + rg.w - 1), y1 = std::min(st[4], rg.y + rg.h - 1);
     if (x1 < x0 || y1 < y0) return;
     ImageInfo crop = job.info;
     crop.width = x1 - x0 + 1;
     crop.height = y1 - y0 + 1;
     const u32 bpt = job.info.bpt;
-    std::vector<u8> bytes(u64{crop.width} * crop.height * bpt);
-    const u8* in = static_cast<const u8*>(job.buffer.mapped);
-    for (u32 y = 0; y < crop.height; ++y) std::memcpy(bytes.data() + u64{y} * crop.width * bpt, in + (u64{y0 - rg.y + y} * rg.w + (x0 - rg.x)) * bpt, u64{crop.width} * bpt);
-    std::vector<u8> rgb;
-    preview_rgb(crop, desc, bytes.data(), rgb, g_w.flip);
+    const u8* first = job.data + (u64{y0 - rg.y} * rg.w + (x0 - rg.x)) * bpt;
     const u32 picture_y = g_w.flip ? job.info.height - 1 - y1 : y0;
-    vk_png_write_channels(g_w.dir / "draws" / std::format("c{:04}-{}-at{}x{}.png", job.command, image_name(job.info), x0, picture_y), crop.width, crop.height, 3, rgb.data(), 1);
+    write_preview(g_w.dir / "draws" / std::format("c{:04}-{}-at{}x{}.png", job.command, image_name(job.info), x0, picture_y),
+                  crop, desc, first, g_w.flip, nullptr, nullptr, nullptr, nullptr, nullptr, u64{rg.w} * bpt);
 }
 
 void writer_sampled(Job& job) {
@@ -455,123 +513,139 @@ void writer_sampled(Job& job) {
     info.format = format;
     texel::Desc desc;
     std::vector<float> values;
-    const u8* bytes = static_cast<const u8*>(job.buffer.mapped);
-    std::vector<u8> rgb;
-    double mins[4] = {}, maxs[4] = {}, means[4] = {};
+    const u8* bytes = job.data;
+    const fs::path path = g_w.dir / "sampled" / (image_name(job.info) + ".png");
     if (texel::bc_format(format)) {
-        u32 channels = 0;
+        u32 channels = 0, decoded_band = ~0u;
         const u32 block = (format == VK_FORMAT_BC1_RGB_UNORM_BLOCK || format == VK_FORMAT_BC1_RGB_SRGB_BLOCK || format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || format == VK_FORMAT_BC1_RGBA_SRGB_BLOCK || format == VK_FORMAT_BC4_UNORM_BLOCK) ? 8 : 16;
-        rgb.assign(u64{info.width} * info.height * 3, 0);
         const u64 block_row_bytes = u64{(info.width + 3) / 4} * block;
-        for (u32 y = 0; y < info.height; y += 4) {
-            const u32 rows = std::min(4u, info.height - y);
-            texel::decode_bc(format, block, bytes + (y / 4) * block_row_bytes, info.width, rows, values, channels);
-            for (u32 dy = 0; dy < rows; ++dy) {
-                const u32 to_y = g_w.flip ? info.height - 1 - (y + dy) : y + dy;
-                for (u32 x = 0; x < info.width; ++x) {
-                    const u64 from = u64{dy} * info.width + x, to = u64{to_y} * info.width + x;
-                    for (u32 c = 0; c < 3; ++c) rgb[3 * to + c] = texel::preview_byte(values[from * 4 + (channels == 1 ? 0 : c)], texel::Kind::Unorm, false);
-                }
+        vk_png_write_rows(path, info.width, info.height, 3, 2, [&](u32 y, std::span<u8> rgb) {
+            const u32 from = g_w.flip ? info.height - 1 - y : y, band = from / 4;
+            if (band != decoded_band) {
+                texel::decode_bc(format, block, bytes + band * block_row_bytes, info.width, std::min(4u, info.height - 4 * band), values, channels);
+                decoded_band = band;
             }
-        }
+            for (u32 x = 0; x < info.width; ++x)
+                for (u32 c = 0; c < 3; ++c)
+                    rgb[3*x+c] = texel::preview_byte(values[4 * ((from % 4) * info.width + x) + (channels == 1 ? 0 : c)], texel::Kind::Unorm, false);
+        });
         out.channels = channels;
-        out.all_zero = std::all_of(bytes, bytes + job.bytes, [](u8 b) { return b == 0; });
+        out.png = display(path);
     } else if (texel::describe(format, desc)) {
         info.bpt = desc.bytes;
-        preview_rgb(info, desc, bytes, rgb, g_w.flip, mins, maxs, means);
+        write_preview(path, info, desc, bytes, g_w.flip, out.min, out.max, out.mean);
         out.channels = desc.channels;
-        for (u32 c = 0; c < 4; ++c) {
-            out.min[c] = mins[c];
-            out.max[c] = maxs[c];
-            out.mean[c] = means[c];
-        }
-        out.all_zero = std::all_of(bytes, bytes + job.bytes, [](u8 b) { return b == 0; });
+        out.png = display(path);
         bool uniform = job.bytes >= desc.bytes;
         for (u64 i = desc.bytes; uniform && i + desc.bytes <= job.bytes; i += desc.bytes) uniform = std::memcmp(bytes, bytes + i, desc.bytes) == 0;
-        out.uniform = uniform && !out.all_zero;
+        out.uniform = uniform && !std::all_of(bytes, bytes + desc.bytes, [](u8 b) { return b == 0; });
     } else {
         out.problem = std::format("the format {} is not decoded", texel::format_name(format));
     }
-    if (!rgb.empty()) {
-        const fs::path path = g_w.dir / "sampled" / (image_name(job.info) + ".png");
-        if (vk_png_write_channels(path, info.width, info.rows(), 3, rgb.data(), 2)) out.png = display(path);
-    }
+    out.all_zero = std::all_of(bytes, bytes + job.bytes, [](u8 b) { return b == 0; });
     g_w.sampled.push_back(std::move(out));
 }
 
 void writer_presented(Job& job) {
     const u32 w = job.region.w, h = job.region.h;
-    const u8* px = static_cast<const u8*>(job.buffer.mapped);
-    std::vector<u8> rgb(u64{w} * h * 3);
-    for (u32 y = 0; y < h; ++y)
-        for (u32 x = 0; x < w; ++x) {
-            const u64 from = u64{g_w.flip ? h - 1 - y : y} * w + x, to = u64{y} * w + x;
-            for (u32 c = 0; c < 3; ++c) rgb[3 * to + c] = px[4 * from + c];
-        }
+    const u8* px = job.data;
+    const auto path = g_w.dir / "frame.png";
+    vk_png_write_rows(path, w, h, 3, 4, [&](u32 y, std::span<u8> rgb) {
+        const u8* row = px + u64{g_w.flip ? h - 1 - y : y} * w * 4;
+        for (u32 x = 0; x < w; ++x) std::memcpy(rgb.data() + 3*x, row + 4*x, 3);
+    });
     g_w.presented_w = w;
     g_w.presented_h = h;
-    const fs::path path = g_w.dir / "frame.png";
-    if (vk_png_write_channels(path, w, h, 3, rgb.data(), 4)) g_w.presented_png = display(path);
+    g_w.presented_png = display(path);
 }
 
-void writer_uniform(Job& job) {
-    UniformDump d;
-    d.label = job.label;
-    d.address = job.address;
-    d.size = job.size;
-    const u32* words = static_cast<const u32*>(job.buffer.mapped);
-    for (u64 i = 0; i < job.bytes / 4; ++i) d.words.push_back(words[i]);
-    g_w.uniforms[job.command].push_back(std::move(d));
+void writer_uniform(const Job& job, const CommandRec& c) {
+    const u8* src = job.data;
+    for (const auto& u : c.uniforms) {
+        const u64 bytes = std::min<u64>(u.size, 256) & ~u64{3};
+        if (!u.buffer || !bytes) continue;
+        UniformDump d{u.label, u.address, u.size, {}};
+        d.words.resize(bytes / 4);
+        std::memcpy(d.words.data(), src, bytes);
+        src += bytes;
+        g_w.uniforms[c.index].push_back(std::move(d));
+    }
 }
 
-void write_finish(Recording& rec);
+void write_finish(Recording& rec, const u32* stats);
 
 void writer_loop() {
     perf_thread_register("frame capture writer", 0, false);
+    std::unique_ptr<CaptureSpool> spool;
+    std::string error;
     for (;;) {
         Job job;
-        size_t left = 0;
         {
             std::unique_lock lock(g_writer_lock);
             g_writer_cv.wait(lock, [] { return !g_jobs.empty(); });
             job = std::move(g_jobs.front());
             g_jobs.pop_front();
-            left = g_jobs.size();
         }
         PerfScope zone(PerfZone::CaptureWork);
         try {
-            if (job.buffer.buffer) vmaInvalidateAllocation(vk().vma, job.buffer.allocation, 0, VK_WHOLE_SIZE);
-            switch (job.type) {
-                case JobType::Start:
-                    g_w = WriterCapture{};
-                    g_w.dir = job.rec->dir;
-                    g_w.flip = job.rec->flip;
-                    g_w.deep = job.rec->request.deep;
-                    g_w.probe_u = job.rec->request.probe_u >= 0 ? std::clamp(job.rec->request.probe_u, 0.0, 0.999999) : 0.5;
-                    g_w.probe_v = job.rec->request.probe_v >= 0 ? std::clamp(job.rec->request.probe_v, 0.0, 0.999999) : 0.5;
-                    break;
-                case JobType::Baseline: writer_baseline(job, true); break;
-                case JobType::Undefined: writer_baseline(job, false); break;
-                case JobType::After: writer_deep(job); break;
-                case JobType::Final: writer_final(job); break;
-                case JobType::Owner: writer_owner(job); break;
-                case JobType::Presented: writer_presented(job); break;
-                case JobType::Sampled: writer_sampled(job); break;
-                case JobType::Uniform: writer_uniform(job); break;
-                case JobType::Finish: write_finish(*job.rec); break;
+            if (job.type == JobType::Start) {
+                g_w = WriterCapture{};
+                g_w.dir = job.rec->dir;
+                fs::create_directories(g_w.dir / "images");
+                fs::create_directories(g_w.dir / "sampled");
+                if (job.rec->request.deep) fs::create_directories(g_w.dir / "draws");
+                g_w.flip = job.rec->flip;
+                g_w.probe_u = job.rec->request.probe_u >= 0 ? std::clamp(job.rec->request.probe_u, 0.0, 0.999999) : 0.5;
+                g_w.probe_v = job.rec->request.probe_v >= 0 ? std::clamp(job.rec->request.probe_v, 0.0, 0.999999) : 0.5;
+                spool = std::make_unique<CaptureSpool>(g_w.dir);
+            } else if (error.empty() && job.type == JobType::Finish) {
+                const u8* data = spool->map(job.rec->spool_size);
+                const u32* stats = job.rec->slots_used ? reinterpret_cast<const u32*>(data + job.rec->stats_offset) : nullptr;
+                size_t done = 0;
+                auto next_update = Clock::now();
+                for (Job& saved : job.rec->snapshots) {
+                    if (Clock::now() >= next_update) {
+                        set_status(std::format("writing capture ({} of {} snapshots)", done, job.rec->snapshots.size()));
+                        next_update = Clock::now() + std::chrono::milliseconds(250);
+                    }
+                    ++done;
+                    if (saved.bytes) saved.data = data + saved.file_offset;
+                    switch (saved.type) {
+                        case JobType::Baseline: writer_baseline(saved, true); break;
+                        case JobType::Undefined: writer_baseline(saved, false); break;
+                        case JobType::Final: writer_final(saved); break;
+                        case JobType::Owner: writer_owner(saved); break;
+                        case JobType::After: writer_deep(saved, stats); break;
+                        case JobType::Presented: writer_presented(saved); break;
+                        case JobType::Sampled: writer_sampled(saved); break;
+                        case JobType::Uniform: writer_uniform(saved, job.rec->commands.at(saved.command - 1)); break;
+                        default: break;
+                    }
+                }
+                write_finish(*job.rec, stats);
+            } else if (error.empty() && job.type == JobType::Page) {
+                const auto& page = *job.page;
+                vmaInvalidateAllocation(vk().vma, page.buffer.allocation, 0, page.used);
+                for (const auto& span : page.spans)
+                    spool->write(span.file, static_cast<const u8*>(page.buffer.mapped) + span.source, span.bytes);
             }
         } catch (const std::exception& e) {
-            set_status(std::format("failed: {}", e.what()), 30);
+            error = e.what();
+        }
+        if (job.page) {
+            job.page->busy.store(false, std::memory_order_release);
+            job.page->busy.notify_one();
+        }
+        if (job.type == JobType::Finish) {
+            if (job.rec->stats_pool) vkDestroyQueryPool(vk().device, job.rec->stats_pool, nullptr);
+            if (job.rec->time_pool) vkDestroyQueryPool(vk().device, job.rec->time_pool, nullptr);
+            if (!error.empty()) set_status(std::format("capture failed: {}", error), 30);
+            error.clear();
+            spool.reset();
+            g_w = WriterCapture{};
+            job.rec.reset();
             g_phase = Phase::Idle;
         }
-        ++g_w.jobs;
-        if (job.buffer.buffer) vk_destroy_buffer(job.buffer);
-        if (job.temp_image) vmaDestroyImage(vk().vma, job.temp_image, job.temp_allocation);
-        if (job.bytes) {
-            g_in_flight.fetch_sub(job.bytes, std::memory_order_acq_rel);
-            g_in_flight.notify_one();
-        }
-        if (g_phase.load() == Phase::Writing && job.type != JobType::Finish) set_status(std::format("writing ({} images, {} read-backs left)", g_w.images.size(), left));
     }
 }
 
@@ -638,20 +712,98 @@ void copy_image_to_buffer(VkCommandBuffer cb, VkImage image, const ImageInfo& in
     vkCmdCopyImageToBuffer2(cb, &copy_info);
 }
 
-// A device buffer into a new host read-back buffer; the job goes to the writer once the GPU is past it.
+// A page retires at the submission which filled it. The last callback enqueues
+// Finish only after every queue has delivered its pages to the writer.
+void capture_completed(const std::shared_ptr<Recording>& rec) {
+    if (rec->pending_pages.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        Job finish;
+        finish.type = JobType::Finish;
+        finish.rec = rec;
+        push_job(std::move(finish));
+    }
+}
+
+void seal_page(VkQueueData& q) {
+    if (!g_rec || g_rec->page_queue != &q) return;
+    Recording& rec = *g_rec;
+    host_barrier(q.cb);
+    Job job;
+    job.type = JobType::Page;
+    job.page = rec.pages[rec.next_page];
+    rec.pending_pages.fetch_add(1, std::memory_order_relaxed);
+    vk_queue_after_ordered(q, q.open_value, [job = std::move(job), capture = g_rec]() mutable {
+        push_job(std::move(job));
+        capture_completed(capture);
+    });
+    rec.page = nullptr;
+    rec.page_queue = nullptr;
+    rec.next_page = (rec.next_page + 1) % rec.pages.size();
+}
+
+struct PageRange { VkBuffer buffer; u64 offset; u32 rows; };
+
+PageRange reserve_rows(VkQueueData& q, u64 file, u64 row_bytes, u32 rows, u64 alignment) {
+    Recording& rec = *g_rec;
+    if (rec.page_queue && rec.page_queue != &q) vk_queue_flush(*rec.page_queue);
+    const auto aligned = [&](u64 used) { return (used + alignment - 1) / alignment * alignment; };
+    if (rec.page && aligned(rec.page->used) + row_bytes > rec.page->buffer.size) seal_page(q);
+    if (!rec.page) {
+        auto& page = rec.pages[rec.next_page];
+        if (!page) {
+            page = std::make_shared<ReadbackPage>();
+            page->buffer = vk_create_buffer(rec.readback_limit / rec.pages.size(), VkBufferKind::CaptureReadback);
+        }
+        if (page->busy.load(std::memory_order_acquire)) {
+            vk_queue_flush(q);
+            page->busy.wait(true, std::memory_order_acquire);
+        }
+        page->used = 0;
+        page->spans.clear();
+        page->busy.store(true, std::memory_order_relaxed);
+        rec.page = page.get();
+        rec.page_queue = &q;
+    }
+    ReadbackPage& p = *rec.page;
+    const u64 off = aligned(p.used);
+    rows = static_cast<u32>(std::min<u64>(rows, (p.buffer.size - off) / row_bytes));
+    if (!rows) fail("capture row of {} bytes exceeds the readback page", row_bytes);
+    const u64 length = rows * row_bytes;
+    if (!p.spans.empty() && p.spans.back().source + p.spans.back().bytes == off && p.spans.back().file + p.spans.back().bytes == file)
+        p.spans.back().bytes += length;
+    else p.spans.push_back({off, file, length});
+    p.used = off + length;
+    return {p.buffer.buffer, off, rows};
+}
+
+template<class Copy>
+void readback_rows(VkQueueData& q, Job job, u64 row_bytes, u32 rows, u32 slices, u32 alignment, Copy copy) {
+    if (!row_bytes || !rows || !slices) return;
+    Recording& rec = *g_rec;
+    job.bytes = row_bytes * rows * slices;
+    job.file_offset = (rec.spool_size + 3) & ~u64{3};
+    rec.spool_size = job.file_offset + job.bytes;
+    rec.readback_bytes += job.bytes;
+    if (job.type == JobType::Stats) rec.stats_offset = job.file_offset;
+    else rec.snapshots.push_back(job);
+    vk_barrier_all(vk_queue_cb(q));
+    u64 file = job.file_offset;
+    for (u32 z = 0; z < slices; ++z) {
+        for (u32 y = 0; y < rows;) {
+            const PageRange range = reserve_rows(q, file, row_bytes, rows - y, alignment);
+            copy(vk_queue_cb(q), range, z, y);
+            file += range.rows * row_bytes;
+            y += range.rows;
+        }
+    }
+    host_barrier(vk_queue_cb(q));
+}
+
 void record_buffer_readback(VkQueueData& q, VkBuffer source, u64 bytes, Job job) {
-    if (bytes == 0) return;
-    VkCommandBuffer cb = vk_queue_cb(q);
-    VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
-    vk_barrier_all(cb);
-    const VkBufferCopy region{0, 0, bytes};
-    vkCmdCopyBuffer(cb, source, readback.buffer, 1, &region);
-    host_barrier(cb);
-    g_in_flight.fetch_add(bytes, std::memory_order_acq_rel);
-    if (g_rec) g_rec->readback_bytes += bytes;
-    job.buffer = readback;
-    job.bytes = bytes;
-    vk_queue_after(q, q.open_value, [job]() mutable { push_job(std::move(job)); });
+    readback_rows(q, std::move(job), 4, static_cast<u32>((bytes + 3) / 4), 1, 4,
+                  [&](VkCommandBuffer cb, PageRange dst, u32, u32 y) {
+        const VkBufferCopy region{u64{y} * 4, dst.offset, u64{dst.rows} * 4};
+        vkCmdCopyBuffer(cb, source, dst.buffer, 1, &region);
+    });
 }
 
 ImageInfo info_of(NvnTexture& t, const VkViewInfo& view) {
@@ -686,32 +838,25 @@ ImageInfo info_of(NvnTexture& t, const VkViewInfo& view) {
 // Copies `rg` of the image (all slices of a 3D level) into a read-back buffer; the job goes to the writer once the GPU is past it.
 void record_readback(VkQueueData& q, NvnTexture& t, const ImageInfo& info, Region rg, Job job) {
     VkImageRec& img = vk_texture_image(t);
-    const u64 bytes = u64{rg.w} * rg.h * info.slices * info.bpt;
-    if (bytes == 0) return;
-    VkCommandBuffer cb = vk_queue_cb(q);
-    gpu_use_note(img.use, q, q.open_value);
-    VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
-    VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
-    copy.imageSubresource = {info.aspect, info.key.level, info.key.layer, 1};
-    copy.imageOffset = {static_cast<s32>(rg.x), static_cast<s32>(rg.y), 0};
-    copy.imageExtent = {rg.w, rg.h, info.slices};
-    VkCopyImageToBufferInfo2 copy_info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-    copy_info.srcImage = img.image;
-    copy_info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    copy_info.dstBuffer = readback.buffer;
-    copy_info.regionCount = 1;
-    copy_info.pRegions = &copy;
-    vk_barrier_all(cb);
-    vkCmdCopyImageToBuffer2(cb, &copy_info);
-    host_barrier(cb);
-    g_in_flight.fetch_add(bytes, std::memory_order_acq_rel);
-    if (g_rec) g_rec->readback_bytes += bytes;
-    job.buffer = readback;
-    job.bytes = bytes;
+    gpu_use_note(img.use, q, vk_queue_open_value(q));
     job.info = info;
-    if (info.slices > 1) rg = {0, 0, info.width, info.rows()};
-    job.region = rg;
-    vk_queue_after(q, q.open_value, [job]() mutable { push_job(std::move(job)); });
+    job.region = info.slices > 1 ? Region{0, 0, info.width, info.rows()} : rg;
+    readback_rows(q, std::move(job), u64{rg.w} * info.bpt, rg.h, info.slices, std::lcm(4u, info.bpt),
+                  [&](VkCommandBuffer cb, PageRange dst, u32 z, u32 y) {
+        VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+        copy.bufferOffset = dst.offset;
+        copy.imageSubresource = {info.aspect, info.key.level, info.key.layer, 1};
+        copy.imageOffset = {static_cast<s32>(rg.x), static_cast<s32>(rg.y + y), static_cast<s32>(z)};
+        copy.imageExtent = {rg.w, dst.rows, 1};
+        VkCopyImageToBufferInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+        ci.srcImage = img.image;
+        ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.dstBuffer = dst.buffer;
+        ci.regionCount = 1;
+        ci.pRegions = &copy;
+        vkCmdCopyImageToBuffer2(cb, &ci);
+    });
+    gpu_use_note(img.use, q, q.open_value);
 }
 
 Region full_region(const ImageInfo& info) { return {0, 0, info.width, info.height}; }
@@ -737,8 +882,9 @@ void note_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, const Reg
         return;
     }
     Region rg = full_region(info);
-    // a depth or stencil image is always compared whole (its buffer copies must start at a multiple of 4 bytes); a colour image within the command's region
-    if (limit && info.aspect == VK_IMAGE_ASPECT_COLOR_BIT) rg = intersect(rg, limit->x, limit->y, s64{limit->x} + limit->w, s64{limit->y} + limit->h);
+    // Subword depth and stencil copies require a four-byte-aligned buffer offset.
+    if (limit && info.slices == 1 && (info.aspect == VK_IMAGE_ASPECT_COLOR_BIT || info.bpt % 4 == 0))
+        rg = intersect(rg, limit->x, limit->y, s64{limit->x} + limit->w, s64{limit->y} + limit->h);
     cmd.writes.push_back({info.key, rg, &t});
     if (rec.baselined.insert(info.key).second) {
         VkImageRec& img = vk_texture_image(t);
@@ -763,14 +909,13 @@ void note_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, const Reg
         if (img.initialized) {
             copy_image_to_buffer(cb, img.image, info, full_region(info), g.shadow.buffer, 0, 0);
             vk_barrier_all(cb);
-            job.type = JobType::Baseline;  // the initial preview
-            record_readback(q, t, info, full_region(info), job);
+            g.initial_pending = true;
         } else {
             vkCmdFillBuffer(cb, g.shadow.buffer, 0, VK_WHOLE_SIZE, 0);
             vk_barrier_all(cb);
             job.type = JobType::Undefined;
             job.info = info;
-            vk_queue_after(q, vk_queue_open_value(q), [job]() mutable { push_job(std::move(job)); });
+            rec.snapshots.push_back(std::move(job));
         }
     }
 }
@@ -794,6 +939,11 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
     vk_barrier_all(cb);
     copy_image_to_buffer(cb, img.image, info, w.region, rec.scratch.buffer, 0, 0);
     vk_barrier_all(cb);
+    if (!rec.stats.buffer) {
+        rec.stats = vk_create_buffer(u64{kSlots} * kSlotWords * 4, VkBufferKind::DeviceScratch);
+        vkCmdFillBuffer(cb, rec.stats.buffer, 0, VK_WHOLE_SIZE, 0);
+        vk_barrier_all(cb);
+    }
     if (rec.slots_used < kSlots) {
         w.slot = static_cast<s32>(rec.slots_used++);
         DiffPush push{};
@@ -831,25 +981,12 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
     } else {
         ++rec.slots_dropped;
     }
-    copy_image_to_buffer(cb, img.image, info, w.region, g.shadow.buffer, (u64{info.slices > 1 ? 0 : w.region.y} * info.width + w.region.x) * info.bpt, info.width);
-    vk_barrier_all(cb);
+    if (info.bpt % 4 || w.slot < 0) {
+        copy_image_to_buffer(cb, img.image, info, w.region, g.shadow.buffer, (u64{info.slices > 1 ? 0 : w.region.y} * info.width + w.region.x) * info.bpt, info.width);
+        vk_barrier_all(cb);
+    }
     rec.diffed_bytes += bytes;
-}
-
-// The textures alive now, by address and creation id (a texture sampled earlier in the frame may have been finalized since).
-std::set<std::pair<const NvnTexture*, u64>> live_textures() {
-    std::set<std::pair<const NvnTexture*, u64>> out;
-    nvn_textures_for_each([&](const NvnTexture& t) { out.emplace(&t, t.id); });
-    return out;
-}
-
-void throttle(VkQueueData& q) {
-    const u64 limit = g_rec->readback_limit;
-    if (g_in_flight.load(std::memory_order_acquire) < limit) return;
-    vk_end_rendering(q);
-    vk_queue_flush(q);
-    const u64 resume = limit * 3 / 4;
-    for (u64 bytes = g_in_flight.load(); bytes > resume; bytes = g_in_flight.load()) g_in_flight.wait(bytes);
+    rec.batch_diff_bytes += bytes;
 }
 
 // The texture at the end of the frame: level 0 (layer 0, slice 0) as a read-back; formats the CPU does not decode go through a blit into RGBA8 (or RGBA16F).
@@ -882,6 +1019,8 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
     texel::Desc desc;
     VkCommandBuffer cb = vk_queue_cb(q);
     gpu_use_note(img.use, q, q.open_value);
+    VkImage temp_image = VK_NULL_HANDLE;
+    VmaAllocation temp_allocation = nullptr;
     VkImage source = img.image;
     u64 bytes = 0;
     if (img.info.compressed && texel::bc_format(img.format)) {
@@ -909,7 +1048,7 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
         ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         VmaAllocationCreateInfo ai{};
         ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(vk().vma, &ci, &ai, &job.temp_image, &job.temp_allocation, nullptr) != VK_SUCCESS) {
+        if (vmaCreateImage(vk().vma, &ci, &ai, &temp_image, &temp_allocation, nullptr) != VK_SUCCESS) {
             ++rec.sampled_skipped;
             return;
         }
@@ -920,7 +1059,7 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
         to_general.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         to_general.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         to_general.srcQueueFamilyIndex = to_general.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_general.image = job.temp_image;
+        to_general.image = temp_image;
         to_general.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = 1;
@@ -935,36 +1074,39 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
         VkBlitImageInfo2 bi{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
         bi.srcImage = img.image;
         bi.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bi.dstImage = job.temp_image;
+        bi.dstImage = temp_image;
         bi.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         bi.regionCount = 1;
         bi.pRegions = &blit;
         bi.filter = VK_FILTER_NEAREST;
         vkCmdBlitImage2(cb, &bi);
-        source = job.temp_image;
+        source = temp_image;
         job.decoded_format = to;
         info.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         bytes = u64{img.width} * img.height * (hdr ? 8 : 4);
     }
-    VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
-    VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
-    copy.imageSubresource = {info.aspect, 0, 0, 1};
-    copy.imageExtent = {img.width, img.height, 1};
-    VkCopyImageToBufferInfo2 copy_info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-    copy_info.srcImage = source;
-    copy_info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    copy_info.dstBuffer = readback.buffer;
-    copy_info.regionCount = 1;
-    copy_info.pRegions = &copy;
-    vk_barrier_all(cb);
-    vkCmdCopyImageToBuffer2(cb, &copy_info);
-    host_barrier(cb);
-    g_in_flight.fetch_add(bytes, std::memory_order_acq_rel);
-    rec.readback_bytes += bytes;
-    job.buffer = readback;
-    job.bytes = bytes;
+    const u32 block_height = img.info.compressed && source == img.image ? 4u : 1u;
+    const u32 rows = (img.height + block_height - 1) / block_height;
+    const u32 byte_alignment = block_height == 4 ? img.info.bytes : job.decoded_format != VK_FORMAT_UNDEFINED ?
+                               (job.decoded_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u) : static_cast<u32>(bytes / (u64{img.width} * rows));
+    readback_rows(q, std::move(job), bytes / rows, rows, 1, std::lcm(4u, byte_alignment),
+                  [&](VkCommandBuffer copy_cb, PageRange dst, u32, u32 y) {
+        VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+        copy.bufferOffset = dst.offset;
+        copy.imageSubresource = {info.aspect, 0, 0, 1};
+        copy.imageOffset.y = static_cast<s32>(y * block_height);
+        copy.imageExtent = {img.width, std::min(dst.rows * block_height, img.height - y * block_height), 1};
+        VkCopyImageToBufferInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+        ci.srcImage = source;
+        ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.dstBuffer = dst.buffer;
+        ci.regionCount = 1;
+        ci.pRegions = &copy;
+        vkCmdCopyImageToBuffer2(copy_cb, &ci);
+    });
+    gpu_use_note(img.use, q, q.open_value);
+    if (temp_image) vk_queue_after(q, q.open_value, [temp_image, temp_allocation] { vmaDestroyImage(vk().vma, temp_image, temp_allocation); });
     ++rec.sampled_written;
-    vk_queue_after(q, q.open_value, [job]() mutable { push_job(std::move(job)); });
 }
 
 void start_recording(VkQueueData& q, u64 frame) {
@@ -975,28 +1117,20 @@ void start_recording(VkQueueData& q, u64 frame) {
     }
     rec->frame = frame + 1;
     rec->started = Clock::now();
-    // Readback payloads are only part of the cost. The driver allocates larger blocks and
-    // PNG encoding, command metadata and the running game all need headroom at the same time.
-    if (auto available = nvn_options().host_memory_available)
-        rec->readback_limit = std::clamp<u64>(available() / 4, 1ull << 20, 256ull << 20);
+    // Reserve at most a quarter of the remaining host budget for the four transfer pages.
+    // Leave room for command metadata, encoding and the game's own allocations.
+    if (auto available = nvn_options().host_memory_available) {
+        rec->readback_limit = std::min<u64>(rec->readback_limit, available() / 4);
+        if (rec->readback_limit < (4ull << 20)) {
+            set_status("capture skipped: less than 16 MiB of host memory left", 8);
+            g_phase = Phase::Idle;
+            return;
+        }
+    }
     rec->dir = rec->request.root / capture_folder_name("frame", rec->frame);
     rec->flip = vk_origin_lower_left();
     rec->started_at = local_time_text();
-    std::error_code ignored;
-    fs::create_directories(rec->dir / "images", ignored);
-    fs::create_directories(rec->dir / "sampled", ignored);
-    if (rec->request.deep) fs::create_directories(rec->dir / "draws", ignored);
     // the GPU diff: its pipeline and the slots of its results (texels changed 0, box from ~0 down and from 0 up)
-    rec->stats = vk_create_buffer(u64{kSlots} * kSlotWords * 4, VkBufferKind::Shared);
-    {
-        u32* words = static_cast<u32*>(rec->stats.mapped);
-        for (u32 s = 0; s < kSlots; ++s) {
-            u32* slot = words + u64{s} * kSlotWords;
-            std::fill(slot, slot + kSlotWords, 0u);
-            slot[1] = slot[2] = 0xFFFFFFFFu;
-        }
-        vmaFlushAllocation(vk().vma, rec->stats.allocation, 0, VK_WHOLE_SIZE);
-    }
     const VkContext& v = vk();
     if (v.host_query_reset) {
         if (v.pipeline_statistics) {
@@ -1048,7 +1182,10 @@ void end_recording(Context& c, VkQueueData& q, NvnWindow& window, u32 index) {
         owner_job.type = JobType::Owner;
         owner_job.info = g.info;
         record_buffer_readback(q, g.owner.buffer, u64{g.info.width} * g.info.rows() * 4, owner_job);
-        throttle(q);
+        vk_queue_after(q, q.open_value, [shadow = g.shadow, owner = g.owner]() mutable {
+            vk_destroy_buffer(shadow);
+            vk_destroy_buffer(owner);
+        });
     }
     // the presented picture
     if (NvnTexture* texture = window.textures[index]) {
@@ -1078,40 +1215,36 @@ void end_recording(Context& c, VkQueueData& q, NvnWindow& window, u32 index) {
     std::set<u64> written;
     for (const auto& [key, info] : rec.images) written.insert(key.texture);
     u32 count = 0;
-    const auto live = live_textures();
     for (const auto& [id, pointer] : rec.sampled) {
         if (written.count(id)) continue;
         if (++count > 300) {
             ++rec.sampled_skipped;
             continue;
         }
-        if (live.count({pointer, id})) {
+        // A sampled texture can be finalized before present. Hold it until its last copy has a timeline value.
+        const auto hold = nvn_texture_hold();
+        if (nvn_texture_is_live_held(pointer) && pointer->id == id) {
             record_sampled(q, *pointer);
-            throttle(q);
         } else {
             ++rec.sampled_skipped;
         }
     }
-    const u64 value = vk_queue_flush(q);
-    {  // the GPU's copies go once the read-backs are done
-        std::vector<VkOwnedBuffer> buffers;
-        for (auto& [key, g] : rec.gpu) {
-            buffers.push_back(g.shadow);
-            buffers.push_back(g.owner);
-        }
-        if (rec.scratch.buffer) buffers.push_back(rec.scratch);
-        vk_queue_after(q, value, [buffers]() mutable {
-            for (VkOwnedBuffer& b : buffers) vk_destroy_buffer(b);
-        });
+    if (rec.slots_used) {
+        Job stats;
+        stats.type = JobType::Stats;
+        record_buffer_readback(q, rec.stats.buffer, u64{rec.slots_used} * kSlotWords * 4, std::move(stats));
     }
-    Job finish;
-    finish.type = JobType::Finish;
-    finish.rec = g_rec;
+    const u64 value = vk_queue_flush(q);
+    vk_queue_after(q, value, [stats = rec.stats, scratch = rec.scratch]() mutable {
+        vk_destroy_buffer(stats);
+        vk_destroy_buffer(scratch);
+    });
+    auto capture = g_rec;
     rec.frame_ms = std::chrono::duration<double, std::milli>(Clock::now() - rec.started).count();
     g_rec.reset();
     g_phase = Phase::Writing;
     set_status("writing");
-    vk_queue_after_ordered(q, value, [finish]() mutable { push_job(std::move(finish)); });
+    vk_queue_after_ordered(q, value, [capture] { capture_completed(capture); });
 }
 
 // ---- the end: capture.json, summary.txt -------------------------------------------------------------------------------------------------
@@ -1130,15 +1263,13 @@ struct Anomaly {
     u32 command = 0;
 };
 
-void write_finish(Recording& rec) {
+void write_finish(Recording& rec, const u32* words) {
     const VkContext& v = vk();
     // the queries (every command buffer of the frame has completed)
     std::vector<u64> stats(u64{rec.stats_used} * kStatValues, 0), times(rec.time_used, 0);
     if (rec.stats_pool && rec.stats_used)
         vkGetQueryPoolResults(v.device, rec.stats_pool, 0, rec.stats_used, stats.size() * sizeof(u64), stats.data(), kStatValues * sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
     if (rec.time_pool && rec.time_used) vkGetQueryPoolResults(v.device, rec.time_pool, 0, rec.time_used, times.size() * sizeof(u64), times.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    if (rec.stats_pool) vkDestroyQueryPool(v.device, rec.stats_pool, nullptr);
-    if (rec.time_pool) vkDestroyQueryPool(v.device, rec.time_pool, nullptr);
     const u64 mask = v.timestamp_bits >= 64 ? ~u64{0} : (u64{1} << v.timestamp_bits) - 1;
     auto gpu_us = [&](const CommandRec& c) -> double {
         if (c.time_query < 0) return -1;
@@ -1146,9 +1277,7 @@ void write_finish(Recording& rec) {
         return static_cast<double>((b - a) & mask) * v.timestamp_period / 1000.0;
     };
     // what each command changed in each image: the GPU diff's slots, in command order
-    if (rec.stats.mapped) {
-        vmaInvalidateAllocation(v.vma, rec.stats.allocation, 0, VK_WHOLE_SIZE);
-        const u32* words = static_cast<const u32*>(rec.stats.mapped);
+    if (words) {
         for (const CommandRec& c : rec.commands)
             for (const Write& w : c.writes) {
                 if (w.slot < 0) continue;
@@ -1159,8 +1288,8 @@ void write_finish(Recording& rec) {
                 r.changed = st[0];
                 r.nan_introduced = st[5];
                 if (r.changed) {
-                    r.x0 = st[1];
-                    r.y0 = st[2];
+                    r.x0 = ~st[1];
+                    r.y0 = ~st[2];
                     r.x1 = st[3];
                     r.y1 = st[4];
                 }
@@ -1181,7 +1310,6 @@ void write_finish(Recording& rec) {
                     s.probe.push_back(p);
                 }
             }
-        vk_destroy_buffer(rec.stats);
     }
     // Image files are already on disk. Only command metadata and probe values remain.
     for (auto& [key, s] : g_w.images) {
@@ -1569,8 +1697,6 @@ void write_finish(Recording& rec) {
     }
     set_status(std::format("saved {}", display(g_w.dir)), 8);
     std::println(stderr, "frame capture: present {} written to {} ({} commands, {} images, {} problems)", rec.frame, display(g_w.dir), rec.commands.size(), g_w.images.size(), anomalies.size());
-    g_w = WriterCapture{};
-    g_phase = Phase::Idle;
 }
 
 }  // namespace
@@ -1609,6 +1735,8 @@ bool vk_framecap_recording() { return g_phase.load(std::memory_order_relaxed) ==
 bool vk_framecap_vertex_heads() { return g_rec && g_rec->request.vertices; }
 
 u64 vk_framecap_completed_present() { return g_completed_present.load(std::memory_order_acquire); }
+
+void vk_framecap_submitting(VkQueueData& q) { seal_page(q); }
 
 void vk_framecap_first_submit(VkQueueData& q) {
     if (g_phase.load(std::memory_order_acquire) != Phase::Armed) return;
@@ -1743,43 +1871,52 @@ void vk_framecap_command_end(VkQueueData& q) {
     if (!c.writes.empty() || !c.uniforms.empty()) vk_end_rendering(q);
     for (Write& w : c.writes) {
         const auto info = rec.images.find(w.key);
-        if (info == rec.images.end() || !info->second.tracked || w.region.w == 0 || w.region.h == 0 || !w.texture || !rec.gpu.count(w.key)) continue;
+        auto gpu = rec.gpu.find(w.key);
+        if (info == rec.images.end() || gpu == rec.gpu.end() || !w.texture) continue;
+        if (gpu->second.initial_pending) {
+            Job initial;
+            initial.type = JobType::Baseline;
+            initial.info = info->second;
+            record_buffer_readback(q, gpu->second.shadow.buffer, u64{initial.info.width} * initial.info.rows() * initial.info.bpt, initial);
+            gpu->second.initial_pending = false;
+        }
+        if (!w.region.w || !w.region.h) continue;
         diff_write(q, rec, w, c.index);
         if (rec.request.deep && w.slot >= 0 && info->second.slices == 1) {  // Shift+F9: the region as this command left it, for a preview of what it changed
             Job job;
             job.type = JobType::After;
             job.command = c.index;
             job.slot = w.slot;
-            job.rec = g_rec;
             record_readback(q, *w.texture, info->second, w.region, job);
         }
     }
+    u32 head_bytes = 0;
     for (const FcUniform& u : c.uniforms) {
-        const u64 bytes = std::min<u64>(u.size, 256) & ~u64{3};
-        if (!u.buffer || bytes == 0) {
-            ++rec.uniform_unread;
-            continue;
-        }
-        ++rec.uniform_reads;
-        VkCommandBuffer cb = vk_queue_cb(q);
-        VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
-        vk_barrier_all(cb);
-        const VkBufferCopy region{u.offset, 0, bytes};
-        vkCmdCopyBuffer(cb, u.buffer, readback.buffer, 1, &region);
-        host_barrier(cb);
-        g_in_flight.fetch_add(bytes, std::memory_order_acq_rel);
+        const u32 n = static_cast<u32>(std::min<u64>(u.size, 256)) & ~3u;
+        if (!u.buffer || !n) ++rec.uniform_unread;
+        else { ++rec.uniform_reads; head_bytes += n; }
+    }
+    if (head_bytes) {
         Job job;
         job.type = JobType::Uniform;
-        job.buffer = readback;
-        job.bytes = bytes;
         job.command = c.index;
-        job.label = u.label;
-        job.address = u.address;
-        job.size = u.size;
-        vk_queue_after(q, q.open_value, [job]() mutable { push_job(std::move(job)); });
+        readback_rows(q, std::move(job), head_bytes, 1, 1, 4, [&](VkCommandBuffer cb, PageRange dst, u32, u32) {
+            for (const FcUniform& u : c.uniforms) {
+                const u64 n = std::min<u64>(u.size, 256) & ~u64{3};
+                if (!u.buffer || !n) continue;
+                const VkBufferCopy region{u.offset, dst.offset, n};
+                gpu_use_note(*u.use, q, q.open_value);
+                vkCmdCopyBuffer(cb, u.buffer, dst.buffer, 1, &region);
+                dst.offset += n;
+            }
+        });
     }
     rec.current = -1;
-    throttle(q);
+    // Make timeline progress visible during frames with hundreds of full-screen comparisons.
+    if (rec.batch_diff_bytes >= (128ull << 20)) {
+        vk_queue_flush(q);
+        rec.batch_diff_bytes = 0;
+    }
 }
 
 void vk_framecap_targets_set(VkQueueData& q) {

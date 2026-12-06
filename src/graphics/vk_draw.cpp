@@ -2874,7 +2874,7 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
                 const VkBufferRange range = vk_resolve(u.address, std::min<u64>(u.size, 256), "the frame capture's read of a uniform buffer");
                 // Capture copies even bindings the shader never uses. Keep their pools alive through that transfer.
                 gpu_use_note(range.pool->use, q, vk_queue_open_value(q));
-                uniforms.push_back({label, range.buffer, range.offset, u.size, u.address});
+                uniforms.push_back({label, range.buffer, range.offset, u.size, u.address, &range.pool->use});
             } else {
                 j.field("not_read", pool ? "the range runs past the end of its memory pool" : "the address is in no live memory pool (a stale binding)");
             }
@@ -2888,7 +2888,7 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
             if (!pool || address - pool->gpu_base + std::min<u64>(size, 256) > pool->size) return;
             const VkBufferRange range = vk_resolve(address, std::min<u64>(size, 256), "the frame capture's read of a vertex or index buffer");
             gpu_use_note(range.pool->use, q, vk_queue_open_value(q));
-            uniforms.push_back({std::move(label), range.buffer, range.offset, size, address});
+            uniforms.push_back({std::move(label), range.buffer, range.offset, size, address, &range.pool->use});
         };
         for (u32 s = 0; s < d.stream_count && s < 32; ++s)
             if (d.vertex_buffer[s].bound) head(std::format("vertex stream {}", s), d.vertex_buffer[s].address, d.vertex_buffer[s].size);

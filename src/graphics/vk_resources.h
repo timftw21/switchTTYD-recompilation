@@ -112,6 +112,7 @@ struct VkOwnedBuffer {
 enum class VkBufferKind {
     Staging /* host, mapped, written by the CPU */,
     Readback /* host, mapped, read by the CPU */,
+    CaptureReadback /* fixed-size host readback page with its own allocation */,
     DeviceScratch /* device-local, storage and transfer */,
     Shared /* host, mapped, and written by shaders through its device address (the shader guard's flag buffer) */
 };

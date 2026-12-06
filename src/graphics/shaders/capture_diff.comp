@@ -1,10 +1,10 @@
 #version 450
 // The frame capture's diff (src/graphics/vk_framecap.cpp): after a command, the region it can have written of one image, copied to `current` (rows of the region, tightly packed),
 // against the image as it was (`shadow`: the whole level, rows of the image's width). Each texel whose bytes differ gets the command's number in `owner` (one 32-bit word per texel of
-// the image), and the command's slot in `stats` counts them, their bounding box, the NaNs they bring in, and the probed texel's new bytes. The caller then copies the region into
-// `shadow`, so the next command is compared with this one's result. Format-blind: texels are compared as bytes (up to 16 per texel); only the NaN check knows the format.
+// the image), and the command's slot in `stats` counts them, their bounding box, the NaNs they bring in, and the probed texel's new bytes. Whole-word texels update their shadow here.
+// For smaller or unaligned texels the caller copies the region, since neighboring texels can share a word.
 //
-// stats (16 words): 0 texels changed, 1 lowest x, 2 lowest y, 3 highest x, 4 highest y (memory coordinates), 5 texels that became NaN, 6 the probe changed, 7..10 its new words.
+// stats (16 words): 0 texels changed, 1 and 2 bitwise complements of lowest x and y, 3 highest x, 4 highest y (memory coordinates), 5 texels that became NaN, 6 the probe changed, 7..10 its new words.
 
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -18,7 +18,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer RwWords { ui
 
 layout(push_constant) uniform Parameters {
     Words current;   // the region after the command
-    Words shadow;    // the image before it
+    RwWords shadow;  // the image before it, updated in-place for whole-word texels
     RwWords owner;   // per texel of the image
     RwWords stats;   // the command's slot
     uint rx, ry, rw, rh;  // the region (rows: a 3D level's slices are stacked)
@@ -63,8 +63,15 @@ void main() {
     if (inside) {
         const uint cur = (id.y * p.rw + id.x) * p.bpt, old = (y * p.width + x) * p.bpt;
         for (uint k = 0u; k < n; ++k) {
-            now[k] = texel_word(p.current, cur, k) & p.mask;
-            before[k] = texel_word(p.shadow, old, k) & p.mask;
+            if ((p.bpt & 3u) == 0u) {
+                uint raw = p.current.w[cur / 4u + k];
+                now[k] = raw & p.mask;
+                before[k] = p.shadow.w[old / 4u + k] & p.mask;
+                if (now[k] != before[k]) p.shadow.w[old / 4u + k] = raw;
+            } else {
+                now[k] = texel_word(p.current, cur, k) & p.mask;
+                before[k] = texel_word(Words(p.shadow), old, k) & p.mask;
+            }
             changed = changed || now[k] != before[k];
         }
         if (changed) {
@@ -78,13 +85,14 @@ void main() {
     }
     // one atomic of each kind per subgroup
     const uint count = subgroupAdd(changed ? 1u : 0u);
+    if (count == 0u) return;
     const uint nans = subgroupAdd(nan_in ? 1u : 0u);
     const uint x0 = subgroupMin(changed ? x : 0xFFFFFFFFu), y0 = subgroupMin(changed ? y : 0xFFFFFFFFu);
     const uint x1 = subgroupMax(changed ? x : 0u), y1 = subgroupMax(changed ? y : 0u);
-    if (subgroupElect() && count != 0u) {
+    if (subgroupElect()) {
         atomicAdd(p.stats.w[0], count);
-        atomicMin(p.stats.w[1], x0);
-        atomicMin(p.stats.w[2], y0);
+        atomicMax(p.stats.w[1], ~x0);
+        atomicMax(p.stats.w[2], ~y0);
         atomicMax(p.stats.w[3], x1);
         atomicMax(p.stats.w[4], y1);
         if (nans != 0u) atomicAdd(p.stats.w[5], nans);

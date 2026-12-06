@@ -7,7 +7,7 @@
 // was (src/graphics/shaders/capture_diff.comp): the texels that changed are owned by that command, and the command's slot counts them, their box, the NaNs it brought in and the probed
 // texel's new value. Only the results come back to the CPU: each written image once at the start of its first write (the initial preview) and once at the end of the frame, with its
 // owners, and a few words per command. Draws and dispatches are bracketed by a pipeline-statistics query (vertices, primitives in and after clipping, fragment and compute invocations) and two timestamps,
-// and each draw's uniform buffers are read back. The capture slows that one frame down (each command becomes its own rendering scope, as with run --dump-draws); nothing else changes.
+// and each draw's uniform buffers are read back. A ring of transfer buffers feeds a temporary file. Once those transfers complete, a worker encodes the images a row at a time.
 //
 // The bundle, data/local/debug/frame-<date>-<time>-p<present>/:
 //   summary.txt          the frame command by command, the images, the problems found (ranked) and the history of the probed pixel
@@ -49,6 +49,7 @@ bool vk_framecap_request(const FrameCaptureRequest& request, std::string& why);
 // "" when idle, else "waiting for the frame", "recording", "writing 12 of 40", "saved <dir>" (8 s), "failed: <why>".
 std::string vk_framecap_status();
 void vk_framecap_first_submit(VkQueueData& queue);
+void vk_framecap_submitting(VkQueueData& queue);
 u64 vk_framecap_completed_present();
 bool vk_framecap_busy();       // armed, recording or writing
 bool vk_framecap_recording();  // the commands being recorded belong to the captured frame (the recording thread)
@@ -69,6 +70,7 @@ struct FcUniform {
     std::string label;  // "vertex c3", ...
     VkBuffer buffer = VK_NULL_HANDLE;
     u64 offset = 0, size = 0, address = 0;
+    GpuUse* use = nullptr;
 };
 void vk_framecap_detail(std::string json, std::vector<FcUniform> uniforms);
 void vk_framecap_sampled(NvnTexture& texture, u32 base_level = 0, u32 level_count = 1);  // a texture (not an image) a draw or dispatch samples, and the levels its view covers

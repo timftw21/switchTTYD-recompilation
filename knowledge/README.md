@@ -1675,3 +1675,12 @@ Message rendering builds four 72-byte vertices per emitted glyph. The resets at 
   script's names and natives. Whether music or ambience that the script's timeline would have changed at the movie's end is the same after a skip was not compared (only the movie's own sound and the picture
   were). The skip lands after the narration with the white fade rather than the natural crossfade. The poll-gap rule (36 frames) rests on a longest gap of 22 in every natural run (four). Plus is Enter, M or the
   controller's Start by default (a rebound Plus follows); A is not accepted. The title-sequence test (0) is what tells a new file's opening from the boot's: a path that plays it with another value is left as shipped.
+
+
+### Frame capture memory and recording time
+
+The interrupted capture at present 11021 reached 4,305,395,712 host bytes against the 4 GiB limit. Previously, capture transfers kept their buffers until PNG compression finished.
+The capture now recycles four transfer pages after their bytes reach a temporary file. The worker reads the file to encode each PNG a row at a time. GPU change counters stay in device memory until the end of the frame.
+
+A synthetic 3200×1800 workload on Windows issued 532 commands against 19 color targets, compared 12.26 GB on the GPU and downloaded 1.34 GB. Recording took 17.10 s before and 0.53 s after.
+The bundle finished in 9.85 s from the start. All 96 decoded PNGs and all 532 command records matched the earlier implementation. These measurements cover the capture backend in isolation.

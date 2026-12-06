@@ -45,6 +45,12 @@ target_include_directories(zstd_decompress PUBLIC third_party/zstd/lib)
 target_compile_definitions(zstd_decompress PRIVATE ZSTD_DISABLE_ASM=1 ZSTD_LEGACY_SUPPORT=0)
 target_compile_options(zstd_decompress PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
 
+# Streaming DEFLATE for the capture writer. Only the PNG encoder uses this header.
+add_library(capture_deflate STATIC third_party/miniz/miniz.c)
+target_compile_definitions(capture_deflate PRIVATE MINIZ_NO_ARCHIVE_APIS MINIZ_NO_INFLATE_APIS MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
+target_compile_options(capture_deflate PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
+set_property(SOURCE src/graphics/vk_png.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz")
+
 # FFmpeg 8.1.3 (third_party/ffmpeg/VERSION.txt): LGPL 2.1 static libraries for the movie player, linked into the core because headless runs play movies too. Only libavformat, libavcodec,
 # libavutil and libswresample, built by third_party/ffmpeg/build.cmd with the dynamic C runtime; the system libraries are what those libraries import. Windows only so far (Linux waits).
 if(WIN32)
@@ -238,7 +244,7 @@ target_include_directories(ttyd_core SYSTEM PUBLIC third_party/vma third_party/s
 target_include_directories(ttyd_core PRIVATE "${TTYD_SHADER_DIR}")
 target_compile_definitions(ttyd_core PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
-target_link_libraries(ttyd_core PRIVATE zstd_decompress)
+target_link_libraries(ttyd_core PRIVATE zstd_decompress capture_deflate)
 if(TARGET ffmpeg)
     target_link_libraries(ttyd_core PUBLIC ffmpeg)
 endif()

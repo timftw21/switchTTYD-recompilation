@@ -10,6 +10,12 @@ zstd 1.5.7 (decompression sources only)
   Licence:  BSD 3-Clause (third_party/zstd/LICENSE)
   Used by:  ttyd-tool, for zstd-compressed RomFS assets
 
+miniz 3.1.0 (streaming DEFLATE for frame-capture PNGs)
+  Location: third_party/miniz
+  Source:   https://github.com/richgel999/miniz/releases/download/3.1.0/miniz-3.1.0.zip
+  SHA-256:  f9d3e769ec5fd5583955a3c22eea457fe806be0d507805966d1a5b0410c77dda
+  Licence:  MIT (third_party/miniz/LICENSE)
+
 LLVM-C (from the Clang/LLVM installation the build requires; not redistributed)
   Licence:  Apache License 2.0 with LLVM Exceptions
   Used by:  ttyd-tool, loaded at run time for AArch64 disassembly in censuses and inspection

@@ -1214,6 +1214,7 @@ u64 vk_queue_flush(VkQueueData& q) {
     end_rendering(q);
     PerfScope zone(PerfZone::VkQueueSubmit);
     occlusion_retire_recorded(q);  // the results of this command buffer's scopes are read when it is done
+    if (vk_framecap_recording()) vk_framecap_submitting(q);
     vk_gpu_frame_end(q);           // run --gpu-frame-timing: the second timestamp
     vk_check(vkEndCommandBuffer(q.cb), "vkEndCommandBuffer");
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};

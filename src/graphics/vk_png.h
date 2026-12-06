@@ -5,6 +5,7 @@
 // alpha left out) and go on. The writer thread encodes with stb_image_write into data/local/runs/<run>/frames/frame-NNNNNN.png. vk_png_flush waits
 // for the queue to empty (before the run report is written, which lists the files).
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -35,7 +36,7 @@ std::vector<VkShot> vk_png_shots();
 bool vk_png_read(const fs::path& path, u32& width, u32& height, std::vector<u8>& rgb);
 // Lossless images of any bytes (the frame capture's raw texels and ownership maps, vk_framecap.h): `channels` 8-bit channels per pixel (1 to 4), rows from the top, on the calling
 // thread. `level` is the zlib effort (1 fast to 9 small). The reader gives the file's own channel count.
-bool vk_png_write_channels(const fs::path& path, u32 width, u32 height, u32 channels, const u8* data, int level = 2);
+void vk_png_write_rows(const fs::path& path, u32 width, u32 height, u32 channels, int level, const std::function<void(u32, std::span<u8>)>& row);
 bool vk_png_read_channels(const fs::path& path, u32& width, u32& height, u32& channels, std::vector<u8>& data);
 
 }  // namespace ttyd
