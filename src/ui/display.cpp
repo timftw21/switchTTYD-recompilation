@@ -568,7 +568,7 @@ void Display::rectangle(const PresentedFrame& frame, s32 position[2], s32 size[2
 void picture_rectangle(const PresentedFrame& frame, const DisplayConfig& config, u32 window_width, u32 window_height, s32 position[2], s32 size[2]) {
     const double cw = std::max<u32>(frame.crop[2], 1), ch = std::max<u32>(frame.crop[3], 1);
     const double w = window_width, h = window_height;
-    double scale = std::min(w / cw, h / ch);
+    double cw_display = cw, ch_display = ch, scale = std::min(w / cw, h / ch);
     if (config.scaling == "stretch") {
         position[0] = position[1] = 0;
         size[0] = static_cast<s32>(window_width);
@@ -578,12 +578,16 @@ void picture_rectangle(const PresentedFrame& frame, const DisplayConfig& config,
     if (config.scaling == "integer") {
         // Whole multiples of the game's own picture size, not of the image's: a frame rendered at 2x (3840 by 2160 for a 1920 by 1080 game picture) in a 2560 by 1440 window shows at 1920 by
         // 1080 (one multiple of the game's size), not at 0.67 of the image. (`fit` and `stretch` follow the image's crop, which is already scaled.) At 1x the game's size is the image's.
-        const double gw = cw / std::max<u32>(frame.scale, 1), gh = ch / std::max<u32>(frame.scale, 1);
+        const double gw = std::max(frame.guest_width, 1u), gh = std::max(frame.guest_height, 1u);
         const double game_scale = std::min(w / gw, h / gh);
-        if (game_scale >= 1.0) scale = std::floor(game_scale) * gw / cw;  // (the factor from the image's pixels: cw * scale = gw * whole)
+        if (game_scale >= 1.0) {
+            cw_display = gw;
+            ch_display = gh;
+            scale = std::floor(game_scale);
+        }
     }
-    size[0] = std::max(1, static_cast<s32>(std::lround(cw * scale)));
-    size[1] = std::max(1, static_cast<s32>(std::lround(ch * scale)));
+    size[0] = std::max(1, static_cast<s32>(std::lround(cw_display * scale)));
+    size[1] = std::max(1, static_cast<s32>(std::lround(ch_display * scale)));
     position[0] = (static_cast<s32>(window_width) - size[0]) / 2;
     position[1] = (static_cast<s32>(window_height) - size[1]) / 2;
 }

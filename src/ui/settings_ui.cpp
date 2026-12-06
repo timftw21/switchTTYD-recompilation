@@ -1,4 +1,5 @@
 #include "ui/settings_ui.h"
+#include "system/render_resolution.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -67,6 +68,19 @@ std::string source_label(const std::string& source) {
 
 const std::string kOffOn[] = {"Off", "On"};
 const std::string kConsoleModes[] = {"Handheld", "Docked"};
+struct ResolutionChoices {
+    std::vector<u32> settings;
+    std::vector<std::string> labels;
+
+    explicit ResolutionChoices(bool docked) {
+        for (const auto& preset : kRenderResolutions) {
+            if (preset.fixed_height() && !preset.scale(docked).scaled()) continue;
+            settings.push_back(preset.setting);
+            if (preset.setting == 1) labels.emplace_back(docked ? "1x (1080p native)" : "1x (720p native)");
+            else labels.emplace_back(preset.label);
+        }
+    }
+};
 constexpr const char* kScalings[] = {"fit", "integer", "stretch"};
 const std::string kScalingLabels[] = {"Fit", "Integer", "Stretch"};
 constexpr const char* kFilters[] = {"linear", "nearest"};
@@ -99,6 +113,7 @@ constexpr float kDesignW = 1280, kDesignH = 720;
 constexpr float kPanelX0 = 70, kPanelY0 = 74, kPanelX1 = 1210, kPanelY1 = 636, kBarH = 46;
 constexpr float kInnerX0 = 108, kInnerY0 = 116, kInnerX1 = 1172, kInnerY1 = 568;
 constexpr float kRowsX0 = 116, kRowsY0 = 150, kRowsX1 = 1164, kRowsY1 = 566;
+constexpr float kRestartW = 232, kRestartH = 46;
 constexpr float kHelpX0 = 300, kHelpY0 = 578, kHelpX1 = 980, kHelpY1 = 710;
 constexpr float kTabsX0 = 90, kTabsX1 = 1190, kTabY0 = 8, kTabGap = 12, kGearTabW = 68;
 constexpr float kRowH = 52, kRowGap = 12, kPillW = 360, kBoxGap = 28, kBoxW = 440, kBoxH = 44;
@@ -134,20 +149,18 @@ constexpr PageInfo kPages[SettingsUi::kPageCount] = {
      "Which of your keys and buttons press the game's buttons. Choose a binding's key to rebind it: the next key, button or stick direction you press takes its place (Escape cancels)."},
     {"Enhancements", "Enhancements", IM_COL32(243, 154, 61, 255),
      "Changes to the game's own code. They are off by default, and every one of them stays off while Original is on."},
-    {"", "Advanced", IM_COL32(165, 139, 211, 255), "Diagnostics, the settings file's notes, restoring every default, and restarting the game."},
+    {"", "Advanced", IM_COL32(165, 139, 211, 255), "Diagnostics, the settings file's notes, and restoring every default."},
 };
 
 }  // namespace
 
 SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes)
-    : working_(initial), started_(initial), started_frame_rate_(enhancement_frame_rate(initial)), started_resolution_scale_(enhancement_resolution_scale(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
+    : working_(initial), started_(initial), started_frame_rate_(enhancement_frame_rate(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     for (const std::string& code : languages_) language_labels_.push_back(language_label(code));
     device_labels_.push_back("Default device");
     device_labels_.insert(device_labels_.end(), devices_.begin(), devices_.end());
     for (const u32 rate : enhancement_frame_rates())
         frame_rate_labels_.push_back(rate == 30 ? "30 (the game's own)" : rate == kFrameRateMatchDisplay ? "Match display" : std::format("{} per second", rate));
-    for (const u32 scale : enhancement_resolution_scales())
-        resolution_scale_labels_.push_back(scale == 1 ? "1x (the game's own)" : std::format("{}x", scale));
 }
 
 void SettingsUi::setup_fonts() {
@@ -568,41 +581,34 @@ void SettingsUi::row_restore(const char* section) {
     }
 }
 
-// Restart game: the host ends the run (saving the settings, as closing the window does) and starts ttyd again with the same command line, so the settings read only at start take effect.
-void SettingsUi::row_restart() {
+void SettingsUi::draw_restart() {
+    const std::string pending = restart_pending();
+    const bool required = !pending.empty();
+    const bool pressed = small_pill("restart", required ? "Restart to apply" : "Restart game", ImVec2(kRestartW * s_, kRestartH * s_),
+                                    required ? theme::palette_for(IM_COL32(234, 111, 42, 255)) : pal_);
+    if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) help_ = "Restart the game with your current settings. Save your progress first.";
     constexpr const char* kQuestion = "Restart the game?";
-    if (row_button("restart", "Restart game", "Closes the game and starts it again with the settings as they are now, for those read only at start. Progress since your last save is lost. It asks first.") ||
-        std::exchange(ask_restart_, false))
-        ImGui::OpenPopup(kQuestion);
-    if (confirm_popup(kQuestion, "The game closes and starts again with the settings as they are now. Progress since your last save is lost.", "Restart", "Keep playing"))
-        restart_requested_.store(true, std::memory_order_release);
+    if (std::exchange(ask_restart_, false) || pressed) ImGui::OpenPopup(kQuestion);
+    if (ImGui::IsPopupOpen(kQuestion)) {
+        const std::string message = required ? std::format("Restart to apply changes to {}? Progress since your last save will be lost.", pending)
+                                             : "Restart the game? Progress since your last save will be lost.";
+        if (confirm_popup(kQuestion, message.c_str(), "Restart", "Keep playing")) restart_requested_.store(true, std::memory_order_release);
+    }
 }
 
-std::string SettingsUi::restart_pending(int page) const {
+std::string SettingsUi::restart_pending() const {
     std::vector<const char*> what;
     const Settings& w = working_;
-    switch (page) {
-    case 0:
-        if (w.game.game_dir != started_.game.game_dir) what.push_back("the game files");
-        if (w.game.keys_dir != started_.game.keys_dir) what.push_back("the keys");
-        break;
-    case 2:
-        if (w.platform.docked != started_.platform.docked) what.push_back("the play mode");
-        if (w.platform.language != started_.platform.language) what.push_back("the language");
-        break;
-    case 3:
-        if (w.audio.device != started_.audio.device) what.push_back("the output");
-        break;
-    case 5:
-        if (enhancement_frame_rate(w) != started_frame_rate_) what.push_back("the frame rate");
-        if (enhancement_resolution_scale(w) != started_resolution_scale_) what.push_back("the resolution");
-        break;
-    case kPageCount - 1:
-        if (w.advanced.vk_validation != started_.advanced.vk_validation) what.push_back("validation");
-        if (w.advanced.robust_images != started_.advanced.robust_images) what.push_back("robust images");
-        break;
-    default: break;
-    }
+    if (w.game.game_dir != started_.game.game_dir) what.push_back("the game files");
+    if (w.game.keys_dir != started_.game.keys_dir) what.push_back("the keys");
+    if (w.platform.docked != started_.platform.docked) what.push_back("the play mode");
+    if (w.platform.language != started_.platform.language) what.push_back("the language");
+    if (w.audio.device != started_.audio.device) what.push_back("the audio output");
+    if (enhancement_frame_rate(w) != started_frame_rate_) what.push_back("the frame rate");
+    auto scale = [](const Settings& s) { return render_resolution(enhancement_resolution_scale(s)).scale(s.platform.docked); };
+    if (scale(w) != scale(started_)) what.push_back("the resolution");
+    if (w.advanced.vk_validation != started_.advanced.vk_validation) what.push_back("validation");
+    if (w.advanced.robust_images != started_.advanced.robust_images) what.push_back("robust images");
     std::string text;
     for (size_t i = 0; i < what.size(); ++i) text += std::string(i == 0 ? "" : i + 1 == what.size() ? " and " : ", ") + what[i];
     return text;
@@ -630,12 +636,12 @@ bool SettingsUi::confirm_popup(const char* id, const char* text, const char* yes
             ImGui::SetKeyboardFocusHere(1);
             ImGui::SetNavCursorVisible(true);
         }
-        if (small_pill("yes", yes, ImVec2(w, 50 * s))) {
+        if (small_pill("yes", yes, ImVec2(w, 50 * s), pal_)) {
             chosen = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (small_pill("no", no, ImVec2(w, 50 * s))) ImGui::CloseCurrentPopup();
+        if (small_pill("no", no, ImVec2(w, 50 * s), pal_)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::PopFont();
@@ -644,14 +650,14 @@ bool SettingsUi::confirm_popup(const char* id, const char* text, const char* yes
     return chosen;
 }
 
-bool SettingsUi::small_pill(const char* id, const char* label, ImVec2 size) {
+bool SettingsUi::small_pill(const char* id, const char* label, ImVec2 size, const theme::Palette& palette) {
     const float s = s_;
     const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + size.x, a.y + size.y);
     const bool pressed = ImGui::InvisibleButton(id, size, ImGuiButtonFlags_EnableNav);
     const bool picked = ImGui::IsItemHovered() || ImGui::IsItemFocused();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    theme::pill(dl, a, b, pal_, s, picked);
-    theme::outlined_text_centred(dl, f_, 24 * s, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), kWhite, picked ? pal_.pick_outline : pal_.pill_outline, 2.0f * s, label);
+    theme::pill(dl, a, b, palette, s, picked);
+    theme::outlined_text_centred(dl, f_, 24 * s, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), kWhite, picked ? palette.pick_outline : palette.pill_outline, 2.0f * s, label);
     return pressed;
 }
 
@@ -662,7 +668,6 @@ void SettingsUi::page_game() {
              working_.game.game_dir);
     row_text("keys_dir", "Keys", "The folder with the console keys. Empty: the Keys folder inside the game files folder. Read when ttyd starts.", working_.game.keys_dir);
     row_restore("game");
-    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::page_display() {
@@ -707,7 +712,6 @@ void SettingsUi::page_console() {
     if (row_choice("language", "Language", "The game's language. Read when the game starts: a change takes effect at the next start.", language, language_labels_) && !languages_.empty())
         working_.platform.language = languages_[static_cast<size_t>(language)];
     row_restore("platform");
-    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::page_audio() {
@@ -720,7 +724,6 @@ void SettingsUi::page_audio() {
         if (devices_[i] == a.device) device = static_cast<int>(i) + 1;
     if (row_choice("device", "Output", "Where the sound plays. Read when ttyd starts.", device, device_labels_)) a.device = device == 0 ? std::string() : devices_[static_cast<size_t>(device - 1)];
     row_restore("audio");
-    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::bindings(const char* title, std::vector<BindingEntry>& list, bool gamepad) {
@@ -826,14 +829,15 @@ void SettingsUi::page_enhancements() {
                    "The game still runs 30 steps per second; the pictures between are interpolated. Match display follows the refresh rate of the window's display. Read when the game starts.",
                    rate, frame_rate_labels_))
         e.frame_rate = rates[static_cast<size_t>(rate)];
-    const std::vector<u32>& scales = enhancement_resolution_scales();
-    int scale = 0;
-    for (size_t i = 0; i < scales.size(); ++i)
-        if (scales[i] == e.resolution_scale) scale = static_cast<int>(i);
+    static const ResolutionChoices docked(true), handheld(false);
+    const auto& choices = working_.platform.docked ? docked : handheld;
+    int scale = 0;  // A saved fixed height equal to native displays as 1x.
+    for (size_t i = 0; i < choices.settings.size(); ++i)
+        if (choices.settings[i] == e.resolution_scale) scale = static_cast<int>(i);
     if (row_choice("resolution_scale", "Resolution",
-                   "Draws the game's picture 2, 3 or 4 times as large each way (2x docked is 3840 by 2160): sharper edges and textures. GPU time and video memory grow with the factor squared. Read when the game starts.",
-                   scale, resolution_scale_labels_))
-        e.resolution_scale = scales[static_cast<size_t>(scale)];
+                   "Choose an output height or a multiple of the native resolution for this play mode. Takes effect after a restart.",
+                   scale, choices.labels))
+        e.resolution_scale = choices.settings[scale];
     const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();
     int aniso = 0;
     for (size_t i = 0; i < levels.size() && i < std::size(kAnisotropicLabels); ++i)
@@ -856,7 +860,6 @@ void SettingsUi::page_enhancements() {
     }
     ImGui::EndDisabled();
     row_restore("enhancements");
-    if (!restart_pending(page_).empty()) row_restart();
 }
 
 void SettingsUi::page_advanced() {
@@ -877,7 +880,6 @@ void SettingsUi::page_advanced() {
         settings_restore_defaults(working_, "all", supported_languages_);
         mark_changed();
     }
-    row_restart();
 }
 
 // ---- the window ------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -978,17 +980,14 @@ void SettingsUi::draw_help(ImDrawList* dl) {
     const float pad = 24 * s, wrap = b.x - a.x - 2 * pad;
     const char* about = help_ ? help_ : kPages[page_].about;
     float size = kTextHelp * s;
-    const std::string pending = restart_pending(page_);
-    const std::string warning = pending.empty() ? std::string() : std::format("Restart the game to apply {}: Restart game, below, starts it again.", pending);
     // the text shrinks a little rather than leave the box
     for (int i = 0; i < 4; ++i) {
-        const float h = theme::text_size(f_, size, about, wrap).y + (warning.empty() ? 0.0f : theme::text_size(f_, size, warning, wrap).y + 6 * s);
+        const float h = theme::text_size(f_, size, about, wrap).y;
         if (h <= b.y - a.y - 2 * 18 * s) break;
         size *= 0.9f;
     }
     dl->PushClipRect(a, b, true);
     theme::text(dl, f_, size, ImVec2(a.x + pad, a.y + 18 * s), kInk, about, wrap);
-    if (!warning.empty()) theme::text(dl, f_, size, ImVec2(a.x + pad, a.y + 18 * s + theme::text_size(f_, size, about, wrap).y + 6 * s), kWarn, warning, wrap);
     dl->PopClipRect();
 }
 
@@ -1098,6 +1097,8 @@ void SettingsUi::draw_window() {
         ImGui::PopStyleColor(4);
         ImGui::PopStyleVar(2);
         hover_focus_ = std::exchange(hover_focus_next_, 0);
+        ImGui::SetCursorScreenPos(ImVec2(ox + (kInnerX1 - 20 - kRestartW) * s, oy + (kInnerY0 - kRestartH * 0.5f) * s));
+        draw_restart();
         draw_help(dl);
     }
     ImGui::End();

@@ -171,18 +171,15 @@ u32 emit_typed(Tx& t, const Request& r) {
     return t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {result, result, result, result});
 }
 
-// A fetch of a 2D or 2D-array view (TLD, TLDS, TLDB). The coordinate is a texel of the game's own texture; when the texture is scaled (internal resolution, shader_translate.h) the image
-// holds N by N texels where the game has one, and the fetch reads the one at (coordinate * N + the invocation's sub-texel offset): the texel the invocation covers (the sub-texel offset is
-// the position of the pixel of a scaled pass inside its game texel, or of the sub-dispatch of a compute stage). A constant texel offset is folded into the coordinate first (the same texel
-// as ConstOffset reads, by definition; and an offset of 1 game texel is N texels of the image). At N = 1 the scale is 1 and the offset 0: the same texel as before.
+// Apply offsets in guest texels before finding the physical pixels belonging to that texel.
 Request scaled_fetch(Tx& t, const Request& r) {
     Request out = r;
-    const Tx::TexScale s = t.texture_scale(r.handle, false, true);
     for (u32 k = 0; k < 2; ++k) {
         u32 coordinate = out.coords[k];
         if (k < out.const_offsets.size() && out.const_offsets[k] != 0) coordinate = t.iadd(coordinate, t.cu(static_cast<u32>(out.const_offsets[k])));
-        out.coords[k] = t.iadd(t.imul(coordinate, s.scale), k == 0 ? s.sub_x : s.sub_y);
+        out.coords[k] = coordinate;
     }
+    t.scale_coordinates(r.handle, false, out.coords[0], out.coords[1], r.lod);
     out.const_offsets.clear();
     return out;
 }
@@ -463,9 +460,12 @@ void op_tld4(Tx& t, const MxInst& i) {
     const u32 component = field(i, 56, 2);
     const u32 x = t.ld_reg_f(i.ra()), y = t.ld_reg_f(i.ra() == kMxRZ ? kMxRZ : i.ra() + 1);
     const u32 coord = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2f32, {x, y});
-    // A scaled texture (internal resolution) has N by N texels where the game's has one: the per-texel offsets are in the game's texels, so they are multiplied by N (the four texels the
-    // gather reads at each offset are then at the same distances in the picture as they were; each reads the four scaled texels at its corner). Only the PTP form has offsets here.
-    const u32 offset_scale = offset_mode == 0 ? 0 : t.texture_scale(r.handle, false, false).scale;
+    u32 offset_scale = 0;
+    if (offset_mode != 0) {
+        const u32 index = t.ext(38, t.t_u32, {t.and_(r.handle, t.cu(0xfffff)), t.cu(kSampledArrayCount - 1)});
+        const u32 scaled = t.ine(t.and_(t.scale_word(index), t.cu(kTypeTableScaled)), t.c0);
+        offset_scale = t.sel(scaled, t.render_param(6), t.cu(RenderScale::unit));
+    }
     const u32 bits = typed_access(t, r.handle, t.t_v4f32, [&] {
         const u32 combined = t.sampled_image_of(D2, r.handle);
         // an integer texture (TranslateOptions::unsigned_textures): gathered as its sampled type, kept as the same bits
@@ -484,7 +484,7 @@ void op_tld4(Tx& t, const MxInst& i) {
             for (u32 j = 0; j < 4; ++j) {
                 // the signed byte of the offset (x for even, y for odd entries 2j and 2j + 1), six bits wide
                 const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
-                const u32 ox = t.as_s(t.imul(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6)), offset_scale)), oy = t.as_s(t.imul(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)), offset_scale));
+                const u32 ox = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6)), offset_scale)), oy = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)), offset_scale));
                 const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
                 const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
                 texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, j});
@@ -540,19 +540,19 @@ void op_tld4s(Tx& t, const MxInst& i) {
 // arrays are by dimension.
 // (Tx::type_table_word reads the word; its bit 8 is the scaled flag of internal resolution scaling, so the view type is the low byte: every switch on the word masks it with 0xFF.)
 
-// The width and height of a size query of a scaled image, as the game's own texture has them: the level's size in the image divided by the scale (the level's size at 1x is the image's
-// divided by N, rounded down, because both are floor(size / 2^level), never below 1). `outputs` are the query's four result variables, `applies` says the view is 2D or a 2D array (a 3D
-// image, a cube and a 1D image are never scaled) and `scale` is s (1: nothing to do, and the branch is not taken). A zero size (a null descriptor) stays zero.
-void scale_size_down(Tx& t, const u32 (&outputs)[4], u32 scale, u32 applies) {
+// Physical mip extents lose rounding information. Return the dimensions of the original guest level.
+void guest_view_size(Tx& t, const u32 (&outputs)[4], u32 index, u32 type_word, u32 lod) {
     const u32 fix = t.m.new_id(), merge = t.m.new_id();
-    const u32 needed = t.band(t.ine(scale, t.c1), applies);  // (computed first: OpSelectionMerge must be the instruction before the branch)
+    const u32 scaled = t.band(t.ult(t.cu(RenderScale::unit), t.render_param(6)), t.ine(t.and_(type_word, t.cu(kTypeTableScaled)), t.c0));
     t.m.selection_merge(merge);
-    t.m.branch_conditional(needed, fix, merge);
+    t.m.branch_conditional(scaled, fix, merge);
     t.m.label(fix);
-    for (u32 c = 0; c < 2; ++c) {
-        const u32 size = t.m.op(spv::Op::OpLoad, t.t_u32, {outputs[c]});
-        const u32 divided = t.ext(41, t.t_u32, {t.m.op(spv::Op::OpUDiv, t.t_u32, {size, scale}), t.c1});  // UMax
-        t.m.op_void(spv::Op::OpStore, {outputs[c], t.sel(t.ine(size, t.c0), divided, t.c0)});
+    const u32 size = t.type_table_word(t.iadd(t.cu(kTypeTableViewSizes), index));
+    const u32 level = t.ext(38, t.t_u32, {t.iadd(t.shr(type_word, t.cu(kTypeTableLevelShift)), lod), t.cu(31)});
+    for (u32 axis = 0; axis < 2; ++axis) {
+        const u32 base = axis == 0 ? t.and_(size, t.cu(0xffff)) : t.shr(size, t.cu(16));
+        const u32 dimension = t.ext(41, t.t_u32, {t.shr(base, level), t.c1});
+        t.m.op_void(spv::Op::OpStore, {outputs[axis], dimension});
     }
     t.m.branch(merge);
     t.m.label(merge);
@@ -581,9 +581,9 @@ void op_txq(Tx& t, const MxInst& i) {
     // stage 01f7b49eaaee then wrote none of its levels).
     if (!bindless && offset >= 0x120 && offset < 0x320 && (offset - 0x120) % 8 == 0) {
         ++t.result.iface.image_size_query_sites;
-        const u32 image_word = t.type_table_word(t.m.op(spv::Op::OpIAdd, t.t_u32, {t.and_(handle, t.cu(0xFFFFF)), t.cu(kSampledArrayCount)}));
+        const u32 id = t.ext(38, t.t_u32, {t.and_(handle, t.cu(0xFFFFF)), t.cu(kStorageArrayCount - 1)});
+        const u32 index = t.iadd(id, t.cu(kSampledArrayCount)), image_word = t.type_table_word(index);
         const u32 image_type = t.and_(image_word, t.cu(0xFF));
-        const u32 image_scale = t.scale_from_word(image_word);
         const u32 merge = t.m.new_id(), fallback = t.m.new_id();
         u32 labels[5];
         for (u32& l : labels) l = t.m.new_id();
@@ -613,7 +613,7 @@ void op_txq(Tx& t, const MxInst& i) {
         t.m.label(fallback);
         t.m.branch(merge);
         t.m.label(merge);
-        scale_size_down(t, outputs, image_scale, t.band(t.ine(image_type, t.c0), t.ult(image_type, t.cu(3))));  // storage arrays 1 (2D) and 2 (2D array)
+        guest_view_size(t, outputs, index, image_word, lod);
         u32 rd = i.rd();
         for (u32 k = 0; k < 4; ++k) {
             if (!(mask & (1u << k))) continue;
@@ -622,9 +622,9 @@ void op_txq(Tx& t, const MxInst& i) {
         }
         return;
     }
-    const u32 word = t.type_table_word(t.and_(handle, t.cu(0xFFFFF)));
+    const u32 index = t.ext(38, t.t_u32, {t.and_(handle, t.cu(0xFFFFF)), t.cu(kSampledArrayCount - 1)});
+    const u32 word = t.type_table_word(index);
     const u32 type = t.and_(word, t.cu(0xFF));
-    const u32 scale = t.scale_from_word(word);
     const u32 merge = t.m.new_id();
     std::vector<u32> labels(6);
     for (u32& l : labels) l = t.m.new_id();
@@ -656,7 +656,7 @@ void op_txq(Tx& t, const MxInst& i) {
     t.m.label(fallback);
     t.m.branch(merge);
     t.m.label(merge);
-    scale_size_down(t, outputs, scale, t.bor(t.ieq(type, t.c1), t.ieq(type, t.c2)));  // view types 1 (2D) and 2 (2D array)
+    guest_view_size(t, outputs, index, word, lod);
     u32 rd = i.rd();
     for (u32 k = 0; k < 4; ++k) {
         if (!(mask & (1u << k))) continue;
@@ -726,44 +726,88 @@ u32 Tx::type_table_word(u32 index) {
     return m.op(spv::Op::OpLoad, t_u32, {chain});
 }
 
-u32 Tx::scale_from_word(u32 word) {
-    const u32 n = render_param(6);
-    return sel(band(ult(c1, n), ine(and_(word, cu(kTypeTableScaled)), c0)), n, c1);
-}
-
-Tx::TexScale Tx::texture_scale(u32 handle, bool image, bool want_sub) {
-    // At 1x (push word 6 is 1; 0, a word nothing wrote, counts as 1 as well) the branch is not taken: no read of the type table, no read of FragCoord, no division. The condition is one
-    // push constant, the same in every invocation of the draw.
-    const u32 n = render_param(6);
-    const u32 header = m.current_label(), scaled_label = m.new_id(), merge = m.new_id(), is_scaled = ult(c1, n);
+// Native-resolution runs bypass the descriptor lookup.
+u32 Tx::scale_word(u32 table_index) {
+    const u32 header = m.current_label(), lookup = m.new_id(), merge = m.new_id();
+    const u32 enabled = ult(cu(RenderScale::unit), render_param(6));
     m.selection_merge(merge);
-    m.branch_conditional(is_scaled, scaled_label, merge);
-    m.label(scaled_label);
-    const u32 id = and_(handle, cu(0xFFFFF));  // the texture id of a sampled handle, the image id of an image handle (a surface instruction)
-    const u32 word = type_table_word(image ? iadd(id, cu(kSampledArrayCount)) : id);
-    const u32 s = sel(ine(and_(word, cu(kTypeTableScaled)), c0), n, c1);
-    u32 sub_x = c0, sub_y = c0;
-    if (want_sub && stage.kind == ShaderKind::Pixel) {
-        // A pixel of a pass of scale `pass` (push word 7) is the (x mod s, y mod s)-th texel of its game texel: this is where the fetch reads inside the block, when the texture has the pass's scale
-        // (a scaled pass reading an unscaled texture, or the reverse, has no block to pick the texel of: offset 0). FragCoord is Vulkan's, raw: its y is the row of the target's memory.
-        const u32 same = ieq(render_param(7), s);
-        sub_x = sel(same, m.op(spv::Op::OpUMod, t_u32, {m.op(spv::Op::OpConvertFToU, t_u32, {frag_coord_raw(0)}), s}), c0);
-        sub_y = sel(same, m.op(spv::Op::OpUMod, t_u32, {m.op(spv::Op::OpConvertFToU, t_u32, {frag_coord_raw(1)}), s}), c0);
-    } else if (want_sub && stage.kind == ShaderKind::Compute) {
-        // The sub-dispatch's offset (push word 10: x in bits 0 to 15, y in bits 16 to 31): the dispatch runs N * N times, each over the game's grid, and each repetition writes and reads the texel
-        // at (invocation * N + its offset). A texture that is not scaled has no sub-texels.
-        const u32 w10 = render_param(10), scaled = ine(s, c1);
-        sub_x = sel(scaled, and_(w10, cu(0xFFFF)), c0);
-        sub_y = sel(scaled, shr(w10, cu(16)), c0);
-    }
-    const u32 scaled_end = m.current_label();
+    m.branch_conditional(enabled, lookup, merge);
+    m.label(lookup);
+    const u32 word = type_table_word(table_index);
     m.branch(merge);
     m.label(merge);
-    TexScale out;
-    out.scale = m.op(spv::Op::OpPhi, t_u32, {s, scaled_end, c1, header});
-    out.sub_x = m.op(spv::Op::OpPhi, t_u32, {sub_x, scaled_end, c0, header});
-    out.sub_y = m.op(spv::Op::OpPhi, t_u32, {sub_y, scaled_end, c0, header});
-    return out;
+    return m.op(spv::Op::OpPhi, t_u32, {word, lookup, c0, header});
+}
+
+// Same pixel-centre rule as RenderScale::edge, including negative fetch and gather offsets.
+u32 Tx::scaled_edge(u32 coordinate, u32 sixths) {
+    const u32 bias = sel(slt(as_s(coordinate), as_s(c0)), cu(static_cast<u32>(-3)), cu(2));
+    const u32 biased = iadd(imul(coordinate, sixths), bias);
+    return as_u(m.op(spv::Op::OpSDiv, t_s32, {as_s(biased), as_s(cu(RenderScale::unit))}));
+}
+
+u32 Tx::scale_coordinates(u32 handle, bool image, u32& x, u32& y, u32 lod) {
+    const u32 id = ext(38, t_u32, {and_(handle, cu(0xfffff)), cu((image ? kStorageArrayCount : kSampledArrayCount) - 1)});
+    const u32 index = image ? iadd(cu(kSampledArrayCount), id) : id;
+    const u32 word = scale_word(index), n = render_param(6), unit = cu(RenderScale::unit);
+    const u32 before = m.current_label(), convert = m.new_id(), merge = m.new_id(), scaled = ine(and_(word, cu(kTypeTableScaled)), c0);
+    m.selection_merge(merge);
+    m.branch_conditional(scaled, convert, merge);
+    m.label(convert);
+    const u32 pass_matches = stage.kind == ShaderKind::Pixel ? ieq(render_param(7), n) : c_false;
+    const u32 dispatch = stage.kind == ShaderKind::Compute ? render_param(10) : c0;
+    const u32 guest_coord[] = {x, y};
+    u32 start[2], end[2];
+    for (u32 axis = 0; axis < 2; ++axis) {
+        start[axis] = scaled_edge(guest_coord[axis], n);
+        end[axis] = scaled_edge(iadd(guest_coord[axis], c1), n);
+    }
+    // Vulkan halves the allocated base image at each level. Correct the last block
+    // to the actual mip edge, as for transfers in VkImageRec::scaled_offset.
+    const u32 level = ext(38, t_u32, {iadd(shr(word, cu(kTypeTableLevelShift)), lod ? lod : c0), cu(31)});
+    const u32 mip = m.new_id(), ready = m.new_id(), needs_mip = ine(level, c0);
+    m.selection_merge(ready);
+    m.branch_conditional(needs_mip, mip, ready);
+    m.label(mip);
+    const u32 size = type_table_word(iadd(cu(kTypeTableViewSizes), index));
+    u32 mip_start[2], mip_end[2];
+    for (u32 axis = 0; axis < 2; ++axis) {
+        const u32 base = axis == 0 ? and_(size, cu(0xffff)) : shr(size, cu(16));
+        const u32 logical = ext(41, t_u32, {shr(base, level), c1});
+        const u32 physical = ext(41, t_u32, {shr(scaled_edge(base, n), level), c1});
+        const u32 delta = isub(physical, scaled_edge(logical, n));
+        const u32 coord = as_s(guest_coord[axis]);
+        mip_start[axis] = iadd(start[axis], sel(slt(coord, as_s(logical)), c0, delta));
+        mip_end[axis] = iadd(end[axis], sel(slt(coord, as_s(isub(logical, c1))), c0, delta));
+    }
+    m.branch(ready);
+    m.label(ready);
+    for (u32 axis = 0; axis < 2; ++axis) {
+        start[axis] = m.op(spv::Op::OpPhi, t_u32, {mip_start[axis], mip, start[axis], convert});
+        end[axis] = m.op(spv::Op::OpPhi, t_u32, {mip_end[axis], mip, end[axis], convert});
+    }
+    u32 mapped[2], valid = c_true;
+    for (u32 axis = 0; axis < 2; ++axis) {
+        const u32 count = isub(end[axis], start[axis]);
+        u32 sub = c0;
+        if (stage.kind == ShaderKind::Pixel) {
+            const u32 pixel = m.op(spv::Op::OpConvertFToU, t_u32, {frag_coord_raw(axis)});
+            const u32 owner = m.op(spv::Op::OpUDiv, t_u32, {iadd(imul(pixel, unit), cu(RenderScale::unit / 2)), n});
+            sub = sel(pass_matches, isub(pixel, scaled_edge(owner, n)), c0);
+        } else if (stage.kind == ShaderKind::Compute) {
+            sub = axis == 0 ? and_(dispatch, cu(0xffff)) : shr(dispatch, cu(16));
+        }
+        // Fractional scales alternate narrow and wide texels. A neighbour fetch stays in
+        // its own block. An extra compute lane must skip the store, not overwrite a neighbour.
+        if (image && stage.kind == ShaderKind::Compute) valid = band(valid, ult(sub, count));
+        mapped[axis] = iadd(start[axis], ext(38, t_u32, {sub, isub(count, c1)}));
+    }
+    m.branch(merge);
+    m.label(merge);
+    x = m.op(spv::Op::OpPhi, t_u32, {mapped[0], ready, x, before});
+    y = m.op(spv::Op::OpPhi, t_u32, {mapped[1], ready, y, before});
+    if (image && stage.kind == ShaderKind::Compute) return m.op(spv::Op::OpPhi, t_bool, {valid, ready, c_true, before});
+    return 0;
 }
 
 bool translate_texture(Tx& t, const MxInst& i) {

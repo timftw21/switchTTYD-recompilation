@@ -22,11 +22,13 @@
 // The NVN format to VkFormat table is built from the NVN enum as the driver's format table orders it, and every entry is checked against the driver's
 // own table (bytes per block, bits per channel, sRGB and normalized flags): a mismatch stops the run naming the format.
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <vector>
 
 #include "graphics/nvn_objects.h"
+#include "graphics/render_scale.h"
 #include "graphics/vk_device.h"
 #include "graphics/vk_queue.h"
 #include "graphics/vk_resources.h"
@@ -99,7 +101,16 @@ struct VkImageRec {
     // direction (scaled_texture_scale decides: 1 to 4; always 1 with the enhancement off). Everything of the game's, the NVN texture's size, its regions, its block-linear `layout` and its
     // level sizes, stays in the game's units.
     u32 width = 1, height = 1, depth = 1, levels = 1, layers = 1;
-    u32 scale = 1;                  // the image is `scale` times the NVN size in x and y (1 to 4)
+    RenderScale scale;
+    VkOffset3D scaled_offset(VkOffset3D p, u32 level) const {
+        // Vulkan halves the allocated image at each mip. Map the far edge of the
+        // guest level to the far edge of that mip even when the roundings differ.
+        auto edge = [&](s32 x, u32 logical, u32 physical) -> s32 {
+            if (x == static_cast<s32>(std::max(1u, logical >> level))) return static_cast<s32>(std::max(1u, physical >> level));
+            return static_cast<s32>(scale.edge(x));
+        };
+        return {edge(p.x, nvn_width, width), edge(p.y, nvn_height, height), p.z};
+    }
     u32 nvn_width = 1, nvn_height = 1;  // the NVN texture's size (width = nvn_width * scale): what the game's regions, viewports, scissors and clears are measured in; level l is max(nvn_width >> l, 1)
     u64 bytes = 0;                  // the allocation's size (a scaled image's share of the video memory)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
@@ -124,7 +135,7 @@ struct VkTexData {
 
 void vk_texture_init();
 // The run's internal resolution factor N (1 to 4; NvnOptions::resolution_scale): 1 is the game as it shipped.
-u32 vk_resolution_scale();
+RenderScale vk_resolution_scale();
 
 // Which textures the internal-resolution enhancement scales, decided once when an image is made, from the texture's own fields only (a pure function of them). It is the rule (d) of the
 // texture survey (scratchpad r1/survey.md section 3.3) without its first-use condition: a texture the GPU draws into or computes (flags COMPRESSIBLE 0x8, which no asset has, or DISPLAY
@@ -132,7 +143,7 @@ u32 vk_resolution_scale();
 // (|16 h - 9 w| <= 16): the screen-sized render targets, the G-buffer, the lighting images, the half-resolution bloom chain and the window textures, and none of the square shadow maps,
 // probes, blur chains and dummies (all 256, 128, 64, 32 or 8 texels square), nor the 100 by 57 integer tile grid. The four transition masks (1600 by 900 R8 and 800 by 450 RG8, flags
 // 0xc) are in the set: the CPU fills them through CopyBufferToTexture, which goes through a 1x image (vk_scaled_scratch). Returns the factor `n` for a texture in the set, else 1.
-u32 vk_scaled_texture_scale(const NvnTexture& texture, const VkFormatInfo& info, u32 n);
+RenderScale vk_scaled_texture_scale(const NvnTexture& texture, const VkFormatInfo& info, RenderScale n);
 void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& image, VkDeviceAddress packed_address, const VkBufferImageCopy2& region, bool to_image);
 // ---- transfers between memory and a scaled image ------------------------------------------------------------------------------------------------------
 // Everything that moves texels between memory (a buffer, the pool's block-linear storage, the CPU) and a scaled image goes through a scratch image of the game's own size (1x), of the same

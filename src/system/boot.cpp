@@ -51,6 +51,7 @@
 #include "system/opening_skip.h"
 #include "system/platform_config.h"
 #include "system/platform_state.h"
+#include "system/render_resolution.h"
 #include "system/save_tree.h"
 
 namespace ttyd {
@@ -717,7 +718,8 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.robust_images = options.robust_images;
         nvn.breadcrumbs = options.breadcrumbs;
         nvn.flip_queue = options.flip_queue;
-        nvn.resolution_scale = std::clamp<u32>(options.resolution_scale, 1, 4);
+        const RenderResolution& resolution = render_resolution(options.resolution_scale);
+        nvn.resolution_scale = resolution.scale(!options.handheld);
         nvn.anisotropic_filtering = options.anisotropic_filtering;
         nvn.fake_display_ms = options.fake_display_ms;
         nvn.gpu_frame_timing = options.gpu_frame_timing;

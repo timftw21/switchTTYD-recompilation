@@ -342,10 +342,10 @@ void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoa
 
 // ---- small Tx members -------------------------------------------------------------------------------------------------------------------------------
 
-void Tx::begin_guarded() {
+void Tx::begin_guarded(u32 condition) {
     guarded_merge = 0;
-    if (!inst->predicated()) return;
-    const u32 then_label = m.new_id(), g = guard();
+    if (!inst->predicated() && !condition) return;
+    const u32 then_label = m.new_id(), g = condition ? band(guard(), condition) : guard();
     guarded_merge = m.new_id();
     m.selection_merge(guarded_merge);
     m.branch_conditional(g, then_label, guarded_merge);

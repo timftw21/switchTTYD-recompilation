@@ -25,6 +25,7 @@
 #include <random>
 #include <string>
 
+#include "graphics/render_scale.h"
 #include "graphics/shader_census.h"
 #include "graphics/shader_check_gpu.h"
 #include "graphics/shader_translate.h"
@@ -552,45 +553,38 @@ Program make_tld4(Rng& r) {
 
 // ---- internal resolution scaling: the same instructions on a scaled texture (shader_translate.h, RESOLUTION SCALING) ------------------------------------------------------------
 //
-// A scaled texture holds N by N texels where the game's has one. The check makes, for N = 2, 3 and 4, a 2D texture of 16 N by 16 N (four levels: level l is N * (16 >> l) across, which is the game's
-// 16 >> l level N times) with its bit 8 set in the type table (sampled ids 9, 10 and 11, and for the surface instructions storage image ids 20, 21 and 22), runs the module with push word 6 = N
-// (the run's scale) and, since a compute stage reads word 10 as its sub-dispatch's offset, a random (sx, sy) of 0 to N - 1 each in it. What the game's code names is a texel of the game's
-// 16 by 16 texture; what the evaluator expects is the image texel (x * N + sx, y * N + sy) (a fetch, a surface store), the game's sizes (a size query) and the offsets times N (a gather).
-// "Run at 1x": the same texture (N = 2's, 32 by 32) with push word 6 = 1: nothing is scaled, whatever its bit says, and a sub-dispatch offset in word 10 is ignored.
-//
-// Not driven here: a pixel stage (the checks are compute modules), so FragCoord's division and the pixel stage's sub-texel offset (word 7 against the texture's scale) are not covered; the game's
-// own runs at 2x to 4x are what shows them.
-
-constexpr u32 kScaledSampledId = 9;    // N = 2, 3, 4 at 9, 10, 11
-constexpr u32 kScaledImageId = 20;     // N = 2, 3, 4 at 20, 21, 22
-constexpr u32 kScaledHandleWord = 40;  // bank 2 word 40 + N: the sampled handle of the scale N texture (immediate forms)
-constexpr u32 kScaledImageWord = 90;   // bank 2 word 90 + 2 N: the image handle of the scale N image (an even word: bank 2 at 0x120 + 8 i)
+// The texture and image fixtures exercise the same guest texture at every supported factor.
+constexpr RenderScale kCheckedScales[] = {RenderScale::whole(2), RenderScale::whole(3), RenderScale::whole(4), {8}, {9}};
+constexpr u32 kScaledSampledId = 9, kScaledImageId = 20;
+constexpr u32 kScaledHandleWord = 42, kScaledImageWord = 94;
 
 // One texel of a scaled texture or image, by its own coordinates: distinct within 64 by 64 and four levels, an integer below 2^24.
 float scaled_texel(u32 x, u32 y, u32 level, u32 channel) { return static_cast<float>((channel + 1) + 8 * (x + 64 * y + 4096 * level)); }
 
 struct ScaledRun {
-    u32 n;     // the run's scale: push word 6 (1 to 4)
-    u32 tex;   // the texture's own factor: 2, 3 or 4 (at n = 1 the texture of 2)
-    u32 side;  // the texture's size across: 16 * tex
-    u32 game;  // the size the game's code sees at level 0: 16 (side at 1x)
-    u32 sx, sy;  // the sub-dispatch offset (0 to n - 1; at 1x any value, which must not matter)
+    RenderScale scale;
+    u32 tex, side, game;
+    u32 sx, sy;
+    // Independently find pixel-centre ownership, including the truncated last block of a mip.
+    s32 edge(s32 x) const { return static_cast<s32>(std::ceil(x * (scale.sixths / 6.0) - 0.5)); }
+    u32 fetch(u32 guest, u32 level, u32 offset) const {
+        const u32 start = edge(guest);
+        const u32 end = guest + 1 == (game >> level) ? side >> level : edge(guest + 1);
+        return start + (scale.scaled() ? std::min(offset, end - start - 1) : 0);
+    }
 };
 ScaledRun pick_scaled_run(Rng& r) {
-    ScaledRun s{};
-    s.n = 1 + r.below(4);
-    s.tex = s.n == 1 ? 2 : s.n;
-    s.side = 16 * s.tex;
-    s.game = s.n == 1 ? s.side : 16;
-    s.sx = r.below(s.n == 1 ? 4 : s.n);
-    s.sy = r.below(s.n == 1 ? 4 : s.n);
-    return s;
+    const u32 choice = r.below(std::size(kCheckedScales) + 1);
+    const u32 tex = choice ? choice - 1 : 0;
+    const RenderScale scale = choice ? kCheckedScales[tex] : RenderScale{};
+    const u32 side = kCheckedScales[tex].pixels(16), lanes = choice ? scale.ceiling() : 4;
+    return {scale, tex, side, choice ? 16u : side, r.below(lanes), r.below(lanes)};
 }
 void apply_run(Program& p, const ScaledRun& s) {
-    p.push.push_back({6, s.n});
+    p.push.push_back({6, s.scale.sixths});
     p.push.push_back({10, s.sx | (s.sy << 16)});
 }
-std::string run_name(const ScaledRun& s) { return s.n == 1 ? " scaled, run at 1x" : std::format(" scaled {}x", s.n); }
+std::string run_name(const ScaledRun& s) { return s.scale.scaled() ? std::format(" scaled {:.4g}x", s.scale.factor()) : " scaled, run at 1x"; }
 u32 scaled_level_size(const ScaledRun& s, u32 level) { return std::max(1u, s.game >> level); }  // the game's size of the level
 
 // TLDS: the compact fetch of a scaled 2D texture (modes 2, 4, 5 and 12, as make_tlds).
@@ -624,8 +618,7 @@ Program make_scaled_tlds(Rng& r) {
     p.expect = [=](const Lane& in, Lane& out) {
         const u32 level = levels ? in.r[8] : 0;
         const u32 gx = in.r[4], gy = mode == 2 ? in.r[8] : in.r[5];
-        const u32 f = s.n;  // the factor the coordinate is multiplied by: 1 at 1x
-        const u32 x = static_cast<u32>((static_cast<s32>(gx) + ox) * static_cast<s32>(f)) + (f > 1 ? s.sx : 0), y = static_cast<u32>((static_cast<s32>(gy) + oy) * static_cast<s32>(f)) + (f > 1 ? s.sy : 0);
+        const u32 x = s.fetch(gx + ox, level, s.sx), y = s.fetch(gy + oy, level, s.sy);
         for (const auto& [reg, channel] : compact_results(select, rd, rd2)) out.r[reg] = bits(scaled_texel(x, y, level, channel));
     };
     return p;
@@ -655,7 +648,7 @@ Program make_scaled_tld(Rng& r) {
     if (!bindless) w |= u64{kScaledHandleWord + s.tex} << 36;
     p.words.push_back(w);
     apply_run(p, s);
-    const u32 handle = kScaledSampledId + s.tex - 2;
+    const u32 handle = kScaledSampledId + s.tex;
     p.init = [=](Rng& rr, u32, Lane& l) {
         const u32 level = has_lod ? rr.below(offsets ? 3 : 4) : 0;
         const u32 size = scaled_level_size(s, level);
@@ -667,8 +660,7 @@ Program make_scaled_tld(Rng& r) {
     };
     p.expect = [=](const Lane& in, Lane& out) {
         const u32 level = has_lod ? in.r[lod_reg] : 0;
-        const u32 f = s.n;
-        const u32 x = static_cast<u32>((static_cast<s32>(in.r[4]) + ox) * static_cast<s32>(f)) + (f > 1 ? s.sx : 0), y = static_cast<u32>((static_cast<s32>(in.r[5]) + oy) * static_cast<s32>(f)) + (f > 1 ? s.sy : 0);
+        const u32 x = s.fetch(in.r[4] + ox, level, s.sx), y = s.fetch(in.r[5] + oy, level, s.sy);
         u32 at = rd;
         for (u32 ch = 0; ch < 4; ++ch)
             if (mask & (1u << ch)) out.r[at++] = bits(scaled_texel(x, y, level, ch));
@@ -688,7 +680,7 @@ Program make_scaled_txq(Rng& r) {
     if (!bindless) w |= u64{kScaledHandleWord + s.tex} << 36;
     p.words.push_back(w);
     apply_run(p, s);
-    const u32 handle = kScaledSampledId + s.tex - 2;
+    const u32 handle = kScaledSampledId + s.tex;
     p.init = [=](Rng& rr, u32, Lane& l) {
         const u32 level = rr.below(4);
         if (bindless) {
@@ -756,13 +748,13 @@ Program make_scaled_tld4(Rng& r) {
         l.r[5] = bits(static_cast<float>(j + 1) / 16.0f);
     };
     p.expect = [=](const Lane& in, Lane& out) {
-        // the corner (i + 1) / 16 of the texture is the image texel boundary c = (i + 1) * side / 16; the footprint is the texels c - 1 and c; the offsets are the game's, times the run's N (1 at 1x)
-        const s32 i = static_cast<s32>(as_f(in.r[4]) * 16.0f), j = static_cast<s32>(as_f(in.r[5]) * 16.0f);
-        const s32 per = static_cast<s32>(s.side / 16), c = i * per, d = j * per, f = static_cast<s32>(s.n), last = static_cast<s32>(s.side) - 1;
-        const s32 fx[4] = {c - 1, c, c, c - 1}, fy[4] = {d, d, d - 1, d - 1};
+        const s32 x0 = static_cast<s32>(std::floor(as_f(in.r[4]) * s.side - 0.5f));
+        const s32 y0 = static_cast<s32>(std::floor(as_f(in.r[5]) * s.side - 0.5f));
+        const s32 last = static_cast<s32>(s.side) - 1;
+        const s32 fx[4] = {x0, x0 + 1, x0 + 1, x0}, fy[4] = {y0 + 1, y0 + 1, y0, y0};
         float v[4];
         for (u32 k = 0; k < 4; ++k) {
-            const s32 x = std::min(std::max(fx[k] + f * ox[k], 0), last), y = std::min(std::max(fy[k] + f * oy[k], 0), last);
+            const s32 x = std::min(std::max(fx[k] + s.edge(ox[k]), 0), last), y = std::min(std::max(fy[k] + s.edge(oy[k]), 0), last);
             v[k] = scaled_texel(static_cast<u32>(x), static_cast<u32>(y), 0, component);
         }
         u32 at = rd;
@@ -819,10 +811,10 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     VkSampler samplers[2] = {make_sampler(false), make_sampler(true)};
     gpu.write_sampler(0, samplers[0]);
     gpu.write_sampler(1, samplers[1]);
-    CheckGpu::Buffer table = gpu.make_buffer((u64{kSampledArrayCount} + 64) * 4);  // the texture ids' view types, then the image ids' storage arrays (shader_translate.h, binding 12)
+    CheckGpu::Buffer table = gpu.make_buffer(2 * u64{kTypeTableViewSizes} * sizeof(u32));  // the texture ids' view types, then the image ids' storage arrays (shader_translate.h, binding 12)
     {
         u32* t = static_cast<u32*>(table.mapped);
-        std::memset(t, 0, (u64{kSampledArrayCount} + 64) * 4);
+        std::memset(t, 0, 2 * u64{kTypeTableViewSizes} * sizeof(u32));
         for (u32 s = 0; s < 4; ++s) t[kTex[s].id] = kTex[s].dim;  // the view type: 0 1D, 1 2D, 2 2D array, 3 3D
         t[kSampledArrayCount + 5] = 1;                           // the storage image of SUST (id 5) is in the 2D storage array
         vmaFlushAllocation(vk().vma, table.allocation, 0, VK_WHOLE_SIZE);
@@ -853,10 +845,9 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     bank2[kImageTxqWord + 2] = 6;  // an image id nothing is bound under (TXQI unbound): its type-table word is 0 (the 1D array), where id 6 is a null descriptor
     gpu.write_storage_image(0, 6, VK_NULL_HANDLE);
 
-    // the scaled textures and images (internal resolution scaling): N = 2, 3, 4, with bit 8 of their type-table words set
-    Image scaled_textures[3], scaled_images[3];
-    for (u32 k = 0; k < 3; ++k) {
-        const u32 n = 2 + k, side = 16 * n;
+    Image scaled_textures[std::size(kCheckedScales)], scaled_images[std::size(kCheckedScales)];
+    for (u32 k = 0; k < std::size(kCheckedScales); ++k) {
+        const u32 side = kCheckedScales[k].pixels(16);
         scaled_textures[k] = make_scaled_texture(gpu, side);
         gpu.write_sampled(T2D, kScaledSampledId + k, scaled_textures[k].view);
         scaled_images[k] = make_image(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, {side, side, 1}, 1, 1, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -865,8 +856,10 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         gpu.write_storage_image(1, kScaledImageId + k, scaled_images[k].view);
         static_cast<u32*>(table.mapped)[kScaledSampledId + k] = 1 | kTypeTableScaled;                         // the scaled flag of the sampled id, view type 2D
         static_cast<u32*>(table.mapped)[kSampledArrayCount + kScaledImageId + k] = 1 | kTypeTableScaled;      // and of the image id, storage array 2D
-        bank2[kScaledHandleWord + n] = kScaledSampledId + k;
-        bank2[kScaledImageWord + 2 * n] = kScaledImageId + k;
+        static_cast<u32*>(table.mapped)[kTypeTableViewSizes + kScaledSampledId + k] = 16 | (16 << 16);
+        static_cast<u32*>(table.mapped)[kTypeTableViewSizes + kSampledArrayCount + kScaledImageId + k] = 16 | (16 << 16);
+        bank2[kScaledHandleWord + k] = kScaledSampledId + k;
+        bank2[kScaledImageWord + 2 * k] = kScaledImageId + k;
     }
     vmaFlushAllocation(vk().vma, table.allocation, 0, VK_WHOLE_SIZE);
 
@@ -1031,9 +1024,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         }
     }
 
-    // SUST into a scaled image (internal resolution scaling): the register form's handle names the scale N image (id 20 + N - 2, whose type-table word has bit 8); every invocation stores its four floats
-    // at the game's texel (index mod 16, index / 16), which must land at the image texel (x * N + sx, y * N + sy) for the sub-dispatch offset (sx, sy) of push word 10; every other texel stays zero.
-    // At "run at 1x" (word 6 = 1) the 32 by 32 image is written at (x, y) as it is.
+    // Read back each physical pixel. A sub-dispatch writes only the matching offset in its guest texel.
     {
         CheckGpu::Buffer scaled_readback = gpu.make_buffer(64 * 64 * 16);
         for (u32 module = 0; module < 12; ++module) {
@@ -1047,7 +1038,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
                 if (tally.example.empty()) tally.example = note;
                 continue;
             }
-            const u32 image_index = s.tex - 2, side = s.side;
+            const u32 image_index = s.tex, side = s.side;
             std::vector<Lane> lanes(kGroups * kLanes);
             u32* mapped = gpu.test_words();
             for (u32 index = 0; index < lanes.size(); ++index) {
@@ -1066,7 +1057,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
                 vkCmdClearColorImage(cb, scaled_images[image_index].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
             });
             for (u32 w : {6u, 7u, 10u}) gpu.set_push_word(w, 0);
-            gpu.set_push_word(6, s.n);
+            gpu.set_push_word(6, s.scale.sixths);
             gpu.set_push_word(10, s.sx | (s.sy << 16));
             std::string error;
             if (!gpu.run(spirv, kGroups, error)) {
@@ -1092,20 +1083,13 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
             });
             vmaInvalidateAllocation(vk().vma, scaled_readback.allocation, 0, VK_WHOLE_SIZE);
             const u32* texels = static_cast<const u32*>(scaled_readback.mapped);
-            const u32 f = s.n;
+            const double factor = s.scale.sixths / 6.0;
             for (u32 y = 0; y < side; ++y) {
                 for (u32 x = 0; x < side; ++x) {
-                    // the invocation (if any) whose game texel lands here: x = gx * f + sx, y = gy * f + sy (f = 1 at 1x: any sub-offset is ignored)
-                    const u32 ox = f > 1 ? s.sx : 0, oy = f > 1 ? s.sy : 0;
-                    bool written = false;
-                    u32 index = 0;
-                    if (x >= ox && y >= oy && (x - ox) % f == 0 && (y - oy) % f == 0) {
-                        const u32 gx = (x - ox) / f, gy = (y - oy) / f;
-                        if (gx < 16 && gy < 16 && gy * 16 + gx < lanes.size()) {
-                            written = true;
-                            index = gy * 16 + gx;
-                        }
-                    }
+                    const u32 gx = static_cast<u32>((x + 0.5) / factor), gy = static_cast<u32>((y + 0.5) / factor);
+                    const u32 index = gy * 16 + gx;
+                    const bool written = gx < 16 && gy < 16 && index < lanes.size() &&
+                        (!s.scale.scaled() || (x - s.edge(gx) == s.sx && y - s.edge(gy) == s.sy));
                     ++tally.cases;
                     ++total_cases;
                     bool same = true;

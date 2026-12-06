@@ -14,7 +14,7 @@
 // Written for the first GPU session: building it is checked, running a window is not (the GPU is off limits until the driver has been reset). The run's report is written to
 // data/local/reports/run.json when the window closes or the game stops, as the headless run's is.
 
-#include <SDL3/SDL_version.h>
+#include <SDL3/SDL_filesystem.h>
 #include <imgui.h>
 
 #include <cmath>
@@ -54,8 +54,22 @@ Debugging: F9 captures the next frame whole (the pixel under the mouse is traced
 5 seconds of performance (F10 again ends it early). Both write to data/local/debug; ttyd-tool frame and ttyd-tool perf read them.
 )";
 
-int run_audio_selftest(const fs::path& wav) {
-    const fs::path reports = "data/local/reports";
+// Play.cmd starts in the installation. Explorer starts beside the executable, which can be nested under build/.
+// Keep the caller's working directory for explicit command-line paths and for relaunches.
+fs::path install_root() {
+    const fs::path control = "data/local/control/control.nacp";
+    std::error_code ec;
+    if (fs::is_regular_file(control, ec)) return {};
+    if (const char* base = SDL_GetBasePath()) {
+        for (fs::path dir = utf8_path(base).parent_path(); !dir.empty(); dir = dir.parent_path()) {
+            if (fs::is_regular_file(dir / control, ec)) return dir;
+            if (dir == dir.root_path()) break;
+        }
+    }
+    return {};
+}
+
+int run_audio_selftest(const fs::path& wav, const fs::path& reports) {
     JsonWriter result;
     result.begin_object().field("command", "ttyd --selftest-audio");
     int code = 3;
@@ -83,8 +97,8 @@ bool is_console(HANDLE handle) {
 }
 
 // Points a standard stream at a file and the process's standard handle at the same file, so a direct write to the handle (GetStdHandle) lands there too.
-void reopen_standard(FILE* stream, DWORD which, const char* path, const char* mode) {
-    if (!std::freopen(path, mode, stream)) return;
+void reopen_standard(FILE* stream, DWORD which, const fs::path& path, const wchar_t* mode) {
+    if (!_wfreopen(path.c_str(), mode, stream)) return;
     if (stream != stdin) setvbuf(stream, nullptr, _IONBF, 0);
     SetStdHandle(which, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream))));
 }
@@ -94,7 +108,7 @@ void reopen_standard(FILE* stream, DWORD which, const char* path, const char* mo
 // (resources/ttyd.manifest) starts it without a console; on earlier Windows the console made for this process alone (no other process is attached to it: it is not a terminal's)
 // is let go at once, after a brief flash. Output that then has nowhere to go is kept: the standard error (the play: lines, errors) in data/local/reports/ttyd-stderr.txt, the
 // standard output (the run report, which run.json also holds) in NUL, so that neither writes through a stale console handle that a file opened later could reuse.
-void leave_own_console() {
+void leave_own_console(const fs::path& reports) {
     const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE), err = GetStdHandle(STD_ERROR_HANDLE), in = GetStdHandle(STD_INPUT_HANDLE);
     const bool out_console = is_console(out), err_console = is_console(err), in_console = is_console(in);
     DWORD processes[2] = {};
@@ -103,22 +117,25 @@ void leave_own_console() {
     auto nowhere = [&](HANDLE handle, bool was_console) { return !handle || handle == INVALID_HANDLE_VALUE || (own && was_console); };
     if (nowhere(err, err_console)) {
         std::error_code ignored;
-        fs::create_directories("data/local/reports", ignored);
-        reopen_standard(stderr, STD_ERROR_HANDLE, "data/local/reports/ttyd-stderr.txt", "w");
+        fs::create_directories(reports, ignored);
+        reopen_standard(stderr, STD_ERROR_HANDLE, reports / "ttyd-stderr.txt", L"w");
     }
-    if (nowhere(out, out_console)) reopen_standard(stdout, STD_OUTPUT_HANDLE, "NUL", "w");
-    if (nowhere(in, in_console)) reopen_standard(stdin, STD_INPUT_HANDLE, "NUL", "r");
+    if (nowhere(out, out_console)) reopen_standard(stdout, STD_OUTPUT_HANDLE, L"NUL", L"w");
+    if (nowhere(in, in_console)) reopen_standard(stdin, STD_INPUT_HANDLE, L"NUL", L"r");
 }
 #else
-void leave_own_console() {}
+void leave_own_console(const fs::path&) {}
 #endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    leave_own_console();
+    const fs::path root = install_root();
+    InstallPaths paths{root / "Paper Mario The Thousand Year Door", {}, root / "data/local", root / "knowledge"};
+    const fs::path reports = paths.local / "reports";
+    leave_own_console(reports);
     bool selftest_audio = false, selftest_audio_game = false, selftest_ui = false;
-    fs::path wav, settings_path = "data/user/settings.json", game_override, keys_override, script_path;  // --script: a test aid, not in the usage (play_host.h)
+    fs::path wav, settings_path = root / "data/user/settings.json", game_override, keys_override, script_path;  // --script: a test aid, not in the usage (play_host.h)
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--selftest-audio") selftest_audio = true;
@@ -139,7 +156,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (selftest_audio) return run_audio_selftest(wav);
+    if (selftest_audio) return run_audio_selftest(wav, reports);
     if (selftest_ui) {
         JsonWriter result;
         result.begin_object().field("command", "ttyd --selftest-ui");
@@ -147,21 +164,20 @@ int main(int argc, char** argv) {
         result.field("ok", code == 0).end_object();
         std::print("{}", result.text());
         try {
-            write_text(fs::path("data/local/reports") / "ttyd-selftest-ui.json", result.text());
+            write_text(reports / "ttyd-selftest-ui.json", result.text());
         } catch (const std::exception&) {
         }
         return code;
     }
     if (selftest_audio_game) {
         try {
-            return audio_game_selftest(InstallPaths{"Paper Mario The Thousand Year Door", {}, "data/local", "knowledge"});  // a started run ends the process with its report
+            return audio_game_selftest(paths);  // a started run ends the process with its report
         } catch (const std::exception& e) {
             std::println(stderr, "error: {}", e.what());
             return 3;
         }
     }
 
-    InstallPaths paths{"Paper Mario The Thousand Year Door", {}, "data/local", "knowledge"};
     RunOptions options;
     JsonWriter result;
     result.begin_object().field("command", "ttyd");
@@ -175,6 +191,8 @@ int main(int argc, char** argv) {
         settings_load(settings_path, control.supported_languages, settings, notes);
         for (const SettingsNote& n : notes) std::println(stderr, "settings: {}: {}", n.field, n.message);
         settings_apply(settings, paths, options);
+        paths.game = root / paths.game;
+        paths.keys = root / paths.keys;
         if (!game_override.empty()) paths.game = game_override;
         if (!keys_override.empty()) paths.keys = keys_override;
         else if (!game_override.empty()) paths.keys = game_override / "Keys";

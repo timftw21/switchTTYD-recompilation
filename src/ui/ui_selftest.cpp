@@ -6,6 +6,7 @@
 #include <format>
 #include <string>
 
+#include "system/render_resolution.h"
 #include "ui/display.h"
 #include "ui/game_font.h"
 #include "ui/settings_ui.h"
@@ -33,9 +34,7 @@ int ui_selftest(JsonWriter& result) {
     {  // where the picture goes in the window (display.h picture_rectangle): fit and stretch follow the frame's crop, integer the game's own size (crop / the frame's resolution scale)
         auto place = [](u32 crop_w, u32 crop_h, u32 scale, const char* scaling, u32 window_w, u32 window_h) {
             PresentedFrame frame;
-            frame.crop[2] = crop_w;
-            frame.crop[3] = crop_h;
-            frame.scale = scale;
+            frame.set_crop(0, 0, crop_w / scale, crop_h / scale, RenderScale::whole(scale));
             DisplayConfig config;
             config.scaling = scaling;
             s32 position[2] = {}, size[2] = {};
@@ -53,9 +52,7 @@ int ui_selftest(JsonWriter& result) {
     {  // the aspect-ratio enhancement's pictures (21:9 is 2560x1080 docked, 1706x720 handheld): the crop is the picture, so a wide frame fills a wide window, bars a 16:9 one by the sides or the top and bottom
         auto place = [](u32 crop_w, u32 crop_h, u32 scale, const char* scaling, u32 window_w, u32 window_h) {
             PresentedFrame frame;
-            frame.crop[2] = crop_w;
-            frame.crop[3] = crop_h;
-            frame.scale = scale;
+            frame.set_crop(0, 0, crop_w / scale, crop_h / scale, RenderScale::whole(scale));
             DisplayConfig config;
             config.scaling = scaling;
             s32 position[2] = {}, size[2] = {};
@@ -68,6 +65,21 @@ int ui_selftest(JsonWriter& result) {
                           "is {} (the game's own size) and a 21:9 frame fits a 16:9 window as {}",
                           a, b, c, d, e, f),
               a == "2560x1080 at 0,0" && b == "2560x1080 at 0,180" && c == "1706x720 at 427,360" && d == "1920x1080 at 320,0" && e == "2560x1080 at 0,0" && f == "1920x810 at 0,135");
+    }
+
+    for (u32 height : {1080u, 1440u}) {
+        for (bool docked : {false, true}) {
+            const u32 w = docked ? 1920 : 1280, h = docked ? 1080 : 720;
+            const RenderScale scale = render_resolution(height).scale(docked);
+            PresentedFrame frame;
+            frame.set_crop(0, 0, w, h, scale);
+            DisplayConfig config;
+            config.scaling = "integer";
+            s32 pos[2], size[2];
+            picture_rectangle(frame, config, w, h, pos, size);
+            check(std::format("{}p preset in {} mode", height, docked ? "docked" : "handheld"),
+                  frame.crop[2] == height * 16 / 9 && frame.crop[3] == height && size[0] == s32(w) && size[1] == s32(h));
+        }
     }
 
     IMGUI_CHECKVERSION();
@@ -166,7 +178,11 @@ int ui_selftest(JsonWriter& result) {
         };
         auto asking = [&] { return g.NavWindow && std::string_view(g.NavWindow->Name) == "Restart the game?"; };
         const bool before = ui.take_restart();
-        ui.ask_restart();
+        io.AddMousePosEvent(1035, 116);  // the fixed restart button beside the Display title
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMouseButtonEvent(0, false);
         for (int i = 0; i < 4; ++i) frame();
         const bool asked = asking();
         ImGuiWindow* question = ImGui::FindWindowByName("Restart the game?");
@@ -185,12 +201,12 @@ int ui_selftest(JsonWriter& result) {
               std::format("asked {}, Keep playing picked {}; after Enter still asking {}, restart taken {}, focus {}; asked again {}, restart taken {}, taken once {}, window after: {}", asked, safe_picked, still_asking,
                           taken_on_enter, focus_after_enter, asked_again, restart, once, g.NavWindow ? g.NavWindow->Name : "(none)"));
     }
-    {  // a setting read only at start says so and offers the restart on its page: the frame rate (with the Original switch off)
+    {  // A frame rate change updates the restart button even on another page. Reverting the change restores the ordinary button.
         Settings started = settings;
         started.enhancements.original = false;
         SettingsUi pending_ui(started, kAllLanguages, {}, {});
         pending_ui.set_open(true);
-        pending_ui.open_page(5);
+        pending_ui.open_page(1);
         auto draw_pending = [&] {
             io.DeltaTime = 1.0f / 60.0f;
             ImGui::NewFrame();
@@ -203,7 +219,11 @@ int ui_selftest(JsonWriter& result) {
         pending_ui.script_edit([](Settings& s) { s.enhancements.frame_rate = s.enhancements.frame_rate == 60 ? 120 : 60; });
         for (int i = 0; i < 2; ++i) draw_pending();
         const int with_restart = draw_pending();
-        check("a changed frame rate adds the restart note and the Restart game row to the Enhancements page (more drawn)", with_restart > plain, std::format("{} vertices, then {}", plain, with_restart));
+        pending_ui.script_edit([&](Settings& s) { s.enhancements.frame_rate = started.enhancements.frame_rate; });
+        draw_pending();
+        const int reverted = draw_pending();
+        check("the restart button on Display reflects a frame rate change on Enhancements and clears when reverted", with_restart > plain && reverted == plain,
+              std::format("{} vertices, then {}, then {}", plain, with_restart, reverted));
         Settings unused;
         pending_ui.take_changes(unused);
     }

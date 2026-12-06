@@ -428,14 +428,15 @@ Globals& globals() {
         allocate.descriptorSetCount = 1;
         allocate.pSetLayouts = &layout;
         vk_check(vkAllocateDescriptorSets(v.device, &allocate, &g->set), "vkAllocateDescriptorSets (global)");
-        // the table of view types: one word per texture id, then one per image id (shader_translate.h, binding 12)
+        // Descriptor metadata and original texture sizes (shader_translate.h, binding 12).
         VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        buffer_info.size = (u64{kSampledCount} + kStorageCount) * 4;
+        buffer_info.size = 2 * u64{kTypeTableViewSizes} * sizeof(u32);
         buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         VmaAllocationCreateInfo allocation{};
         allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo result{};
+        allocation.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;  // individual descriptor words are updated before submission
         vk_check(vmaCreateBuffer(v.vma, &buffer_info, &allocation, &g->type_table, &g->type_table_allocation, &result), "vmaCreateBuffer (type table)");
         g->type_table_mapped = static_cast<u32*>(result.pMappedData);
         std::memset(g->type_table_mapped, 0, buffer_info.size);
@@ -828,10 +829,9 @@ void write_texture_slot(Globals& g, VkQueueData& q, TexSlot& slot, u32 id, const
     }
     const u32 cls = vk_texture_view_class(*r.texture, r.view);
     const VkImageView view = vk_texture_view(*r.texture, r.view);
-    // Bit 8 of the id's word of the type table says its image is scaled (internal resolution, shader_translate.h): the translated code multiplies its texel coordinates by the scale and
-    // divides its size queries by it. The scale is a property of the image, fixed when it is made, so it is written wherever the word is (a texture made again at an id, a view class
-    // that changed, the bindless walk, all of which come through here).
-    const u32 scaled = vk_texture_image(*r.texture).scale > 1 ? kTypeTableScaled : 0u;
+    // Keep the view's scaling metadata current wherever its descriptor is rebound.
+    const VkImageRec& img = vk_texture_image(*r.texture);
+    const u32 scaled = img.scale.scaled() ? kTypeTableScaled : 0u;
     if (slot.view && slot.texture == r.texture && slot.serial != r.texture->id) bump(stats().slots_of_recreated_textures);  // a texture made again at the address of the one this slot held (the M4h key bug)
     if (slot.view) settle_entry(q, slot.used_value, slot.used_queue);  // another texture goes under an id (see settle_entry)
     // An id's descriptor is in the array of its view's class only. When the class changes, the old class's entry would keep the old view, whose image can be destroyed after
@@ -844,11 +844,14 @@ void write_texture_slot(Globals& g, VkQueueData& q, TexSlot& slot, u32 id, const
         if (cls >= 4) vk_stop("texture", "a cube map bound as an image is not implemented");
         if (class_changed) write_image_descriptor(g, 7 + old_cls, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE);
         write_image_descriptor(g, 7 + cls, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, view);
-        g.type_table_mapped[kSampledCount + id] = cls | scaled;  // the image half of the type table: the TXQ of an image handle (shader_translate.h, M4l); bit 8: the image is scaled
     } else {
         if (class_changed) write_image_descriptor(g, old_cls, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_NULL_HANDLE);
         write_image_descriptor(g, cls, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, view);
-        g.type_table_mapped[id] = cls | scaled;
+    }
+    const u32 index = image ? kSampledCount + id : id;
+    g.type_table_mapped[index] = cls | scaled | (scaled ? r.view.base_level << kTypeTableLevelShift : 0);
+    if (scaled) {
+        g.type_table_mapped[kTypeTableViewSizes + index] = img.nvn_width | (img.nvn_height << 16);
     }
     if (class_changed) bump(stats().descriptor_class_changes);
     slot.used_value = vk_queue_open_value(q);
@@ -2054,7 +2057,7 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
         const VkBool32 bias_enable = (enables & want) ? VK_TRUE : VK_FALSE;
         set_if_changed(tally, shadow.depth_bias_enable, bias_enable, [&] { vkCmdSetDepthBiasEnable(cb, bias_enable); });
         // (internal resolution: the slope factor multiplies the depth slope per pixel, which is 1 / N of the game's in a pass N times as large: times N keeps the offset the same)
-        const std::array<float, 3> bias = {d.polygon_offset_units, d.polygon_offset_clamp, d.polygon_offset_factor * static_cast<float>(std::max(r.pass_scale, 1u))};
+        const std::array<float, 3> bias = {d.polygon_offset_units, d.polygon_offset_clamp, d.polygon_offset_factor * r.pass_scale.factor()};
         set_if_changed(tally, shadow.depth_bias, bias, [&] { vkCmdSetDepthBias(cb, bias[0], bias[1], bias[2]); });
     }
     // (The line width is not scaled by the internal resolution: the game draws no lines (every draw is a triangle list or strip), and a width other than 1 needs the wideLines feature.)
@@ -2155,20 +2158,21 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
     std::array<VkViewport, 16> viewports;  // the first `count` are set below; the rest are never read
     std::array<VkRect2D, 16> scissors;
     // Internal resolution: the game's viewports and scissors are in its own texels, and the pass's attachments are `pass` times larger, so both are multiplied by it (a pass at 1x: by 1).
-    const u32 pass = std::max(r.pass_scale, 1u);
-    const float pass_f = static_cast<float>(pass);
+    const RenderScale pass = r.pass_scale;
+    const float pass_f = pass.factor();
     for (u32 i = 0; i < count && i < 16; ++i) {
         const float near_depth = d.depth_range[i][0], far_depth = d.depth_range[i][1];
         viewports[i] = {d.viewport[i][0] * pass_f, d.viewport[i][1] * pass_f, d.viewport[i][2] * pass_f, d.viewport[i][3] * pass_f, near_depth, far_depth};
         const s32 x = std::max(d.scissor[i][0], 0), y = std::max(d.scissor[i][1], 0);
         const u32 w = static_cast<u32>(std::max(d.scissor[i][2] - (x - d.scissor[i][0]), 0)), h = static_cast<u32>(std::max(d.scissor[i][3] - (y - d.scissor[i][1]), 0));
-        if (pass == 1) {
+        if (!pass.scaled()) {
             scissors[i] = {{x, y}, {w, h}};
         } else {
             // The game's "no scissor" is 0, 0, 2147483647, 2147483647: times the scale it overflows, and Vulkan wants offset + extent to fit a signed 32-bit integer. So the extent is computed in 64 bits and
             // kept at what fits (a scissor that wide is wider than any image).
-            const s64 ox = s64{x} * pass, oy = s64{y} * pass;
-            scissors[i] = {{static_cast<s32>(ox), static_cast<s32>(oy)}, {static_cast<u32>(std::min<s64>(s64{w} * pass, INT32_MAX - ox)), static_cast<u32>(std::min<s64>(s64{h} * pass, INT32_MAX - oy))}};
+            const s64 ox = std::min<s64>(pass.edge(x), INT32_MAX), oy = std::min<s64>(pass.edge(y), INT32_MAX);
+            const s64 right = std::min<s64>(pass.edge(s64{x} + w), INT32_MAX), bottom = std::min<s64>(pass.edge(s64{y} + h), INT32_MAX);
+            scissors[i] = {{static_cast<s32>(ox), static_cast<s32>(oy)}, {static_cast<u32>(right - ox), static_cast<u32>(bottom - oy)}};
         }
     }
     set_array_if_changed(tally, shadow.viewports, viewports.data(), std::min(count, 16u), [&] { vkCmdSetViewportWithCount(cb, count, viewports.data()); });
@@ -2601,9 +2605,8 @@ const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {
 }
 
 // `repeat_skipped`: a draw does not push what the command buffer holds already; a dispatch always does (the back end's own compute passes between commands push with layouts of their own).
-// `pass_scale` (word 7) is the internal resolution factor of the render pass a draw is in (RecordState::pass_scale; 1 for a dispatch) and `sub_offset` (word 10) the sub-texel offset of a
-// compute sub-dispatch (x in bits 0 to 15, y in bits 16 to 31); word 6 is the run's factor (shader_translate.h, RESOLUTION SCALING).
-void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, DrawState& d, s32 base_vertex, u32 base_instance, bool repeat_skipped, u32 pass_scale, u32 sub_offset, VertexAnimationBlend animation = {}) {
+// Words 6 and 7 carry the run and pass scales in sixths. Word 10 carries the compute sub-dispatch offset.
+void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, DrawState& d, s32 base_vertex, u32 base_instance, bool repeat_skipped, RenderScale pass_scale, u32 sub_offset, VertexAnimationBlend animation = {}) {
     std::array<u32, 32> push = {};
     std::memcpy(&push[16], d.tess_outer, 16);  // the tessellation levels the pass-through control stage sets (shader_passthrough_tess_control: bytes 64 to 83)
     std::memcpy(&push[20], d.tess_inner, 8);
@@ -2612,14 +2615,14 @@ void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, 
     std::memcpy(&push[1], &d.alpha_ref, 4);
     // The render target's height in the game's units (the render area is the image's: N times that in a scaled pass): the shader's FragCoord y flip, if a flip of -1 is ever pushed, works on
     // FragCoord already divided by the pass scale.
-    const float height = static_cast<float>(q.record->area.extent.height / std::max(pass_scale, 1u));
+    const float height = static_cast<float>(q.record->area.extent.height) / pass_scale.factor();
     std::memcpy(&push[2], &height, 4);
     const float flip = 1.0f;  // FragCoord's y is the row of the target's memory in the lower-left mode too (see emit_state), as in Vulkan
     std::memcpy(&push[3], &flip, 4);
     push[4] = static_cast<u32>(base_vertex);
     push[5] = base_instance;
-    push[6] = vk_resolution_scale();
-    push[7] = pass_scale;
+    push[6] = vk_resolution_scale().sixths;
+    push[7] = pass_scale.sixths;
     push[10] = sub_offset;
     push[kVatPhasePush] = std::bit_cast<u32>(animation.previous_phase);
     push[kVatWeightPush] = std::bit_cast<u32>(animation.previous_weight);
@@ -2970,12 +2973,13 @@ void pillarbox_movie(VkCommandBuffer cb, const VkQueueData& q, const DrawState& 
     if (r.colors.empty() || !r.colors[0].texture || !(r.colors[0].texture->flags & kFlagDisplay) || !movie_video_showing()) return;
     const s64 width = static_cast<s64>(d.viewport[0][2]), height = static_cast<s64>(d.viewport[0][3]);
     const s64 bar = (width - height * 16 / 9) / 2;  // pixels of the game's picture on each side
-    if (bar <= 0 || r.pass_scale == 0) return;
+    if (bar <= 0) return;
     VkClearAttachment clear{};
     clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     clear.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
-    const u32 scale = r.pass_scale, bar_pixels = static_cast<u32>(bar) * scale, picture_height = static_cast<u32>(height) * scale;
-    VkClearRect rects[2] = {{{{0, 0}, {bar_pixels, picture_height}}, 0, 1}, {{{static_cast<s32>((static_cast<u32>(width) - static_cast<u32>(bar)) * scale), 0}, {bar_pixels, picture_height}}, 0, 1}};
+    const u32 left = r.pass_scale.pixels(static_cast<u32>(bar)), right = r.pass_scale.pixels(static_cast<u32>(width - bar));
+    const u32 w = r.pass_scale.pixels(static_cast<u32>(width)), h = r.pass_scale.pixels(static_cast<u32>(height));
+    VkClearRect rects[2] = {{{{0, 0}, {left, h}}, 0, 1}, {{{static_cast<s32>(right), 0}, {w - right, h}}, 0, 1}};
     vkCmdClearAttachments(cb, 1, &clear, 2, rects);
 }
 
@@ -3256,30 +3260,38 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     vkCmdBindShadersEXT(cb, 1, &stage, &object);  // the compute stage only: the graphics stages stay bound, so DynamicShadow's record of them stays true (no invalidation)
     const VkDescriptorSet set = build_stage_set(c, q, d, 5, compute, masks[0], at + 1);
     vkCmdBindDescriptorSets(cb, point, g.layout, 1 + static_cast<u32>(ShaderKind::Compute), 1, &set, 0, nullptr);
-    // Internal resolution: a stage that writes scaled images runs N * N times, each over the game's own grid, with the sub-texel offset (ox, oy) of push word 10 (the translated code stores to
-    // texel (invocation * N + offset) and fetches the same way), so every texel of the N times larger image is written once. A stage that writes images of two scales has no one answer.
+    // Repeat the guest grid once for each sub-texel. The shader skips lanes past the
+    // edge of narrow blocks. A truncated mip can have a wider block at its far edge.
     u32 sub_dispatches = 1, dispatch_scale = 1;
-    if (vk_resolution_scale() > 1) {
+    if (vk_resolution_scale().scaled()) {
         const NvnTexture* first = nullptr;
-        u32 seen = 0;
+        RenderScale seen;
         for (const u32 h : handles_used(d.stage[5], compute).images) {
             const Registered r = registered_texture(d, h & 0xFFFFF, "an image handle");
-            const u32 s = vk_texture_image(*r.texture).scale;
-            if (!seen) {
+            const VkImageRec& img = vk_texture_image(*r.texture);
+            const RenderScale s = img.scale;
+            if (s.scaled() && r.view.base_level) {
+                const u32 level = r.view.base_level;
+                auto last_block = [&](u32 logical, u32 physical) {
+                    return std::max(physical >> level, 1u) - s.pixels(std::max(logical >> level, 1u) - 1);
+                };
+                dispatch_scale = std::max({dispatch_scale, last_block(img.nvn_width, img.width), last_block(img.nvn_height, img.height)});
+            }
+            if (!first) {
                 seen = s;
                 first = r.texture;
             } else if (s != seen) {
-                vk_stop("dispatch", std::format("compute stage {} writes images of two scales: texture {} ({}x{}) is {}x the game's size and texture {} ({}x{}) is {}x", compute.hash.substr(0, 12), first->id, first->width, first->height, seen, r.texture->id, r.texture->width, r.texture->height, s));
+                vk_stop("dispatch", std::format("compute stage {} writes images of two scales: texture {} ({}x{}) is {}x the game's size and texture {} ({}x{}) is {}x", compute.hash.substr(0, 12), first->id, first->width, first->height, seen.factor(), r.texture->id, r.texture->width, r.texture->height, s.factor()));
             }
         }
-        if (seen > 1) {
-            dispatch_scale = seen;
-            sub_dispatches = seen * seen;
+        if (seen.scaled()) {
+            dispatch_scale = std::max(dispatch_scale, seen.ceiling());
+            sub_dispatches = dispatch_scale * dispatch_scale;
             vk_scale_stats().scaled_dispatches.fetch_add(1, std::memory_order_relaxed);
             vk_scale_stats().sub_dispatches.fetch_add(sub_dispatches, std::memory_order_relaxed);
         }
     }
-    push_parameters(cb, q, dynamic_shadow(q, value), d, 0, 0, false, 1, 0);
+    push_parameters(cb, q, dynamic_shadow(q, value), d, 0, 0, false, {}, 0);
     {
         VkDiagCommand& note = vk_diag_note_begin(q.index);  // one note for the whole group of sub-dispatches: the cost of the diagnostics does not grow with N * N
         note.kind = "dispatch";
@@ -3298,7 +3310,7 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     for (u32 sub = 0; sub < sub_dispatches; ++sub) {
         if (sub) {  // the next repetition reads and writes what the last one did (a per-tile flag and list that the last repetition leaves as its own): after a barrier, with its own offset
             vk_barrier_all(cb);
-            push_parameters(cb, q, dynamic_shadow(q, value), d, 0, 0, false, 1, (sub % dispatch_scale) | ((sub / dispatch_scale) << 16));
+            push_parameters(cb, q, dynamic_shadow(q, value), d, 0, 0, false, {}, (sub % dispatch_scale) | ((sub / dispatch_scale) << 16));
         }
         vkCmdDispatch(cb, at[1], at[2], at[3]);
     }

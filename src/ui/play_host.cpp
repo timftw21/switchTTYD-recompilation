@@ -163,13 +163,13 @@ bool PlayHostImpl::init_window(std::string& error) {
         error = std::format("SDL_Vulkan_LoadLibrary: {}", SDL_GetError());
         return false;
     }
-    window_ = SDL_CreateWindow("Paper Mache", static_cast<int>(settings_.display.window_width), static_cast<int>(settings_.display.window_height),
-                               SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (settings_.display.fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
+    window_ = SDL_CreateWindow("Paper Mache", static_cast<int>(settings_.display.window_width), static_cast<int>(settings_.display.window_height), flags);
     if (!window_) {
         error = std::format("SDL_CreateWindow: {}", SDL_GetError());
         return false;
     }
-    if (settings_.display.fullscreen) SDL_SetWindowFullscreen(window_, true);
     key_names_.assign(SDL_SCANCODE_COUNT, std::string());
     for (int sc = 0; sc < SDL_SCANCODE_COUNT; ++sc) {
         const char* name = SDL_GetScancodeName(static_cast<SDL_Scancode>(sc));

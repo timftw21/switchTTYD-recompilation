@@ -17,6 +17,7 @@
 // frame into a mailbox.
 
 #include "graphics/nvn_objects.h"
+#include "graphics/render_scale.h"
 #include "graphics/vk_device.h"
 
 namespace ttyd {
@@ -29,7 +30,15 @@ struct PresentedFrame {
     VkFormat format = VK_FORMAT_UNDEFINED;
     u32 width = 0, height = 0;           // the image
     u32 crop[4] = {};                    // x, y, width, height of the picture inside it, in the image's texels (the game's crop times `scale`)
-    u32 scale = 1;                       // the internal-resolution factor of the image (1 to 4): the image is this many times the game's window texture; the game's own picture size is crop / scale
+    u32 guest_width = 0, guest_height = 0; // original crop size used for integer presentation
+    void set_crop(u32 x, u32 y, u32 w, u32 h, RenderScale scale) {
+        guest_width = w;
+        guest_height = h;
+        crop[0] = scale.pixels(x);
+        crop[1] = scale.pixels(y);
+        crop[2] = scale.span(x, w);
+        crop[3] = scale.span(y, h);
+    }
     bool flip_y = false;                 // the window's origin is the lower left: row 0 of the image is the bottom of the picture
     u32 interval = 1;                    // the present interval, in vblanks of the virtual clock (the game's own on the 60 Hz clock; 1 on the H Hz clock of the frame-rate enhancement, frame_rate.h)
     NvnWindow* window = nullptr;

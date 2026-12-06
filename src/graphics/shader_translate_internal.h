@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "graphics/shader_translate.h"
+#include "graphics/render_scale.h"
 #include "graphics/spirv_builder.h"
 
 namespace ttyd {
@@ -219,7 +220,7 @@ struct Tx {
 
     // A conditional region for an instruction with a guard: begin_guarded() opens `if (guard) {` (nothing when the instruction has no guard), end_guarded() closes it.
     u32 guarded_merge = 0;
-    void begin_guarded();
+    void begin_guarded(u32 condition = 0);
     void end_guarded();
     // CC condition (the 5-bit test of BRA, EXIT and friends): true when the flags satisfy it.
     u32 cc_test(u32 code);
@@ -256,17 +257,12 @@ struct Tx {
     u32 image_type(u32 dim, int kind = 0);                   // the sampled image type of descriptor array `dim` (1D, 2D, 2D array, 3D, cube, cube array), float or of an integer kind
     u32 sampled_image_of(u32 dim, u32 handle);               // OpSampledImage from set 0: image `handle & 0xFFFFF` of array `dim`, sampler `handle >> 20`
     u32 image_of(u32 dim, u32 handle);                       // the image alone (fetch, size queries)
-    // Internal resolution scaling (shader_translate.h, RESOLUTION SCALING; shader_translate_tex.cpp). type_table_word: the word of set 0 binding 12 at `index` (a texture id, or kSampledArrayCount + an
-    // image id): bits 0 to 7 the view type, bit 8 says the id's image is scaled. scale_from_word: the scale s of an id whose word is `word`: the run's N when bit 8 is set and N is above 1, else 1 (no
-    // memory read). texture_scale: s for a texture (image false) or an image handle, read from the table only when N is above 1 (at 1x the code before the branch is all that runs), and the
-    // sub-texel offset of the invocation within the scaled texel block (zero unless the stage is a pixel stage drawing into a pass of that scale or a compute stage of a sub-dispatch, and
-    // always zero when `want_sub` is false). All three are u32 ids.
-    struct TexScale {
-        u32 scale = 0, sub_x = 0, sub_y = 0;
-    };
     u32 type_table_word(u32 index);
-    u32 scale_from_word(u32 word);
-    TexScale texture_scale(u32 handle, bool image, bool want_sub);
+    u32 scale_word(u32 table_index);
+    u32 scaled_edge(u32 coordinate, u32 sixths);
+    // Converts a pair of signed texel coordinates (u32 bit patterns). A store also gets
+    // the predicate that this sub-dispatch owns a physical texel at these coordinates.
+    u32 scale_coordinates(u32 handle, bool image, u32& x, u32& y, u32 lod = 0);
     u32 storage_image_of(u32 dim, u32 handle);               // set 0 storage image arrays 7..11 (the id is the handle's low 20 bits; untrusted ids are clamped)
     u32 global_pointer(u32 address64);                       // OpConvertUToPtr to PhysicalStorageBuffer u32
     u32 local_ptr(u32 byte_address);                         // the word of the per-invocation local memory

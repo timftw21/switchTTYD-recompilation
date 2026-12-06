@@ -7,8 +7,7 @@
 // It looks like the game's pause menus (settings_theme.h, in the game's own font when the game files have it: game_font.h): a coloured tab per page over a patterned paper panel in
 // that colour, the page's settings as capsule buttons with grey value boxes beside them, an arrow at the picked one, a white help box saying what it does, and button hints.
 // Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch, the frame rate, the text speed) and Advanced (the
-// gear tab: diagnostics, the file's notes, the live statistics, Restore all defaults, Restart game). Each page ends with Restore defaults. A setting the running game reads only at start says
-// so in its help text; once it differs from the one the game started with, its page says what waits for a restart and ends with Restart game too.
+// gear tab: diagnostics, the file's notes, the live statistics and Restore all defaults). The restart button beside the page title shows when changes need a restart.
 //
 // Navigation: the mouse; the arrow keys or the D-pad move between settings, Left and Right change the picked one, Enter or A chooses (opens a list, edits a folder, starts a rebinding);
 // Q and E, Page Up and Page Down, or the shoulder buttons (L, R, ZL, ZR) change the page; Escape or B closes the window (on release, so the game never sees the press).
@@ -54,8 +53,7 @@ public:
     bool script_capture(const std::string& target, bool gamepad);
     // The settings as they are now, and whether the player changed anything since the last call (the host applies and saves them).
     bool take_changes(Settings& out);
-    // Restart game (the Advanced page's last row, and the last row of a page whose setting read only at start differs from the one the game started with): it asks first, and a yes
-    // is taken here by the host, which ends the run with the settings saved and starts the game again (play_host.h). Any thread.
+    // A confirmed restart is taken here by the host, which saves the settings and starts the game again (play_host.h). Any thread.
     bool take_restart() { return restart_requested_.exchange(false, std::memory_order_acq_rel); }
     // The scripted session and the self-test: opens the window on the Advanced page with the question asked, as choosing Restart game does.
     void ask_restart();
@@ -74,6 +72,7 @@ private:
     void draw_window();
     void set_page(int page);
     void draw_chrome(ImDrawList* dl);  // tabs, arrows, panel, title, hint bar
+    void draw_restart();
     void draw_help(ImDrawList* dl);
     // the pages
     void page_game();
@@ -96,14 +95,12 @@ private:
     void row_section(const char* label);
     void row_lines(const std::vector<std::string>& lines, const char* empty);
     void row_restore(const char* section);
-    void row_restart();
     // A question in a small window over the page, with the safe answer (`no`) picked first: true in the frame the player chose `yes`. Called each frame after ImGui::OpenPopup(id).
     bool confirm_popup(const char* id, const char* text, const char* yes, const char* no);
-    // What on `page` waits for a restart: the settings read only at start that differ from the ones the game started with ("the frame rate and the resolution"), or empty.
-    std::string restart_pending(int page) const;
+    std::string restart_pending() const;  // changed settings that take effect at the next start, across all pages
     void bindings(const char* title, std::vector<BindingEntry>& list, bool gamepad);
     bool list_popup(const char* id, ImVec2 at, float width, int& index, std::span<const std::string> options);
-    bool small_pill(const char* id, const char* label, ImVec2 size);
+    bool small_pill(const char* id, const char* label, ImVec2 size, const theme::Palette& palette);
     void push_font(float pixels);
     void mark_changed() { changed_ = true; }
 
@@ -111,12 +108,11 @@ private:
     Settings working_;
     const Settings started_;  // the settings the game started with (those read only at start need a restart when they differ: restart_pending)
     u32 started_frame_rate_;  // the frame rate in effect when the game started (the setting is read at start: a different one needs a restart)
-    u32 started_resolution_scale_;  // the same for the internal resolution (also read at start)
     std::atomic<bool> restart_requested_{false};  // the player answered yes to Restart game
     bool ask_restart_ = false;                    // ask_restart: ask on the Advanced page's next frame
     u32 supported_languages_;
     std::vector<std::string> languages_, devices_;
-    std::vector<std::string> language_labels_, device_labels_, frame_rate_labels_, resolution_scale_labels_;
+    std::vector<std::string> language_labels_, device_labels_, frame_rate_labels_;
     std::vector<SettingsNote> notes_;
     std::vector<std::string> diagnostics_;
     std::vector<std::string> toasts_;

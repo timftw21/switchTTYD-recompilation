@@ -212,10 +212,9 @@ PresentedFrame display_frame(NvnWindow& window, u32 index) {
         frame.width = image.width;
         frame.height = image.height;
     }
-    // The crop is the game's (NVN texels); the window's images are `scale` times larger with the internal-resolution enhancement (the flip ring's images are the window texture's size), so the crop
-    // is multiplied by it where it meets the image, and the frame says the scale (the display's integer scaling counts the game's own size).
-    if (NvnTexture* first = window.textures[0]) frame.scale = vk_texture_image(*first).scale;
-    for (u32 k = 0; k < 4; ++k) frame.crop[k] = window.crop[k] * frame.scale;
+    NvnTexture* first = window.textures[0];
+    const RenderScale scale = first ? vk_texture_image(*first).scale : RenderScale{};
+    frame.set_crop(window.crop[0], window.crop[1], window.crop[2], window.crop[3], scale);
     frame.flip_y = vk_origin_lower_left();
     frame.interval = nvn_window_interval(window);
     frame.window = &window;

@@ -430,15 +430,14 @@ u32 Tx::frag_coord_raw(u32 component) {
     return m.op(spv::Op::OpLoad, t_f32, {ptr});
 }
 
-// The component of FragCoord, with y following the window origin as the render parameters say. In a pass whose targets are N times the game's size (push word 7 = N, above 1: the internal
-// resolution enhancement) x and y are divided by N first, so the shader sees the position in the game's own texels (the pixel's centre in the game's units: a position k + 0.5 of the game's
-// grid becomes k + (j + 0.5) / N for the pass's j-th pixel of that texel), before the y flip below, which is in the game's units too. At N = 1 the value is selected, not divided: bit-identical.
+// Convert the physical pixel centre to guest units before applying the guest window origin.
 u32 Tx::frag_coord_component(u32 component) {
     result.iface.reads_frag_coord = true;
     u32 value = frag_coord_raw(component);
     if (component < 2) {
         const u32 pass = render_param(7);
-        value = selb_f(ult(c1, pass), m.op(spv::Op::OpFDiv, t_f32, {value, m.op(spv::Op::OpConvertUToF, t_f32, {pass})}), value);
+        const u32 factor = m.op(spv::Op::OpFDiv, t_f32, {m.op(spv::Op::OpConvertUToF, t_f32, {pass}), cf(RenderScale::unit)});
+        value = selb_f(ult(cu(RenderScale::unit), pass), m.op(spv::Op::OpFDiv, t_f32, {value, factor}), value);
     }
     if (component == 1) {
         // y origin: the window's origin may be the upper left (Vulkan's) or the lower left; the render parameters say which (y flip -1 means lower left).

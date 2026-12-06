@@ -80,13 +80,12 @@ struct EnhancementSettings {
     std::map<std::string, bool> enabled;  // by name, only names in enhancement_names()
     u32 frame_rate = 30;                  // the frame-rate enhancement (graphics/frame_rate.h): 30 is the game as it shipped (off), 0 is "Match display" (the refresh rate of the display the window is on, resolved when the game starts), else one of enhancement_frame_rates()
     std::string text_speed = "default";   // the text-speed enhancement (system/text_speed.h): default (the game's own, off), fast (2x), faster (4x) or instant
-    u32 resolution_scale = 1;             // the internal-resolution enhancement (graphics/vk_texture.h): the screen-sized render targets are drawn N times larger, N one of enhancement_resolution_scales(); 1 is the game as it shipped (off). Read when the game starts
+    u32 resolution_scale = 1;             // internal resolution preset (system/render_resolution.h), read when the game starts
     u32 anisotropic_filtering = 0;        // the anisotropic-filtering enhancement (graphics/nvn_enums.h effective_anisotropy, vk_draw.h): 0 is the game's own anisotropy (off), else 2, 4, 8 or 16 (enhancement_anisotropic_filtering_levels()): the level the world's mipmapped textures are filtered at when the game asks for less. Applies at once
     std::string aspect_ratio = "16:9";    // the aspect-ratio enhancement (system/aspect_ratio.h): 16:9 (the game as shipped, off) or 21:9 (ultrawide, 64:27: 2560x1080 docked). Applies at once
 };
 const std::vector<std::string>& enhancement_names();
 const std::vector<u32>& enhancement_frame_rates();  // the values the setting takes: 30 (off), 60, 120, 144, 165, 240, and 0 (Match display)
-const std::vector<u32>& enhancement_resolution_scales();  // the values the resolution setting takes: 1 (off), 2, 3, 4
 const std::vector<u32>& enhancement_anisotropic_filtering_levels();  // the values the anisotropic-filtering setting takes: 0 (the game's own, off), 2, 4, 8, 16
 constexpr u32 kFrameRateMatchDisplay = 0;           // the setting's value for "Match display"
 struct Settings;
@@ -95,8 +94,7 @@ bool enhancement_enabled(const Settings& settings, std::string_view name);
 // The frame rate in effect: 30 (the game's own) while the Original switch is on, else the setting (0: match the display, which ttyd resolves when the window exists, frame_rate.h).
 // Read at start (ttyd): a change applies after a restart.
 u32 enhancement_frame_rate(const Settings& settings);
-// The internal resolution factor in effect: 1 (the game as it shipped) while the Original switch is on, else the setting (1, 2, 3 or 4). Read at start: a change applies after a restart,
-// as the frame rate does.
+// The resolution preset applied at startup. Original selects the native multiplier.
 u32 enhancement_resolution_scale(const Settings& settings);
 // The anisotropic-filtering level in effect: 0 (the game's own anisotropy) while the Original switch is on, else the setting (0, 2, 4, 8 or 16). Applies at once (ttyd's play host sets it
 // when the settings change); the device's own limit clamps it at run time (vk_draw.h), which the settings do not know.

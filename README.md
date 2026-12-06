@@ -57,7 +57,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - All 10,675 of the game's shaders. Install translates them to Vulkan ahead of time and prepares them for your graphics card.
 - Keyboard and controller input with rebinding, controller rumble, docked and handheld modes, and the game's languages.
 - Saving and loading. An interrupted save never leaves a half-written file.
-- Enhancements: higher frame rates with interpolated frames, 1×–4× internal resolution, up to 16× anisotropic filtering, faster text, and an early 21:9 ultrawide mode.
+- Enhancements: higher frame rates with interpolated frames, 1080p and 1440p presets or 1×–4× internal resolution, up to 16× anisotropic filtering, faster text, and an early 21:9 ultrawide mode.
 - Frame captures and performance captures for bug reports.
 
 ### What still needs work
@@ -98,7 +98,7 @@ cd switchTTYD-recompilation
 1. Put both NSPs in `Paper Mario The Thousand Year Door\`.
 2. Put `prod.keys` and `title.keys` in `Paper Mario The Thousand Year Door\Keys\`.
 3. Run `.\Install.cmd`.
-4. Start the game with `.\Play.cmd`.
+4. Double-click `build\release\ttyd.exe` or run `.\Play.cmd` to start the game.
 
 Install.cmd does the following:
 
@@ -123,11 +123,13 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
 - **Controls:** rebind keys, controller buttons and stick directions.
 - **Enhancements:** off by default, and all of them stay off while **Original** is on.
   - **Frame rate:** 60, 120, 144, 165 or 240 Hz, or Match display. The game still runs 30 steps a second, and the frames between steps are interpolated.
-  - **Resolution:** 2×, 3× or 4× internal resolution.
+  - **Resolution:** At 16:9, **1×** gives 1920×1080 in Docked mode or 1280×720 in Handheld mode. Handheld also offers **1080p**, and both modes offer **1440p**. The 2×, 3× and 4× options multiply the native resolution for the selected mode.
   - **Anisotropic filtering:** 2× to 16×.
   - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; speech balloons and message windows follow the characters, the menu dimming covers the whole picture, and movies keep their 16:9 picture between black bars. The map name, the button hints and the other one-sided HUD keep to their screen edge (the status bar and the menus stay centred), the cutscene bars and the curtain wipes cover the whole picture (the curtain is stretched 4/3), and scroll lists and the pause menu's pages are right. Not seen at 21:9 yet: the iris fade and the battle transitions, and the battle display (placed by the same conversion), which has not been seen in a battle.
   - **Text speed:** fast, faster or instant.
-- **Advanced:** an on-screen statistics overlay, diagnostics, restoring every default, and **Restart game**, which also appears on any page where a setting that is read only at start has been changed.
+- **Advanced:** an on-screen statistics overlay, diagnostics and restoring every default.
+
+**Restart game** stays beside the title on every settings tab. It changes to **Restart to apply** when a setting needs a restart. Selecting it shows which changes are pending and asks for confirmation.
 
 One behaviour differs from the Switch version and has no setting: the opening movie that plays after a new file on a fresh save shows the game's own skip prompt at the bottom right and ends when you press **+** (Enter, M or Start), where the Switch version offers no way to skip it.
 

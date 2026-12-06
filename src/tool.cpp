@@ -36,6 +36,7 @@
 #include "system/boot.h"
 #include "system/input.h"
 #include "system/movie.h"
+#include "system/render_resolution.h"
 #include "system/save_tree.h"
 #include "system/settings.h"
 
@@ -152,9 +153,8 @@ commands:
                                 (src/system/opening_skip.h)
                --text-speed default|fast|faster|instant  the text-speed enhancement (never in accuracy runs): message text appears 2x, 4x as fast, or a page at once
                                 (src/system/text_speed.h); default is the game as it shipped. The report's text_speed counts the characters revealed
-               --resolution-scale <n>  the internal-resolution enhancement (never in accuracy runs): 1 (the game as it shipped), 2, 3 or 4 times the width and height of the screen-sized
-                                render targets, the window's textures included (docked 2x presents 3840x2160); the cost in GPU time and video memory grows with n squared. The report's
-                                vulkan_backend.resolution_scale says what was scaled (src/graphics/vk_texture.h, shader_translate.h)
+               --resolution-scale 1|2|3|4|1080p|1440p  internal resolution (never in accuracy runs). Multipliers scale the game's native targets; 2x docked presents 3840x2160.
+                                Fixed presets scale screen targets to produce the chosen output height in either play mode.
                --anisotropic-filtering <n>  the anisotropic-filtering enhancement (never in accuracy runs): 0 (the default: the game's own anisotropy everywhere), 2, 4, 8 or 16. The samplers
                                 of the world's textures (mag filter LINEAR, min filter LINEAR with mipmaps, no depth compare, no min/max reduction) are made with at least that anisotropy,
                                 clamped to the device's limit; the game's own value (4 on some surfaces) is never lowered, and every other sampler is the game's. The report's
@@ -656,11 +656,12 @@ int main(int argc, char** argv) {
             const std::string text = display(value);
             char* end = nullptr;
             const long n = std::strtol(text.c_str(), &end, 10);
-            if (text.empty() || *end != '\0' || n < 1 || n > 4) {
-                std::print(stderr, "--resolution-scale takes 1, 2, 3 or 4 (1 is the game as it is; got {})\n{}", text, kUsage);
+            const auto& preset = render_resolution(static_cast<u32>(n));
+            if (n != static_cast<long>(preset.setting) || (*end && !(preset.fixed_height() && std::string_view(end) == "p"))) {
+                std::print(stderr, "--resolution-scale takes 1, 2, 3, 4, 1080p or 1440p (got {})\n{}", text, kUsage);
                 return 2;
             }
-            run_options.resolution_scale = static_cast<u32>(n);
+            run_options.resolution_scale = preset.setting;
         }
         else if (arg == "--anisotropic-filtering") {
             const std::string text = display(value);

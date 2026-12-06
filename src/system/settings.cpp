@@ -11,6 +11,7 @@
 #include "install/install.h"
 #include "system/boot.h"
 #include "system/platform_config.h"
+#include "system/render_resolution.h"
 #include "system/save_tree.h"
 
 namespace ttyd {
@@ -68,11 +69,6 @@ const std::vector<u32>& enhancement_frame_rates() {
 }
 
 u32 enhancement_frame_rate(const Settings& settings) { return settings.enhancements.original ? kFrameRateBase : settings.enhancements.frame_rate; }
-
-const std::vector<u32>& enhancement_resolution_scales() {
-    static const std::vector<u32> scales{1, 2, 3, 4};
-    return scales;
-}
 
 u32 enhancement_resolution_scale(const Settings& settings) { return settings.enhancements.original ? 1u : settings.enhancements.resolution_scale; }
 
@@ -205,9 +201,8 @@ void settings_validate(Settings& s, u32 supported_languages, std::vector<Setting
         note(notes, "enhancements.frame_rate", std::format("{} is not 30, 60, 120, 144, 165, 240 or 0 (match the display): the default {} is used", s.enhancements.frame_rate, d.enhancements.frame_rate));
         s.enhancements.frame_rate = d.enhancements.frame_rate;
     }
-    const std::vector<u32>& scales = enhancement_resolution_scales();
-    if (std::find(scales.begin(), scales.end(), s.enhancements.resolution_scale) == scales.end()) {
-        note(notes, "enhancements.resolution_scale", std::format("{} is not 1, 2, 3 or 4: the default {} is used", s.enhancements.resolution_scale, d.enhancements.resolution_scale));
+    if (render_resolution(s.enhancements.resolution_scale).setting != s.enhancements.resolution_scale) {
+        note(notes, "enhancements.resolution_scale", std::format("unknown resolution preset {}: using {}", s.enhancements.resolution_scale, d.enhancements.resolution_scale));
         s.enhancements.resolution_scale = d.enhancements.resolution_scale;
     }
     const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();
@@ -450,7 +445,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.robust_images = settings.advanced.robust_images;
     options.frame_rate = enhancement_frame_rate(settings);  // -> frame_rate_install (graphics/frame_rate.h): read at start
     options.text_speed = enhancement_text_speed(settings);  // -> text_speed_set (system/text_speed.h): ttyd also applies a change at once (play_host.cpp)
-    options.resolution_scale = enhancement_resolution_scale(settings);  // -> NvnOptions::resolution_scale (graphics/nvn.h): read at start, like the frame rate
+    options.resolution_scale = enhancement_resolution_scale(settings);
     options.aspect_ratio = enhancement_aspect_ratio(settings);  // -> aspect_ratio_install (system/aspect_ratio.h) at start: ttyd also applies a change at once (play_host.cpp)
     options.anisotropic_filtering = enhancement_anisotropic_filtering(settings);  // -> NvnOptions::anisotropic_filtering (graphics/nvn.h) at start: ttyd also applies a change at once (play_host.cpp)
 }
@@ -665,15 +660,15 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
                       loaded == "default:0 fast:1 faster:2 instant:3 " && odd.enhancements.text_speed == "default" && has_note(odd_notes, "enhancements.text_speed") &&
                       number.enhancements.text_speed == "default" && has_note(number_notes, "enhancements.text_speed"));
         }
-        {  // the resolution scale: 1 while the Original switch is on, the setting once it is off; 1 to 4 round-trip; a number outside the list, a negative, a fraction and a wrong type are 1 with a note
+        {  // the resolution scale: 1 while the Original switch is on, the setting once it is off; all presets round-trip; a number outside the list, a negative, a fraction and a wrong type are 1 with a note
             Settings r = defaults;
             r.enhancements.resolution_scale = 3;
             const u32 while_original = enhancement_resolution_scale(r);
             r.enhancements.original = false;
             std::string loaded;
-            for (const u32 n : {1u, 2u, 3u, 4u}) {
+            for (const auto& preset : kRenderResolutions) {
                 Settings one = r;
-                one.enhancements.resolution_scale = n;
+                one.enhancements.resolution_scale = preset.setting;
                 Settings back;
                 std::vector<SettingsNote> n2;
                 settings_from_json(settings_to_json(one), kAll, back, n2);
@@ -690,11 +685,11 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
             Settings old_file;
             std::vector<SettingsNote> old_notes;
             settings_from_json(R"({"enhancements":{"original":false,"frame_rate":60}})", kAll, old_file, old_notes);
-            check(std::format("settings: the resolution scale is 1 while the Original switch is on and the setting (1 to 4) once it is off; 1, 2, 3 and 4 round-trip ({}); 0, 5, -2, 2.5 and \"2x\" are 1 with a note naming the field ({}); a file "
+            check(std::format("settings: the resolution is 1 while Original is on. Multipliers and fixed heights round-trip ({}); 0, 5, -2, 2.5 and \"2x\" are 1 with a note naming the field ({}); a file "
                               "without the member is 1 with no note",
                               loaded, refused),
-                  defaults.enhancements.resolution_scale == 1 && enhancement_resolution_scale(defaults) == 1 && while_original == 1 && enhancement_resolution_scale(r) == 3 && enhancement_resolution_scales() == std::vector<u32>{1, 2, 3, 4} &&
-                      loaded == "1:1 2:2 3:3 4:4 " && refused == "1 1 1 1 1 " && old_file.enhancements.resolution_scale == 1 && old_notes.empty());
+                  defaults.enhancements.resolution_scale == 1 && enhancement_resolution_scale(defaults) == 1 && while_original == 1 && enhancement_resolution_scale(r) == 3 &&
+                      loaded == "1:1 1080:1080 1440:1440 2:2 3:3 4:4 " && refused == "1 1 1 1 1 " && old_file.enhancements.resolution_scale == 1 && old_notes.empty());
         }
         {  // the anisotropic-filtering level: 0 while the Original switch is on, the setting once it is off; 0, 2, 4, 8 and 16 round-trip; a number outside the list, a negative, a fraction and a
            // wrong type are 0 with a note; a file from before the setting has it as 0 with no note
