@@ -23,15 +23,21 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <zstd.h>
 
 #include "cpu/arena.h"
 #include "cpu/dispatch.h"
+#include "cpu/dispatch_hook.h"
+#include "cpu/patch_points.h"
 #include "cpu/stop.h"
 #include "system/audio_checks.h"
 #include "system/bindings.h"
+#include "system/faster_loading.h"
+#include "system/native.h"
 #include "system/kernel.h"
 #include "system/platform_state.h"
 #include "graphics/nvn_selftest.h"
@@ -527,6 +533,53 @@ std::string text_at(u64 address, size_t length) {
     return out.substr(0, out.find('\0'));
 }
 
+// Exercise the loader's decoder entries with a real asset split across worker calls.
+void check_asset_decode(Context c, const std::vector<u8>& packed) {
+    const u64 bytes = ZSTD_getFrameContentSize(packed.data(), packed.size());
+    if (!bytes || bytes > 32 * 1024 * 1024) {
+        check("asset decoder fixture has a bounded output size", false);
+        return;
+    }
+    constexpr u32 alloc_slot = 14, free_slot = 15;  // local to the platform self-test
+    runtime_entry_set(alloc_slot, [](Context& c) { set_result(c, reinterpret_cast<u64>(std::malloc(c.x[1]))); }, "selftest: zstd allocate");
+    runtime_entry_set(free_slot, [](Context& c) { std::free(guest_ptr<void>(c.x[1])); }, "selftest: zstd free");
+    u64 allocator[] = {runtime_entry_address(alloc_slot), runtime_entry_address(free_slot), 0};
+    const u64 base = guest_module_base("main");
+    auto entry = [&](u32 index) { return base + kPatchPoints[index].offset; };
+    std::vector<u8> original(bytes), fast(bytes);
+    auto run = [&](bool native, std::vector<u8>& out) {
+        faster_loading_install(native);
+        const u64 stream = guest_call(c, entry(patch_point_index("load_zstd_create")), {reinterpret_cast<u64>(allocator)});
+        if (!stream) return false;
+        size_t rc = guest_call(c, entry(patch_point_index("load_zstd_init")), {stream});
+        ZSTD_outBuffer dst{out.data(), out.size(), 0};
+        size_t at = 0;
+        while (at < packed.size() && !ZSTD_isError(rc)) {
+            const size_t chunk = std::min<size_t>(packed.size() - at, 64 * 1024);
+            ZSTD_inBuffer src{packed.data() + at, chunk, 0};
+            rc = guest_call(c, entry(patch_point_index("load_zstd_chunk")), {stream, reinterpret_cast<u64>(&dst), reinterpret_cast<u64>(&src)});
+            if (src.pos != chunk) break;
+            at += chunk;
+        }
+        guest_call(c, entry(patch_point_index("load_zstd_free")), {stream});
+        return at == packed.size() && rc == 0 && dst.pos == out.size();
+    };
+    const double start = now_ms();
+    const bool original_ok = run(false, original);
+    const double middle = now_ms();
+    const bool native_ok = run(true, fast);
+    const double end = now_ms();
+    check(std::format("native streaming asset decode matches the original byte for byte ({} bytes, original {:.2f} ms, native {:.2f} ms)", bytes, middle - start, end - middle),
+          native_ok && original_ok && fast == original && patch_point_hits(patch_point_index("load_zstd_chunk")) > 1);
+    std::fill(fast.begin(), fast.end(), 0);
+    const double frame_start = now_ms();
+    const u64 got = guest_call(c, entry(patch_point_index("load_zstd_frame")), {reinterpret_cast<u64>(fast.data()), bytes, reinterpret_cast<u64>(packed.data()), packed.size()});
+    const double frame_ms = now_ms() - frame_start;
+    check(std::format("native whole-frame asset decode matches original streaming output ({:.2f} ms)", frame_ms),
+          original_ok && got == bytes && fast == original && patch_point_hits(patch_point_index("load_zstd_frame")) > 0);
+    faster_loading_install(false);
+}
+
 void test_platform(Context& c) {
     check("SetHeapSize", svc(c, 0x01, 0, 0x40'0000) == 0);
     const u64 heap = c.x[1];
@@ -724,6 +777,7 @@ void test_platform(Context& c) {
             host = read_file(config.romfs_root / "ui/icon/icon.bntx.zst");
         } catch (const Failure&) {
         }
+        check_asset_decode(c, host);
         check("fs: the size is the file's", *reinterpret_cast<s64*>(size) == static_cast<s64>(host.size()), std::format("{}", *reinterpret_cast<s64*>(size)));
         check("fs: ReadFile returns the file's bytes", native(c, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", {read, *reinterpret_cast<u64*>(handle), 16, data, 64}) == 0 && *reinterpret_cast<u64*>(read) == 64 &&
               host.size() >= 80 && std::memcmp(reinterpret_cast<void*>(data), host.data() + 16, 64) == 0);

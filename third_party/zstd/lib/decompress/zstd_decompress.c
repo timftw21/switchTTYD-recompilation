@@ -268,6 +268,8 @@ static void ZSTD_initDCtx_internal(ZSTD_DCtx* dctx)
     dctx->noForwardProgress = 0;
     dctx->oversizedDuration = 0;
     dctx->isFrameDecompression = 1;
+    dctx->blockHash = NULL;
+    dctx->blockHashOpaque = NULL;
 #if DYNAMIC_BMI2
     dctx->bmi2 = ZSTD_cpuSupportsBmi2();
 #endif
@@ -276,6 +278,25 @@ static void ZSTD_initDCtx_internal(ZSTD_DCtx* dctx)
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     dctx->dictContentEndForFuzzing = NULL;
 #endif
+}
+
+void ZSTD_DCtx_setBlockHash(ZSTD_DCtx* dctx, ZSTD_blockHashFn fn, void* opaque)
+{
+    dctx->blockHash = fn;
+    dctx->blockHashOpaque = opaque;
+}
+
+static void ZSTD_hashBlock(ZSTD_DCtx* dctx, const void* block, size_t size)
+{
+    if (!size) return;
+    if (dctx->blockHash) dctx->blockHash(dctx->blockHashOpaque, &dctx->xxhState, block, size);
+    else XXH64_update(&dctx->xxhState, block, size);
+}
+
+static U32 ZSTD_frameChecksum(ZSTD_DCtx* dctx)
+{
+    if (dctx->blockHash) dctx->blockHash(dctx->blockHashOpaque, &dctx->xxhState, NULL, 0);
+    return (U32)XXH64_digest(&dctx->xxhState);
 }
 
 ZSTD_DCtx* ZSTD_initStaticDCtx(void *workspace, size_t workspaceSize)
@@ -1031,7 +1052,7 @@ static size_t ZSTD_decompressFrame(ZSTD_DCtx* dctx,
         FORWARD_IF_ERROR(decodedSize, "Block decompression failure");
         DEBUGLOG(5, "Decompressed block of dSize = %u", (unsigned)decodedSize);
         if (dctx->validateChecksum) {
-            XXH64_update(&dctx->xxhState, op, decodedSize);
+            ZSTD_hashBlock(dctx, op, decodedSize);
         }
         if (decodedSize) /* support dst = NULL,0 */ {
             op += decodedSize;
@@ -1049,7 +1070,7 @@ static size_t ZSTD_decompressFrame(ZSTD_DCtx* dctx,
     if (dctx->fParams.checksumFlag) { /* Frame content checksum verification */
         RETURN_ERROR_IF(remainingSrcSize<4, checksum_wrong, "");
         if (!dctx->forceIgnoreChecksum) {
-            U32 const checkCalc = (U32)XXH64_digest(&dctx->xxhState);
+            U32 const checkCalc = ZSTD_frameChecksum(dctx);
             U32 checkRead;
             checkRead = MEM_readLE32(ip);
             RETURN_ERROR_IF(checkRead != checkCalc, checksum_wrong, "");
@@ -1367,7 +1388,7 @@ size_t ZSTD_decompressContinue(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, c
             RETURN_ERROR_IF(rSize > dctx->fParams.blockSizeMax, corruption_detected, "Decompressed Block Size Exceeds Maximum");
             DEBUGLOG(5, "ZSTD_decompressContinue: decoded size from block : %u", (unsigned)rSize);
             dctx->decodedSize += rSize;
-            if (dctx->validateChecksum) XXH64_update(&dctx->xxhState, dst, rSize);
+            if (dctx->validateChecksum) ZSTD_hashBlock(dctx, dst, rSize);
             dctx->previousDstEnd = (char*)dst + rSize;
 
             /* Stay on the same stage until we are finished streaming the block. */
@@ -1400,7 +1421,7 @@ size_t ZSTD_decompressContinue(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, c
         assert(srcSize == 4);  /* guaranteed by dctx->expected */
         {
             if (dctx->validateChecksum) {
-                U32 const h32 = (U32)XXH64_digest(&dctx->xxhState);
+                U32 const h32 = ZSTD_frameChecksum(dctx);
                 U32 const check32 = MEM_readLE32(src);
                 DEBUGLOG(4, "ZSTD_decompressContinue: checksum : calculated %08X :: %08X read", (unsigned)h32, (unsigned)check32);
                 RETURN_ERROR_IF(check32 != h32, checksum_wrong, "");

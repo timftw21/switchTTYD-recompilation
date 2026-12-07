@@ -49,6 +49,7 @@
 #include "system/selftest.h"
 #include "system/native.h"
 #include "system/opening_skip.h"
+#include "system/faster_loading.h"
 #include "system/platform_config.h"
 #include "system/platform_state.h"
 #include "system/render_resolution.h"
@@ -678,6 +679,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
 
     KernelConfig config;  // the NPDM's values (knowledge/supported_target.json "npdm"): priority 44, core 0, 1 MiB stack
     kernel_init(config);
+    faster_loading_install(options.faster_loading);
     kernel_set_trace(options.trace_svc);
     memory_init(tables);
     runtime_entry_set(kEntryStart, rtld_start, "rtld: _start");

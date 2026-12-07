@@ -19,12 +19,17 @@ u64 patch_point_hits(u32 index) { return index < kPatchPointCount ? g_hits[index
 
 }  // namespace ttyd
 
-void guest_patch_point(::ttyd::Context& c, ::ttyd::u32 index) {
+bool guest_try_patch_point(::ttyd::Context& c, ::ttyd::u32 index) {
     using namespace ttyd;
-    if (index >= kPatchPointCount) return;
+    if (index >= kPatchPointCount) return false;
     const PatchHandler handler = g_handlers[index].load(std::memory_order_acquire);
-    if (!handler) return;  // the game as it shipped: nothing runs, nothing changes
+    if (!handler) return false;
     g_hits[index].fetch_add(1, std::memory_order_relaxed);
     FpScope fp(c, FpDomain::Host);
     handler(c);
+    return true;
+}
+
+void guest_patch_point(::ttyd::Context& c, ::ttyd::u32 index) {
+    guest_try_patch_point(c, index);
 }

@@ -53,7 +53,7 @@ InputSettings::InputSettings() : keyboard(entries_of(default_keyboard_bindings()
 bool InputSettings::is_default() const { return keyboard == entries_of(default_keyboard_bindings()) && gamepad == entries_of(default_gamepad_bindings()); }
 
 const std::vector<std::string>& enhancement_names() {
-    static const std::vector<std::string> names;  // none yet: the first native source change that is optional adds its name here
+    static const std::vector<std::string> names{"faster_loading"};
     return names;
 }
 
@@ -446,6 +446,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.frame_rate = enhancement_frame_rate(settings);  // -> frame_rate_install (graphics/frame_rate.h): read at start
     options.text_speed = enhancement_text_speed(settings);  // -> text_speed_set (system/text_speed.h): ttyd also applies a change at once (play_host.cpp)
     options.resolution_scale = enhancement_resolution_scale(settings);
+    options.faster_loading = enhancement_enabled(settings, "faster_loading");
     options.aspect_ratio = enhancement_aspect_ratio(settings);  // -> aspect_ratio_install (system/aspect_ratio.h) at start: ttyd also applies a change at once (play_host.cpp)
     options.anisotropic_filtering = enhancement_anisotropic_filtering(settings);  // -> NvnOptions::anisotropic_filtering (graphics/nvn.h) at start: ttyd also applies a change at once (play_host.cpp)
 }
@@ -484,7 +485,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
     // defaults
     check("settings: the defaults are docked, en-US, windowed 1280x720 with vsync, full volume, the Original switch on and no enhancement on",
           defaults.platform.docked && defaults.platform.language == "en-US" && defaults.display.window_width == 1280 && defaults.display.window_height == 720 && !defaults.display.fullscreen &&
-              defaults.display.vsync && defaults.audio.volume == 1.0f && !defaults.audio.mute && !defaults.audio.mute_on_focus_loss && defaults.enhancements.original && defaults.enhancements.enabled.empty() && enhancement_names().empty() &&
+              defaults.display.vsync && defaults.audio.volume == 1.0f && !defaults.audio.mute && !defaults.audio.mute_on_focus_loss && defaults.enhancements.original && defaults.enhancements.enabled.empty() && !enhancement_enabled(defaults, "faster_loading") &&
               defaults.enhancements.frame_rate == 30 && enhancement_frame_rate(defaults) == 30 && !enhancement_enabled(defaults, "anything") && !defaults.advanced.show_overlay && !defaults.advanced.vk_validation && defaults.advanced.robust_images);
     check("settings: the default controls are input.h's keyboard and gamepad lists", defaults.input.is_default() && defaults.input.keyboard.size() == default_keyboard_bindings().size() && defaults.input.gamepad.size() == default_gamepad_bindings().size());
     check("settings: a game without en-US starts in its first language", settings_defaults(kJapaneseOnly).platform.language == "ja");
@@ -513,6 +514,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.enhancements.original = false;
         s.enhancements.frame_rate = 120;
         s.enhancements.resolution_scale = 3;
+        s.enhancements.enabled["faster_loading"] = true;
         s.enhancements.anisotropic_filtering = 8;
         s.advanced = {true, true, false};
         const std::string a = settings_to_json(s);
@@ -777,6 +779,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.game.game_dir = "games/ttyd";
         s.platform = {false, "ja"};
         s.advanced.vk_validation = true;
+        s.enhancements.enabled["faster_loading"] = true;
         s.enhancements.frame_rate = 120;
         s.enhancements.resolution_scale = 3;
         s.enhancements.anisotropic_filtering = 8;
@@ -793,8 +796,10 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         check("settings: a keys folder of its own is used, and docked is the platform's default", paths.keys == fs::path("keys") && !options.handheld);
         const u32 original_rate = options.frame_rate, original_scale = options.resolution_scale, original_aniso = options.anisotropic_filtering;
         const AspectRatio original_ratio = options.aspect_ratio;
+        const bool original_loading = options.faster_loading;
         s.enhancements.original = false;
         settings_apply(s, paths, options);
+        check("settings: faster loading reaches the run only with the Original switch off", !original_loading && options.faster_loading);
         check("settings: the frame rate, the resolution scale, the anisotropic-filtering level and the aspect ratio reach the run only with the Original switch off",
               original_rate == 30 && options.frame_rate == 120 && original_scale == 1 && options.resolution_scale == 3 && original_aniso == 0 && options.anisotropic_filtering == 8 && original_ratio == AspectRatio::Ratio16x9 &&
                   options.aspect_ratio == AspectRatio::Ratio21x9);

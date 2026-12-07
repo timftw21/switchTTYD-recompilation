@@ -57,7 +57,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - All 10,675 of the game's shaders. Install translates them to Vulkan ahead of time and prepares them for your graphics card.
 - Keyboard and controller input with rebinding, controller rumble, docked and handheld modes, and the game's languages.
 - Saving and loading. An interrupted save never leaves a half-written file.
-- Enhancements: higher frame rates with interpolated frames, 1080p and 1440p presets or 1×–4× internal resolution, up to 16× anisotropic filtering, faster text, and an early 21:9 ultrawide mode.
+- Enhancements: higher frame rates with interpolated frames, 1080p and 1440p presets or 1×–4× internal resolution, up to 16× anisotropic filtering, faster text, faster loading, and an early 21:9 ultrawide mode.
 - Frame captures and performance captures for bug reports.
 
 ### What still needs work
@@ -127,6 +127,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Anisotropic filtering:** 2× to 16×.
   - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; speech balloons and message windows follow the characters, the menu dimming covers the whole picture, and movies keep their 16:9 picture between black bars. The map name, the button hints and the other one-sided HUD keep to their screen edge (the status bar and the menus stay centred), the cutscene bars and the curtain wipes cover the whole picture (the curtain is stretched 4/3), and scroll lists and the pause menu's pages are right. Not seen at 21:9 yet: the iris fade and the battle transitions, and the battle display (placed by the same conversion), which has not been seen in a battle.
   - **Text speed:** fast, faster or instant.
+  - **Faster loading:** uses the PC's native zstd decoder to unpack models, textures and other assets during loading. Enable it and restart to apply.
 - **Advanced:** an on-screen statistics overlay, diagnostics and restoring every default.
 
 **Restart game** stays beside the title on every settings tab. It changes to **Restart to apply** when a setting needs a restart. Selecting it shows which changes are pending and asks for confirmation.

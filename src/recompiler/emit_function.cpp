@@ -395,7 +395,12 @@ void FunctionEmitter::emit_patch_point(const Inst& in) {
     if (test_mode_) return;
     for (u32 i = 0; i < kPatchPointCount; ++i) {
         if (kPatchPoints[i].offset != in.off || program_.module_name(module_) != kPatchPoints[i].module) continue;
-        line(std::format("G_SAVE; guest_patch_point(c, {}u); G_LOAD;  // patch point {}", i, kPatchPoints[i].name));
+        if (kPatchPoints[i].replace_function) {
+            if (in.off != function_.start) fail("patch point {} must be at a function entry", kPatchPoints[i].name);
+            line(std::format("G_SAVE; if (guest_try_patch_point(c, {}u)) return; G_LOAD;  // {}", i, kPatchPoints[i].name));
+        } else {
+            line(std::format("G_SAVE; guest_patch_point(c, {}u); G_LOAD;  // patch point {}", i, kPatchPoints[i].name));
+        }
         patch_points_.push_back(i);
     }
 }

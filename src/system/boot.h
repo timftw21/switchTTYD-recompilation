@@ -61,6 +61,7 @@ struct RunOptions {
     AspectRatio aspect_ratio = AspectRatio::Ratio16x9;  // --aspect-ratio 16:9|21:9 (or the settings' enhancement): the aspect-ratio enhancement's ratio at the start; 16:9 is the game as it shipped (system/aspect_ratio.h)
     std::vector<std::pair<u32, AspectRatio>> aspect_ratio_at;  // --aspect-ratio-at <present>:<ratio>[,...] (a test of the live change): after that present the ratio is requested, as ttyd's play host requests it when the settings change
     u32 resolution_scale = 1;  // internal resolution preset (system/render_resolution.h)
+    bool faster_loading = false;
     bool frame_interpolation = true;  // --interpolation on|off: with a frame rate above 30, whether the back end draws the steps between the game's states
     u32 present_interval = 0;  // --present-interval <n>: the window flips every n vblanks of its virtual clock whatever the game set (an experiment; 0: the game's own)
     bool capture_full = false;  // --capture full: also write each submitted command stream and the memory it references

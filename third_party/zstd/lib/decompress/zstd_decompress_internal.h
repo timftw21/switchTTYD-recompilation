@@ -172,6 +172,8 @@ struct ZSTD_DCtx_s
     /* streaming */
     ZSTD_dStreamStage streamStage;
     char*  inBuff;
+    ZSTD_blockHashFn blockHash;
+    void* blockHashOpaque;
     size_t inBuffSize;
     size_t inPos;
     size_t maxWindowSize;

@@ -1698,3 +1698,13 @@ The capture now recycles four transfer pages after their bytes reach a temporary
 
 A synthetic 3200×1800 workload on Windows issued 532 commands against 19 color targets, compared 12.26 GB on the GPU and downloaded 1.34 GB. Recording took 17.10 s before and 0.53 s after.
 The bundle finished in 9.85 s from the start. All 96 decoded PNGs and all 532 command records matched the earlier implementation. These measurements cover the capture backend in isolation.
+
+### Faster loading
+
+The 1.0.1 RomFS contains 8,726 Zstandard-compressed files. The streaming loader in `main` creates and initializes its decoder at call sites `0x302630` and `0x302638`. Its worker decodes input at `0x305fc4`, and the loader frees the stream at `0x3029c4` after the worker signals completion. The cached-file path calls the whole-frame decoder at `0x93e518`. The enhancement runs these decoder operations through the bundled native zstd library. The game still owns the output buffer, supplies the streaming allocator and decides when each asset is ready.
+
+In five isolated Windows release runs of the platform self-test, streaming the icon atlas into 14,508,168 bytes took a median of 31.74 ms with the original decoder and 10.65 ms with the native decoder. Both native paths reproduced all the original output bytes in every run. The timings cover decompression from memory. Full scene transitions also include disk reads, asset setup and fades.
+
+The optimized decoder writes directly to the game's final allocation. For assets of at least 1 MiB, one shared helper can calculate the frame checksum while the next blocks decompress. zstd checks the result against the file before completing the frame. Small assets and other simultaneous loads use the synchronous checksum.
+
+On the Ryzen 5 5600X, 31 paired Windows release runs alternated the previous and optimized native decoders. Each fresh process streamed the same atlas in 64 KiB input chunks and compared all 14,508,168 output bytes with the original game's decoder. Median streaming time fell from 8.29 ms to 4.94 ms. The optimized path finished under 6.00 ms in 29 of 31 runs, with a 6.33 ms p95 and a 6.38 ms maximum. The whole-frame path took a median of 4.84 ms. Separate checks covered split and damaged checksums, concatenated frames, early stream release and concurrent loads.

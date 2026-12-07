@@ -605,6 +605,7 @@ std::string SettingsUi::restart_pending() const {
     if (w.platform.language != started_.platform.language) what.push_back("the language");
     if (w.audio.device != started_.audio.device) what.push_back("the audio output");
     if (enhancement_frame_rate(w) != started_frame_rate_) what.push_back("the frame rate");
+    if (enhancement_enabled(w, "faster_loading") != enhancement_enabled(started_, "faster_loading")) what.push_back("faster loading");
     auto scale = [](const Settings& s) { return render_resolution(enhancement_resolution_scale(s)).scale(s.platform.docked); };
     if (scale(w) != scale(started_)) what.push_back("the resolution");
     if (w.advanced.vk_validation != started_.advanced.vk_validation) what.push_back("validation");
@@ -854,10 +855,9 @@ void SettingsUi::page_enhancements() {
     int speed = index_of(kTextSpeeds, e.text_speed);
     if (row_choice("text_speed", "Text speed", "How fast message text appears. Pauses written into the text keep their length. Applies at once.", speed, kTextSpeedLabels))
         e.text_speed = kTextSpeeds[speed];
-    for (const std::string& name : enhancement_names()) {
-        bool on = e.enabled.contains(name) && e.enabled[name];
-        if (row_toggle(name.c_str(), name.c_str(), "An enhancement: a change to the game's own code.", on)) e.enabled[name] = on;
-    }
+    bool faster_loading = e.enabled.contains("faster_loading") && e.enabled.at("faster_loading");
+    if (row_toggle("faster_loading", "Faster loading", "Unpacks models, textures and other compressed game files with a native PC decoder. Takes effect after a restart.", faster_loading))
+        e.enabled["faster_loading"] = faster_loading;
     ImGui::EndDisabled();
     row_restore("enhancements");
 }

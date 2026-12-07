@@ -73,7 +73,7 @@ struct InputSettings {
     bool is_default() const;
 };
 
-// An enhancement is a native source change, off by default, switched on only when `original` is off. The on/off ones are named in enhancement_names() (none yet); the frame rate has a
+// An enhancement is a native source change, off by default, switched on only when `original` is off. The on/off ones are named in enhancement_names(); the frame rate has a
 // value of its own.
 struct EnhancementSettings {
     bool original = true;                 // the one switch: on, every enhancement is off whatever its own setting

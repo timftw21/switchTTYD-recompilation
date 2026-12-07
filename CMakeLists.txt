@@ -38,7 +38,7 @@ if(TTYD_DEBUG_INFO AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     set(TTYD_HOST_DEBUG_LINK /DEBUG:FULL)
 endif()
 
-# zstd 1.5.7, decompression only (third_party/zstd/VERSION.txt), for ttyd-tool's asset work.
+# zstd 1.5.7, decompression only (third_party/zstd/VERSION.txt), for game assets.
 file(GLOB TTYD_ZSTD_SOURCES third_party/zstd/lib/common/*.c third_party/zstd/lib/decompress/*.c)
 add_library(zstd_decompress STATIC ${TTYD_ZSTD_SOURCES})
 target_include_directories(zstd_decompress PUBLIC third_party/zstd/lib)
@@ -236,6 +236,7 @@ add_library(ttyd_core STATIC
     src/system/selftest.cpp
     src/system/settings.cpp
     src/system/text_speed.cpp
+    src/system/faster_loading.cpp
     src/system/sync.cpp
     src/system/threads.cpp
 )

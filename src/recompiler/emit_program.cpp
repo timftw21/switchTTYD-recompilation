@@ -89,7 +89,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
             if (text.empty()) return;
             std::string file = kHeader;
             for (const std::string& name : externs) file += std::format("void {}(Context& c);\n", name);
-            if (shard_patch_points) file += "void guest_patch_point(Context& c, u32 index);\n";
+            if (shard_patch_points) file += "void guest_patch_point(Context& c, u32 index);\nbool guest_try_patch_point(Context& c, u32 index);\n";
             file += "\n" + text;
             const std::string name = std::format("{}_{:04x}.cpp", mname, window_key);
             out.put(name, file);

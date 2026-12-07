@@ -2487,6 +2487,13 @@ ZSTDLIB_STATIC_API size_t ZSTD_DCtx_refPrefix_advanced(ZSTD_DCtx* dctx, const vo
  */
 ZSTDLIB_STATIC_API size_t ZSTD_DCtx_setMaxWindowSize(ZSTD_DCtx* dctx, size_t maxWindowSize);
 
+/* Local extension for stable output. A callback may hash a completed block in
+ * parallel with the next decode. A NULL block asks it to finish before digest.
+ * The callback updates the supplied XXH64_state_t in block order. Drain
+ * outstanding reads before resetting the decoder or releasing either buffer. */
+typedef void (*ZSTD_blockHashFn)(void* opaque, void* xxh64State, const void* block, size_t size);
+ZSTDLIB_STATIC_API void ZSTD_DCtx_setBlockHash(ZSTD_DCtx* dctx, ZSTD_blockHashFn fn, void* opaque);
+
 /*! ZSTD_DCtx_getParameter() :
  *  Get the requested decompression parameter value, selected by enum ZSTD_dParameter,
  *  and store it into int* value.

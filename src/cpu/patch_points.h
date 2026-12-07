@@ -17,6 +17,7 @@ struct PatchPoint {
     const char* module;  // the module's name ("main")
     u64 offset;          // the instruction's offset in the module
     const char* name;    // what patch_point_index finds it by
+    bool replace_function = false;  // at a function entry: return if the native handler ran
 };
 
 // The list (a point's index is its place in it). Each entry names its user and what the registers hold there.
@@ -128,6 +129,14 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0x275610, "text_effect_decay"},
     {"main", 0x275638, "text_effect_tick"},
     {"main", 0x276274, "text_vertices_ready"},
+    // The asset loader uses ZSTD_decompress for cached files (call at 0x93e518).
+    // Its streaming path creates and initializes a decoder at 0x302630/0x302638,
+    // passes it to the worker at 0x305fc4 and frees it at 0x3029c4 after the completion event.
+    {"main", 0xe8b0, "load_zstd_frame", true},
+    {"main", 0xf1e0, "load_zstd_create", true},
+    {"main", 0xf380, "load_zstd_init", true},
+    {"main", 0xf3d0, "load_zstd_chunk", true},
+    {"main", 0xf2d0, "load_zstd_free", true},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 
@@ -147,3 +156,4 @@ u64 patch_point_hits(u32 index);
 
 // What the generated code calls (declared in the shards that have a patch point): the handler of point `index`, under the host's floating-point mode.
 void guest_patch_point(::ttyd::Context& c, ::ttyd::u32 index);
+bool guest_try_patch_point(::ttyd::Context& c, ::ttyd::u32 index);
