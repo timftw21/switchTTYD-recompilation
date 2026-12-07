@@ -3,10 +3,12 @@
 #include "graphics/vk_resources.h"
 
 #include "diagnostics/crash_ring.h"
+#include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_lifetime.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -16,6 +18,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <common/xxhash.h>
 #endif
 
 namespace ttyd {
@@ -27,7 +30,10 @@ namespace {
 constexpr u32 kPoolShaderCode = 0x40, kPoolPhysical = 0x100;
 constexpr u64 kPage = 0x1000;
 constexpr u64 kBlock = 64 * 1024;  // the unit the initial contents are scanned and uploaded in
-constexpr u64 kStagingChunk = 64ull << 20;
+constexpr u64 kStagingChunk = 16ull << 20;
+
+u64 submit_setup(u64 staging_bytes, const std::function<void(VkCommandBuffer, VkOwnedBuffer&)>& record);
+void wait_setup(u64 value);
 
 std::atomic<u64> g_counters[kVcCount];
 const char* const kCounterNames[kVcCount] = {
@@ -129,9 +135,9 @@ std::vector<std::pair<u64, u64>> nonzero_blocks(const NvnPool& pool) {
 u64 pool_page_hash(const u8* page, size_t bytes) {
     // Normalize a zero page to zero, including pages which were uncommitted when the pool was copied.
     static const std::array<char, kPage> zeros{};
-    static const auto full_zero = std::hash<std::string_view>{}({zeros.data(), zeros.size()});
-    const auto zero = bytes == zeros.size() ? full_zero : std::hash<std::string_view>{}({zeros.data(), bytes});
-    return std::hash<std::string_view>{}({reinterpret_cast<const char*>(page), bytes}) ^ zero;
+    static const u64 full_zero = XXH64(zeros.data(), zeros.size(), 0);
+    const u64 zero = bytes == zeros.size() ? full_zero : XXH64(zeros.data(), bytes, 0);
+    return XXH64(page, bytes, 0) ^ zero;
 }
 #endif
 
@@ -163,7 +169,8 @@ void watch_device_pool(const NvnPool& pool) {
 #endif
 }
 
-// The guest's initial contents of a CPU_NO_ACCESS pool into its device-local buffer (zero-filled first).
+// Snapshot the guest bytes before returning the pool to its owner. All GPU users
+// submit on the same queue, so their work follows these transfers.
 void fill_device_pool(VkPoolData& d) {
     NvnPool& pool = *d.pool;
     const std::vector<std::pair<u64, u64>> runs = nonzero_blocks(pool);
@@ -179,40 +186,46 @@ void fill_device_pool(VkPoolData& d) {
         note.c = static_cast<u32>(bytes >> 32);
         vk_diag_mark(cb, note);
     };
-    vk_immediate([&](VkCommandBuffer cb) {
-        vkCmdFillBuffer(cb, d.buffer, 0, VK_WHOLE_SIZE, 0);
-        note_pool_job(cb, "fill pool", pool.size);
-    });
     u64 total = 0;
     for (const auto& r : runs) total += r.second;
-    if (total == 0) {
-        watch_device_pool(pool);
-        return;
-    }
-    VkOwnedBuffer staging = vk_create_buffer(std::min<u64>(total, kStagingChunk), VkBufferKind::Staging);
     size_t next = 0;
-    u64 done_in_run = 0;
-    while (next < runs.size()) {
-        std::vector<VkBufferCopy> copies;
-        u64 filled = 0;
-        while (next < runs.size() && filled < staging.size) {
-            const u64 offset = runs[next].first + done_in_run, size = std::min(runs[next].second - done_in_run, staging.size - filled);
-            stage_pool_bytes(d, offset, size, static_cast<u8*>(staging.mapped) + filled);
-            copies.push_back({filled, offset, size});
-            filled += size;
-            done_in_run += size;
-            if (done_in_run == runs[next].second) {
-                ++next;
-                done_in_run = 0;
+    u64 done_in_run = 0, remaining = total;
+    do {
+        const u64 chunk = std::min(remaining, kStagingChunk);
+        d.upload_value = submit_setup(chunk, [&](VkCommandBuffer cb, VkOwnedBuffer& staging) {
+            if (remaining == total && total < pool.size) {
+                u64 end = 0;
+                for (const auto& [offset, bytes] : runs) {
+                    if (offset > end) vkCmdFillBuffer(cb, d.buffer, end, offset - end, 0);
+                    end = offset + bytes;
+                }
+                if (end < pool.size) vkCmdFillBuffer(cb, d.buffer, end, VK_WHOLE_SIZE, 0);
+                note_pool_job(cb, "fill pool gaps", pool.size - total);
             }
-        }
-        vk_check(vmaFlushAllocation(vk().vma, staging.allocation, 0, filled), "vmaFlushAllocation (pool upload)");
-        vk_immediate([&](VkCommandBuffer cb) {
+            if (!chunk) return;
+            std::vector<VkBufferCopy> copies;
+            for (u64 filled = 0; filled < chunk;) {
+                const auto& [start, bytes] = runs[next];
+                const u64 size = std::min(bytes - done_in_run, chunk - filled);
+                stage_pool_bytes(d, start + done_in_run, size, static_cast<u8*>(staging.mapped) + filled);
+                copies.push_back({filled, start + done_in_run, size});
+                filled += size;
+                done_in_run += size;
+                if (done_in_run == bytes) {
+                    ++next;
+                    done_in_run = 0;
+                }
+            }
+            vk_check(vmaFlushAllocation(vk().vma, staging.allocation, 0, chunk), "vmaFlushAllocation (pool upload)");
             vkCmdCopyBuffer(cb, staging.buffer, d.buffer, static_cast<u32>(copies.size()), copies.data());
-            note_pool_job(cb, "copy pool contents", filled);
+            note_pool_job(cb, "copy pool contents", chunk);
         });
+        remaining -= chunk;
+    } while (remaining);
+    if (!nvn_options().faster_loading) {
+        wait_setup(d.upload_value);
+        d.upload_value = 0;
     }
-    vk_destroy_buffer(staging);
     vk_count(kVcPoolInitialBytes, total);
     watch_device_pool(pool);
 }
@@ -308,6 +321,7 @@ void vk_pool_destroy(NvnPool& pool) {
     if (!d) return;
     vk_defer_destroy(d->use, [d] {
         VkContext& v = vk();
+        wait_setup(d->upload_value);  // a pool can be finalized without ever being drawn
         vk_diag_pool_removed(d->address);
         crash_ring_pool(d->address, 1, false);
         if (d->allocation) vmaDestroyBuffer(v.vma, d->buffer, d->allocation);
@@ -532,11 +546,31 @@ void vk_destroy_buffer(VkOwnedBuffer& buffer) {
     buffer = {};
 }
 
-void vk_immediate(const std::function<void(VkCommandBuffer)>& record) {
+namespace {
+
+VkSemaphore setup_timeline = VK_NULL_HANDLE;
+
+void wait_setup(u64 value) {
+    if (!value) return;
+    VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wait.semaphoreCount = 1;
+    wait.pSemaphores = &setup_timeline;
+    wait.pValues = &value;
+    const VkResult waited = vkWaitSemaphores(vk().device, &wait, 30'000'000'000ull);
+    if (waited == VK_TIMEOUT) vk_stop("wait", "a setup GPU job did not finish within 30 s");
+    vk_check(waited, "vkWaitSemaphores (setup)");
+}
+
+u64 submit_setup(u64 staging_bytes, const std::function<void(VkCommandBuffer, VkOwnedBuffer&)>& record) {
+    struct Slot {
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkOwnedBuffer staging;
+        u64 value = 0;
+    };
+    static std::array<Slot, 3> slots;  // up to 48 MiB of reusable upload memory
+    static u64 submitted = 0;
     static std::mutex lock;
     static VkCommandPool pool = VK_NULL_HANDLE;
-    static VkFence fence = VK_NULL_HANDLE;
-    static VkCommandBuffer cb = VK_NULL_HANDLE;
     VkContext& v = vk();
     std::lock_guard guard(lock);
     if (!pool) {
@@ -548,14 +582,28 @@ void vk_immediate(const std::function<void(VkCommandBuffer)>& record) {
         allocate.commandPool = pool;
         allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         allocate.commandBufferCount = 1;
-        vk_check(vkAllocateCommandBuffers(v.device, &allocate, &cb), "vkAllocateCommandBuffers (immediate)");
-        VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        vk_check(vkCreateFence(v.device, &fence_info, nullptr, &fence), "vkCreateFence (immediate)");
+        for (auto& slot : slots)
+            vk_check(vkAllocateCommandBuffers(v.device, &allocate, &slot.cb), "vkAllocateCommandBuffers (setup)");
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        info.pNext = &type;
+        vk_check(vkCreateSemaphore(v.device, &info, nullptr, &setup_timeline), "vkCreateSemaphore (setup)");
+    }
+    Slot& slot = slots[submitted % slots.size()];
+    const VkCommandBuffer cb = slot.cb;
+    if (slot.value) {
+        wait_setup(slot.value);
+        vk_check(vkResetCommandBuffer(cb, 0), "vkResetCommandBuffer (setup)");
+    }
+    if (slot.staging.size < staging_bytes) {
+        vk_destroy_buffer(slot.staging);
+        slot.staging = vk_create_buffer(std::bit_ceil(staging_bytes), VkBufferKind::Staging);
     }
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_check(vkBeginCommandBuffer(cb, &begin), "vkBeginCommandBuffer (immediate)");
-    record(cb);
+    record(cb, slot.staging);
     // the transfers are visible to everything after (the next submits are on the same queue, so a memory barrier at the end is all it takes)
     VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -569,18 +617,29 @@ void vk_immediate(const std::function<void(VkCommandBuffer)>& record) {
     vk_check(vkEndCommandBuffer(cb), "vkEndCommandBuffer (immediate)");
     VkCommandBufferSubmitInfo cb_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     cb_info.commandBuffer = cb;
+    VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    signal.semaphore = setup_timeline;
+    signal.value = ++submitted;
+    signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     submit.commandBufferInfoCount = 1;
     submit.pCommandBufferInfos = &cb_info;
+    submit.signalSemaphoreInfoCount = 1;
+    submit.pSignalSemaphoreInfos = &signal;
     {
         std::lock_guard queue_guard(v.queue_lock);
-        vk_check(vkQueueSubmit2(v.queue, 1, &submit, fence), "vkQueueSubmit2 (immediate)");
+        vk_check(vkQueueSubmit2(v.queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit2 (setup)");
     }
-    const VkResult waited = vkWaitForFences(v.device, 1, &fence, VK_TRUE, 30'000'000'000ull);  // every wait on the GPU has a limit (vk_queue.cpp)
-    if (waited == VK_TIMEOUT) vk_stop("wait", "an immediate GPU job (pool contents, a self-test step) did not finish within 30 s: a hang");
-    vk_check(waited, "vkWaitForFences (immediate)");
-    vk_check(vkResetFences(v.device, 1, &fence), "vkResetFences (immediate)");
-    vk_check(vkResetCommandBuffer(cb, 0), "vkResetCommandBuffer (immediate)");
+    slot.value = signal.value;
+    return slot.value;
+}
+
+}  // namespace
+
+void vk_immediate(const std::function<void(VkCommandBuffer)>& record) {
+    static std::mutex lock;
+    std::lock_guard guard(lock);  // keep immediate callers serialized through completion
+    wait_setup(submit_setup(0, [&](VkCommandBuffer cb, VkOwnedBuffer&) { record(cb); }));
 }
 
 }  // namespace ttyd

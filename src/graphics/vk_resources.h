@@ -11,7 +11,7 @@
 // A CPU_NO_ACCESS pool gets device-local memory through VMA. The driver does not copy a pool's contents when it initializes the pool (nvnMemoryPoolInitialize,
 // sdk 0x456340: it records the builder's memory and size and maps that memory into the GPU service, 0x456620 and what it reaches), so what the GPU
 // sees at the start is whatever the guest's memory holds: the game loads texture data into memory and then makes a pool over it. The device-local buffer
-// therefore starts with the guest's bytes: zero-filled, then the committed non-zero 64 KiB blocks of the guest's range uploaded.
+// therefore starts with the guest's bytes: the committed non-zero blocks are uploaded and the gaps are filled with zeros.
 //
 // Shader-code pools (flag 0x40, CPU no access) get a buffer only when something uses them as data. Physical and virtual pools stop the run when used.
 //
@@ -50,6 +50,7 @@ struct VkPoolData {
     u64 size = 0;
     bool host_visible = false;              // imported guest memory (CPU-visible pools)
     bool contents_pending = false;          // a shader-code pool's device-local buffer that has not been given the guest's bytes (nothing has used the pool as data)
+    u64 upload_value = 0;                   // completion of the last queued write of the initial contents
     GpuUse use;
     // Most recent observed CPU or recorded GPU buffer write to each 4 KiB page.
     std::vector<u64> page_version;

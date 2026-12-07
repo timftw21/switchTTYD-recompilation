@@ -151,7 +151,7 @@ commands:
                --skippable-opening on|off  the opening movie after a new file shows the game's skip prompt (ui::hud::Skip, bottom right) and ends when Plus is pressed (default on; off is the game as it
                                 shipped, which has no way to skip it: accuracy runs and the scripted inputs written for it). The report's opening_skip says what each opening movie of the run got
                                 (src/system/opening_skip.h)
-               --faster-loading  use native zstd to unpack game assets (off by default).
+               --faster-loading  use native decompression, overlap asset uploads and shorten room-entry waits (off by default).
                --text-speed default|fast|faster|instant  the text-speed enhancement (never in accuracy runs): message text appears 2x, 4x as fast, or a page at once
                                 (src/system/text_speed.h); default is the game as it shipped. The report's text_speed counts the characters revealed
                --resolution-scale 1|2|3|4|1080p|1440p  internal resolution (never in accuracy runs). Multipliers scale the game's native targets; 2x docked presents 3840x2160.

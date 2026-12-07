@@ -4,14 +4,21 @@
 #include <zstd.h>
 #include <common/xxhash.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <system_error>
 #include <thread>
 
+#include "common/json.h"
+#include "cpu/dispatch_hook.h"
 #include "cpu/patch_points.h"
 #include "cpu/stop.h"
 #include "system/native.h"
@@ -198,6 +205,89 @@ void decode_frame(Context& c) {
     decode_result(c, result);
 }
 
+// Room entry polls its UI models in order and stops at the first unfinished one.
+// That poll also issues file requests, although their names come from the same
+// resident model table the primary request just used. Issue them together.
+struct ModelRequest {
+    Context callback;
+    u64 model;
+};
+thread_local const ModelRequest* active_request = nullptr;
+
+bool discovering_dependencies(const Context& c) {
+    return active_request && &active_request->callback == &c && active_request->model == c.x[19];
+}
+
+void queue_model_dependencies(Context& c) {
+    ModelRequest request{c, c.x[19]};
+    struct DiscoveryScope {
+        const ModelRequest* previous;
+        ~DiscoveryScope() { active_request = previous; }
+    } scope{active_request};
+    active_request = &request;
+    guest_call(request.callback, guest_module_base("main") + 0x2e9c14, {request.model});
+}
+
+void discover_before_primary_completes(Context& c) {
+    // This branch only enters dependency discovery. It never reads primary file data.
+    if (discovering_dependencies(c)) c.x[8] |= 4;
+}
+
+void await_requested_models(Context& c) {
+    if (!discovering_dependencies(c)) return;
+    // Phase 1 checks *every* file's real completion flag, including the primary
+    // when there were no dependencies. Only the normal poll may publish phase 2.
+    c.x[8] = 1;
+    set_result(c, 0);
+}
+
+// The exit state asks fades whether their animation has ended (virtual slot 3).
+// Room entry instead tests their direction: an OUT object can remain installed
+// at its final frame until the next IN. Let that case end the watchdog early.
+void release_finished_fades(Context& c) {
+    if (arg_f32(c, 0) <= 1.0f) return;
+    const u64 slot = *guest_ptr<const u64>(guest_module_base("main") + 0xf0c130);
+    const u64* fades = *guest_ptr<const u64* const>(slot);
+    Context poll = c;
+    for (const unsigned i : {0u, 1u, 3u, 4u, 5u}) {  // the slots tested by phase 14
+        const u64 fade = fades[i];
+        if (!fade) continue;
+        const u32 direction = *guest_ptr<const u32>(fade + 0x5c);
+        if (direction == 0) continue;  // IN
+        if (direction != 1) return;    // looping or uninitialized
+        const u64* methods = *guest_ptr<const u64* const>(fade);
+        if (!(guest_call(poll, methods[3], {fade}) & 1)) return;
+    }
+    c.v[0] = {std::bit_cast<u32>(1.0f), 0};  // the game's decrement expires the watchdog
+}
+
+void release_prepared_field(Context& c) {
+    c.x[8] = 0;  // the final phase still runs on the next update, after actor setup
+}
+
+using LoadClock = std::chrono::steady_clock;
+struct FieldTimes {
+    LoadClock::time_point start, model_poll, models_ready, ready;
+};
+thread_local FieldTimes current_field{};
+std::mutex field_times_lock;
+std::array<FieldTimes, 32> recent_fields{};
+size_t field_count = 0;
+
+void begin_field(Context&) { current_field = {LoadClock::now(), {}, {}, {}}; }
+void poll_field_models(Context&) {
+    if (current_field.model_poll == LoadClock::time_point{}) current_field.model_poll = LoadClock::now();
+}
+void field_models_ready(Context&) { current_field.models_ready = LoadClock::now(); }
+void finish_field(Context&) {
+    current_field.ready = LoadClock::now();
+    if (current_field.start != LoadClock::time_point{}) {
+        std::lock_guard lock(field_times_lock);
+        recent_fields[field_count++ % recent_fields.size()] = current_field;
+    }
+    current_field = {};
+}
+
 }  // namespace
 
 void faster_loading_install(bool enabled) {
@@ -206,6 +296,33 @@ void faster_loading_install(bool enabled) {
     patch_point_set(patch_point_index("load_zstd_init"), enabled ? init_stream : nullptr);
     patch_point_set(patch_point_index("load_zstd_chunk"), enabled ? decode_chunk : nullptr);
     patch_point_set(patch_point_index("load_zstd_free"), enabled ? free_stream : nullptr);
+    patch_point_set(patch_point_index("load_ui_model_requested"), enabled ? queue_model_dependencies : nullptr);
+    patch_point_set(patch_point_index("load_ui_discover_dependencies"), enabled ? discover_before_primary_completes : nullptr);
+    patch_point_set(patch_point_index("load_ui_commit_phase"), enabled ? await_requested_models : nullptr);
+    patch_point_set(patch_point_index("load_field_begin"), enabled ? begin_field : nullptr);
+    patch_point_set(patch_point_index("load_field_poll_models"), enabled ? poll_field_models : nullptr);
+    patch_point_set(patch_point_index("load_field_models_ready"), enabled ? field_models_ready : nullptr);
+    patch_point_set(patch_point_index("load_field_fade_wait"), enabled ? release_finished_fades : nullptr);
+    patch_point_set(patch_point_index("load_field_hold"), enabled ? release_prepared_field : nullptr);
+    patch_point_set(patch_point_index("load_field_ready"), enabled ? finish_field : nullptr);
+}
+
+void field_loading_report(JsonWriter& json) {
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    // A crash report may run on the thread that was publishing a sample.
+    std::unique_lock lock(field_times_lock, std::try_to_lock);
+    if (!lock) return;
+    json.key("field_loading").begin_object().field("completed", field_count).key("recent").begin_array();
+    for (size_t i = field_count - std::min(field_count, recent_fields.size()); i < field_count; ++i) {
+        const auto& t = recent_fields[i % recent_fields.size()];
+        json.begin_object().field("entry_ms", ms(t.start, t.ready));
+        if (t.model_poll >= t.start && t.models_ready >= t.model_poll) {
+            json.field("before_model_poll_ms", ms(t.start, t.model_poll)).field("model_wait_ms", ms(t.model_poll, t.models_ready))
+                .field("after_models_ready_ms", ms(t.models_ready, t.ready));
+        }
+        json.end_object();
+    }
+    json.end_array().end_object();
 }
 
 }  // namespace ttyd

@@ -418,6 +418,7 @@ struct Ending {
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
     aspect_ratio_report(json);
     opening_skip_report(json);
+    if (g_run.options.faster_loading) field_loading_report(json);
     // the text-speed enhancement (system/text_speed.h): the speed at the end and the characters the game revealed (each passes its patch point once)
     if (const u64 characters = patch_point_hits(patch_point_index("text_speed_character_cost")))
         json.key("text_speed").begin_object().field("speed", text_speed_name(text_speed_get())).field("characters_revealed", characters).end_object();
@@ -697,6 +698,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.zero_counters = options.zero_counters;
         nvn.selftest = !options.selftest.empty();
         nvn.shader_dir = paths.local / "shaders";
+        nvn.faster_loading = options.faster_loading;
         nvn.capture_dir = paths.local / "captures" / "latest";
         nvn.shader_files = paths.knowledge / "shader_files.tsv";
         nvn.romfs_root = paths.local / "romfs";

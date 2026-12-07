@@ -856,7 +856,7 @@ void SettingsUi::page_enhancements() {
     if (row_choice("text_speed", "Text speed", "How fast message text appears. Pauses written into the text keep their length. Applies at once.", speed, kTextSpeedLabels))
         e.text_speed = kTextSpeeds[speed];
     bool faster_loading = e.enabled.contains("faster_loading") && e.enabled.at("faster_loading");
-    if (row_toggle("faster_loading", "Faster loading", "Unpacks models, textures and other compressed game files with a native PC decoder. Takes effect after a restart.", faster_loading))
+    if (row_toggle("faster_loading", "Faster loading", "Unpacks assets with a native decoder, overlaps graphics uploads with room setup, and shortens the wait after loading. Takes effect after a restart.", faster_loading))
         e.enabled["faster_loading"] = faster_loading;
     ImGui::EndDisabled();
     row_restore("enhancements");

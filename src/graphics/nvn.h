@@ -34,6 +34,7 @@ struct NvnOptions {
     fs::path shader_files;           // knowledge/shader_files.tsv (the BNSH files step 1 found)
     fs::path romfs_root;             // data/local/romfs
     bool paced = true;               // wait for the 60 Hz virtual vblank (the run's default)
+    bool faster_loading = false;     // overlap initial GPU pool uploads with loading the next asset
     u32 present_interval = 0;        // run --present-interval (an experiment for higher frame rates, never in accuracy runs): the window flips at this interval whatever the game set; 0: the game's
     bool zero_counters = false;      // run --counters zero: counters that count rendering read 0 (a diagnostic; the default is to stop the run)
     bool selftest = false;           // a self-test runs instead of the game: its draws have no program to draw with, so they are counted and not executed

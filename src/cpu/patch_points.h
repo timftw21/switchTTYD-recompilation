@@ -137,6 +137,21 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0xf380, "load_zstd_init", true},
     {"main", 0xf3d0, "load_zstd_chunk", true},
     {"main", 0xf2d0, "load_zstd_free", true},
+    // ui::UI's primary file request has appended the handle and reset the load phase (x19 = UI).
+    {"main", 0x2e9b4c, "load_ui_model_requested"},
+    // Its load poll checks the primary handle before looking up dependent models in s_uiModelData.
+    // w8 holds the primary file flags at the branch, then the next load phase at the final store.
+    {"main", 0x2e9c74, "load_ui_discover_dependencies"},
+    {"main", 0x2ea1cc, "load_ui_commit_phase"},
+    // StateEnterField::update. Phase 0 begins the room load. Phase 12 polls the UI
+    // models and, once ready, seeds a fade watchdog. Phase 14 decrements that
+    // watchdog (s0 = ticks left), then seeds a two-tick hold (w8) for phase 15.
+    {"main", 0x54dacc, "load_field_begin"},
+    {"main", 0x54e4e0, "load_field_poll_models"},
+    {"main", 0x54e510, "load_field_models_ready"},
+    {"main", 0x54e08c, "load_field_fade_wait"},
+    {"main", 0x54e15c, "load_field_hold"},
+    {"main", 0x54e248, "load_field_ready"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 

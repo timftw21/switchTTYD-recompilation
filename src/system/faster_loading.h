@@ -2,8 +2,9 @@
 
 namespace ttyd {
 
-// Select the asset decoder before the game starts. A stream stays with one decoder
-// from allocation on the file-loading thread through its final chunk on the worker.
+class JsonWriter;
+// Select the asset decoder and room-loading enhancements before the game starts.
 void faster_loading_install(bool enabled);
+void field_loading_report(JsonWriter& json);
 
 }  // namespace ttyd
