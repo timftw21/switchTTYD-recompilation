@@ -14,7 +14,7 @@
 
 Paper Mache is an unofficial native version of the Nintendo Switch game *Paper Mario: The Thousand-Year Door* for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. This fan project is independent of Nintendo and Intelligent Systems.
 
-**There are no downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here. See [Legal](#legal).
+**There are no game downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here. See [Legal](#legal).
 
 **Early development, with no release yet.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
@@ -86,9 +86,16 @@ This section describes the project's policy. It is not legal advice, and you are
 - A graphics card and driver with Vulkan 1.3 and shader objects (`VK_EXT_shader_object`), for example a recent NVIDIA GeForce. If something is missing, the game names it.
 - About 20 GB of free disk space, your NSPs included.
 
+**Paper Mache Setup can install the tools for you.** `PaperMacheSetup.exe`, from the [Releases page](https://github.com/timftw21/switchTTYD-recompilation/releases), checks your PC: Windows, the processor, the graphics driver and disk space. Then it installs whatever is missing from the list above: the Visual Studio 2026 C++ tools (with the Windows SDK, CMake and Ninja), Clang/LLVM, the Vulkan SDK and Git. It can also get the source code for you.
+
+- Each tool is downloaded from its publisher and checked before it runs, against a pinned SHA-256, or against Microsoft's signature for Visual Studio.
+- One administrator prompt covers every install.
+- Setup contains no game code and downloads no game files.
+- Setup is not code-signed, so Windows may warn about an unknown publisher.
+
 ### Steps
 
-Clone the repository, then run these from its folder in PowerShell:
+Run Paper Mache Setup and choose **Install**. It gets the source code into `C:\switchTTYD-recompilation` unless you choose another folder, and then you can go straight to step 1. Or install the tools yourself, clone the repository, and run these from its folder in PowerShell:
 
 ```powershell
 git clone https://github.com/timftw21/switchTTYD-recompilation.git
@@ -175,6 +182,15 @@ The game's code is translated ahead of time into native C++23 and compiled with 
 - LLVM: disassembly for offline analysis.
 - Unicorn: the reference that the translated CPU code is checked against.
 - SwitchBrew, Atmosphère's Mesosphere, envytools, Mesa's nouveau compiler and Ryujinx: public documentation of the Switch's system and of the Maxwell instruction set, used as research references.
+
+Paper Mache Setup is not part of a normal build. Build it with `cmake --build --preset windows-release --target ttyd-setup` (after `.\Build.cmd` has configured the build), which writes `build\release\PaperMacheSetup.exe`. Besides its window, it has these commands:
+
+- `--check` prints what is installed as JSON.
+- `--install [--only vs,llvm,vulkan,git] [--source <folder>] [--yes]` shows the plan and installs only with `--yes`.
+- `--download-only <folder>` downloads and checks each pinned installer and installs nothing.
+- `--selftest` runs its own checks.
+
+Its pinned versions and how to move them are in `src/setup/prerequisites.cpp`.
 
 See [DESIGN.txt](DESIGN.txt), the [research notes](knowledge/) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for the requirements, evidence and dependency notices. NSPs, keys, extracted game files, generated game sources, saves and local diagnostics are intentionally excluded from this repository.
 

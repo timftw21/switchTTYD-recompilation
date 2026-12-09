@@ -419,7 +419,9 @@ Two executables share one core: ttyd (the game with its settings) and ttyd-tool
 (install, recompilation and diagnostics). Gameplay stays in one process.
 Players need three files. Install.cmd verifies, extracts, recompiles and
 builds. Play.cmd starts the game. README.md explains both. Linux uses
-Install.sh and Play.sh.
+Install.sh and Play.sh. PaperMacheSetup.exe stands apart from the core: it
+installs the build tools (and can clone the source) for players who have none,
+holds no game code, and is built only on request (target ttyd-setup).
 
   Paper Mario The Thousand Year Door/   the player's NSPs, never modified
   src/play.cpp, src/tool.cpp            the two executables
@@ -431,6 +433,7 @@ Install.sh and Play.sh.
   src/graphics/     NVN on Vulkan and the shader translator
   src/audio/        audio renderer
   src/ui/           SDL3 window, input and ImGui settings
+  src/setup/        PaperMacheSetup.exe, the build-tool installer
   src/diagnostics/  batches, captures, comparison and benchmarks
   knowledge/        verified facts about the supported build
   resources/        the project icon, README screenshots and Windows resources

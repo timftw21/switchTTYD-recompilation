@@ -304,6 +304,19 @@ if(WIN32)
     target_sources(ttyd PRIVATE resources/ttyd.rc resources/ttyd.manifest)  # the manifest: no console window unless a terminal started it (resources/ttyd.manifest)
     set_property(SOURCE resources/ttyd.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ttyd.ico")  # the resource compiler's scan misses it
     target_include_directories(ttyd PRIVATE resources)
+
+    # PaperMacheSetup.exe (src/setup/setup.h): installs the tools that build Paper Mache, for players who have none of them yet. No game code, and no part of
+    # ttyd_core. Not in the default build: cmake --build --preset windows-release --target ttyd-setup. It must start on a fresh Windows install, so it uses
+    # the static C runtime, and on any x64 processor, so it drops the project's x86-64-v3 flags (it tells the player when the game cannot run).
+    add_executable(ttyd-setup EXCLUDE_FROM_ALL src/setup/main.cpp src/setup/prerequisites.cpp src/setup/system.cpp src/setup/window.cpp resources/setup.rc
+                   resources/setup.manifest)
+    set_target_properties(ttyd-setup PROPERTIES OUTPUT_NAME PaperMacheSetup MSVC_RUNTIME_LIBRARY MultiThreaded COMPILE_OPTIONS "/utf-8;${TTYD_WARNINGS};${TTYD_VULKAN_STRUCT_WARNINGS}")  # Win32 and Vulkan C structs
+    target_include_directories(ttyd-setup PRIVATE src resources)
+    target_include_directories(ttyd-setup SYSTEM PRIVATE third_party/vulkan/include)
+    target_compile_definitions(ttyd-setup PRIVATE UNICODE _UNICODE)
+    target_link_options(ttyd-setup PRIVATE /MANIFESTUAC:NO)  # resources/setup.manifest holds its asInvoker level
+    target_link_libraries(ttyd-setup PRIVATE winhttp bcrypt crypt32 wintrust comctl32 shell32 ole32 uxtheme windowscodecs)
+    set_property(SOURCE resources/setup.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ttyd.ico")
 endif()
 
 # The generated guest code (DESIGN.txt section 2): ttyd-tool recompile --stage generate writes the shards, the

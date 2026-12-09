@@ -1300,6 +1300,29 @@ section stands).
   within about 0.15 ms of noise); at 2x (3840x2160) the game's FXAA 4.71 and SMAA Ultra 5.28. At 1x, Low changed 21,013 texels of the title's output, Ultra 56,439, and the
   game's FXAA 80,054. Validation core: no messages from the self-test's passes.
 
+## Paper Mache Setup (2026-12-09)
+
+- **What it is.** `PaperMacheSetup.exe` (src/setup/, target `ttyd-setup`, not in the default build) installs the build tools a player lacks and can clone the source.
+  It holds no game code and downloads no game files. Static C runtime and no x86-64-v3 flags, so it starts on a fresh Windows install and can report a processor
+  without AVX2; it imports only system DLLs (1 MB).
+- **Pins** (src/setup/prerequisites.cpp): LLVM 23.1.7 (`LLVM-23.1.7-win64.msi`), Vulkan SDK 1.4.363.1, Git for Windows 2.56.1.2, each with the SHA-256 from GitHub's
+  release-asset `digest` or LunarG's `https://vulkan.lunarg.com/sdk/sha/<version>/windows/<file>.json`; Visual Studio through Microsoft's evergreen
+  `https://aka.ms/vs/18/stable/vs_buildtools.exe`, checked by Authenticode (signer Microsoft Corporation, chain to a Microsoft root). `--download-only` fetched and
+  verified all four (980 MB, 14 s on the reference machine's line).
+- **LLVM's Windows installer is an MSI from 23 on** and never touches PATH: one feature, no Environment table, `INSTALL_ROOT` defaults to `C:\Program Files\LLVM`.
+  Setup adds `bin` to the machine PATH after installing it; Build.cmd also falls back to that folder when no clang-cl is on PATH. LLVM-C.dll (disasm.cpp) is in the same folder.
+- **Visual Studio 2026.** The 18 stable channel's catalog has `Microsoft.VisualStudio.Workload.VCTools`, `Component.VC.Tools.x86.x64`, `Component.VC.CMake.Project`
+  and Windows 11 SDKs 22621, 26100 and 28000; Setup adds the workload, the x64 tools, SDK 26100 and the CMake tools (`--passive --wait --norestart --nocache`). The CMake
+  component brings CMake 4.3.1-msvc1 and Ninja, which vcvars64 puts on PATH, so no separate CMake or Ninja is needed. An existing 2026 install missing CMake or the SDK gets
+  them through the installer's `setup.exe modify`.
+- **Vulkan SDK** installs silently with `--root C:\VulkanSDK\<version> --accept-licenses --default-answer --confirm-command install` (flags confirmed from its `--help`).
+- **Elevation.** One UAC prompt starts the same exe as `--worker <job>`. The job names only steps (`install <key> <file>`, `modify vs`); the helper re-hashes or
+  re-verifies each file through a handle that denies writes and deletes while the installer runs, and runs only the compiled-in command lines. Tested without
+  elevation: a tampered MSI (hash), an unsigned bootstrapper and a Git installer in its place (signer Johannes Schindelin) were all refused before anything ran.
+  A missing PATH entry or VULKAN_SDK alone is fixed in the user's environment, without a prompt.
+- **Tested here:** detection (0.5 s, all ready on the reference machine), `--selftest` (21 checks), window screenshots, and getting the source through both the CLI and
+  the window (clone, then the game and Keys folders). **Not tested:** the real installs, which would change this machine's toolchain; they need a clean Windows (a VM).
+
 ## Higher frame rate system audit (2026-12-02)
 
 The presentation rate, game step and media clock have different responsibilities. The following map identifies what the extra render passes touch and which behavior must be checked at its own cadence.

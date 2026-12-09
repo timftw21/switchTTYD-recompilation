@@ -7,6 +7,8 @@ if "%PRESET%"=="" set "PRESET=windows-release"
 cd /d "%~dp0"
 
 if not defined VCToolsInstallDir call :vs_environment || exit /b 1
+rem The LLVM installer leaves PATH alone: use its default folder when no clang-cl is on PATH (PaperMacheSetup.exe adds it to PATH too).
+where clang-cl >nul 2>nul || if exist "%ProgramFiles%\LLVM\bin\clang-cl.exe" set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
 
 cmake --preset %PRESET% || exit /b 1
 cmake --build --preset %PRESET% || exit /b 1
