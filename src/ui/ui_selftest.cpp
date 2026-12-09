@@ -306,6 +306,21 @@ int ui_selftest(JsonWriter& result) {
         ui.take_changes(unused);
         ui.set_install_root({});
     }
+    {  // Enhancements: frame rates in FPS; the Resolution multiples with the height they give, without the fixed heights that equal one of them (a saved one shows as the multiple)
+        auto join = [](const std::vector<std::string>& labels) {
+            std::string text;
+            for (const std::string& l : labels) text += (text.empty() ? "" : ", ") + l;
+            return text;
+        };
+        const std::string docked = join(resolution_choice_labels(true)), handheld = join(resolution_choice_labels(false));
+        const std::string rates = frame_rate_label(30) + ", " + frame_rate_label(60) + ", " + frame_rate_label(kFrameRateMatchDisplay);
+        const int saved_1440_handheld = resolution_choice(1440, false), saved_1080_docked = resolution_choice(1080, true), saved_1440_docked = resolution_choice(1440, true);
+        check("Enhancements labels frame rates in FPS and each Resolution multiple with its height; a saved fixed height equal to a multiple shows as the multiple",
+              rates == "30 FPS (the game's own), 60 FPS, Match display" && docked == "1x (1080p native), 1440p, 2x (2160p), 3x (3240p), 4x (4320p)" &&
+                  handheld == "1x (720p native), 1080p, 2x (1440p), 3x (2160p), 4x (2880p)" && saved_1440_handheld == 2 && saved_1080_docked == 0 && saved_1440_docked == 1,
+              std::format("frame rates: {}; docked: {}; handheld: {}; a saved 1440p handheld shows as choice {}, 1080p docked as {}, 1440p docked as {}", rates, docked, handheld,
+                          saved_1440_handheld, saved_1080_docked, saved_1440_docked));
+    }
     {  // A frame rate change updates the restart button even on another page. Reverting the change restores the ordinary button.
         Settings started = settings;
         started.enhancements.original = false;

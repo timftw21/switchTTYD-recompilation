@@ -70,19 +70,38 @@ std::string source_label(const std::string& source) {
 
 const std::string kOffOn[] = {"Off", "On"};
 const std::string kConsoleModes[] = {"Handheld", "Docked"};
+// The Resolution choices for a play mode: the multiples, each with the picture height it gives (the native height is 1080 docked, 720 handheld), and the fixed heights that are not
+// one of them (docked, 1080p is 1x; handheld, 1440p is 2x).
 struct ResolutionChoices {
     std::vector<u32> settings;
+    std::vector<RenderScale> scales;
     std::vector<std::string> labels;
 
     explicit ResolutionChoices(bool docked) {
+        const u32 native = docked ? 1080 : 720;
         for (const auto& preset : kRenderResolutions) {
-            if (preset.fixed_height() && !preset.scale(docked).scaled()) continue;
+            const RenderScale scale = preset.scale(docked);
+            if (preset.fixed_height() &&
+                std::any_of(std::begin(kRenderResolutions), std::end(kRenderResolutions), [&](const RenderResolution& p) { return !p.fixed_height() && p.scale(docked) == scale; }))
+                continue;
             settings.push_back(preset.setting);
-            if (preset.setting == 1) labels.emplace_back(docked ? "1x (1080p native)" : "1x (720p native)");
-            else labels.emplace_back(preset.label);
+            scales.push_back(scale);
+            if (preset.fixed_height()) labels.emplace_back(preset.label);
+            else labels.push_back(std::format("{}x ({}p{})", preset.setting, preset.setting * native, preset.setting == 1 ? " native" : ""));
         }
     }
+    // The choice a saved setting shows as: the one that renders at its scale (a saved fixed height equal to a multiple shows as the multiple); 1x for an unknown setting.
+    int index_of(u32 setting, bool docked) const {
+        const RenderScale scale = render_resolution(setting).scale(docked);
+        for (size_t i = 0; i < scales.size(); ++i)
+            if (scales[i] == scale) return static_cast<int>(i);
+        return 0;
+    }
 };
+const ResolutionChoices& resolution_choices(bool docked) {
+    static const ResolutionChoices docked_choices(true), handheld_choices(false);
+    return docked ? docked_choices : handheld_choices;
+}
 constexpr const char* kScalings[] = {"fit", "integer", "stretch"};
 const std::string kScalingLabels[] = {"Fit", "Integer", "Stretch"};
 constexpr const char* kFilters[] = {"linear", "nearest"};
@@ -171,13 +190,22 @@ constexpr PageInfo kPages[SettingsUi::kPageCount] = {
 
 }  // namespace
 
+std::string frame_rate_label(u32 rate) {
+    if (rate == kFrameRateMatchDisplay) return "Match display";
+    return std::format("{} FPS{}", rate, rate == 30 ? " (the game's own)" : "");
+}
+
+std::vector<std::string> resolution_choice_labels(bool docked) { return resolution_choices(docked).labels; }
+
+int resolution_choice(u32 setting, bool docked) { return resolution_choices(docked).index_of(setting, docked); }
+
 SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes)
     : working_(initial), started_(initial), started_frame_rate_(enhancement_frame_rate(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     for (const std::string& code : languages_) language_labels_.push_back(language_label(code));
     device_labels_.push_back("Default device");
     device_labels_.insert(device_labels_.end(), devices_.begin(), devices_.end());
     for (const u32 rate : enhancement_frame_rates())
-        frame_rate_labels_.push_back(rate == 30 ? "30 (the game's own)" : rate == kFrameRateMatchDisplay ? "Match display" : std::format("{} per second", rate));
+        frame_rate_labels_.push_back(frame_rate_label(rate));
 }
 
 void SettingsUi::setup_fonts() {
@@ -944,11 +972,8 @@ void SettingsUi::page_enhancements() {
                    "The game still runs 30 steps per second; the pictures between are interpolated. Match display follows the refresh rate of the window's display. Read when the game starts.",
                    rate, frame_rate_labels_))
         e.frame_rate = rates[static_cast<size_t>(rate)];
-    static const ResolutionChoices docked(true), handheld(false);
-    const auto& choices = working_.platform.docked ? docked : handheld;
-    int scale = 0;  // A saved fixed height equal to native displays as 1x.
-    for (size_t i = 0; i < choices.settings.size(); ++i)
-        if (choices.settings[i] == e.resolution_scale) scale = static_cast<int>(i);
+    const ResolutionChoices& choices = resolution_choices(working_.platform.docked);
+    int scale = choices.index_of(e.resolution_scale, working_.platform.docked);
     if (row_choice("resolution_scale", "Resolution",
                    "Choose an output height or a multiple of the native resolution for this play mode. Takes effect after a restart.",
                    scale, choices.labels))

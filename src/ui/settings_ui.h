@@ -30,6 +30,12 @@
 
 namespace ttyd {
 
+// The Enhancements page's labels (the UI self-test checks them): a frame rate ("60 FPS"), the Resolution choices of a play mode ("2x (2160p)" docked), and which of them a saved
+// resolution setting shows as.
+std::string frame_rate_label(u32 rate);
+std::vector<std::string> resolution_choice_labels(bool docked);
+int resolution_choice(u32 setting, bool docked);
+
 class SettingsUi {
 public:
     SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes);
