@@ -342,7 +342,7 @@ bool SettingsUi::row_choice(const char* id, const char* label, const char* help,
     const bool picked = pick(help, ImVec2(r.pill_a.x - 4 * s, (r.pill_a.y + r.pill_b.y) * 0.5f));
     const bool enabled = !(ImGui::GetItemFlags() & ImGuiItemFlags_Disabled);
     int step = 0;
-    if (focused && enabled) step = pressed_left() ? -1 : pressed_right() ? 1 : 0;
+    if (focused && enabled && interactive_) step = pressed_left() ? -1 : pressed_right() ? 1 : 0;
     const float arrows = 44 * s;
     if (pressed) {
         const float mx = ImGui::GetIO().MousePos.x;
@@ -462,7 +462,7 @@ bool SettingsUi::row_volume(const char* id, const char* label, const char* help,
     const float arrows = 44 * s, percent_room = theme::text_size(f_, kTextValue * s, "100%").x + 6 * s + 11 * s + 10 * s;
     const ImVec2 bar_a(r.box_a.x + arrows, r.box_a.y + 13 * s), bar_b(r.box_b.x - arrows - percent_room, r.box_b.y - 13 * s);
     float value = volume;
-    if (ImGui::IsItemFocused()) value += pressed_left() ? -0.05f : pressed_right() ? 0.05f : 0.0f;
+    if (ImGui::IsItemFocused() && interactive_) value += pressed_left() ? -0.05f : pressed_right() ? 0.05f : 0.0f;
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     if (ImGui::IsItemActivated() && mouse.x >= bar_a.x - 6 * s && mouse.x <= bar_b.x + 6 * s) dragging_ = me;
     if (dragging_ == me) {
@@ -618,7 +618,8 @@ std::string SettingsUi::restart_pending() const {
 bool SettingsUi::confirm_popup(const char* id, const char* text, const char* yes, const char* no) {
     const float s = s_;
     bool chosen = false;
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    const ImVec2 centre = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(ImVec2(centre.x, centre.y + slide_y_), ImGuiCond_Always, ImVec2(0.5f, 0.5f));  // slides with the window
     ImGui::SetNextWindowSize(ImVec2(560 * s, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 24 * s));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 20 * s);
@@ -893,9 +894,13 @@ void SettingsUi::set_page(int page) {
     last_cursor_ = false;
 }
 
-void SettingsUi::draw_chrome(ImDrawList* dl) {
+ImVec2 SettingsUi::origin() const {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float s = s_, ox = vp->Pos.x + (vp->Size.x - kDesignW * s) * 0.5f, oy = vp->Pos.y + (vp->Size.y - kDesignH * s) * 0.5f;
+    return ImVec2(vp->Pos.x + (vp->Size.x - kDesignW * s_) * 0.5f, vp->Pos.y + (vp->Size.y - kDesignH * s_) * 0.5f + slide_y_);
+}
+
+void SettingsUi::draw_chrome(ImDrawList* dl) {
+    const float s = s_, ox = origin().x, oy = origin().y;
     auto at = [&](float x, float y) { return ImVec2(ox + x * s, oy + y * s); };
 
     // the tabs: six with a name, and the gear; clicking one opens its page (they are not in the keyboard and gamepad order: the shoulder buttons are)
@@ -973,8 +978,7 @@ void SettingsUi::draw_chrome(ImDrawList* dl) {
 }
 
 void SettingsUi::draw_help(ImDrawList* dl) {
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float s = s_, ox = vp->Pos.x + (vp->Size.x - kDesignW * s) * 0.5f, oy = vp->Pos.y + (vp->Size.y - kDesignH * s) * 0.5f;
+    const float s = s_, ox = origin().x, oy = origin().y;
     const ImVec2 a(ox + kHelpX0 * s, oy + kHelpY0 * s), b(ox + kHelpX1 * s, oy + kHelpY1 * s);
     theme::help_box(dl, a, b, s);
     const float pad = 24 * s, wrap = b.x - a.x - 2 * pad;
@@ -991,10 +995,11 @@ void SettingsUi::draw_help(ImDrawList* dl) {
     dl->PopClipRect();
 }
 
-void SettingsUi::draw_window() {
+void SettingsUi::draw_window(bool interactive) {
     ImGuiIO& io = ImGui::GetIO();
     ImGuiContext& g = *ImGui::GetCurrentContext();
-    if (!was_open_) {
+    interactive_ = interactive;
+    if (interactive && !was_open_) {
         was_open_ = true;
         focus_first_ = true;
         close_armed_ = false;
@@ -1004,12 +1009,17 @@ void SettingsUi::draw_window() {
         last_cursor_ = false;
         using_pad_ = (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
     }
-    if (const int wanted = std::exchange(open_page_, -1); wanted >= 0 && wanted < kPageCount) set_page(wanted);
+    if (interactive) {
+        if (const int wanted = std::exchange(open_page_, -1); wanted >= 0 && wanted < kPageCount) set_page(wanted);
+    }
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     s_ = std::clamp(std::min(vp->Size.x / kDesignW, vp->Size.y / kDesignH), 0.35f, 4.0f);
     f_ = font_ ? font_ : ImGui::GetFont();
     const float s = s_;
+    // the slide: eased out as it comes up (quick, then settling into place), so eased in as it goes down; at 0 the design's top edge is the screen's bottom edge
+    const float eased = 1.0f - (1.0f - slide_) * (1.0f - slide_) * (1.0f - slide_);
+    slide_y_ = std::floor((vp->Size.y + kDesignH * s) * 0.5f * (1.0f - eased));
 
     // which glyphs the hints show: the last of the keyboard and the gamepad that moved the cursor
     if (static_cast<int>(g.NavInputSource) != last_nav_source_) {
@@ -1020,7 +1030,7 @@ void SettingsUi::draw_window() {
     // the page buttons, and closing on the release of B or Escape (when nothing else took the press: a list, a folder being typed, a rebinding)
     bool open = true;
     auto key = [](ImGuiKey k) { return ImGui::IsKeyPressed(k, false); };
-    if (idle_prev_ && !io.WantTextInput) {
+    if (interactive && idle_prev_ && !io.WantTextInput) {
         const bool pad_back = key(ImGuiKey_GamepadL1) || key(ImGuiKey_GamepadL2), pad_next = key(ImGuiKey_GamepadR1) || key(ImGuiKey_GamepadR2);
         const bool key_back = key(ImGuiKey_Q) || key(ImGuiKey_PageUp), key_next = key(ImGuiKey_E) || key(ImGuiKey_PageDown);
         if (pad_back || pad_next) using_pad_ = true;
@@ -1029,26 +1039,28 @@ void SettingsUi::draw_window() {
         if (step) set_page(page_ + step);
         if (key(ImGuiKey_GamepadFaceRight) || key(ImGuiKey_Escape)) close_armed_ = true;
     }
-    if (close_armed_ && (ImGui::IsKeyReleased(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyReleased(ImGuiKey_Escape))) {
+    if (interactive && close_armed_ && (ImGui::IsKeyReleased(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyReleased(ImGuiKey_Escape))) {
         close_armed_ = false;
         open = false;
     }
     pal_ = theme::palette_for(kPages[page_].colour);
 
-    ImGui::GetBackgroundDrawList()->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), IM_COL32(16, 10, 28, 150));  // the game, dimmed behind
+    const int dim = static_cast<int>(std::lround(150.0f * eased));  // the game, dimmed behind, fading with the slide
+    ImGui::GetBackgroundDrawList()->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), IM_COL32(16, 10, 28, dim));
     ImGui::SetNextWindowPos(vp->Pos);
     ImGui::SetNextWindowSize(vp->Size);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, kRowGap * s));
     ImGui::PushStyleColor(ImGuiCol_NavCursor, IM_COL32(0, 0, 0, 0));  // the arrow and the bright button are the cursor
+    const ImGuiWindowFlags no_inputs = interactive ? 0 : ImGuiWindowFlags_NoInputs;  // sliding away: drawn as it was, but neither the mouse nor the keys reach it
     if (ImGui::Begin("##settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                                                ImGuiWindowFlags_NoScrollWithMouse)) {
+                                                ImGuiWindowFlags_NoScrollWithMouse | no_inputs)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         draw_chrome(dl);
 
         // the page's rows, in a child that scrolls
-        const float ox = vp->Pos.x + (vp->Size.x - kDesignW * s) * 0.5f, oy = vp->Pos.y + (vp->Size.y - kDesignH * s) * 0.5f;
+        const float ox = origin().x, oy = origin().y;
         ImGui::SetCursorScreenPos(ImVec2(ox + kRowsX0 * s, oy + kRowsY0 * s));
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12 * s);
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 6 * s);
@@ -1060,7 +1072,7 @@ void SettingsUi::draw_window() {
         cursor_ = false;
         ImGui::PushID(page_);
         // flattened into the window's navigation: otherwise the list is itself one item of the window, the cursor lands on the whole list and Down only scrolls it
-        if (ImGui::BeginChild("rows", ImVec2((kRowsX1 - kRowsX0) * s, (kRowsY1 - kRowsY0) * s), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground)) {
+        if (ImGui::BeginChild("rows", ImVec2((kRowsX1 - kRowsX0) * s, (kRowsY1 - kRowsY0) * s), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground | no_inputs)) {
             row_left_ = ImGui::GetCursorScreenPos().x;
             row_width_ = ImGui::GetContentRegionAvail().x;
             ImGui::SetCursorScreenPos(ImVec2(row_left_, ImGui::GetCursorScreenPos().y + 16 * s));
@@ -1131,11 +1143,23 @@ void SettingsUi::draw() {
         }
         ImGui::End();
     }
-    if (!is_open()) {
+    // the slide, by the time since the last pass (at most 50 ms of it: the first pass after a long quiet spell starts the slide rather than skip it)
+    const bool open = is_open();
+    const float step = slide_seconds_ > 0 ? std::min(ImGui::GetIO().DeltaTime, 0.05f) / slide_seconds_ : 1.0f;
+    slide_ = std::clamp(slide_ + (open ? step : -step), 0.0f, 1.0f);
+    on_screen_.store(slide_ > 0, std::memory_order_relaxed);
+    if (!open && was_open_) {  // closed: what was in progress ends here (an unfinished folder edit is dropped, a list or a question closes), and the window slides away as it was
         was_open_ = false;
-        return;
+        close_armed_ = false;
+        editing_ = 0;
+        dragging_ = 0;
+        hover_focus_ = hover_focus_next_ = 0;
+        ImGuiContext& g = *ImGui::GetCurrentContext();
+        if (g.OpenPopupStack.Size > 0) ImGui::ClosePopupToLevel(0, true);
+        ImGui::ClearActiveID();
     }
-    draw_window();
+    if (slide_ <= 0) return;
+    draw_window(open);
 }
 
 }  // namespace ttyd

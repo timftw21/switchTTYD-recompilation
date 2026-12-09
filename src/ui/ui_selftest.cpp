@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 
+#include <algorithm>
 #include <format>
 #include <string>
 
@@ -97,6 +98,7 @@ int ui_selftest(JsonWriter& result) {
     notes.push_back({"display.scaling", "a note the Advanced page lists"});
     Settings settings = settings_defaults(kAllLanguages);
     SettingsUi ui(settings, kAllLanguages, {"Speakers (selftest)", "Headphones (selftest)"}, notes);
+    ui.set_slide_seconds(0);  // the checks below click at fixed places: the window is in place at once (the slide has its own check at the end)
 
     // one frame; returns the vertices the overlay drew
     auto frame = [&]() {
@@ -205,6 +207,7 @@ int ui_selftest(JsonWriter& result) {
         Settings started = settings;
         started.enhancements.original = false;
         SettingsUi pending_ui(started, kAllLanguages, {}, {});
+        pending_ui.set_slide_seconds(0);
         pending_ui.set_open(true);
         pending_ui.open_page(1);
         auto draw_pending = [&] {
@@ -232,6 +235,63 @@ int ui_selftest(JsonWriter& result) {
     ui.set_open(false);
     check("closing it again draws nothing", frame() == 0 && !ui.is_open());
     check("a rebinding is not waiting for a key unless the player asked for one", !ui.capturing());
+    {  // The window slides up from below the screen in about a second, and back down as it closes: drawn, but deaf to the keys, until it has left the screen.
+        SettingsUi slide_ui(settings, kAllLanguages, {}, {});
+        auto draw_slide = [&](int frames) {
+            int vertices = 0;
+            for (int i = 0; i < frames; ++i) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                slide_ui.draw();
+                ImGui::Render();
+                vertices = ImGui::GetDrawData() ? ImGui::GetDrawData()->TotalVtxCount : 0;
+            }
+            return vertices;
+        };
+        auto top = [] {  // the highest point the window drew this frame (the tabs), or -1 when it drew nothing
+            ImGuiWindow* w = ImGui::FindWindowByName("##settings");
+            if (!w || !w->Active || w->DrawList->VtxBuffer.Size == 0) return -1.0f;
+            float y = w->DrawList->VtxBuffer[0].pos.y;
+            for (const ImDrawVert& v : w->DrawList->VtxBuffer) y = std::min(y, v.pos.y);
+            return y;
+        };
+        auto press_slide = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true);
+            draw_slide(1);
+            io.AddKeyEvent(key, false);
+            draw_slide(2);
+        };
+        slide_ui.open_page(1);
+        slide_ui.set_open(true);
+        draw_slide(1);
+        const float start = top();
+        draw_slide(29);  // half a second
+        const float halfway = top();
+        draw_slide(40);  // past the second
+        const float placed = top();
+        // the first row takes the focus while still below the screen: nothing may scroll to bring it into view (the window would come to rest too high)
+        const ImGuiWindow* window = ImGui::FindWindowByName("##settings");
+        const float scrolled = window ? window->Scroll.y : -1.0f;
+        check("opening slides the window up from below the screen and it comes to rest in about a second, where it rests when shown at once",
+              start > 600 && halfway < start && placed < halfway && placed >= 0 && placed < 40 && scrolled == 0 && slide_ui.is_visible(),
+              std::format("top at the first frame {:.0f}, after half a second {:.0f}, after a second {:.0f} (window scrolled by {:.0f})", start, halfway, placed, scrolled));
+        Settings unused;
+        slide_ui.take_changes(unused);
+        press_slide(ImGuiKey_RightArrow);
+        const bool open_takes_keys = slide_ui.take_changes(unused);
+        slide_ui.set_open(false);
+        const int closing = draw_slide(1);
+        const float leaving = top();
+        press_slide(ImGuiKey_RightArrow);
+        const bool closing_takes_keys = slide_ui.take_changes(unused);
+        draw_slide(27);  // half a second after closing
+        const float half_gone = top();
+        const bool still_shown = slide_ui.is_visible() && !slide_ui.is_open();
+        const int gone = draw_slide(35);  // past the second
+        check("closing slides the window back down, ignoring the keys, until it has left the screen", open_takes_keys && !closing_takes_keys && closing > 0 && leaving >= placed && half_gone > leaving && still_shown && gone == 0 && !slide_ui.is_visible(),
+              std::format("Right changed a setting while open {}, while closing {}; top {:.0f} as it closes, {:.0f} half a second later; drawn then {}, after a second {} vertices", open_takes_keys,
+                          closing_takes_keys, leaving, half_gone, still_shown, gone));
+    }
     ImGui::DestroyContext();
     result.end_array();
     return failures == 0 ? 0 : 1;

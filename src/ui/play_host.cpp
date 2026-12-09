@@ -591,7 +591,7 @@ bool PlayHostImpl::pump() {
     open_audio_for_game();
     run_script();
     if (script_quit_) return false;
-    if (ui_ && display_) display_->set_overlay_active(ui_->is_open());
+    if (ui_ && display_) display_->set_overlay_active(ui_->is_visible());  // drawn until it has slid off the screen
     Settings changed;
     if (ui_ && ui_->take_changes(changed)) apply_settings(changed);
     if (ui_ && ui_->take_restart()) restart_.store(true, std::memory_order_release);

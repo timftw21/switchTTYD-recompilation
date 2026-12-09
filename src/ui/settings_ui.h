@@ -2,7 +2,8 @@
 // The settings window (DESIGN.txt section 8, step 5; ttyd only): a Dear ImGui overlay over the settings model (src/system/settings.h). It runs on the display thread (display.h) between
 // ImGui's NewFrame and Render, so it only edits the model's working copy and says what changed; the main thread takes the changes (take_changes), applies them (window size,
 // fullscreen, volume, display options) and saves the file. The overlay is opened and closed with F1 or the gamepad's Guide button (the host's event loop), and while it is open the
-// game's controller is released.
+// game's controller is released. The window slides up from below the screen as it opens and back down as it closes (about a second each way); while it slides away it is drawn
+// but takes no input, and the game has its controller back.
 //
 // It looks like the game's pause menus (settings_theme.h, in the game's own font when the game files have it: game_font.h): a coloured tab per page over a patterned paper panel in
 // that colour, the page's settings as capsule buttons with grey value boxes beside them, an arrow at the picked one, a white help box saying what it does, and button hints.
@@ -41,6 +42,10 @@ public:
     bool is_open() const { return open_.load(std::memory_order_relaxed); }
     void set_open(bool open) { open_.store(open, std::memory_order_relaxed); }
     void toggle() { set_open(!is_open()); }
+    // Open, or still sliding away after closing: the display keeps drawing the overlay until it has left the screen.
+    bool is_visible() const { return is_open() || on_screen_.load(std::memory_order_relaxed); }
+    // How long the window takes to slide in or out; 0 shows and hides it at once (the self-test, which clicks at fixed places).
+    void set_slide_seconds(float seconds) { slide_seconds_ = seconds; }
     // Selects a page on the next frame (0 Game files, 1 Display, 2 Console, 3 Audio, 4 Controls, 5 Enhancements, 6 Advanced): the headless UI self-test visits each of them.
     void open_page(int page) { open_page_ = page; }
     static constexpr int kPageCount = 7;
@@ -69,7 +74,7 @@ private:
     };
 
     // the window
-    void draw_window();
+    void draw_window(bool interactive);  // not interactive: sliding away after closing
     void set_page(int page);
     void draw_chrome(ImDrawList* dl);  // tabs, arrows, panel, title, hint bar
     void draw_restart();
@@ -102,6 +107,7 @@ private:
     bool list_popup(const char* id, ImVec2 at, float width, int& index, std::span<const std::string> options);
     bool small_pill(const char* id, const char* label, ImVec2 size, const theme::Palette& palette);
     void push_font(float pixels);
+    ImVec2 origin() const;  // the top left of the 1280x720 design on the screen, this frame (centred, lowered by the slide)
     void mark_changed() { changed_ = true; }
 
     mutable std::mutex lock_;
@@ -118,7 +124,10 @@ private:
     std::vector<std::string> toasts_;
     bool changed_ = false;
     std::atomic<bool> open_{false};
+    std::atomic<bool> on_screen_{false};  // any of the window on the screen (still true while it slides away after closing)
     int open_page_ = -1;
+    // the slide: 0 off the screen, 1 in place (the display thread's)
+    float slide_ = 0, slide_seconds_ = 1.0f, slide_y_ = 0;
     // the rebinding in progress
     std::atomic<bool> capture_active_{false};
     bool capture_gamepad_ = false;
@@ -142,6 +151,7 @@ private:
     ImFont* f_ = nullptr;
     float s_ = 1.0f;
     theme::Palette pal_{};
+    bool interactive_ = true;  // false while sliding away: the rows ignore Left and Right
     float row_left_ = 0, row_width_ = 0;
     const char* help_ = nullptr;
     const char* last_help_ = nullptr;
