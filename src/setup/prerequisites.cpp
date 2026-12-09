@@ -1077,6 +1077,7 @@ Outcome apply(const Report& report, const Plan& plan, const Events& events) {
     if (!user_fixes.empty()) broadcast_environment_change();
 
     bool source_ok = true;
+    const bool updating = plan.get_source && is_checkout(plan.source_dir);
     if (plan.get_source) {
         if (log.cancelled()) {
             outcome.summary = L"Stopped before getting the source code.";
@@ -1089,6 +1090,8 @@ Outcome apply(const Report& report, const Plan& plan, const Events& events) {
     outcome.ok = worker.ok && source_ok;
     if (!outcome.ok) {
         outcome.summary = !worker.ok ? L"Something did not install. The log says what; run Setup again to retry." : L"The tools are installed, but getting the source code failed. The log says why.";
+    } else if (updating) {
+        outcome.summary = L"Done. The source code is up to date: run Install.cmd again to rebuild (double-click it, or use a new terminal window).";
     } else if (plan.get_source) {
         outcome.summary = L"Done. Put your two NSPs in \"" + join(plan.source_dir, kGameFolder) + L"\" and your keys in its Keys folder, then run Install.cmd (double-click it, or use a new terminal window).";
     } else {

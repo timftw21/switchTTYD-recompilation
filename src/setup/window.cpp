@@ -31,7 +31,6 @@ enum : int {
     kSourceCheck,
     kSourceEdit,
     kBrowse,
-    kLicense,
     kProgressBar,
     kStatus,
     kLogBox,
@@ -45,7 +44,7 @@ enum class Tone { Neutral, Good, Bad };
 
 struct App {
     WindowOptions options;
-    HWND hwnd = nullptr, list = nullptr, source_check = nullptr, source_edit = nullptr, browse = nullptr, license = nullptr, progress = nullptr, status = nullptr,
+    HWND hwnd = nullptr, list = nullptr, source_check = nullptr, source_edit = nullptr, browse = nullptr, progress = nullptr, status = nullptr,
          log = nullptr, recheck = nullptr, open_folder = nullptr, install = nullptr, close = nullptr;
     UINT dpi = 96;
     HFONT font = nullptr, bold = nullptr, caption = nullptr, title = nullptr, subtitle = nullptr, mono = nullptr;
@@ -227,13 +226,11 @@ void layout() {
     MoveWindow(g_app->status, margin, status_y, width - 2 * margin, status_h, TRUE);
     const int progress_h = scale(8), progress_y = status_y - scale(8) - progress_h;
     MoveWindow(g_app->progress, margin, progress_y, width - 2 * margin, progress_h, TRUE);
-    const int license_h = scale(34), license_y = progress_y - scale(14) - license_h;
-    MoveWindow(g_app->license, margin, license_y, width - 2 * margin, license_h, TRUE);
 
-    const int source_h = scale(32), source_y = license_y - scale(12) - source_h;
-    const int check_w = scale(206), browse_w = scale(104);
+    const int source_h = scale(32), source_y = progress_y - scale(18) - source_h;
+    const int check_w = scale(232), browse_w = scale(104);
     MoveWindow(g_app->source_check, margin, source_y + (source_h - scale(22)) / 2, check_w, scale(22), TRUE);
-    g_app->source_frame = {margin + check_w + scale(8), source_y, width - margin - browse_w - scale(10), source_y + source_h};
+    g_app->source_frame = {margin + check_w + scale(6), source_y, width - margin - browse_w - scale(10), source_y + source_h};
     TEXTMETRICW metrics{};
     HDC dc = GetDC(g_app->hwnd);
     HGDIOBJ old = SelectObject(dc, g_app->font);
@@ -358,25 +355,25 @@ std::wstring source_dir() { return trim(window_text(g_app->source_edit)); }
 
 bool source_wanted() { return SendMessageW(g_app->source_check, BM_GETCHECK, 0, 0) == BST_CHECKED; }
 
-void update_license() {
+// The tools Setup is about to install, whose license terms the installers accept for the player.
+std::vector<const Pin*> pins_to_install() {
     std::vector<const Pin*> pins_used;
     for (const std::wstring& key : selected_fixes()) {
         const Check* check = g_app->report.find(key);
         if (check && check->fix == Fix::Install) pins_used.push_back(find_pin(key));
     }
-    std::wstring text;
-    if (pins_used.empty()) {
-        text = L"Setup downloads tools only from their publishers and checks each download before it runs. It downloads no game files.";
-    } else {
-        text = L"Installing accepts the license terms of ";
-        for (size_t i = 0; i < pins_used.size(); ++i) {
-            if (i) text += i + 1 == pins_used.size() ? L" and " : L", ";
-            text += L"<a href=\"" + std::wstring(pins_used[i]->license_url) + L"\">" + pins_used[i]->license_name + L"</a>";
-        }
-        text += L". Each comes from its publisher and is checked before it runs.";
-    }
-    set_text(g_app->license, text);
+    return pins_used;
 }
+
+std::wstring list_names(const std::vector<std::wstring>& names) {
+    std::wstring text;
+    for (size_t i = 0; i < names.size(); ++i) text += (i == 0 ? L"" : i + 1 == names.size() ? L" and " : L", ") + names[i];
+    return text;
+}
+
+// Asked when Install would run installers: they accept their license terms for the player, so the player sees and can open them first. capture (a screenshot of
+// the question) saves the dialog and cancels it.
+bool confirm_install(const std::vector<const Pin*>& pins_used, const std::wstring& capture = {});
 
 void update_buttons() {
     const bool idle = g_app->busy == App::Busy::None;
@@ -388,7 +385,6 @@ void update_buttons() {
     EnableWindow(g_app->source_edit, idle && source_wanted());
     EnableWindow(g_app->browse, idle && source_wanted());
     ShowWindow(g_app->open_folder, is_checkout(source_dir()) ? SW_SHOW : SW_HIDE);
-    set_text(g_app->source_check, is_checkout(source_dir()) ? L"Update the source code in:" : L"Get the source code into:");
     // The field's frame is painted by the window, and follows whether the folder can be edited.
     InvalidateRect(g_app->hwnd, &g_app->source_frame, FALSE);
 }
@@ -405,11 +401,15 @@ std::wstring idle_status(Tone& tone) {
         if (check.fix != Fix::None) ++to_do;
         if (check.state == State::Problem) ++problems;
     }
+    // What the source check box will do in this folder: download a copy, or bring the copy already there up to date.
+    const bool checkout = is_checkout(source_dir());
     if (to_do == 0 && problems == 0) {
         tone = Tone::Good;
-        if (is_checkout(source_dir())) return L"Everything Paper Mache needs to build is installed. Run Install.cmd in the source folder.";
-        return source_wanted() ? L"Every tool Paper Mache needs to build is installed. Choose Install to get the source code."
-                               : L"Every tool Paper Mache needs to build is installed.";
+        if (source_wanted())
+            return checkout ? L"Every tool is installed. The folder already has the source code: Install updates it to the latest."
+                            : L"Every tool is installed. Choose Install to download the source code.";
+        return checkout ? L"Everything Paper Mache needs to build is installed. Run Install.cmd in the source folder."
+                        : L"Every tool Paper Mache needs to build is installed.";
     }
     std::wstring text;
     if (to_do) text = std::to_wstring(to_do) + (to_do == 1 ? L" tool needs" : L" tools need") + L" installing or fixing: choose Install.";
@@ -463,7 +463,6 @@ void populate() {
         ListView_SetItemState(g_app->list, i, INDEXTOSTATEIMAGEMASK(check.fix != Fix::None ? 2 : 0), LVIS_STATEIMAGEMASK);
     }
     g_app->populating = false;
-    update_license();
     update_buttons();
     show_idle_status();
 }
@@ -591,6 +590,8 @@ void start_install() {
             return;
         }
     }
+    const std::vector<const Pin*> pins_used = pins_to_install();
+    if (!pins_used.empty() && !confirm_install(pins_used)) return;
     g_app->busy = App::Busy::Installing;
     g_app->cancel = false;
     g_app->outcome.clear();
@@ -692,10 +693,57 @@ bool save_png(HWND hwnd, const std::wstring& path) {
     return ok;
 }
 
+struct ConfirmCapture {
+    std::wstring path;
+    int ticks = 0;
+};
+
+bool confirm_install(const std::vector<const Pin*>& pins_used, const std::wstring& capture) {
+    std::vector<std::wstring> names, links;
+    for (const Pin* pin : pins_used) {
+        names.push_back(pin->name);
+        links.push_back(L"<a href=\"" + std::wstring(pin->license_url) + L"\">" + pin->license_name + L"</a>");
+    }
+    const std::wstring instruction = L"Install " + list_names(names) + L"?";
+    const std::wstring content = L"Installing accepts the license terms of " + list_names(links) +
+                                 L".\n\nEach download comes from its publisher and is checked before it runs. Windows asks once for administrator permission.";
+    const TASKDIALOG_BUTTON buttons[] = {{IDOK, L"Install"}};
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof config;
+    config.hwndParent = g_app->hwnd;
+    config.dwFlags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | (capture.empty() ? 0 : TDF_CALLBACK_TIMER);
+    config.cxWidth = 260;  // dialog units: the license links stay on one line
+    config.pszWindowTitle = kTitle;
+    config.pszMainInstruction = instruction.c_str();
+    config.pszContent = content.c_str();
+    config.cButtons = 1;
+    config.pButtons = buttons;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.nDefaultButton = IDOK;
+    ConfirmCapture shot{capture};
+    config.lpCallbackData = reinterpret_cast<LONG_PTR>(&shot);
+    config.pfCallback = [](HWND dialog, UINT note, WPARAM, LPARAM lparam, LONG_PTR data) -> HRESULT {
+        auto* shot = reinterpret_cast<ConfirmCapture*>(data);
+        if (note == TDN_CREATED) SendMessageW(dialog, TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE, IDOK, TRUE);  // the shield: Install asks for administrator rights
+        if (note == TDN_HYPERLINK_CLICKED) ShellExecuteW(dialog, L"open", reinterpret_cast<const wchar_t*>(lparam), nullptr, nullptr, SW_SHOWNORMAL);
+        if (note == TDN_TIMER && !shot->path.empty() && ++shot->ticks == 3) {
+            if (!save_png(dialog, shot->path)) g_app->exit_code = 3;
+            SendMessageW(dialog, TDM_CLICK_BUTTON, IDCANCEL, 0);
+        }
+        return S_OK;
+    };
+    int pressed = 0;
+    return SUCCEEDED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr)) && pressed == IDOK;
+}
+
 bool pretending(const wchar_t* key) { return std::find(g_app->options.pretend.begin(), g_app->options.pretend.end(), key) != g_app->options.pretend.end(); }
 
-// --pretend select, busy, marquee, done and failed show those states for a screenshot.
-void pretend_states() {
+// --pretend select, busy, marquee, done and failed show those states for a screenshot; confirm captures the question Install asks instead of the window.
+bool pretend_states() {
+    if (pretending(L"confirm")) {
+        confirm_install(pins_to_install(), g_app->options.screenshot);
+        return false;
+    }
     if (pretending(L"select")) ListView_SetItemState(g_app->list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     if (pretending(L"busy") || pretending(L"marquee")) {
         g_app->busy = App::Busy::Installing;
@@ -719,6 +767,7 @@ void pretend_states() {
         set_progress(g_app->outcome_ok ? 1000 : 0);
         show_idle_status();
     }
+    return true;
 }
 
 // ---- the window procedure
@@ -743,10 +792,9 @@ void create_controls() {
         column.cx = 100;
         ListView_InsertColumn(g_app->list, i, &column);
     }
-    g_app->source_check = child(L"BUTTON", L"Get the source code into:", WS_TABSTOP | BS_AUTOCHECKBOX, kSourceCheck);
+    g_app->source_check = child(L"BUTTON", L"Download the latest source code to:", WS_TABSTOP | BS_AUTOCHECKBOX, kSourceCheck);
     g_app->source_edit = child(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kSourceEdit);
     g_app->browse = push_button(L"Browse...", kBrowse);
-    g_app->license = child(WC_LINK, L"", WS_TABSTOP, kLicense);
     g_app->progress = child(L"STATIC", L"", SS_OWNERDRAW, kProgressBar);
     g_app->status = child(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS | SS_CENTERIMAGE, kStatus);
     g_app->log = child(L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, kLogBox);
@@ -780,11 +828,6 @@ void request_close() {
 }
 
 LRESULT on_notify(NMHDR* header) {
-    if (header->idFrom == kLicense && (header->code == NM_CLICK || header->code == NM_RETURN)) {
-        const auto* link = reinterpret_cast<NMLINK*>(header);
-        ShellExecuteW(g_app->hwnd, L"open", link->item.szUrl, nullptr, nullptr, SW_SHOWNORMAL);
-        return 0;
-    }
     if (header->idFrom != kList) return 0;
     if (header->code == LVN_ITEMCHANGING) {
         // Only rows with something to do have a check box.
@@ -798,7 +841,6 @@ LRESULT on_notify(NMHDR* header) {
         if (g_app->populating || change->iItem < 0 || change->iItem >= static_cast<int>(g_app->report.checks.size())) return 0;
         if ((change->uNewState ^ change->uOldState) & LVIS_STATEIMAGEMASK) {
             refresh_disk_row();
-            update_license();
             update_buttons();
         }
         if ((change->uNewState & LVIS_SELECTED) && !(change->uOldState & LVIS_SELECTED) && g_app->busy == App::Busy::None) {
@@ -822,8 +864,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         make_brushes();
         style_list();
         style_title_bar();
-        // 820 x 724 at 100%, centred on the monitor's work area.
-        RECT rect{0, 0, scale(820), scale(724)};
+        // 820 x 684 at 100%, centred on the monitor's work area.
+        RECT rect{0, 0, scale(820), scale(684)};
         AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0, g_app->dpi);
         MONITORINFO monitor{};
         monitor.cbSize = sizeof monitor;
@@ -839,7 +881,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_GETMINMAXINFO: {
         if (!g_app->hwnd) break;
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-        info->ptMinTrackSize = {scale(720), scale(660)};
+        info->ptMinTrackSize = {scale(720), scale(640)};
         return 0;
     }
     case WM_DPICHANGED: {
@@ -936,8 +978,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         if (g_app->close_when_idle) {
             DestroyWindow(hwnd);
         } else if (!g_app->options.screenshot.empty()) {
-            pretend_states();
-            SetTimer(hwnd, kScreenshotTimer, 400, nullptr);
+            if (pretend_states()) SetTimer(hwnd, kScreenshotTimer, 400, nullptr);
+            else DestroyWindow(hwnd);
         }
         return 0;
     }
@@ -996,7 +1038,7 @@ int run_window(const WindowOptions& options) {
     App app;
     app.options = options;
     g_app = &app;
-    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     style::start();
