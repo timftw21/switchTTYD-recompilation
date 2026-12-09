@@ -28,8 +28,8 @@ This section describes the project's policy. It is not legal advice, and you are
 
 - **Not affiliated with Nintendo.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Nintendo Co., Ltd. or Intelligent Systems Co., Ltd. *Nintendo*, *Nintendo Switch* and *Paper Mario* are trademarks of Nintendo. Their names appear here only to identify the game this project works with. *Paper Mache* is this project's own name, a pun on papier-mâché, and not a Nintendo product. The project icon is original artwork.
 - **No game content in this repository.** It holds original source code, third-party libraries under their own licenses, and factual records about the supported game version, used to verify your files and work with them. These records are file names, sizes, hashes, addresses and instruction statistics. The repository contains no game code, graphics, sound, text, movies, shaders, keys or system firmware.
-- **You need your own copy.** You must own the game, which is sold on [Nintendo's official page](https://www.nintendo.com/us/store/products/paper-mario-the-thousand-year-door-switch/), and dump it, its update and your keys from your own Nintendo Switch. Everything made from your copy, including the unpacked files in `data\local\` and the compiled game in `build\`, stays on your machine.
-- **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local\` or `build\` folders, your NSPs or your keys either.
+- **You need your own copy.** You must own the game, which is sold on [Nintendo's official page](https://www.nintendo.com/us/store/products/paper-mario-the-thousand-year-door-switch/), and dump it, its update and your keys from your own Nintendo Switch. Everything made from your copy, including the unpacked files in the `data\local` folder and the compiled game in the `build` folder, stays on your machine.
+- **Nothing made from the game is shared.** A build contains code translated from the game, so this project never distributes builds, and you should not share yours. Do not share your `data\local` or `build` folders, your NSPs or your keys either.
 - **No piracy.** Issues and pull requests that ask for, include or link to game files, keys, firmware or builds will be closed. This project does not help anyone obtain the game in any way other than buying it.
 - **Rights holders:** if you have a concern about this repository, please open an issue or contact the owner through GitHub, and it will be addressed promptly.
 
@@ -103,8 +103,8 @@ git clone https://github.com/timftw21/switchTTYD-recompilation.git
 cd switchTTYD-recompilation
 ```
 
-1. Put both NSPs in `Paper Mario The Thousand Year Door\`.
-2. Put `prod.keys` and `title.keys` in `Paper Mario The Thousand Year Door\Keys\`.
+1. Put both NSPs in the `Paper Mario The Thousand Year Door` folder.
+2. Put `prod.keys` and `title.keys` in the `Keys` folder inside it.
 3. Run `.\Install.cmd`.
 4. Double-click `build\release\ttyd.exe` or run `.\Play.cmd` to start the game.
 
@@ -112,13 +112,13 @@ Install.cmd does the following:
 
 1. Builds the tools.
 2. Checks every file against Nintendo's own hashes.
-3. Unpacks the game into `data\local\`.
+3. Unpacks the game into the `data\local` folder.
 4. Translates the game's code to C++ and compiles it.
 5. Translates the game's shaders and prepares them for your graphics card.
 
 The compile is the longest step. Your NSPs and keys are never modified. If something is wrong, Install.cmd stops and says what, for example a damaged file or a missing key. A later graphics driver update rebuilds the prepared shaders the next time the game starts.
 
-To update, close the game, pull the new source and run `.\Install.cmd` again. Paper Mache Setup can pull it for you: leave your source folder in its box and choose **Update**. Your saves and settings in `data\user\` are kept.
+To update, close the game, pull the new source and run `.\Install.cmd` again. Paper Mache Setup can pull it for you: leave your source folder in its box and choose **Update**. Your saves and settings in the `data\user` folder are kept.
 
 ## Game settings
 
@@ -165,9 +165,9 @@ Change bindings in **Controls**.
 
 ## Saves and bug reports
 
-Game saves are in `data\user\save\` and settings in `data\user\settings.json`. **Back up the whole `data\user\` folder.**
+Game saves are in the `data\user\save` folder and settings in `data\user\settings.json`. **Back up the whole `data\user` folder.**
 
-F9 and F10 each write a folder to `data\local\debug\` with a `summary.txt`. To report a rendering bug, point the mouse at the wrong pixel and press F9. To report a slowdown, press F10 while it happens. Then attach the folder's `summary.txt` to your issue. The captures can contain pieces of the game's data, so never attach anything else from them.
+F9 and F10 each write a folder inside `data\local\debug` with a `summary.txt`. To report a rendering bug, point the mouse at the wrong pixel and press F9. To report a slowdown, press F10 while it happens. Then attach the folder's `summary.txt` to your issue. The captures can contain pieces of the game's data, so never attach anything else from them.
 
 Started from Explorer or a shortcut, `ttyd.exe` opens no terminal window and writes its log to `data\local\reports\ttyd-stderr.txt`. Started from a terminal, it prints the log there as before.
 

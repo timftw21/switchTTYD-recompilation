@@ -3,8 +3,8 @@ rem Builds the game from your own copy: checks your game files and keys, unpacks
 rem data\local, translates its code to C++ and compiles it, and prepares shaders for the installed GPU.
 rem
 rem Before running:
-rem   - put the base game NSP and the 1.0.1 update NSP in "Paper Mario The Thousand Year Door\"
-rem   - put prod.keys and title.keys in "Paper Mario The Thousand Year Door\Keys\"
+rem   - put the base game NSP and the 1.0.1 update NSP in the "Paper Mario The Thousand Year Door" folder
+rem   - put prod.keys and title.keys in the "Keys" folder inside it
 setlocal
 cd /d "%~dp0"
 set "TOOL=%~dp0build\release\ttyd-tool.exe"
