@@ -187,7 +187,7 @@ static Check check_vs(const std::wstring& path) {
         const bool has_cmake = standalone_cmake || (file_exists(vs_cmake(instance)) && file_exists(vs_ninja(instance)));
         if (!has_cmake || sdk.empty()) continue;
         check.state = State::Ready;
-        check.found = short_vs_name(instance) + L", Windows SDK " + sdk;
+        check.found = short_vs_name(instance) + L", SDK " + sdk;
         check.detail += L" Found in " + instance.path + L".";
         return check;
     }
@@ -197,7 +197,8 @@ static Check check_vs(const std::wstring& path) {
         std::wstring missing = !has_cmake && sdk.empty() ? L"CMake and the Windows SDK" : !has_cmake ? L"CMake" : L"the Windows SDK";
         check.state = State::Incomplete;
         check.found = short_vs_name(instance) + L", without " + missing;
-        check.action = L"Add " + missing + L" to it";
+        check.action = L"Add " + std::wstring(!has_cmake && sdk.empty() ? L"CMake and the SDK" : !has_cmake ? L"CMake" : L"the Windows SDK");
+        check.detail += L" Setup adds " + missing + L" to " + instance.path + L".";
         check.fix = Fix::ModifyVs;
         check.download = 1ull << 30;
         check.disk = 3ull << 30;
@@ -205,7 +206,7 @@ static Check check_vs(const std::wstring& path) {
     }
     check.state = all.empty() ? State::Missing : State::Outdated;
     check.found = all.empty() ? L"Not installed" : short_vs_name(all.front()) + L" (2026 is needed)";
-    check.action = L"Install Build Tools 2026 (about " + format_bytes(pin.download_size) + L")";
+    check.action = L"Install Build Tools (about " + format_bytes(pin.download_size) + L")";
     check.fix = Fix::Install;
     check.download = pin.download_size;
     check.disk = pin.disk_size;
@@ -251,7 +252,7 @@ static Check check_llvm(const std::wstring& path) {
         }
         check.state = State::Problem;
         check.found = L"clang-cl " + version_text(path_version) + L" comes first on PATH (" + parent_path(on_path) + L")";
-        check.action = L"Put " + llvm_bin() + L" before it on PATH";
+        check.action = L"Fix the PATH order";
         check.detail += L" An older clang-cl is found first on PATH, so the build would use it. Remove its folder from PATH, or move " + llvm_bin() +
                         L" before it (Windows Settings, Edit the system environment variables).";
         return check;
@@ -301,7 +302,8 @@ static Check check_vulkan() {
     if (!other.empty()) {
         check.state = State::Incomplete;
         check.found = version_text(parse_version(other.substr(other.find_last_of(L'\\') + 1))) + (sdk.empty() ? L", VULKAN_SDK not set" : L", VULKAN_SDK points elsewhere");
-        check.action = L"Set VULKAN_SDK to " + other;
+        check.action = L"Set VULKAN_SDK";
+        check.detail += L" Setup sets it to " + other + L" for you.";
         check.fix = Fix::VulkanEnv;
         return check;
     }
@@ -354,10 +356,10 @@ static Check check_windows() {
                   std::to_wstring(info.dwBuildNumber) + L"), " + (x64 ? L"x64" : native_machine == IMAGE_FILE_MACHINE_ARM64 ? L"ARM64" : L"not x64");
     if (!x64) {
         check.state = State::Problem;
-        check.action = L"Paper Mache needs an x64 PC";
+        check.action = L"Needs an x64 PC";
     } else if (info.dwBuildNumber < 22000) {
         check.state = State::Warning;
-        check.action = L"Windows 11 is recommended";
+        check.action = L"Windows 11 recommended";
     }
     return check;
 }
@@ -408,7 +410,8 @@ static Check check_processor() {
     for (size_t i = 0; i < missing.size(); ++i) list += (i ? L", " : L"") + std::wstring(missing[i]);
     check.state = State::Problem;
     check.found = name + L", without " + list;
-    check.action = L"The game cannot run on this processor";
+    check.action = L"Cannot run the game";
+    check.detail += L" This processor lacks " + list + L", so the game cannot run on it.";
     return check;
 }
 
@@ -416,7 +419,7 @@ static Check check_graphics() {
     Check check{L"gpu", L"Graphics driver"};
     check.detail = L"The game draws with Vulkan 1.3 and shader objects (VK_EXT_shader_object). A current driver from your graphics card's maker has both.";
     check.state = State::Problem;
-    check.action = L"Install your graphics card maker's current driver";
+    check.action = L"Update the graphics driver";
     const HMODULE loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!loader) {
         check.found = L"No Vulkan driver";
@@ -495,7 +498,8 @@ void update_disk_check(Report& report, const std::wstring& source_dir, const std
     if (!same && system_free < tools) short_of = L"about " + format_bytes(tools) + L" is needed on " + system_drive;
     if (!same && source_free < source_need) short_of += (short_of.empty() ? L"" : L"; ") + std::wstring(L"about 20 GB is needed on ") + source_drive;
     check->state = short_of.empty() ? State::Ready : State::Warning;
-    check->action = short_of.empty() ? L"" : L"Free some space: " + short_of;
+    check->action = short_of.empty() ? L"" : L"Free up space";
+    if (!short_of.empty()) check->detail += L" Free up space: " + short_of + L".";
 }
 
 Report detect(const std::wstring& source_dir) {
@@ -628,7 +632,7 @@ bool run_steps(const std::vector<Step>& steps, StatusFile& status) {
                 fail(L"unknown step");
                 continue;
             }
-            status.line(L"begin " + step.key + L" Installing " + pin->name + L" " + pin->version);
+            status.line(L"begin " + step.key + L" Installing " + pin->name + (pin->sha256 ? L" " + std::wstring(pin->version) : L""));
             // Opened so nothing can change the file between the check and the install: no write or delete sharing while it runs.
             const HANDLE file = CreateFileW(step.file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file == INVALID_HANDLE_VALUE) {
@@ -884,7 +888,7 @@ void read_status(const std::wstring& path, uint64_t& offset, std::string& pendin
         if (verb == L"begin") {
             const bool long_one = key == L"vs";
             log(text + L"...");
-            log.progress(text + (long_one ? L" (its own window shows progress; this can take 10 to 30 minutes)" : L" (a minute or two)"), -1.0);
+            log.progress(text + (long_one ? L": its own window shows progress, and this can take 10 to 30 minutes" : L": this takes a minute or two"), -1.0);
         } else if (verb == L"ok") {
             log(L"  " + name + L": done.");
             result.done.push_back(key);

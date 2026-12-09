@@ -1,11 +1,13 @@
 // The Setup window (setup.h): what is installed, what Setup will do, the source folder, progress and a log. Detection and installing run on a worker thread that
-// posts its results back here.
+// posts its results back here. Its look is src/setup/style.h: an indigo header with the project icon and the Crystal Star strip, the list as a card with a status pill
+// per row, and buttons, fields and the progress bar drawn to the same palette.
 #include "setup/setup.h"
+#include "setup/style.h"
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
-#include <uxtheme.h>
 #include <wincodec.h>
 
 #include <algorithm>
@@ -20,8 +22,9 @@ enum : UINT {
     kLog,                    // lParam: std::wstring*
     kProgress,               // wParam: permille, or -1 for unknown; lParam: std::wstring*
     kFinished,               // lParam: Outcome*
-    kScreenshot,
 };
+
+enum : UINT_PTR { kScreenshotTimer = 1, kMarqueeTimer };
 
 enum : int {
     kList = 100,
@@ -38,12 +41,22 @@ enum : int {
     kClose = IDCANCEL,
 };
 
+enum class Tone { Neutral, Good, Bad };
+
 struct App {
     WindowOptions options;
-    HWND hwnd = nullptr, title = nullptr, subtitle = nullptr, list = nullptr, source_check = nullptr, source_edit = nullptr, browse = nullptr, license = nullptr,
-         progress = nullptr, status = nullptr, log = nullptr, recheck = nullptr, open_folder = nullptr, install = nullptr, close = nullptr;
+    HWND hwnd = nullptr, list = nullptr, source_check = nullptr, source_edit = nullptr, browse = nullptr, license = nullptr, progress = nullptr, status = nullptr,
+         log = nullptr, recheck = nullptr, open_folder = nullptr, install = nullptr, close = nullptr;
     UINT dpi = 96;
-    HFONT font = nullptr, title_font = nullptr;
+    HFONT font = nullptr, bold = nullptr, caption = nullptr, title = nullptr, subtitle = nullptr, mono = nullptr;
+    HICON icon = nullptr;
+    HBRUSH body = nullptr, field = nullptr, field_disabled = nullptr, log_brush = nullptr;
+    RECT header{}, strip{}, list_card{}, source_frame{}, log_card{};
+    int caption_h = 0;
+    int progress_permille = 0, marquee = 0;
+    HWND hot = nullptr;  // the button under the mouse
+    COLORREF row_back = 0;
+    Tone status_tone = Tone::Neutral;
     Report report;
     bool have_report = false;
     enum class Busy { None, Detecting, Installing } busy = Busy::None;
@@ -52,11 +65,16 @@ struct App {
     bool close_when_idle = false;
     bool populating = false;
     std::wstring outcome;  // the last install's summary, kept in the status line until the next action
-    int exit_code = 0;
     bool outcome_ok = false;
+    int exit_code = 0;
 };
 
 App* g_app = nullptr;
+
+const wchar_t* const kTitle = L"Paper Mache Setup";
+const wchar_t* const kSubtitle =
+    L"Installs the tools that build Paper Mache from your own copy of Paper Mario: The Thousand-Year Door. It downloads no game files: you supply the game, its "
+    L"update and your keys.";
 
 int scale(int value) { return MulDiv(value, static_cast<int>(g_app->dpi), 96); }
 
@@ -68,10 +86,15 @@ std::wstring window_text(HWND hwnd) {
 
 void set_text(HWND hwnd, const std::wstring& text) { SetWindowTextW(hwnd, text.c_str()); }
 
+void set_status(const std::wstring& text, Tone tone = Tone::Neutral) {
+    g_app->status_tone = tone;
+    set_text(g_app->status, text);
+    InvalidateRect(g_app->status, nullptr, TRUE);
+}
+
 void post_text(UINT message, WPARAM wparam, const std::wstring& text) {
-    if (!PostMessageW(g_app->hwnd, message, wparam, reinterpret_cast<LPARAM>(new std::wstring(text)))) {
-        // The window is gone; the text is dropped.
-    }
+    // If the window is gone the post fails and the text is dropped.
+    PostMessageW(g_app->hwnd, message, wparam, reinterpret_cast<LPARAM>(new std::wstring(text)));
 }
 
 void append_log(const std::wstring& line) {
@@ -82,68 +105,241 @@ void append_log(const std::wstring& line) {
 }
 
 void set_progress(int permille) {
-    const LONG_PTR style = GetWindowLongPtrW(g_app->progress, GWL_STYLE);
-    const bool marquee = permille < 0;
-    if (marquee != ((style & PBS_MARQUEE) != 0)) {
-        SetWindowLongPtrW(g_app->progress, GWL_STYLE, marquee ? style | PBS_MARQUEE : style & ~PBS_MARQUEE);
-        SendMessageW(g_app->progress, PBM_SETMARQUEE, marquee, 30);
-    }
-    if (!marquee) SendMessageW(g_app->progress, PBM_SETPOS, static_cast<WPARAM>(permille), 0);
+    g_app->progress_permille = permille;
+    if (permille < 0) SetTimer(g_app->hwnd, kMarqueeTimer, 30, nullptr);
+    else KillTimer(g_app->hwnd, kMarqueeTimer);
+    InvalidateRect(g_app->progress, nullptr, FALSE);
 }
 
-// ---- fonts and layout
+// ---- look: fonts, brushes, the list's images and the title bar
+
+bool font_exists(const wchar_t* face) {
+    LOGFONTW query{};
+    query.lfCharSet = DEFAULT_CHARSET;
+    wcsncpy_s(query.lfFaceName, face, _TRUNCATE);
+    bool found = false;
+    HDC dc = GetDC(nullptr);
+    EnumFontFamiliesExW(
+        dc, &query, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM found) -> int { return *reinterpret_cast<bool*>(found) = true, 0; },
+        reinterpret_cast<LPARAM>(&found), 0);
+    ReleaseDC(nullptr, dc);
+    return found;
+}
 
 void make_fonts() {
-    if (g_app->font) DeleteObject(g_app->font);
-    if (g_app->title_font) DeleteObject(g_app->title_font);
+    for (HFONT* font : {&g_app->font, &g_app->bold, &g_app->caption, &g_app->title, &g_app->subtitle, &g_app->mono})
+        if (*font) DeleteObject(*font), *font = nullptr;
+    const int dpi = static_cast<int>(g_app->dpi);
     NONCLIENTMETRICSW metrics{sizeof metrics};
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0, g_app->dpi);
-    g_app->font = CreateFontIndirectW(&metrics.lfMessageFont);
-    LOGFONTW title = metrics.lfMessageFont;
-    title.lfHeight = -MulDiv(16, static_cast<int>(g_app->dpi), 72);
-    title.lfWeight = FW_SEMIBOLD;
-    g_app->title_font = CreateFontIndirectW(&title);
-    for (HWND child = GetWindow(g_app->hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
-        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(child == g_app->title ? g_app->title_font : g_app->font), TRUE);
+    LOGFONTW base = metrics.lfMessageFont;
+    base.lfQuality = CLEARTYPE_QUALITY;
+    g_app->font = CreateFontIndirectW(&base);
+    LOGFONTW bold = base;
+    bold.lfWeight = FW_SEMIBOLD;
+    g_app->bold = CreateFontIndirectW(&bold);
+    LOGFONTW caption = bold;
+    caption.lfHeight = -MulDiv(8, dpi, 72);
+    g_app->caption = CreateFontIndirectW(&caption);
+    LOGFONTW title = bold;
+    title.lfHeight = -MulDiv(19, dpi, 72);
+    if (font_exists(L"Segoe UI Variable Display")) wcscpy_s(title.lfFaceName, L"Segoe UI Variable Display");
+    g_app->title = CreateFontIndirectW(&title);
+    LOGFONTW subtitle = base;
+    subtitle.lfHeight = -MulDiv(10, dpi, 72);
+    g_app->subtitle = CreateFontIndirectW(&subtitle);
+    LOGFONTW mono = base;
+    mono.lfHeight = -MulDiv(9, dpi, 72);
+    mono.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+    wcscpy_s(mono.lfFaceName, font_exists(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas");
+    g_app->mono = CreateFontIndirectW(&mono);
+
+    for (HWND child = GetWindow(g_app->hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        HFONT font = child == g_app->log ? g_app->mono : child == g_app->status ? g_app->bold : g_app->font;
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+    if (g_app->icon) DestroyIcon(g_app->icon);
+    g_app->icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, scale(56), scale(56), 0));
 }
+
+void make_brushes() {
+    const style::Palette& p = style::palette();
+    for (HBRUSH* brush : {&g_app->body, &g_app->field, &g_app->field_disabled, &g_app->log_brush})
+        if (*brush) DeleteObject(*brush), *brush = nullptr;
+    g_app->body = CreateSolidBrush(p.body);
+    g_app->field = CreateSolidBrush(p.field);
+    g_app->field_disabled = CreateSolidBrush(p.field_disabled);
+    g_app->log_brush = CreateSolidBrush(p.log);
+}
+
+void style_list() {
+    const style::Palette& p = style::palette();
+    ListView_SetBkColor(g_app->list, p.card);
+    ListView_SetTextBkColor(g_app->list, p.card);
+    ListView_SetTextColor(g_app->list, p.text);
+    if (HIMAGELIST old = ListView_SetImageList(g_app->list, style::checkbox_images(scale(18)), LVSIL_STATE)) ImageList_Destroy(old);
+    // An empty image list one pixel wide sets the rows' height.
+    if (HIMAGELIST old = ListView_SetImageList(g_app->list, ImageList_Create(1, scale(30), ILC_COLOR32, 0, 1), LVSIL_SMALL)) ImageList_Destroy(old);
+}
+
+// Windows 11 colours the title bar to run into the header; earlier Windows ignore these attributes.
+void style_title_bar() {
+    const style::Palette& p = style::palette();
+    const DWORD kDarkMode = 20, kBorder = 34, kCaption = 35, kCaptionText = 36;
+    const COLORREF kDefault = 0xFFFFFFFF;
+    const BOOL dark = !p.high_contrast;
+    const COLORREF caption = p.high_contrast ? kDefault : p.header_top, text = p.high_contrast ? kDefault : p.header_text;
+    DwmSetWindowAttribute(g_app->hwnd, kDarkMode, &dark, sizeof dark);
+    DwmSetWindowAttribute(g_app->hwnd, kCaption, &caption, sizeof caption);
+    DwmSetWindowAttribute(g_app->hwnd, kBorder, &caption, sizeof caption);
+    DwmSetWindowAttribute(g_app->hwnd, kCaptionText, &text, sizeof text);
+}
+
+void restyle() {
+    style::refresh_palette();
+    make_brushes();
+    style_list();
+    style_title_bar();
+    RedrawWindow(g_app->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
+// ---- layout and painting
 
 void layout() {
     RECT client;
     GetClientRect(g_app->hwnd, &client);
-    const int width = client.right, height = client.bottom, margin = scale(16), gap = scale(10);
-    const int inner = width - 2 * margin;
-    int y = scale(14);
-    MoveWindow(g_app->title, margin, y, inner, scale(32), TRUE);
-    y += scale(36);
-    MoveWindow(g_app->subtitle, margin, y, inner, scale(36), TRUE);
-    y += scale(36) + gap;
+    const int width = client.right, height = client.bottom, margin = scale(24);
+    const int strip_h = scale(4), header_h = scale(104);
+    g_app->header = {0, 0, width, header_h};
+    g_app->strip = {0, header_h - strip_h, width, header_h};
 
-    const int button_h = scale(30), button_y = height - margin - button_h;
-    MoveWindow(g_app->recheck, margin, button_y, scale(110), button_h, TRUE);
-    MoveWindow(g_app->open_folder, margin + scale(118), button_y, scale(110), button_h, TRUE);
-    MoveWindow(g_app->close, width - margin - scale(100), button_y, scale(100), button_h, TRUE);
-    MoveWindow(g_app->install, width - margin - scale(100) - scale(8) - scale(110), button_y, scale(110), button_h, TRUE);
-    const int log_h = scale(110), log_y = button_y - gap - log_h;
-    MoveWindow(g_app->log, margin, log_y, inner, log_h, TRUE);
-    const int status_h = scale(20), status_y = log_y - scale(6) - status_h;
-    MoveWindow(g_app->status, margin, status_y, inner, status_h, TRUE);
-    const int progress_h = scale(14), progress_y = status_y - scale(6) - progress_h;
-    MoveWindow(g_app->progress, margin, progress_y, inner, progress_h, TRUE);
-    const int license_h = scale(36), license_y = progress_y - gap - license_h;
-    MoveWindow(g_app->license, margin, license_y, inner, license_h, TRUE);
-    const int source_h = scale(26), source_y = license_y - gap - source_h;
-    const int check_w = scale(200), browse_w = scale(96);
-    MoveWindow(g_app->source_check, margin, source_y + scale(2), check_w, scale(22), TRUE);
-    MoveWindow(g_app->source_edit, margin + check_w + scale(6), source_y, inner - check_w - scale(6) - browse_w - scale(8), source_h, TRUE);
-    MoveWindow(g_app->browse, width - margin - browse_w, source_y - scale(1), browse_w, source_h + scale(2), TRUE);
-    const int list_h = std::max(scale(120), source_y - gap - y);
-    MoveWindow(g_app->list, margin, y, inner, list_h, TRUE);
+    const int button_h = scale(34), button_y = height - scale(20) - button_h;
+    MoveWindow(g_app->recheck, margin, button_y, scale(120), button_h, TRUE);
+    MoveWindow(g_app->open_folder, margin + scale(128), button_y, scale(120), button_h, TRUE);
+    MoveWindow(g_app->close, width - margin - scale(104), button_y, scale(104), button_h, TRUE);
+    MoveWindow(g_app->install, width - margin - scale(104) - scale(10) - scale(128), button_y, scale(128), button_h, TRUE);
 
-    const int first = scale(215), last = scale(230);
-    const int middle = std::max(scale(120), inner - first - last - GetSystemMetricsForDpi(SM_CXVSCROLL, g_app->dpi) - scale(4));
+    const int log_h = scale(88);
+    g_app->log_card = {margin, button_y - scale(16) - log_h, width - margin, button_y - scale(16)};
+    MoveWindow(g_app->log, g_app->log_card.left + scale(12), g_app->log_card.top + scale(8), g_app->log_card.right - g_app->log_card.left - scale(14),
+               log_h - scale(14), TRUE);
+    const int status_h = scale(22), status_y = g_app->log_card.top - scale(10) - status_h;
+    MoveWindow(g_app->status, margin, status_y, width - 2 * margin, status_h, TRUE);
+    const int progress_h = scale(8), progress_y = status_y - scale(8) - progress_h;
+    MoveWindow(g_app->progress, margin, progress_y, width - 2 * margin, progress_h, TRUE);
+    const int license_h = scale(34), license_y = progress_y - scale(14) - license_h;
+    MoveWindow(g_app->license, margin, license_y, width - 2 * margin, license_h, TRUE);
+
+    const int source_h = scale(32), source_y = license_y - scale(12) - source_h;
+    const int check_w = scale(206), browse_w = scale(104);
+    MoveWindow(g_app->source_check, margin, source_y + (source_h - scale(22)) / 2, check_w, scale(22), TRUE);
+    g_app->source_frame = {margin + check_w + scale(8), source_y, width - margin - browse_w - scale(10), source_y + source_h};
+    TEXTMETRICW metrics{};
+    HDC dc = GetDC(g_app->hwnd);
+    HGDIOBJ old = SelectObject(dc, g_app->font);
+    GetTextMetricsW(dc, &metrics);
+    SelectObject(dc, old);
+    ReleaseDC(g_app->hwnd, dc);
+    const int edit_h = metrics.tmHeight + scale(2);
+    MoveWindow(g_app->source_edit, g_app->source_frame.left + scale(10), source_y + (source_h - edit_h) / 2,
+               g_app->source_frame.right - g_app->source_frame.left - scale(20), edit_h, TRUE);
+    MoveWindow(g_app->browse, width - margin - browse_w, source_y, browse_w, source_h, TRUE);
+
+    g_app->caption_h = scale(30);
+    g_app->list_card = {margin, header_h + scale(18), width - margin, std::max(header_h + scale(160), source_y - scale(18))};
+    const RECT& card = g_app->list_card;
+    MoveWindow(g_app->list, card.left + 1, card.top + g_app->caption_h, card.right - card.left - 2, card.bottom - card.top - g_app->caption_h - scale(6), TRUE);
+    const int inner = card.right - card.left - 2;
+    const int first = scale(230), last = scale(250);
+    const int middle = std::max(scale(120), inner - first - last - GetSystemMetricsForDpi(SM_CXVSCROLL, g_app->dpi));
     ListView_SetColumnWidth(g_app->list, 0, first);
     ListView_SetColumnWidth(g_app->list, 1, middle);
     ListView_SetColumnWidth(g_app->list, 2, last);
+    InvalidateRect(g_app->hwnd, nullptr, FALSE);
+}
+
+void paint(HDC target) {
+    const style::Palette& p = style::palette();
+    RECT client;
+    GetClientRect(g_app->hwnd, &client);
+    HDC dc = CreateCompatibleDC(target);
+    HBITMAP bitmap = CreateCompatibleBitmap(target, std::max(1L, client.right), std::max(1L, client.bottom));
+    HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
+    FillRect(dc, &client, g_app->body);
+
+    // The header: the icon, the title and what Setup does, over indigo, with the Crystal Star strip under it.
+    RECT band = g_app->header;
+    band.bottom = g_app->strip.top;
+    style::fill_gradient(dc, band, p.header_top, p.header_bottom);
+    style::star_strip(dc, g_app->strip);
+    const int margin = scale(24), icon = scale(56);
+    if (g_app->icon) DrawIconEx(dc, margin, (band.bottom - icon) / 2, g_app->icon, icon, icon, 0, nullptr, DI_NORMAL);
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ old_font = SelectObject(dc, g_app->title);
+    TEXTMETRICW title_metrics{};
+    GetTextMetricsW(dc, &title_metrics);
+    const int text_x = margin + icon + scale(18);
+    RECT title{text_x, scale(16), client.right - margin, scale(16) + title_metrics.tmHeight};
+    SetTextColor(dc, p.header_text);
+    DrawTextW(dc, kTitle, -1, &title, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, g_app->subtitle);
+    RECT subtitle{text_x, title.bottom + scale(2), client.right - margin, band.bottom - scale(6)};
+    SetTextColor(dc, p.header_subtext);
+    DrawTextW(dc, kSubtitle, -1, &subtitle, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    // The list's card, with the column captions above the rows.
+    const RECT& card = g_app->list_card;
+    style::rounded(dc, card, scale(8), p.card, p.card_edge, 1.0f);
+    SelectObject(dc, g_app->caption);
+    SetTextColor(dc, p.muted);
+    SetTextCharacterExtra(dc, scale(1));
+    const wchar_t* captions[] = {L"NEEDED", L"FOUND ON THIS PC", L"WHAT SETUP DOES"};
+    int x = card.left + 1;
+    for (int column = 0; column < 3; ++column) {
+        RECT caption{x + scale(column == 0 ? 10 : 6), card.top, x + ListView_GetColumnWidth(g_app->list, column), card.top + g_app->caption_h};
+        DrawTextW(dc, captions[column], -1, &caption, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        x += ListView_GetColumnWidth(g_app->list, column);
+    }
+    SetTextCharacterExtra(dc, 0);
+    RECT rule{card.left + 1, card.top + g_app->caption_h - 1, card.right - 1, card.top + g_app->caption_h};
+    SetDCBrushColor(dc, p.separator);
+    FillRect(dc, &rule, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+    // The source folder's field and the log's card.
+    const bool editable = IsWindowEnabled(g_app->source_edit);
+    style::rounded(dc, g_app->source_frame, scale(6), editable ? p.field : p.field_disabled, editable ? p.field_edge : p.separator, 1.0f);
+    style::rounded(dc, g_app->log_card, scale(8), p.log, p.card_edge, 1.0f);
+
+    SelectObject(dc, old_font);
+    BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
+// Buttons light up under the mouse; their face is drawn whole in WM_DRAWITEM, so they never erase.
+LRESULT CALLBACK button_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR) {
+    switch (message) {
+    case WM_MOUSEMOVE:
+        if (g_app->hot != hwnd) {
+            if (g_app->hot) InvalidateRect(g_app->hot, nullptr, FALSE);
+            g_app->hot = hwnd;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (g_app->hot == hwnd) {
+            g_app->hot = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_ERASEBKGND: return 1;
+    case WM_NCDESTROY: RemoveWindowSubclass(hwnd, button_proc, 1); break;
+    default: break;
+    }
+    return DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
 // ---- the list
@@ -193,10 +389,16 @@ void update_buttons() {
     EnableWindow(g_app->browse, idle && source_wanted());
     ShowWindow(g_app->open_folder, is_checkout(source_dir()) ? SW_SHOW : SW_HIDE);
     set_text(g_app->source_check, is_checkout(source_dir()) ? L"Update the source code in:" : L"Get the source code into:");
+    // The field's frame is painted by the window, and follows whether the folder can be edited.
+    InvalidateRect(g_app->hwnd, &g_app->source_frame, FALSE);
 }
 
-std::wstring idle_status() {
-    if (!g_app->outcome.empty()) return g_app->outcome;
+std::wstring idle_status(Tone& tone) {
+    tone = Tone::Neutral;
+    if (!g_app->outcome.empty()) {
+        tone = g_app->outcome_ok ? Tone::Good : Tone::Bad;
+        return g_app->outcome;
+    }
     if (!g_app->have_report) return L"";
     size_t to_do = 0, problems = 0;
     for (const Check& check : g_app->report.checks) {
@@ -204,14 +406,33 @@ std::wstring idle_status() {
         if (check.state == State::Problem) ++problems;
     }
     if (to_do == 0 && problems == 0) {
+        tone = Tone::Good;
         if (is_checkout(source_dir())) return L"Everything Paper Mache needs to build is installed. Run Install.cmd in the source folder.";
         return source_wanted() ? L"Every tool Paper Mache needs to build is installed. Choose Install to get the source code."
                                : L"Every tool Paper Mache needs to build is installed.";
     }
     std::wstring text;
     if (to_do) text = std::to_wstring(to_do) + (to_do == 1 ? L" tool needs" : L" tools need") + L" installing or fixing: choose Install.";
-    if (problems) text += (text.empty() ? L"" : L" ") + std::wstring(L"Rows in red need your attention. Select one for details.");
+    if (problems) {
+        text += (text.empty() ? L"" : L" ") + std::wstring(L"Rows in red need your attention. Select one for details.");
+        tone = Tone::Bad;
+    }
     return text;
+}
+
+void show_idle_status() {
+    Tone tone;
+    const std::wstring text = idle_status(tone);
+    set_status(text, tone);
+}
+
+std::wstring action_text(const Check& check) { return check.action.empty() && check.state == State::Ready ? L"Ready" : check.action; }
+
+style::Tone action_tone(const Check& check) {
+    if (check.state == State::Problem) return style::Tone::Problem;
+    if (check.state == State::Warning) return style::Tone::Warning;
+    if (check.fix != Fix::None) return style::Tone::Action;
+    return style::Tone::Ready;
 }
 
 // The disk row follows the selected tools and the source folder.
@@ -221,7 +442,7 @@ void refresh_disk_row() {
         Check& disk = g_app->report.checks[static_cast<size_t>(i)];
         if (disk.key != L"disk") continue;
         ListView_SetItemText(g_app->list, i, 1, disk.found.data());
-        std::wstring action = disk.action.empty() ? L"Ready" : disk.action;
+        std::wstring action = action_text(disk);
         ListView_SetItemText(g_app->list, i, 2, action.data());
     }
 }
@@ -237,14 +458,76 @@ void populate() {
         item.pszText = const_cast<wchar_t*>(check.name.c_str());
         ListView_InsertItem(g_app->list, &item);
         ListView_SetItemText(g_app->list, i, 1, const_cast<wchar_t*>(check.found.c_str()));
-        std::wstring action = check.action.empty() && check.state == State::Ready ? L"Ready" : check.action;
+        std::wstring action = action_text(check);
         ListView_SetItemText(g_app->list, i, 2, action.data());
         ListView_SetItemState(g_app->list, i, INDEXTOSTATEIMAGEMASK(check.fix != Fix::None ? 2 : 0), LVIS_STATEIMAGEMASK);
     }
     g_app->populating = false;
     update_license();
     update_buttons();
-    set_text(g_app->status, idle_status());
+    show_idle_status();
+}
+
+LRESULT draw_list(NMLVCUSTOMDRAW* draw) {
+    const style::Palette& p = style::palette();
+    const int row = static_cast<int>(draw->nmcd.dwItemSpec);
+    switch (draw->nmcd.dwDrawStage) {
+    case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+    case CDDS_ITEMPREPAINT: {
+        // The selection is drawn here in the palette's colour, so the list's own (blue) highlight is turned off for the row.
+        const bool selected = ListView_GetItemState(g_app->list, row, LVIS_SELECTED) & LVIS_SELECTED;
+        g_app->row_back = selected ? p.selection : p.card;
+        draw->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS);
+        SetDCBrushColor(draw->nmcd.hdc, g_app->row_back);
+        FillRect(draw->nmcd.hdc, &draw->nmcd.rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        draw->clrTextBk = g_app->row_back;
+        draw->clrText = p.text;
+        return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+    }
+    case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+        draw->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS);
+        draw->clrTextBk = g_app->row_back;
+        draw->clrText = draw->iSubItem == 1 ? p.muted : p.text;
+        // The list would wrap a long finding onto a second line in rows this tall: one line, cut short with an ellipsis (the status line has the rest).
+        if (draw->iSubItem == 1 && row >= 0 && row < static_cast<int>(g_app->report.checks.size())) {
+            RECT cell;
+            ListView_GetSubItemRect(g_app->list, row, 1, LVIR_BOUNDS, &cell);
+            SetDCBrushColor(draw->nmcd.hdc, g_app->row_back);
+            FillRect(draw->nmcd.hdc, &cell, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            InflateRect(&cell, -scale(6), 0);
+            HGDIOBJ old = SelectObject(draw->nmcd.hdc, g_app->font);
+            SetBkMode(draw->nmcd.hdc, TRANSPARENT);
+            SetTextColor(draw->nmcd.hdc, p.muted);
+            DrawTextW(draw->nmcd.hdc, g_app->report.checks[static_cast<size_t>(row)].found.c_str(), -1, &cell,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(draw->nmcd.hdc, old);
+            return CDRF_SKIPDEFAULT;
+        }
+        if (draw->iSubItem == 2 && row >= 0 && row < static_cast<int>(g_app->report.checks.size())) {
+            const Check& check = g_app->report.checks[static_cast<size_t>(row)];
+            RECT cell;
+            ListView_GetSubItemRect(g_app->list, row, 2, LVIR_BOUNDS, &cell);
+            SetDCBrushColor(draw->nmcd.hdc, g_app->row_back);
+            FillRect(draw->nmcd.hdc, &cell, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            style::pill(draw->nmcd.hdc, cell, action_text(check), action_tone(check), g_app->bold, scale(24), scale(10), scale(6));
+            return CDRF_SKIPDEFAULT;
+        }
+        SelectObject(draw->nmcd.hdc, draw->iSubItem == 0 ? g_app->bold : g_app->font);
+        return CDRF_NEWFONT;
+    }
+    case CDDS_ITEMPOSTPAINT: {
+        if (row + 1 < ListView_GetItemCount(g_app->list)) {
+            RECT line = draw->nmcd.rc;
+            line.left += scale(10);
+            line.right -= scale(10);
+            line.top = line.bottom - 1;
+            SetDCBrushColor(draw->nmcd.hdc, p.separator);
+            FillRect(draw->nmcd.hdc, &line, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        }
+        return CDRF_DODEFAULT;
+    }
+    default: return CDRF_DODEFAULT;
+    }
 }
 
 // ---- work
@@ -254,34 +537,36 @@ void start_detection() {
     g_app->have_report = false;
     update_buttons();
     set_progress(-1);
-    set_text(g_app->status, L"Checking this PC...");
+    set_status(L"Checking this PC...");
     const std::wstring dir = source_dir();
     std::vector<std::wstring> pretend = g_app->options.pretend;
     g_app->worker = std::thread([dir, pretend] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         auto report = std::make_unique<Report>(detect(dir));
+        bool changed = false;
         for (const std::wstring& key : pretend) {
             Check* check = report->find(key);
             const Pin* pin = find_pin(key);
             if (!check) continue;
+            changed = true;
             if (pin) {
                 check->state = State::Missing;
                 check->found = L"Not installed";
                 check->fix = Fix::Install;
                 check->download = pin->download_size;
                 check->disk = pin->disk_size;
-                check->action = key == L"vs" ? L"Install Build Tools 2026 (about " + format_bytes(pin->download_size) + L")"
+                check->action = key == L"vs" ? L"Install Build Tools (about " + format_bytes(pin->download_size) + L")"
                                              : L"Install " + std::wstring(pin->version) + L" (" + format_bytes(pin->download_size) + L")";
             } else {
-                check->state = State::Problem;
-                check->action = L"(shown as a problem for a screenshot)";
+                check->state = key == L"disk" ? State::Warning : State::Problem;
+                check->action = key == L"disk" ? L"Free up space" : L"Update the graphics driver";
             }
         }
-        if (!pretend.empty()) {
+        if (changed) {
             std::vector<std::wstring> keys;
             for (const Check& check : report->checks)
                 if (check.fix != Fix::None) keys.push_back(check.key);
-            update_disk_check(*report, dir, keys);
+            if (std::find(pretend.begin(), pretend.end(), L"disk") == pretend.end()) update_disk_check(*report, dir, keys);
         }
         PostMessageW(g_app->hwnd, kDetected, 0, reinterpret_cast<LPARAM>(report.release()));
         CoUninitialize();
@@ -297,12 +582,12 @@ void start_install() {
     if (plan.get_source) {
         const bool absolute = plan.source_dir.size() >= 3 && plan.source_dir[1] == L':' && (plan.source_dir[2] == L'\\' || plan.source_dir[2] == L'/');
         if (!absolute) {
-            MessageBoxW(g_app->hwnd, L"Choose a full folder path for the source code, such as C:\\switchTTYD-recompilation.", L"Paper Mache Setup", MB_ICONWARNING);
+            MessageBoxW(g_app->hwnd, L"Choose a full folder path for the source code, such as C:\\switchTTYD-recompilation.", kTitle, MB_ICONWARNING);
             return;
         }
         if (directory_exists(plan.source_dir) && !directory_empty(plan.source_dir) && !is_checkout(plan.source_dir)) {
-            MessageBoxW(g_app->hwnd, (L"\"" + plan.source_dir + L"\" already holds other files. Choose an empty or new folder for the source code.").c_str(),
-                        L"Paper Mache Setup", MB_ICONWARNING);
+            MessageBoxW(g_app->hwnd, (L"\"" + plan.source_dir + L"\" already holds other files. Choose an empty or new folder for the source code.").c_str(), kTitle,
+                        MB_ICONWARNING);
             return;
         }
     }
@@ -369,7 +654,11 @@ bool save_png(HWND hwnd, const std::wstring& path) {
     GetWindowRect(hwnd, &rect);
     const int width = rect.right - rect.left, height = rect.bottom - rect.top;
     BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
     HDC screen = GetDC(nullptr);
     HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
@@ -403,6 +692,35 @@ bool save_png(HWND hwnd, const std::wstring& path) {
     return ok;
 }
 
+bool pretending(const wchar_t* key) { return std::find(g_app->options.pretend.begin(), g_app->options.pretend.end(), key) != g_app->options.pretend.end(); }
+
+// --pretend select, busy, marquee, done and failed show those states for a screenshot.
+void pretend_states() {
+    if (pretending(L"select")) ListView_SetItemState(g_app->list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    if (pretending(L"busy") || pretending(L"marquee")) {
+        g_app->busy = App::Busy::Installing;
+        update_buttons();
+        append_log(L"Downloading Git 2.56.1.2 from https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe");
+        append_log(L"  Checked: SHA-256 4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f.");
+        append_log(L"Downloading Clang/LLVM 23.1.7 from https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-win64.msi");
+        if (pretending(L"busy")) {
+            set_progress(420);
+            set_status(L"Downloading Clang/LLVM (256 MB of 610 MB)");
+        } else {
+            set_progress(-1);
+            g_app->marquee = scale(260);
+            set_status(L"Installing Visual Studio 2026 Build Tools: its own window shows progress, and this can take 10 to 30 minutes");
+        }
+    }
+    if (pretending(L"done") || pretending(L"failed")) {
+        g_app->outcome_ok = pretending(L"done");
+        g_app->outcome = g_app->outcome_ok ? L"Done. Every tool Paper Mache needs to build is installed."
+                                           : L"Something did not install. The log says what; run Setup again to retry.";
+        set_progress(g_app->outcome_ok ? 1000 : 0);
+        show_idle_status();
+    }
+}
+
 // ---- the window procedure
 
 HWND child(const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD ex = 0) {
@@ -410,35 +728,32 @@ HWND child(const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD e
                            GetModuleHandleW(nullptr), nullptr);
 }
 
+HWND push_button(const wchar_t* text, int id) {
+    HWND button = child(L"BUTTON", text, WS_TABSTOP | BS_OWNERDRAW, id);
+    SetWindowSubclass(button, button_proc, 1, 0);
+    return button;
+}
+
 void create_controls() {
-    g_app->title = child(L"STATIC", L"Paper Mache Setup", SS_LEFT | SS_NOPREFIX, 0);
-    g_app->subtitle = child(L"STATIC",
-                            L"Installs the tools that build Paper Mache, an unofficial recompilation of Paper Mario: The Thousand-Year Door, from your own copy of the "
-                            L"game. It downloads no game files: you supply the game, its update and your keys.",
-                            SS_LEFT | SS_NOPREFIX, 0);
-    g_app->list = child(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, kList);
-    ListView_SetExtendedListViewStyle(g_app->list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-    SetWindowTheme(g_app->list, L"Explorer", nullptr);
-    const wchar_t* headings[] = {L"Needed", L"Found on this PC", L"What Setup does"};
+    g_app->list = child(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, kList);
+    ListView_SetExtendedListViewStyle(g_app->list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     for (int i = 0; i < 3; ++i) {
         LVCOLUMNW column{};
-        column.mask = LVCF_TEXT | LVCF_WIDTH;
-        column.pszText = const_cast<wchar_t*>(headings[i]);
+        column.mask = LVCF_WIDTH;
         column.cx = 100;
         ListView_InsertColumn(g_app->list, i, &column);
     }
     g_app->source_check = child(L"BUTTON", L"Get the source code into:", WS_TABSTOP | BS_AUTOCHECKBOX, kSourceCheck);
-    g_app->source_edit = child(L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, kSourceEdit);
-    g_app->browse = child(L"BUTTON", L"Browse...", WS_TABSTOP | BS_PUSHBUTTON, kBrowse);
+    g_app->source_edit = child(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kSourceEdit);
+    g_app->browse = push_button(L"Browse...", kBrowse);
     g_app->license = child(WC_LINK, L"", WS_TABSTOP, kLicense);
-    g_app->progress = child(PROGRESS_CLASSW, L"", 0, kProgressBar);
-    SendMessageW(g_app->progress, PBM_SETRANGE32, 0, 1000);
-    g_app->status = child(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, kStatus);
-    g_app->log = child(L"EDIT", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, kLogBox);
-    g_app->recheck = child(L"BUTTON", L"Check again", WS_TABSTOP | BS_PUSHBUTTON, kRecheck);
-    g_app->open_folder = child(L"BUTTON", L"Open folder", WS_TABSTOP | BS_PUSHBUTTON, kOpenFolder);
-    g_app->install = child(L"BUTTON", L"Install", WS_TABSTOP | BS_DEFPUSHBUTTON, kInstall);
-    g_app->close = child(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, kClose);
+    g_app->progress = child(L"STATIC", L"", SS_OWNERDRAW, kProgressBar);
+    g_app->status = child(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS | SS_CENTERIMAGE, kStatus);
+    g_app->log = child(L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, kLogBox);
+    g_app->recheck = push_button(L"Check again", kRecheck);
+    g_app->open_folder = push_button(L"Open folder", kOpenFolder);
+    g_app->install = push_button(L"Install", kInstall);
+    g_app->close = push_button(L"Close", kClose);
 
     const std::wstring dir = default_source_dir();
     set_text(g_app->source_edit, dir);
@@ -447,14 +762,14 @@ void create_controls() {
 }
 
 void request_close() {
-    if (g_app->busy == App::Busy::Installing) {
+    if (g_app->busy == App::Busy::Installing && g_app->options.pretend.empty()) {
         if (MessageBoxW(g_app->hwnd,
-                        L"Stop Setup?\n\nA download or the source checkout stops now. An installer that has already started finishes first, in its own time.",
-                        L"Paper Mache Setup", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                        L"Stop Setup?\n\nA download or the source checkout stops now. An installer that has already started finishes first, in its own time.", kTitle,
+                        MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
             return;
         g_app->cancel = true;
         g_app->close_when_idle = true;
-        set_text(g_app->status, L"Stopping...");
+        set_status(L"Stopping...");
         return;
     }
     if (g_app->busy == App::Busy::Detecting) {
@@ -488,43 +803,30 @@ LRESULT on_notify(NMHDR* header) {
         }
         if ((change->uNewState & LVIS_SELECTED) && !(change->uOldState & LVIS_SELECTED) && g_app->busy == App::Busy::None) {
             const Check& check = g_app->report.checks[static_cast<size_t>(change->iItem)];
-            set_text(g_app->status, check.name + L": " + check.detail);
+            set_status(check.name + L": " + check.detail);
         }
         return 0;
     }
-    if (header->code == NM_CUSTOMDRAW) {
-        auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(header);
-        switch (draw->nmcd.dwDrawStage) {
-        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
-        case CDDS_ITEMPREPAINT: return CDRF_NOTIFYSUBITEMDRAW;
-        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
-            const size_t row = draw->nmcd.dwItemSpec;
-            draw->clrText = GetSysColor(COLOR_WINDOWTEXT);
-            if (draw->iSubItem == 2 && row < g_app->report.checks.size()) {
-                const Check& check = g_app->report.checks[row];
-                if (check.state == State::Problem) draw->clrText = RGB(176, 0, 0);
-                else if (check.state == State::Warning) draw->clrText = RGB(156, 88, 0);
-                else if (check.state == State::Ready && check.fix == Fix::None) draw->clrText = RGB(0, 112, 40);
-            }
-            return CDRF_NEWFONT;
-        }
-        default: return CDRF_DODEFAULT;
-        }
-    }
+    if (header->code == NM_CUSTOMDRAW) return draw_list(reinterpret_cast<NMLVCUSTOMDRAW*>(header));
     return 0;
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    const style::Palette& p = style::palette();
     switch (message) {
     case WM_CREATE: {
         g_app->hwnd = hwnd;
         g_app->dpi = GetDpiForWindow(hwnd);
         create_controls();
         make_fonts();
-        // 800 x 640 at 100%, centred on the monitor's work area.
-        RECT rect{0, 0, scale(800), scale(640)};
+        make_brushes();
+        style_list();
+        style_title_bar();
+        // 820 x 724 at 100%, centred on the monitor's work area.
+        RECT rect{0, 0, scale(820), scale(724)};
         AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0, g_app->dpi);
-        MONITORINFO monitor{sizeof monitor};
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof monitor;
         GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &monitor);
         const int w = rect.right - rect.left, h = rect.bottom - rect.top;
         SetWindowPos(hwnd, nullptr, (monitor.rcWork.left + monitor.rcWork.right - w) / 2, (monitor.rcWork.top + monitor.rcWork.bottom - h) / 2, w, h,
@@ -537,22 +839,64 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_GETMINMAXINFO: {
         if (!g_app->hwnd) break;
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-        info->ptMinTrackSize = {scale(660), scale(560)};
+        info->ptMinTrackSize = {scale(720), scale(660)};
         return 0;
     }
     case WM_DPICHANGED: {
         g_app->dpi = HIWORD(wparam);
         make_fonts();
+        style_list();
         const auto* suggested = reinterpret_cast<RECT*>(lparam);
         SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
         layout();
         return 0;
     }
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case WM_THEMECHANGED: restyle(); break;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        paint(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        const auto* item = reinterpret_cast<DRAWITEMSTRUCT*>(lparam);
+        if (item->CtlID == kProgressBar) {
+            style::progress(item->hDC, item->rcItem, g_app->progress_permille, g_app->marquee, p.body);
+        } else {
+            style::button(*item, item->CtlID == kInstall ? style::ButtonKind::Primary : style::ButtonKind::Secondary, item->hwndItem == g_app->hot, g_app->bold,
+                          scale(6), p.body);
+        }
+        return TRUE;
+    }
     case WM_CTLCOLORSTATIC: {
         HDC dc = reinterpret_cast<HDC>(wparam);
+        const HWND control = reinterpret_cast<HWND>(lparam);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetSysColor(reinterpret_cast<HWND>(lparam) == g_app->subtitle ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT));
-        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        if (control == g_app->log) {
+            SetTextColor(dc, p.muted);
+            SetBkColor(dc, p.log);
+            return reinterpret_cast<LRESULT>(g_app->log_brush);
+        }
+        if (control == g_app->source_edit) {  // disabled
+            SetTextColor(dc, p.disabled_text);
+            SetBkColor(dc, p.field_disabled);
+            return reinterpret_cast<LRESULT>(g_app->field_disabled);
+        }
+        COLORREF text = p.text;
+        if (control == g_app->status) text = g_app->status_tone == Tone::Good ? p.ready_text : g_app->status_tone == Tone::Bad ? p.problem_text : p.text;
+        SetTextColor(dc, text);
+        SetBkColor(dc, p.body);
+        return reinterpret_cast<LRESULT>(g_app->body);
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = reinterpret_cast<HDC>(wparam);
+        SetTextColor(dc, p.text);
+        SetBkColor(dc, p.field);
+        return reinterpret_cast<LRESULT>(g_app->field);
     }
     case WM_NOTIFY: return on_notify(reinterpret_cast<NMHDR*>(lparam));
     case WM_COMMAND:
@@ -569,13 +913,13 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         case kOpenFolder: ShellExecuteW(hwnd, L"open", source_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); return 0;
         case kSourceCheck:
             update_buttons();
-            if (g_app->busy == App::Busy::None) set_text(g_app->status, idle_status());
+            if (g_app->busy == App::Busy::None) show_idle_status();
             return 0;
         case kSourceEdit:
             if (HIWORD(wparam) == EN_CHANGE && g_app->have_report && g_app->busy == App::Busy::None) {
                 refresh_disk_row();
                 update_buttons();
-                set_text(g_app->status, idle_status());
+                show_idle_status();
             }
             return 0;
         default: break;
@@ -589,8 +933,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         g_app->busy = App::Busy::None;
         set_progress(!g_app->outcome.empty() && g_app->outcome_ok ? 1000 : 0);
         populate();
-        if (g_app->close_when_idle) DestroyWindow(hwnd);
-        else if (!g_app->options.screenshot.empty()) SetTimer(hwnd, kScreenshot, 400, nullptr);
+        if (g_app->close_when_idle) {
+            DestroyWindow(hwnd);
+        } else if (!g_app->options.screenshot.empty()) {
+            pretend_states();
+            SetTimer(hwnd, kScreenshotTimer, 400, nullptr);
+        }
         return 0;
     }
     case kLog: {
@@ -601,7 +949,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case kProgress: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lparam));
         set_progress(static_cast<int>(static_cast<INT_PTR>(wparam)));
-        if (!g_app->close_when_idle) set_text(g_app->status, *text);
+        if (!g_app->close_when_idle) set_status(*text);
         return 0;
     }
     case kFinished: {
@@ -614,7 +962,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             return 0;
         }
         if (outcome->ok && outcome->restart_needed)
-            MessageBoxW(hwnd, L"An installer asked for Windows to restart. Restart before you run Install.cmd.", L"Paper Mache Setup", MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"An installer asked for Windows to restart. Restart before you run Install.cmd.", kTitle, MB_ICONINFORMATION);
         // Check again, so the rows show what is there now; the summary stays in the status line.
         start_detection();
         g_app->outcome = outcome->summary;
@@ -622,8 +970,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         return 0;
     }
     case WM_TIMER:
-        if (wparam == kScreenshot) {
-            KillTimer(hwnd, kScreenshot);
+        if (wparam == kMarqueeTimer) {
+            g_app->marquee += scale(5);
+            InvalidateRect(g_app->progress, nullptr, FALSE);
+        } else if (wparam == kScreenshotTimer) {
+            KillTimer(hwnd, kScreenshotTimer);
+            KillTimer(hwnd, kMarqueeTimer);
             if (!save_png(hwnd, g_app->options.screenshot)) g_app->exit_code = 3;
             DestroyWindow(hwnd);
         }
@@ -644,22 +996,23 @@ int run_window(const WindowOptions& options) {
     App app;
     app.options = options;
     g_app = &app;
-    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_LINK_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_LINK_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    style::start();
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
-    WNDCLASSEXW cls{sizeof cls};
+    WNDCLASSEXW cls{};
+    cls.cbSize = sizeof cls;
     cls.lpfnWndProc = window_proc;
     cls.hInstance = instance;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    cls.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     cls.lpszClassName = L"PaperMacheSetup";
     cls.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
     cls.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
     RegisterClassExW(&cls);
-    HWND hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, cls.lpszClassName, L"Paper Mache Setup", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 640,
-                                nullptr, nullptr, instance, nullptr);
+    HWND hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, cls.lpszClassName, kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 820, 680, nullptr,
+                                nullptr, instance, nullptr);
     if (!hwnd) return 3;
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
@@ -672,9 +1025,13 @@ int run_window(const WindowOptions& options) {
         DispatchMessageW(&message);
     }
     if (message.message == WM_QUIT) code = static_cast<int>(message.wParam);
-    if (app.font) DeleteObject(app.font);
-    if (app.title_font) DeleteObject(app.title_font);
+    for (HFONT font : {app.font, app.bold, app.caption, app.title, app.subtitle, app.mono})
+        if (font) DeleteObject(font);
+    for (HBRUSH brush : {app.body, app.field, app.field_disabled, app.log_brush})
+        if (brush) DeleteObject(brush);
+    if (app.icon) DestroyIcon(app.icon);
     g_app = nullptr;
+    style::stop();
     CoUninitialize();
     return code;
 }
