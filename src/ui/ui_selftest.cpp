@@ -255,6 +255,57 @@ int ui_selftest(JsonWriter& result) {
         io.AddMousePosEvent(20, 400);
         frame();
     }
+    {  // Game files: each folder row shows the folder ttyd reads as a full path (the dialog starts there) and choosing one asks the host for the folder dialog, once. The answer is
+       // saved relative to ttyd's folder when inside it, the game files folder's own Keys folder as empty (the keys then follow the game files), a cancel changes nothing.
+        auto press = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true);
+            frame();
+            io.AddKeyEvent(key, false);
+            frame();
+            frame();
+        };
+#ifdef _WIN32
+        const fs::path root = "C:/ttyd-selftest";
+        const std::string elsewhere = "D:\\keys", elsewhere_saved = "D:/keys";
+#else
+        const fs::path root = "/ttyd-selftest";
+        const std::string elsewhere = "/keys", elsewhere_saved = "/keys";
+#endif
+        auto full = [&](const fs::path& p) {
+            fs::path normal = (root / p).lexically_normal();
+            return display(normal.make_preferred());
+        };
+        ui.set_install_root(root);
+        ui.open_page(0);
+        for (int i = 0; i < 3; ++i) frame();
+        std::string start;
+        const bool none_before = !ui.take_folder_request(start);
+        auto choose = [&](const std::string& answer) {  // Enter on the picked row, the request taken as the host takes it, then the dialog's answer
+            press(ImGuiKey_Enter);
+            std::string asked;
+            const bool requested = ui.take_folder_request(asked) && !ui.take_folder_request(start);
+            ui.deliver_folder(answer);
+            frame();
+            Settings now;
+            ui.take_changes(now);
+            return std::pair{requested ? asked : std::string("(no request)"), now.game};
+        };
+        const auto [game_start, game] = choose(full("Games/TTYD"));
+        press(ImGuiKey_DownArrow);
+        const auto [keys_start, keys] = choose(elsewhere);
+        const auto [keys_start_2, keys_following] = choose(full("Games/TTYD/Keys"));
+        const auto [keys_start_3, cancelled] = choose("");
+        const bool ok = none_before && game_start == full("Paper Mario The Thousand Year Door") && game.game_dir == "Games/TTYD" && keys_start == full("Games/TTYD/Keys") &&
+                        keys.keys_dir == elsewhere_saved && keys_start_2 == display(fs::path(elsewhere).make_preferred()) && keys_following.keys_dir.empty() &&
+                        keys_start_3 == full("Games/TTYD/Keys") && cancelled.game_dir == "Games/TTYD" && cancelled.keys_dir.empty();
+        check("Game files and Keys show full paths, open the folder dialog there once per choice, and save the answer relative to ttyd's folder (the game's own Keys folder as empty)", ok,
+              std::format("game files from {} saved as {}; keys from {} saved as {}, from {} saved as '{}'; after a cancel (from {}) '{}' and '{}'", game_start, game.game_dir, keys_start,
+                          keys.keys_dir, keys_start_2, keys_following.keys_dir, keys_start_3, cancelled.game_dir, cancelled.keys_dir));
+        ui.script_edit([&](Settings& s) { s.game = settings.game; });  // as it was, for the checks below
+        Settings unused;
+        ui.take_changes(unused);
+        ui.set_install_root({});
+    }
     {  // A frame rate change updates the restart button even on another page. Reverting the change restores the ordinary button.
         Settings started = settings;
         started.enhancements.original = false;

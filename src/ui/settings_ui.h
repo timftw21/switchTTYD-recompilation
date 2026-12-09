@@ -10,10 +10,13 @@
 // Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch, the frame rate, the text speed) and Advanced (the
 // gear tab: diagnostics, the file's notes, the live statistics and Restore all defaults). The restart button beside the page title shows when changes need a restart.
 //
-// Navigation: the mouse; the arrow keys or the D-pad move between settings, Left and Right change the picked one, Enter or A chooses (opens a list, edits a folder, starts a rebinding);
+// Navigation: the mouse; the arrow keys or the D-pad move between settings, Left and Right change the picked one, Enter or A chooses (opens a list, opens the folder dialog, starts a rebinding);
 // Q and E, Page Up and Page Down, or the shoulder buttons (L, R, ZL, ZR) change the page; Escape or B closes the window (on release, so the game never sees the press).
 //
 // Rebinding: choosing a binding's key asks the host for the next key, gamepad button or axis (the host's event loop, which sees SDL's names, answers with deliver_capture); Escape cancels.
+//
+// Folders (Game files, Keys): each box shows the folder ttyd reads, as a full path (a relative setting is relative to ttyd's folder; an empty Keys is the Keys folder inside the
+// game files folder). Choosing one asks the host for the system's folder dialog (take_folder_request, on the main thread); its answer comes back through deliver_folder.
 
 #include <atomic>
 #include <functional>
@@ -52,6 +55,13 @@ public:
     // True while a rebinding waits for a key or pad input: the host's event loop then hands the next one to deliver_capture instead of to the game.
     bool capturing() const { return capture_active_.load(std::memory_order_relaxed); }
     void deliver_capture(const std::string& source);  // "key:W", "pad:south", "axis:leftx-"; an empty string cancels
+    // The folders: what a relative folder setting is relative to (ttyd's folder; before the first draw). The main thread takes a choice's request (true once per choice, with the
+    // folder the dialog starts in) and opens the dialog; its answer arrives from any thread: the folder, or empty when cancelled or failed.
+    void set_install_root(const fs::path& root);
+    bool take_folder_request(std::string& start);
+    void deliver_folder(const std::string& folder);
+    // The scripted session: chooses the Game files folder or the Keys folder's row, as the player does (the host then opens the dialog). False while a dialog is open.
+    bool script_choose_folder(bool keys);
     // The scripted session (`ttyd --script`, a test aid): `edit` changes the working copy as a widget would and the change is taken like one; `script_capture` starts the rebinding
     // of the keyboard binding with `target` (the first one) as choosing its key does, so that the host's capture path and the UI's answer to it run for real. False when there is none.
     void script_edit(const std::function<void(Settings&)>& edit);
@@ -95,7 +105,10 @@ private:
     bool pick(const char* help, ImVec2 cursor_tip, bool small_cursor = false);  // small: an item beside another (a binding's key, its remove button)
     bool row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options);
     bool row_toggle(const char* id, const char* label, const char* help, bool& value);
-    void row_text(const char* id, const char* label, const char* help, std::string& value);
+    void row_folder(const char* id, const char* label, const char* help, bool keys);
+    std::string folder_path(bool keys) const;                               // the folder ttyd reads for the setting, as a full path for the screen
+    std::string folder_setting(const std::string& chosen, bool keys) const;  // what a chosen folder is saved as
+    void take_folder_answer();                                             // a dialog's answer into the working copy
     bool row_volume(const char* id, const char* label, const char* help, float& volume);
     bool row_button(const char* id, const char* label, const char* help, float width = 420.0f);
     void row_section(const char* label);
@@ -134,6 +147,11 @@ private:
     float slide_ = 0, slide_seconds_ = 0.5f, slide_y_ = 0;
     bool slide_moving_ = false;  // the last frame moved it: a slide that starts from rest does not count the time since the frame before
     bool controls_gamepad_ = false;  // the Controls page shows the gamepad's bindings (Keyboard and Gamepad at its top choose)
+    // the folder being chosen: 0 none, 1 Game files, 2 Keys; asked until the host takes the request, then waiting for its answer
+    fs::path install_root_;
+    int folder_row_ = 0;
+    bool folder_asked_ = false, folder_answered_ = false;
+    std::string folder_start_, folder_answer_;
     // the rebinding in progress
     std::atomic<bool> capture_active_{false};
     bool capture_gamepad_ = false;
@@ -149,9 +167,7 @@ private:
     bool was_open_ = false, focus_first_ = true, using_pad_ = false;
     bool idle_prev_ = true, close_armed_ = false;
     ImGuiID hover_focus_ = 0, hover_focus_next_ = 0;  // the item the mouse moved onto, which takes the focus in the next frame (pick)
-    ImGuiID editing_ = 0, refocus_ = 0, dragging_ = 0;
-    bool editing_started_ = false;
-    char edit_buffer_[1025] = {};
+    ImGuiID dragging_ = 0;
     int last_nav_source_ = -1;
     // this frame's look and what the rows found
     ImFont* f_ = nullptr;

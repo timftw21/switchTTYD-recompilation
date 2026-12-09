@@ -139,6 +139,10 @@ PlayHostImpl::PlayHostImpl(Settings settings, fs::path settings_path, u32 suppor
 }
 
 PlayHostImpl::~PlayHostImpl() {
+    {
+        std::lock_guard lock(folder_link_->lock);  // a folder dialog still open answers nobody
+        folder_link_->ui = nullptr;
+    }
     audio_set_output(nullptr, nullptr);
     display_.reset();  // stops its thread first
     audio_.reset();
@@ -215,6 +219,11 @@ void PlayHostImpl::graphics_ready() {
     std::string error;
     if (!display_->create({settings_.display.scaling, settings_.display.filter, settings_.display.vsync}, error)) fail("the window's picture: {}", error);
     ui_ = std::make_unique<SettingsUi>(settings_, supported_languages_, AudioOutput::playback_devices(), notes_);
+    ui_->set_install_root(install_root_);
+    {
+        std::lock_guard lock(folder_link_->lock);
+        folder_link_->ui = ui_.get();
+    }
     std::string font_error;
     std::vector<u8> font = load_game_ui_font(romfs_root_, font_error);  // the pause menus' typeface, for the settings window
     if (font.empty()) std::println(stderr, "play: the settings window uses ImGui's own font ({})", font_error);
@@ -348,6 +357,34 @@ void PlayHostImpl::update_controller() {
     controller_sent_ = true;
 }
 
+// The settings window's folder choice: SDL's dialog, modal over the window, starting at the folder the setting names now or, when that does not exist, the nearest folder
+// above it that does. The answer comes through a copy of the link, which the answer deletes.
+void PlayHostImpl::open_folder_dialog(const std::string& start) {
+    std::string location;
+    try {
+        std::error_code ec;
+        for (fs::path p = utf8_path(start); !p.empty(); p = p.parent_path()) {
+            if (fs::is_directory(p, ec)) {
+                location = display(p);
+                break;
+            }
+            if (p == p.parent_path()) break;
+        }
+    } catch (const std::exception&) {
+    }
+    auto* link = new std::shared_ptr<FolderLink>(folder_link_);
+    SDL_ShowOpenFolderDialog(&PlayHostImpl::folder_chosen, link, window_, location.empty() ? nullptr : location.c_str(), false);
+}
+
+void SDLCALL PlayHostImpl::folder_chosen(void* userdata, const char* const* list, int) {
+    const std::unique_ptr<std::shared_ptr<FolderLink>> link(static_cast<std::shared_ptr<FolderLink>*>(userdata));
+    std::string folder;  // empty: cancelled, or the dialog failed
+    if (!list) std::println(stderr, "play: the folder dialog failed: {}", SDL_GetError());
+    else if (list[0]) folder = list[0];
+    std::lock_guard lock((*link)->lock);
+    if ((*link)->ui) (*link)->ui->deliver_folder(folder);
+}
+
 void PlayHostImpl::send_rumble(NpadRumble rumble) {
     for (const auto& [id, pad] : pads_) {
         if (!SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)) continue;
@@ -449,6 +486,13 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
             ui_->ask_restart();
             return "the settings window asks to restart the game";
         }
+        if (words[1] == "folder" && words.size() >= 3 && (words[2] == "game" || words[2] == "keys"))
+            return ui_->script_choose_folder(words[2] == "keys") ? "the folder dialog for " + words[2] + " opens" : "a folder dialog is already open";
+    }
+    if (verb == "folder" && words.size() >= 2 && ui_) {
+        const std::string folder = words[1] == "cancel" ? std::string() : text.substr(text.find(words[1], verb.size()));  // the rest of the line: a path may have spaces
+        ui_->deliver_folder(folder);
+        return folder.empty() ? "the folder choice is cancelled" : "the folder chosen is " + folder;
     }
     if (verb == "restart") {
         if (restarts_before() > 0) return "skipped: this ttyd was itself restarted (a scripted session restarts once)";
@@ -592,6 +636,7 @@ bool PlayHostImpl::pump() {
     run_script();
     if (script_quit_) return false;
     if (ui_ && display_) display_->set_overlay_active(ui_->is_visible());  // drawn until it has slid off the screen
+    if (std::string start; ui_ && ui_->take_folder_request(start)) open_folder_dialog(start);  // a folder row was chosen: SDL's dialogs open on this thread
     Settings changed;
     if (ui_ && ui_->take_changes(changed)) apply_settings(changed);
     if (ui_ && ui_->take_restart()) restart_.store(true, std::memory_order_release);

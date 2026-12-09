@@ -45,12 +45,14 @@ public:
     //   set display.window <w>x<h>      set audio.volume <0 to 1>      ui open|close      ui page <0 to 6>      capture keyboard|gamepad <target>      mark <label>      note <text>      quit
     //   debug frame [deep] [<u>,<v>]   a frame capture (as F9; the probe at that fraction of the picture)      debug perf [<frames>]   a performance capture (as F10)
     //   ui restart   the settings window asks Restart the game? (as choosing Restart game)      restart   restarts at once (as answering yes); a restarted process skips it, so a session restarts once
+    //   ui folder game|keys   chooses the Game files or Keys row (the system's folder dialog opens)      folder <path>|cancel   answers the open choice as the dialog would
     // `set` edits the settings window's working copy and is taken and applied as a widget's edit is; `capture` starts the rebinding the Rebind button starts (the next key goes to it).
     // `mark` writes the display's and the audio's numbers since the last mark. Every step is logged to stderr and listed in the run's report. False with the reason for a bad file.
     bool set_script(const fs::path& path, std::string& error);
     // Where the debug captures go (data/local/debug).
     void set_debug_root(fs::path root) { debug_root_ = std::move(root); }
     void set_romfs_root(fs::path root) { romfs_root_ = std::move(root); }  // where the settings window finds the game's font
+    void set_install_root(fs::path root) { install_root_ = std::move(root); }  // ttyd's folder, absolute: what the settings' relative folders are relative to
 
     // PlayHost
     std::vector<std::string> instance_extensions() override;
@@ -82,6 +84,16 @@ private:
     void update_toasts();
     fs::path debug_root_ = "data/local/debug";
     fs::path romfs_root_ = "data/local/romfs";
+    fs::path install_root_;
+    // The settings window's folder dialog (SDL's, opened on this thread; it answers from any thread, maybe after the run has ended): its way back to the window, cleared before
+    // the window goes, so that a late answer goes nowhere.
+    struct FolderLink {
+        std::mutex lock;
+        SettingsUi* ui = nullptr;
+    };
+    std::shared_ptr<FolderLink> folder_link_ = std::make_shared<FolderLink>();
+    void open_folder_dialog(const std::string& start);
+    static void SDLCALL folder_chosen(void* userdata, const char* const* list, int filter);
     double script_probe_[2] = {-1, -1};  // a script's probe for its `debug frame` step
     std::string capture_note_;  // the last answer to a request (shown with the toasts for a few seconds)
     std::chrono::steady_clock::time_point capture_note_until_{}, last_toasts_{};

@@ -199,6 +199,11 @@ int main(int argc, char** argv) {
         PlayHostImpl host(settings, settings_path, control.supported_languages, notes);
         host.set_debug_root(paths.local / "debug");
         host.set_romfs_root(paths.local / "romfs");
+        {
+            std::error_code ec;
+            const fs::path absolute_root = root.empty() ? fs::current_path(ec) : fs::absolute(root, ec);  // the folders' relative settings resolve against it, as paths.game does above
+            host.set_install_root(ec ? root : absolute_root);
+        }
         std::string error;
         if (!host.init_window(error)) fail("the window: {}", error);
         if (options.frame_rate == kFrameRateMatchDisplay) {  // "Match display": the refresh rate of the display the window is on (the enhancement is off while the Original switch is on: that gives 30, not 0)

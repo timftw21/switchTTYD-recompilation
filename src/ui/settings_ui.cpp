@@ -221,6 +221,33 @@ bool SettingsUi::script_capture(const std::string& target, bool gamepad) {
     return false;
 }
 
+void SettingsUi::set_install_root(const fs::path& root) {
+    std::lock_guard lock(lock_);
+    install_root_ = root.lexically_normal();
+}
+
+bool SettingsUi::take_folder_request(std::string& start) {
+    std::lock_guard lock(lock_);
+    if (!std::exchange(folder_asked_, false)) return false;
+    start = folder_start_;
+    return true;
+}
+
+void SettingsUi::deliver_folder(const std::string& folder) {
+    std::lock_guard lock(lock_);
+    folder_answer_ = folder;
+    folder_answered_ = true;
+}
+
+bool SettingsUi::script_choose_folder(bool keys) {
+    std::lock_guard lock(lock_);
+    if (folder_row_ != 0) return false;
+    folder_row_ = keys ? 2 : 1;
+    folder_asked_ = true;
+    folder_start_ = folder_path(keys);
+    return true;
+}
+
 bool SettingsUi::take_changes(Settings& out) {
     std::lock_guard lock(lock_);
     out = working_;
@@ -405,66 +432,87 @@ bool SettingsUi::row_toggle(const char* id, const char* label, const char* help,
     return true;
 }
 
-void SettingsUi::row_text(const char* id, const char* label, const char* help, std::string& value) {
+// A folder setting: the folder's full path in the box (cut from the left when it is long, so the folder's own name shows) and a folder sign at its end. Choosing it opens the
+// system's folder dialog (the host's); until it answers, the box says so.
+void SettingsUi::row_folder(const char* id, const char* label, const char* help, bool keys) {
     const float s = s_;
     ImGui::PushID(id);
     const RowRects r = row_rects();
-    const ImGuiID me = ImGui::GetID("row");
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    bool picked = true;
-    if (editing_ == me) {
-        help_ = help;
-        cursor_ = true;
-        cursor_tip_ = ImVec2(r.pill_a.x - 4 * s, (r.pill_a.y + r.pill_b.y) * 0.5f);
-        cursor_small_ = false;
-        theme::pill(dl, r.pill_a, r.pill_b, pal_, s, true);
-        theme::value_box(dl, r.box_a, r.box_b, s, pal_.pick_edge);
-        push_font(kTextValue * s);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6 * s, (kBoxH * s - ImGui::GetFontSize()) * 0.5f - 3 * s));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_Text, kInk);
-        ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, theme::fade(pal_.pick, 0.5f));
-        ImGui::PushStyleColor(ImGuiCol_InputTextCursor, kInk);
-        ImGui::SetCursorScreenPos(ImVec2(r.box_a.x + 8 * s, r.box_a.y + 3 * s));
-        ImGui::SetNextItemWidth(r.box_b.x - r.box_a.x - 16 * s);
-        if (std::exchange(editing_started_, false)) ImGui::SetKeyboardFocusHere();
-        ImGui::InputText("##edit", edit_buffer_, sizeof edit_buffer_);
-        if (ImGui::IsItemDeactivated()) {
-            if (value != edit_buffer_) {
-                value = edit_buffer_;
-                mark_changed();
-            }
-            editing_ = 0;
-            refocus_ = me;
-        }
-        ImGui::PopStyleColor(4);
-        ImGui::PopStyleVar(2);
-        ImGui::PopFont();
-    } else {
-        ImGui::SetCursorScreenPos(r.pill_a);
-        if (!focus_here() && refocus_ == me) {
-            ImGui::SetKeyboardFocusHere();
-            refocus_ = 0;
-        }
-        const bool pressed = ImGui::InvisibleButton("row", ImVec2(r.box_b.x - r.pill_a.x, r.pill_b.y - r.pill_a.y), ImGuiButtonFlags_EnableNav);
-        picked = pick(help, ImVec2(r.pill_a.x - 4 * s, (r.pill_a.y + r.pill_b.y) * 0.5f));
-        if (pressed) {
-            editing_ = me;
-            editing_started_ = true;
-            std::snprintf(edit_buffer_, sizeof edit_buffer_, "%s", value.c_str());
-        }
-        theme::pill(dl, r.pill_a, r.pill_b, pal_, s, picked);
-        theme::value_box(dl, r.box_a, r.box_b, s, picked ? pal_.pick_edge : IM_COL32(170, 170, 178, 255));
-        float size = kTextValue * s;
-        const std::string shown = value.empty() ? std::string("(none)") : fit_text(f_, size, value, r.box_b.x - r.box_a.x - 28 * s, true);
-        const ImVec2 sz = theme::text_size(f_, size, shown);
-        theme::text(dl, f_, size, ImVec2(r.box_a.x + 14 * s, std::floor((r.box_a.y + r.box_b.y - sz.y) * 0.5f)), value.empty() ? IM_COL32(140, 140, 148, 255) : kInk, shown);
+    const bool waiting = folder_row_ == (keys ? 2 : 1);
+    ImGui::SetCursorScreenPos(r.pill_a);
+    focus_here();
+    const bool pressed = ImGui::InvisibleButton("row", ImVec2(r.box_b.x - r.pill_a.x, r.pill_b.y - r.pill_a.y), ImGuiButtonFlags_EnableNav);
+    const float cy = (r.pill_a.y + r.pill_b.y) * 0.5f;
+    const bool picked = pick(waiting ? "Pick the folder in the window that opened, or cancel it there." : help, ImVec2(r.pill_a.x - 4 * s, cy));
+    if (pressed && folder_row_ == 0) {
+        folder_row_ = keys ? 2 : 1;
+        folder_asked_ = true;
+        folder_start_ = folder_path(keys);
     }
-    theme::outlined_text_centred(dl, f_, kTextPill * s, ImVec2((r.pill_a.x + r.pill_b.x) * 0.5f, (r.pill_a.y + r.pill_b.y) * 0.5f), kWhite,
-                                 picked ? pal_.pick_outline : pal_.pill_outline, 2.2f * s, label);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    theme::pill(dl, r.pill_a, r.pill_b, pal_, s, picked);
+    theme::outlined_text_centred(dl, f_, kTextPill * s, ImVec2((r.pill_a.x + r.pill_b.x) * 0.5f, cy), kWhite, picked ? pal_.pick_outline : pal_.pill_outline, 2.2f * s, label);
+    const bool hot = picked || waiting;
+    theme::value_box(dl, r.box_a, r.box_b, s, hot ? pal_.pick_edge : IM_COL32(170, 170, 178, 255));
+    // the folder sign: a body with a tab on its top left
+    const float icon_w = 26 * s, icon_h = 18 * s;
+    const ImVec2 ia(r.box_b.x - 18 * s - icon_w, cy - icon_h * 0.5f + 2 * s), ib(r.box_b.x - 18 * s, cy + icon_h * 0.5f + 2 * s);
+    const ImU32 icon = theme::fade(hot ? pal_.pick_edge : IM_COL32(150, 150, 158, 255));
+    dl->AddRectFilled(ImVec2(ia.x, ia.y - 4 * s), ImVec2(ia.x + icon_w * 0.45f, ia.y + 3 * s), icon, 2.5f * s);
+    dl->AddRectFilled(ia, ib, icon, 3 * s);
+    float size = kTextValue * s;
+    const float left = r.box_a.x + 14 * s;
+    const std::string shown = waiting ? std::string("Choosing a folder...") : fit_text(f_, size, folder_path(keys), ia.x - 12 * s - left, true);
+    const ImVec2 sz = theme::text_size(f_, size, shown);
+    theme::text(dl, f_, size, ImVec2(left, std::floor(cy - sz.y * 0.5f)), waiting ? kWarn : kInk, shown);
     end_row(r);
     ImGui::PopID();
+}
+
+std::string SettingsUi::folder_path(bool keys) const {
+    try {
+        const fs::path game = install_root_ / utf8_path(working_.game.game_dir);
+        fs::path path = !keys ? game : working_.game.keys_dir.empty() ? game / "Keys" : install_root_ / utf8_path(working_.game.keys_dir);
+        path = path.lexically_normal();
+        return display(path.make_preferred());
+    } catch (const std::exception&) {  // not UTF-8: as it is written
+        return keys ? working_.game.keys_dir : working_.game.game_dir;
+    }
+}
+
+std::string SettingsUi::folder_setting(const std::string& chosen, bool keys) const {
+    auto generic = [](const fs::path& p) {
+        const std::u8string text = p.generic_u8string();
+        return std::string(text.begin(), text.end());
+    };
+    try {
+        const fs::path path = utf8_path(chosen).lexically_normal();
+        // the game files folder's own Keys folder is saved empty: the keys then follow the game files folder
+        if (keys && path == (install_root_ / utf8_path(working_.game.game_dir) / "Keys").lexically_normal()) return {};
+        // inside ttyd's folder: relative to it, so that the folders move with ttyd
+        if (!install_root_.empty()) {
+            const fs::path relative = path.lexically_relative(install_root_);
+            if (!relative.empty() && *relative.begin() != "..") return generic(relative);
+        }
+        return generic(path);
+    } catch (const std::exception&) {
+        return chosen;
+    }
+}
+
+void SettingsUi::take_folder_answer() {
+    if (!std::exchange(folder_answered_, false)) return;
+    if (folder_row_ != 0 && !folder_answer_.empty()) {
+        const bool keys = folder_row_ == 2;
+        std::string& value = keys ? working_.game.keys_dir : working_.game.game_dir;
+        const std::string saved = folder_setting(folder_answer_, keys);
+        if (saved != value) {
+            value = saved;
+            mark_changed();
+        }
+    }
+    folder_row_ = 0;
+    folder_asked_ = false;
 }
 
 bool SettingsUi::row_volume(const char* id, const char* label, const char* help, float& volume) {
@@ -687,9 +735,11 @@ bool SettingsUi::small_pill(const char* id, const char* label, ImVec2 size, cons
 // ---- the pages -------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 void SettingsUi::page_game() {
-    row_text("game_dir", "Game files", "The folder with the game's NSP files. Choose it to type a folder; Enter keeps it, Escape goes back. Read when ttyd starts.",
-             working_.game.game_dir);
-    row_text("keys_dir", "Keys", "The folder with the console keys. Empty: the Keys folder inside the game files folder. Read when ttyd starts.", working_.game.keys_dir);
+    row_folder("game_dir", "Game files", "The folder with the game's NSP files. Choose it to pick another folder. Read when ttyd starts.", false);
+    row_folder("keys_dir", "Keys",
+               "The folder with your console's keys: prod.keys, and title.keys if you have it. Unless you pick another, it is the Keys folder inside the game files folder. Choose it to "
+               "pick a folder. Read when ttyd starts.",
+               true);
     row_restore("game");
 }
 
@@ -951,7 +1001,6 @@ void SettingsUi::page_advanced() {
 void SettingsUi::set_page(int page) {
     page_ = ((page % kPageCount) + kPageCount) % kPageCount;
     focus_first_ = true;
-    editing_ = 0;
     dragging_ = 0;
     hover_focus_ = hover_focus_next_ = 0;
     last_cursor_ = false;
@@ -1066,7 +1115,6 @@ void SettingsUi::draw_window(bool interactive) {
         was_open_ = true;
         focus_first_ = true;
         close_armed_ = false;
-        editing_ = 0;
         dragging_ = 0;
         hover_focus_ = hover_focus_next_ = 0;
         last_cursor_ = false;
@@ -1187,7 +1235,7 @@ void SettingsUi::draw_window(bool interactive) {
     ImGui::End();
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(3);
-    idle_prev_ = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) && !ImGui::IsAnyItemActive() && editing_ == 0 && !capture_active_.load();
+    idle_prev_ = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) && !ImGui::IsAnyItemActive() && !capture_active_.load();
     if (!open) set_open(false);
 }
 
@@ -1222,10 +1270,10 @@ bool SettingsUi::draw() {
     slide_ = std::clamp(slide_ + (open ? step : -step), 0.0f, 1.0f);
     slide_moving_ = open ? slide_ < 1 : slide_ > 0;
     on_screen_.store(slide_ > 0, std::memory_order_relaxed);
-    if (!open && was_open_) {  // closed: what was in progress ends here (an unfinished folder edit is dropped, a list or a question closes), and the window slides away as it was
+    take_folder_answer();  // also while the window is closed: an open folder dialog still answers
+    if (!open && was_open_) {  // closed: what was in progress ends here (a list or a question closes), and the window slides away as it was
         was_open_ = false;
         close_armed_ = false;
-        editing_ = 0;
         dragging_ = 0;
         hover_focus_ = hover_focus_next_ = 0;
         ImGuiContext& g = *ImGui::GetCurrentContext();
