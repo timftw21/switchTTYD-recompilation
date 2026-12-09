@@ -46,6 +46,7 @@ This section describes the project's policy. It is not legal advice, and you are
 ### Known issues
 
 - Timing issues at higher frame rates.
+- Ultrawide rendering issues during battles and certain other scenes.
 - High frame rates may not hold steady in busy scenes. Selecting a frame rate does not guarantee the hardware can reach it.
 - Bugs and stops in parts of the game that have not been played yet.
 
