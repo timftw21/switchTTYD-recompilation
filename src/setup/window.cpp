@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <cstdio>
 #include <thread>
 
 namespace setup {
@@ -54,6 +55,9 @@ struct App {
     int caption_h = 0;
     int progress_permille = 0, marquee = 0;
     HWND hot = nullptr;  // the button under the mouse
+    HWND tip = nullptr;  // the rows' tooltips: what each tool is for
+    int tip_count = 0;
+    int hover_row = -1;  // the row under the mouse, tinted
     COLORREF row_back = 0;
     Tone status_tone = Tone::Neutral;
     Report report;
@@ -84,6 +88,8 @@ std::wstring window_text(HWND hwnd) {
 }
 
 void set_text(HWND hwnd, const std::wstring& text) { SetWindowTextW(hwnd, text.c_str()); }
+
+void refresh_tips();
 
 void set_status(const std::wstring& text, Tone tone = Tone::Neutral) {
     g_app->status_tone = tone;
@@ -156,6 +162,10 @@ void make_fonts() {
     for (HWND child = GetWindow(g_app->hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         HFONT font = child == g_app->log ? g_app->mono : child == g_app->status ? g_app->bold : g_app->font;
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+    if (g_app->tip) {
+        SendMessageW(g_app->tip, WM_SETFONT, reinterpret_cast<WPARAM>(g_app->font), FALSE);
+        SendMessageW(g_app->tip, TTM_SETMAXTIPWIDTH, 0, scale(380));
     }
     if (g_app->icon) DestroyIcon(g_app->icon);
     g_app->icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, scale(56), scale(56), 0));
@@ -252,6 +262,7 @@ void layout() {
     ListView_SetColumnWidth(g_app->list, 0, first);
     ListView_SetColumnWidth(g_app->list, 1, middle);
     ListView_SetColumnWidth(g_app->list, 2, last);
+    refresh_tips();
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
 }
 
@@ -429,7 +440,7 @@ std::wstring idle_status(Tone& tone) {
         text = L"Install sets up " + std::to_wstring(to_do) + (to_do == 1 ? L" tool" : L" tools") +
                (checkout ? L" and updates the source code." : L" and downloads the source code.");
     if (problems) {
-        text += (text.empty() ? L"" : L" ") + std::wstring(L"Rows in red need your attention. Select one for details.");
+        text += (text.empty() ? L"" : L" ") + std::wstring(L"Rows in red need your attention: point at one for details.");
         tone = Tone::Bad;
     }
     return text;
@@ -460,10 +471,74 @@ void refresh_disk_row() {
         std::wstring action = action_text(disk);
         ListView_SetItemText(g_app->list, i, 2, action.data());
     }
+    refresh_tips();
+}
+
+// One tooltip per row, over the row, holding what that row is for, and the whole finding when the list cuts it short. Rebuilt when the rows' text or
+// positions change.
+void refresh_tips() {
+    if (!g_app->tip) return;
+    for (int i = 0; i < g_app->tip_count; ++i) {
+        TTTOOLINFOW tool{};
+        tool.cbSize = sizeof tool;
+        tool.hwnd = g_app->list;
+        tool.uId = static_cast<UINT_PTR>(i);
+        SendMessageW(g_app->tip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+    }
+    g_app->tip_count = 0;
+    if (!g_app->have_report) return;
+    HDC dc = GetDC(g_app->list);
+    HGDIOBJ old = SelectObject(dc, g_app->font);
+    const int found_width = ListView_GetColumnWidth(g_app->list, 1) - scale(12);
+    const int rows = std::min(ListView_GetItemCount(g_app->list), static_cast<int>(g_app->report.checks.size()));
+    for (int i = 0; i < rows; ++i) {
+        const Check& check = g_app->report.checks[static_cast<size_t>(i)];
+        std::wstring text = check.detail;
+        SIZE size{};
+        GetTextExtentPoint32W(dc, check.found.c_str(), static_cast<int>(check.found.size()), &size);
+        if (size.cx > found_width) text = L"Found: " + check.found + L"\n\n" + text;
+        TTTOOLINFOW tool{};
+        tool.cbSize = sizeof tool;
+        tool.uFlags = TTF_SUBCLASS;
+        tool.hwnd = g_app->list;
+        tool.uId = static_cast<UINT_PTR>(i);
+        ListView_GetItemRect(g_app->list, i, &tool.rect, LVIR_BOUNDS);
+        tool.lpszText = text.data();
+        if (SendMessageW(g_app->tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool))) ++g_app->tip_count;
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g_app->list, dc);
+}
+
+void set_hover_row(int row) {
+    if (row == g_app->hover_row) return;
+    const int old = g_app->hover_row;
+    g_app->hover_row = row;
+    if (old >= 0) ListView_RedrawItems(g_app->list, old, old);
+    if (row >= 0) ListView_RedrawItems(g_app->list, row, row);
+}
+
+// The row under the mouse is tinted, so it is clear which row a tooltip belongs to.
+LRESULT CALLBACK list_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR) {
+    switch (message) {
+    case WM_MOUSEMOVE: {
+        LVHITTESTINFO hit{};
+        hit.pt = {static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
+        set_hover_row(ListView_SubItemHitTest(hwnd, &hit));
+        TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&track);
+        break;
+    }
+    case WM_MOUSELEAVE: set_hover_row(-1); break;
+    case WM_NCDESTROY: RemoveWindowSubclass(hwnd, list_proc, 1); break;
+    default: break;
+    }
+    return DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
 void populate() {
     g_app->populating = true;
+    g_app->hover_row = -1;
     ListView_DeleteAllItems(g_app->list);
     for (int i = 0; i < static_cast<int>(g_app->report.checks.size()); ++i) {
         const Check& check = g_app->report.checks[static_cast<size_t>(i)];
@@ -478,6 +553,7 @@ void populate() {
         ListView_SetItemState(g_app->list, i, INDEXTOSTATEIMAGEMASK(check.fix != Fix::None ? 2 : 0), LVIS_STATEIMAGEMASK);
     }
     g_app->populating = false;
+    refresh_tips();
     update_buttons();
     show_idle_status();
 }
@@ -490,7 +566,7 @@ LRESULT draw_list(NMLVCUSTOMDRAW* draw) {
     case CDDS_ITEMPREPAINT: {
         // The selection is drawn here in the palette's colour, so the list's own (blue) highlight is turned off for the row.
         const bool selected = ListView_GetItemState(g_app->list, row, LVIS_SELECTED) & LVIS_SELECTED;
-        g_app->row_back = selected ? p.selection : p.card;
+        g_app->row_back = selected ? p.selection : row == g_app->hover_row ? p.hover : p.card;
         draw->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_FOCUS);
         SetDCBrushColor(draw->nmcd.hdc, g_app->row_back);
         FillRect(draw->nmcd.hdc, &draw->nmcd.rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -752,6 +828,43 @@ bool pretend_states() {
         return false;
     }
     if (pretending(L"select")) ListView_SetItemState(g_app->list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    if (pretending(L"tip")) {
+        // Every row's tooltip must be found at its row's centre. Then row 6's is shown where a hover would put it, for <screenshot>.tip.png.
+        const int rows = ListView_GetItemCount(g_app->list);
+        int found = 0;
+        for (int i = 0; i < rows; ++i) {
+            RECT row;
+            ListView_GetItemRect(g_app->list, i, &row, LVIR_BOUNDS);
+            TTHITTESTINFOW hit{};
+            hit.hwnd = g_app->list;
+            hit.pt = {(row.left + row.right) / 2, (row.top + row.bottom) / 2};
+            hit.ti.cbSize = sizeof hit.ti;
+            if (SendMessageW(g_app->tip, TTM_HITTESTW, 0, reinterpret_cast<LPARAM>(&hit)) && hit.ti.uId == static_cast<UINT_PTR>(i)) ++found;
+        }
+        printf("tooltips: %d of %d rows found by hit test\n", found, rows);
+        if (found != rows) g_app->exit_code = 1;
+        set_hover_row(6);
+        wchar_t text[1024] = {};
+        TTTOOLINFOW tool{};
+        tool.cbSize = sizeof tool;
+        tool.hwnd = g_app->list;
+        tool.uId = 6;
+        tool.lpszText = text;
+        SendMessageW(g_app->tip, TTM_GETTEXTW, 1024, reinterpret_cast<LPARAM>(&tool));
+        TTTOOLINFOW track{};
+        track.cbSize = sizeof track;
+        track.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+        track.hwnd = g_app->hwnd;
+        track.uId = 1000;
+        track.lpszText = text;
+        SendMessageW(g_app->tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&track));
+        RECT row;
+        ListView_GetItemRect(g_app->list, 6, &row, LVIR_BOUNDS);
+        POINT at{row.left + scale(120), row.bottom + scale(4)};
+        ClientToScreen(g_app->list, &at);
+        SendMessageW(g_app->tip, TTM_TRACKPOSITION, 0, MAKELPARAM(at.x, at.y));
+        SendMessageW(g_app->tip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&track));
+    }
     if (pretending(L"busy") || pretending(L"marquee")) {
         g_app->busy = App::Busy::Installing;
         update_buttons();
@@ -799,6 +912,11 @@ void create_controls() {
         column.cx = 100;
         ListView_InsertColumn(g_app->list, i, &column);
     }
+    SetWindowSubclass(g_app->list, list_proc, 1, 0);
+    g_app->tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                 CW_USEDEFAULT, g_app->hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(g_app->tip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+    SendMessageW(g_app->tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
     g_app->source_label = child(L"STATIC", L"Source code folder:", SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE, kSourceLabel);
     g_app->source_edit = child(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kSourceEdit);
     g_app->browse = push_button(L"Browse...", kBrowse);
@@ -849,12 +967,9 @@ LRESULT on_notify(NMHDR* header) {
             refresh_disk_row();
             update_buttons();
         }
-        if ((change->uNewState & LVIS_SELECTED) && !(change->uOldState & LVIS_SELECTED) && g_app->busy == App::Busy::None) {
-            const Check& check = g_app->report.checks[static_cast<size_t>(change->iItem)];
-            set_status(check.name + L": " + check.detail);
-        }
         return 0;
     }
+    if (header->code == LVN_ENDSCROLL) refresh_tips();  // the rows moved under their tooltips
     if (header->code == NM_CUSTOMDRAW) return draw_list(reinterpret_cast<NMLVCUSTOMDRAW*>(header));
     return 0;
 }
@@ -1021,6 +1136,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, kScreenshotTimer);
             KillTimer(hwnd, kMarqueeTimer);
             if (!save_png(hwnd, g_app->options.screenshot)) g_app->exit_code = 3;
+            if (pretending(L"tip") && !save_png(g_app->tip, g_app->options.screenshot + L".tip.png")) g_app->exit_code = 3;
             DestroyWindow(hwnd);
         }
         return 0;
@@ -1040,7 +1156,7 @@ int run_window(const WindowOptions& options) {
     App app;
     app.options = options;
     g_app = &app;
-    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     style::start();

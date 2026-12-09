@@ -12,7 +12,7 @@ namespace setup::style {
 struct Palette {
     bool high_contrast = false;
     COLORREF header_top, header_bottom, header_text, header_subtext;
-    COLORREF body, card, card_edge, text, muted, separator, selection;
+    COLORREF body, card, card_edge, text, muted, separator, selection, hover;
     COLORREF accent, accent_hot, accent_pressed, accent_disabled, accent_end, on_accent;
     COLORREF button, button_hot, button_pressed, button_edge, button_text, disabled_text;
     COLORREF track, field, field_edge, field_disabled, log;

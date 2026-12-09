@@ -35,6 +35,7 @@ Palette make_palette() {
         p.card_edge = p.separator = p.field_edge = p.button_edge = text;
         p.text = p.muted = text;
         p.selection = highlight;
+        p.hover = window;
         p.accent = p.accent_hot = p.accent_pressed = p.accent_end = highlight;
         p.accent_disabled = gray;
         p.on_accent = on_highlight;
@@ -57,6 +58,7 @@ Palette make_palette() {
     p.muted = hex(0x676180);
     p.separator = hex(0xEFECF6);
     p.selection = hex(0xEDE9FB);
+    p.hover = hex(0xF7F5FD);
     p.accent = hex(0x5B45C2);
     p.accent_hot = hex(0x6A55D2);
     p.accent_pressed = hex(0x4A36A6);
