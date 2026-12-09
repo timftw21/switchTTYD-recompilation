@@ -117,7 +117,7 @@ Install.cmd does the following:
 
 The compile is the longest step. Your NSPs and keys are never modified. If something is wrong, Install.cmd stops and says what, for example a damaged file or a missing key. A later graphics driver update rebuilds the prepared shaders the next time the game starts.
 
-To update, close the game, pull the new source and run `.\Install.cmd` again. Paper Mache Setup can pull it for you: tick **Download the latest source code to**, leave your source folder in the box, and choose Install. Your saves and settings in `data\user\` are kept.
+To update, close the game, pull the new source and run `.\Install.cmd` again. Paper Mache Setup can pull it for you: leave your source folder in its box and choose **Update**. Your saves and settings in `data\user\` are kept.
 
 ## Game settings
 

@@ -28,7 +28,7 @@ enum : UINT_PTR { kScreenshotTimer = 1, kMarqueeTimer };
 
 enum : int {
     kList = 100,
-    kSourceCheck,
+    kSourceLabel,
     kSourceEdit,
     kBrowse,
     kProgressBar,
@@ -44,7 +44,7 @@ enum class Tone { Neutral, Good, Bad };
 
 struct App {
     WindowOptions options;
-    HWND hwnd = nullptr, list = nullptr, source_check = nullptr, source_edit = nullptr, browse = nullptr, progress = nullptr, status = nullptr,
+    HWND hwnd = nullptr, list = nullptr, source_label = nullptr, source_edit = nullptr, browse = nullptr, progress = nullptr, status = nullptr,
          log = nullptr, recheck = nullptr, open_folder = nullptr, install = nullptr, close = nullptr;
     UINT dpi = 96;
     HFONT font = nullptr, bold = nullptr, caption = nullptr, title = nullptr, subtitle = nullptr, mono = nullptr;
@@ -228,9 +228,9 @@ void layout() {
     MoveWindow(g_app->progress, margin, progress_y, width - 2 * margin, progress_h, TRUE);
 
     const int source_h = scale(32), source_y = progress_y - scale(18) - source_h;
-    const int check_w = scale(232), browse_w = scale(104);
-    MoveWindow(g_app->source_check, margin, source_y + (source_h - scale(22)) / 2, check_w, scale(22), TRUE);
-    g_app->source_frame = {margin + check_w + scale(6), source_y, width - margin - browse_w - scale(10), source_y + source_h};
+    const int label_w = scale(140), browse_w = scale(104);
+    MoveWindow(g_app->source_label, margin, source_y, label_w, source_h, TRUE);
+    g_app->source_frame = {margin + label_w, source_y, width - margin - browse_w - scale(10), source_y + source_h};
     TEXTMETRICW metrics{};
     HDC dc = GetDC(g_app->hwnd);
     HGDIOBJ old = SelectObject(dc, g_app->font);
@@ -353,7 +353,15 @@ std::vector<std::wstring> selected_fixes() {
 
 std::wstring source_dir() { return trim(window_text(g_app->source_edit)); }
 
-bool source_wanted() { return SendMessageW(g_app->source_check, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+// Install always takes care of the source folder: it downloads the source into an empty or new folder, or updates the copy already there. Anything else in the
+// box (a relative path, a folder of other files) is explained in the status line, and Install waits for a usable folder.
+std::wstring source_problem() {
+    const std::wstring dir = source_dir();
+    const bool absolute = dir.size() >= 3 && dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/');
+    if (!absolute) return L"Enter a full folder path for the source code, such as C:\\switchTTYD-recompilation.";
+    if (directory_exists(dir) && !directory_empty(dir) && !is_checkout(dir)) return L"That folder already holds other files: choose an empty or new folder for the source code.";
+    return {};
+}
 
 // The tools Setup is about to install, whose license terms the installers accept for the player.
 std::vector<const Pin*> pins_to_install() {
@@ -377,14 +385,16 @@ bool confirm_install(const std::vector<const Pin*>& pins_used, const std::wstrin
 
 void update_buttons() {
     const bool idle = g_app->busy == App::Busy::None;
-    const bool anything = !selected_fixes().empty() || source_wanted();
-    EnableWindow(g_app->install, idle && g_app->have_report && anything);
+    const bool checkout = is_checkout(source_dir());
+    EnableWindow(g_app->install, idle && g_app->have_report && source_problem().empty());
+    // With every tool in place and the source already in the folder, all that is left to do is update it.
+    set_text(g_app->install, selected_fixes().empty() && checkout ? L"Update" : L"Install");
+    InvalidateRect(g_app->install, nullptr, FALSE);
     EnableWindow(g_app->recheck, idle);
     EnableWindow(g_app->list, idle);
-    EnableWindow(g_app->source_check, idle);
-    EnableWindow(g_app->source_edit, idle && source_wanted());
-    EnableWindow(g_app->browse, idle && source_wanted());
-    ShowWindow(g_app->open_folder, is_checkout(source_dir()) ? SW_SHOW : SW_HIDE);
+    EnableWindow(g_app->source_edit, idle);
+    EnableWindow(g_app->browse, idle);
+    ShowWindow(g_app->open_folder, checkout ? SW_SHOW : SW_HIDE);
     // The field's frame is painted by the window, and follows whether the folder can be edited.
     InvalidateRect(g_app->hwnd, &g_app->source_frame, FALSE);
 }
@@ -401,18 +411,22 @@ std::wstring idle_status(Tone& tone) {
         if (check.fix != Fix::None) ++to_do;
         if (check.state == State::Problem) ++problems;
     }
-    // What the source check box will do in this folder: download a copy, or bring the copy already there up to date.
+    const std::wstring problem = source_problem();
+    if (!problem.empty()) {
+        tone = Tone::Bad;
+        return problem;
+    }
+    // What Install will do with the source folder: download a copy, or bring the copy already there up to date.
     const bool checkout = is_checkout(source_dir());
     if (to_do == 0 && problems == 0) {
         tone = Tone::Good;
-        if (source_wanted())
-            return checkout ? L"Every tool is installed. The folder already has the source code: Install updates it to the latest."
-                            : L"Every tool is installed. Choose Install to download the source code.";
-        return checkout ? L"Everything Paper Mache needs to build is installed. Run Install.cmd in the source folder."
-                        : L"Every tool Paper Mache needs to build is installed.";
+        return checkout ? L"Everything is installed. Run Install.cmd in the source folder, or choose Update for the latest source code."
+                        : L"Every tool is installed. Choose Install to download the source code.";
     }
     std::wstring text;
-    if (to_do) text = std::to_wstring(to_do) + (to_do == 1 ? L" tool needs" : L" tools need") + L" installing or fixing: choose Install.";
+    if (to_do)
+        text = L"Install sets up " + std::to_wstring(to_do) + (to_do == 1 ? L" tool" : L" tools") +
+               (checkout ? L" and updates the source code." : L" and downloads the source code.");
     if (problems) {
         text += (text.empty() ? L"" : L" ") + std::wstring(L"Rows in red need your attention. Select one for details.");
         tone = Tone::Bad;
@@ -576,19 +590,11 @@ void start_install() {
     if (!g_app->options.pretend.empty()) return;  // a screenshot's pretend rows are not real
     Plan plan;
     plan.fixes = selected_fixes();
-    plan.get_source = source_wanted();
+    plan.get_source = true;
     plan.source_dir = source_dir();
-    if (plan.get_source) {
-        const bool absolute = plan.source_dir.size() >= 3 && plan.source_dir[1] == L':' && (plan.source_dir[2] == L'\\' || plan.source_dir[2] == L'/');
-        if (!absolute) {
-            MessageBoxW(g_app->hwnd, L"Choose a full folder path for the source code, such as C:\\switchTTYD-recompilation.", kTitle, MB_ICONWARNING);
-            return;
-        }
-        if (directory_exists(plan.source_dir) && !directory_empty(plan.source_dir) && !is_checkout(plan.source_dir)) {
-            MessageBoxW(g_app->hwnd, (L"\"" + plan.source_dir + L"\" already holds other files. Choose an empty or new folder for the source code.").c_str(), kTitle,
-                        MB_ICONWARNING);
-            return;
-        }
+    if (const std::wstring problem = source_problem(); !problem.empty()) {
+        MessageBoxW(g_app->hwnd, problem.c_str(), kTitle, MB_ICONWARNING);
+        return;
     }
     const std::vector<const Pin*> pins_used = pins_to_install();
     if (!pins_used.empty() && !confirm_install(pins_used)) return;
@@ -792,7 +798,7 @@ void create_controls() {
         column.cx = 100;
         ListView_InsertColumn(g_app->list, i, &column);
     }
-    g_app->source_check = child(L"BUTTON", L"Download the latest source code to:", WS_TABSTOP | BS_AUTOCHECKBOX, kSourceCheck);
+    g_app->source_label = child(L"STATIC", L"Source code folder:", SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE, kSourceLabel);
     g_app->source_edit = child(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kSourceEdit);
     g_app->browse = push_button(L"Browse...", kBrowse);
     g_app->progress = child(L"STATIC", L"", SS_OWNERDRAW, kProgressBar);
@@ -805,7 +811,6 @@ void create_controls() {
 
     const std::wstring dir = default_source_dir();
     set_text(g_app->source_edit, dir);
-    SendMessageW(g_app->source_check, BM_SETCHECK, is_checkout(dir) ? BST_UNCHECKED : BST_CHECKED, 0);
     append_log(L"Log file: " + log_path());
 }
 
@@ -953,10 +958,6 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             return 0;
         case kBrowse: browse_folder(); return 0;
         case kOpenFolder: ShellExecuteW(hwnd, L"open", source_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); return 0;
-        case kSourceCheck:
-            update_buttons();
-            if (g_app->busy == App::Busy::None) show_idle_status();
-            return 0;
         case kSourceEdit:
             if (HIWORD(wparam) == EN_CHANGE && g_app->have_report && g_app->busy == App::Busy::None) {
                 refresh_disk_row();
