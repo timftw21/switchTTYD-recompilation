@@ -80,14 +80,16 @@ if(NOT TTYD_GLSLC)
 endif()
 set(TTYD_SHADER_DIR "${CMAKE_BINARY_DIR}/generated/shaders")
 file(GLOB TTYD_COMPUTE_SHADERS CONFIGURE_DEPENDS src/graphics/shaders/*.comp)
+# Shared code the shaders include (*.glsl), and SMAA's reference implementation, which the SMAA passes include as it is (third_party/smaa, src/graphics/vk_smaa.h).
+file(GLOB TTYD_SHADER_INCLUDES CONFIGURE_DEPENDS src/graphics/shaders/*.glsl)
 set(TTYD_SHADER_HEADERS "")
 foreach(shader ${TTYD_COMPUTE_SHADERS})
     get_filename_component(shader_name "${shader}" NAME)
     set(shader_out "${TTYD_SHADER_DIR}/${shader_name}.spv.inc")
     add_custom_command(OUTPUT "${shader_out}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${TTYD_SHADER_DIR}"
-        COMMAND "${TTYD_GLSLC}" --target-env=vulkan1.3 -O -mfmt=c -o "${shader_out}" "${shader}"
-        DEPENDS "${shader}"
+        COMMAND "${TTYD_GLSLC}" --target-env=vulkan1.3 -O -I "${CMAKE_SOURCE_DIR}/src/graphics/shaders" -I "${CMAKE_SOURCE_DIR}/third_party/smaa" -mfmt=c -o "${shader_out}" "${shader}"
+        DEPENDS "${shader}" ${TTYD_SHADER_INCLUDES} "${CMAKE_SOURCE_DIR}/third_party/smaa/SMAA.hlsl"
         COMMENT "glslc ${shader_name}"
         VERBATIM)
     list(APPEND TTYD_SHADER_HEADERS "${shader_out}")
@@ -198,6 +200,7 @@ add_library(ttyd_core STATIC
     src/graphics/vk_lifetime.cpp
     src/graphics/vk_png.cpp
     src/graphics/vk_queue.cpp
+    src/graphics/vk_smaa.cpp
     src/graphics/vk_resources.cpp
     src/graphics/vk_shaders.cpp
     src/graphics/vk_survey.cpp
@@ -242,6 +245,7 @@ add_library(ttyd_core STATIC
 )
 target_include_directories(ttyd_core PUBLIC src)
 target_include_directories(ttyd_core SYSTEM PUBLIC third_party/vma third_party/stb third_party/spirv)
+target_include_directories(ttyd_core SYSTEM PRIVATE third_party/smaa)  # AreaTex.h and SearchTex.h (src/graphics/vk_smaa.cpp)
 target_include_directories(ttyd_core PRIVATE "${TTYD_SHADER_DIR}")
 target_compile_definitions(ttyd_core PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
@@ -255,7 +259,7 @@ add_dependencies(ttyd_core ttyd_shaders)
 set_source_files_properties(src/graphics/vk_vma.cpp src/graphics/vk_png.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_THIRD_PARTY_WARNINGS}")
 # Vulkan's C structs are written VkFoo info{VK_STRUCTURE_TYPE_FOO}: the rest zero, as the API intends; the files that fill them do not warn about it.
 set_source_files_properties(src/graphics/vk_checks.cpp src/graphics/vk_device.cpp src/graphics/vk_queue.cpp src/graphics/vk_resources.cpp src/graphics/vk_texture.cpp
-                            src/graphics/vk_draw.cpp src/graphics/vk_dump.cpp src/graphics/vk_framecap.cpp src/graphics/vk_gpu_timing.cpp src/diagnostics/perf.cpp src/graphics/vk_diag.cpp src/graphics/vk_lifetime.cpp src/graphics/vk_shaders.cpp src/graphics/shader_create.cpp src/graphics/shader_alu_check.cpp src/graphics/shader_check_gpu.cpp
+                            src/graphics/vk_smaa.cpp src/graphics/vk_draw.cpp src/graphics/vk_dump.cpp src/graphics/vk_framecap.cpp src/graphics/vk_gpu_timing.cpp src/diagnostics/perf.cpp src/graphics/vk_diag.cpp src/graphics/vk_lifetime.cpp src/graphics/vk_shaders.cpp src/graphics/shader_create.cpp src/graphics/shader_alu_check.cpp src/graphics/shader_check_gpu.cpp
                             src/graphics/shader_check_enc.cpp src/graphics/shader_check_flow.cpp src/graphics/shader_check_mem.cpp src/graphics/shader_check_tex.cpp
                             PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")
 if(NOT WIN32)

@@ -18,6 +18,7 @@
 
 #include "common/file.h"
 #include "common/json.h"
+#include "graphics/anti_aliasing.h"
 #include "graphics/render_scale.h"
 
 namespace ttyd {
@@ -67,6 +68,7 @@ struct NvnOptions {
     bool breadcrumbs = false;        // run --breadcrumbs: the GPU breadcrumbs (VK_AMD_buffer_marker, vk_diag.h) in a headless run, as in play: to measure what play pays for them
     u32 flip_queue = 2;              // run --flip-queue <1..4> (the frame-rate enhancement only): how many presents the game may have queued and not yet flipped when it starts a pass (nvn_window.cpp: the flip ring). 1 is the pacing of the game's own two textures
     u32 anisotropic_filtering = 0;   // run --anisotropic-filtering <0|2|4|8|16> (the enhancement only): the level the run starts at (vk_draw.h, nvn_enums.h effective_anisotropy); 0: the game's own anisotropy everywhere
+    AntiAliasing anti_aliasing = AntiAliasing::GameFxaa;  // run --anti-aliasing (the enhancement only): what replaces the game's own FXAA pass at the start (graphics/anti_aliasing.h, vk_smaa.h)
     RenderScale resolution_scale;      // physical pixels per guest texel for screen-sized render targets
     u32 fake_display_ms = 0;         // run --fake-display <ms> (headless): a stand-in for ttyd's display thread that holds each flipped frame until the next flip and this long after (nvn_window.h); 0: off
     bool gpu_frame_timing = false;   // run --gpu-frame-timing: two timestamps around each command buffer (not around every command), the GPU time of a frame without the per-command barriers of the performance capture (vk_gpu_timing.h)

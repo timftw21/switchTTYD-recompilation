@@ -62,6 +62,9 @@ struct ShaderBlob {
     u32 variation = 0;
 };
 void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit);
+// The pixel stages of one shader file (its path as knowledge/shader_files.tsv names it, e.g. "shaders/aa.bfsha.zst") that sample a texture, by the SHA-256 of their blobs: the
+// anti-aliasing enhancement finds the game's own FXAA by them (graphics/anti_aliasing.h). Reads only that file; throws as the census does when the list or the file is missing.
+std::vector<std::string> shader_file_sampling_pixel_stages(const fs::path& shader_files, const fs::path& romfs, std::string_view file);
 // Decodes a blob into the translator's input; false (with the problem) when the blob's structure does not check out.
 bool shader_blob_to_stage(const ShaderBlob& blob, ShaderStage& out, std::string& problem);
 

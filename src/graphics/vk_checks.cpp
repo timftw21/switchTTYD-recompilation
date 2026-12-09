@@ -32,6 +32,7 @@
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
 #include "graphics/vk_resources.h"
+#include "graphics/vk_smaa.h"
 #include "graphics/vk_texture.h"
 
 namespace ttyd {
@@ -985,6 +986,14 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             }
         check("the background PNG writer writes frame-000042.png and lists it, pixels intact", thread_ok && fs::exists(directory / "frames" / "frame-000042.png"));
         fs::remove_all(directory, ignored);
+    }
+
+    // ---- the anti-aliasing enhancement's SMAA passes (vk_smaa.h) ----------------------------------------------------------------------------------------
+    {
+        std::string detail;
+        const bool ok = vk_smaa_selftest(detail);
+        check("SMAA High smooths a staircase edge of slope 1/8 along x and along y towards each texel's exact coverage and leaves the rest of the picture alone", ok, detail);
+        vk_measurement("self-test: SMAA High: " + detail);
     }
 
     // ---- validation -----------------------------------------------------------------------------------------------------------------------------

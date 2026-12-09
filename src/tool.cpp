@@ -162,6 +162,9 @@ commands:
                                 of the world's textures (mag filter LINEAR, min filter LINEAR with mipmaps, no depth compare, no min/max reduction) are made with at least that anisotropy,
                                 clamped to the device's limit; the game's own value (4 on some surfaces) is never lowered, and every other sampler is the game's. The report's
                                 vulkan_backend.anisotropic_filtering counts the sampler states, how many qualified and were raised (src/graphics/nvn_enums.h, vk_draw.h)
+               --anti-aliasing <mode>  the anti-aliasing enhancement (never in accuracy runs): fxaa (the default: the game's own FXAA pass), off (that pass skipped), or smaa_low,
+                                smaa_medium, smaa_high or smaa_ultra (SMAA 1x on the same picture instead, before the HUD: src/graphics/vk_smaa.h). The report's vulkan_backend.anti_aliasing
+                                counts the game's passes seen and what replaced them
                --anisotropic-filtering-at <present>:<level>[,...]  with it: after that present the level is set again, as ttyd's play host sets it when the settings change, to test
                                 the live change (900:16,1100:0); the report's level_changes and slots_rewritten_for_a_level_change count what it did
                --aspect-ratio 16:9|21:9  the aspect-ratio enhancement (never in accuracy runs): 16:9 (the default: the game as it shipped) or 21:9 (ultrawide, exactly 64:27: the output is 2560x1080
@@ -669,6 +672,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
             run_options.resolution_scale = preset.setting;
+        }
+        else if (arg == "--anti-aliasing") {
+            const std::string text = display(value);
+            if (!anti_aliasing_parse(text, run_options.anti_aliasing)) {
+                std::print(stderr, "--anti-aliasing takes off, fxaa (the game's own), smaa_low, smaa_medium, smaa_high or smaa_ultra (got {})\n{}", text, kUsage);
+                return 2;
+            }
         }
         else if (arg == "--anisotropic-filtering") {
             const std::string text = display(value);

@@ -23,6 +23,7 @@
 #include "common/file.h"
 #include "common/json.h"
 #include "system/input.h"
+#include "graphics/anti_aliasing.h"
 #include "system/aspect_ratio.h"
 #include "system/text_speed.h"
 
@@ -83,6 +84,7 @@ struct EnhancementSettings {
     u32 resolution_scale = 1;             // internal resolution preset (system/render_resolution.h), read when the game starts
     u32 anisotropic_filtering = 0;        // the anisotropic-filtering enhancement (graphics/nvn_enums.h effective_anisotropy, vk_draw.h): 0 is the game's own anisotropy (off), else 2, 4, 8 or 16 (enhancement_anisotropic_filtering_levels()): the level the world's mipmapped textures are filtered at when the game asks for less. Applies at once
     std::string aspect_ratio = "16:9";    // the aspect-ratio enhancement (system/aspect_ratio.h): 16:9 (the game as shipped, off) or 21:9 (ultrawide, 64:27: 2560x1080 docked). Applies at once
+    std::string anti_aliasing = "fxaa";   // the anti-aliasing enhancement (graphics/anti_aliasing.h): fxaa (the game's own, off), off (none), smaa_low, smaa_medium, smaa_high or smaa_ultra (SMAA 1x in place of the game's FXAA). Applies at once
 };
 const std::vector<std::string>& enhancement_names();
 const std::vector<u32>& enhancement_frame_rates();  // the values the setting takes: 30 (off), 60, 120, 144, 165, 240, and 0 (Match display)
@@ -104,6 +106,8 @@ u32 enhancement_anisotropic_filtering(const Settings& settings);
 AspectRatio enhancement_aspect_ratio(const Settings& settings);
 // The text speed in effect: Default while the Original switch is on, else the setting. Applies at once (ttyd's play host sets it when the settings change).
 TextSpeed enhancement_text_speed(const Settings& settings);
+// The anti-aliasing in effect: the game's own FXAA while the Original switch is on, else the setting. Applies at once (ttyd's play host sets it when the settings change).
+AntiAliasing enhancement_anti_aliasing(const Settings& settings);
 
 struct AdvancedSettings {
     bool show_overlay = false;     // frame times, queue and audio statistics over the picture

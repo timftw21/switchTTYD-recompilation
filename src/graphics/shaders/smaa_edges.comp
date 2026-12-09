@@ -1,0 +1,18 @@
+#version 450
+// SMAA's first pass (src/graphics/vk_smaa.cpp): the edges of the picture, left and top of each texel, by luma or by colour contrast.
+#include "smaa_common.glsl"
+
+layout(binding = 0) uniform sampler2D color_tex;  // the picture (linear, clamp; read at texel centres)
+layout(binding = 1) writeonly uniform image2D edges_out;
+
+void main() {
+    ivec2 p;
+    vec2 texcoord;
+    if (!smaa_texel(p, texcoord)) return;
+    vec4 offset[3];
+    offset[0] = mad(SMAA_RT_METRICS.xyxy, vec4(-1.0, 0.0, 0.0, -1.0), texcoord.xyxy);
+    offset[1] = mad(SMAA_RT_METRICS.xyxy, vec4(1.0, 0.0, 0.0, 1.0), texcoord.xyxy);
+    offset[2] = mad(SMAA_RT_METRICS.xyxy, vec4(-2.0, 0.0, 0.0, -2.0), texcoord.xyxy);
+    const vec2 edges = pc.color_edges != 0 ? SMAAColorEdgeDetectionPS(texcoord, offset, color_tex) : SMAALumaEdgeDetectionPS(texcoord, offset, color_tex);
+    imageStore(edges_out, p, vec4(edges, 0.0, 0.0));
+}

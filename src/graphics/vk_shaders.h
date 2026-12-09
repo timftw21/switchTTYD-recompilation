@@ -42,6 +42,7 @@ struct ShaderRow {
     mutable std::atomic<bool> queued{false}, ready{false};
     mutable VkShaderEXT object = VK_NULL_HANDLE;
     mutable std::atomic<u64> draws{0};
+    mutable std::atomic<u8> game_anti_aliasing{0};  // vk_smaa.cpp: 0 not looked at yet, 1 one of the game's FXAA stages (shaders/aa.bfsha), 2 any other
     mutable const void* draw_plan = nullptr;  // vk_draw.cpp's StagePlan of the stage: the words of the driver banks it reads (made at its first draw, by the recording thread)
     u32 patch_size = 0;  // generated tessellation control stage
 };

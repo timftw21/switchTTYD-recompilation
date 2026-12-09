@@ -657,6 +657,32 @@ bool census_ok(const Census& c) {
 
 }  // namespace
 
+std::vector<std::string> shader_file_sampling_pixel_stages(const fs::path& shader_files, const fs::path& romfs, std::string_view file) {
+    std::vector<std::string> hashes;
+    for (const ShaderFileRef& ref : read_file_list(shader_files)) {
+        if (ref.path != file) continue;
+        const std::vector<u8> data = unpack_file(romfs / utf8_path(ref.path));
+        for (const auto& [offset, size] : ref.regions) {
+            if (offset > data.size() || data.size() - offset < size) continue;
+            const BnshInfo info = bnsh_parse(data.data() + offset, size);
+            for (const BnshStage& stage : info.stages) {
+                if (stage.slot != 4) continue;
+                const u8* blob = data.data() + offset + stage.code_offset;
+                const BlobLayout layout = lay_out(blob, stage.code_size, stage.slot);
+                if (!layout.preamble_ok || !layout.size_ok || !layout.sph_ok) continue;
+                const StageCode code = decode_stage(blob, stage.code_size, layout);
+                const bool samples = std::any_of(code.code.insts.begin(), code.code.insts.end(), [](const MxInst& i) {
+                    return i.op == MxOp::TEX || i.op == MxOp::TEXS || i.op == MxOp::TLD || i.op == MxOp::TLDS || i.op == MxOp::TLD4 || i.op == MxOp::TLD4S || i.op == MxOp::TXD;
+                });
+                if (!samples) continue;
+                std::string hash = hash_hex(blob, stage.code_size);
+                if (std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) hashes.push_back(std::move(hash));
+            }
+        }
+    }
+    return hashes;
+}
+
 void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit) {
     std::set<std::string> seen;
     scan_stages(paths, [&](const StageVisit& v) {

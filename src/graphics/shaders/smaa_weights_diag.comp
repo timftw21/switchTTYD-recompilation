@@ -1,0 +1,3 @@
+#version 450
+// SMAA's second pass for the High and Ultra presets: with diagonal and corner detection (smaa_weights.inc.glsl).
+#include "smaa_weights.inc.glsl"

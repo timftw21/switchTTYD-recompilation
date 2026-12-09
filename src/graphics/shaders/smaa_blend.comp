@@ -1,0 +1,15 @@
+#version 450
+// SMAA's third pass (src/graphics/vk_smaa.cpp): each texel blended with the neighbour its weights name, into an image of the picture's format (copied over the picture after).
+#include "smaa_common.glsl"
+
+layout(binding = 0) uniform sampler2D color_tex;  // the picture (linear, clamp: the blend reads between two texels)
+layout(binding = 1) uniform sampler2D blend_tex;  // the weights (linear, clamp)
+layout(binding = 2) writeonly uniform image2D color_out;  // no format qualifier: the picture's own (shaderStorageImageWriteWithoutFormat)
+
+void main() {
+    ivec2 p;
+    vec2 texcoord;
+    if (!smaa_texel(p, texcoord)) return;
+    const vec4 offset = mad(SMAA_RT_METRICS.xyxy, vec4(1.0, 0.0, 0.0, 1.0), texcoord.xyxy);
+    imageStore(color_out, p, SMAANeighborhoodBlendingPS(texcoord, offset, color_tex, blend_tex));
+}

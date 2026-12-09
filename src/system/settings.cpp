@@ -79,6 +79,12 @@ const std::vector<u32>& enhancement_anisotropic_filtering_levels() {
 
 u32 enhancement_anisotropic_filtering(const Settings& settings) { return settings.enhancements.original ? 0u : settings.enhancements.anisotropic_filtering; }
 
+AntiAliasing enhancement_anti_aliasing(const Settings& settings) {
+    AntiAliasing mode = AntiAliasing::GameFxaa;
+    if (!settings.enhancements.original) anti_aliasing_parse(settings.enhancements.anti_aliasing, mode);
+    return mode;
+}
+
 AspectRatio enhancement_aspect_ratio(const Settings& settings) {
     AspectRatio ratio = AspectRatio::Ratio16x9;
     if (!settings.enhancements.original) aspect_ratio_parse(settings.enhancements.aspect_ratio, ratio);
@@ -95,7 +101,7 @@ bool Settings::operator==(const Settings& o) const {
     return game.game_dir == o.game.game_dir && game.keys_dir == o.game.keys_dir && display.window_width == o.display.window_width && display.window_height == o.display.window_height &&
            display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
            platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.mute_on_focus_loss == o.audio.mute_on_focus_loss && audio.device == o.audio.device &&
-           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed && enhancements.resolution_scale == o.enhancements.resolution_scale && enhancements.anisotropic_filtering == o.enhancements.anisotropic_filtering && enhancements.aspect_ratio == o.enhancements.aspect_ratio &&
+           input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed && enhancements.resolution_scale == o.enhancements.resolution_scale && enhancements.anisotropic_filtering == o.enhancements.anisotropic_filtering && enhancements.aspect_ratio == o.enhancements.aspect_ratio && enhancements.anti_aliasing == o.enhancements.anti_aliasing &&
            advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
 }
 
@@ -214,6 +220,10 @@ void settings_validate(Settings& s, u32 supported_languages, std::vector<Setting
         note(notes, "enhancements.aspect_ratio", std::format("\"{}\" is not 16:9 or 21:9: the default \"{}\" is used", s.enhancements.aspect_ratio, d.enhancements.aspect_ratio));
         s.enhancements.aspect_ratio = d.enhancements.aspect_ratio;
     }
+    if (AntiAliasing mode; !anti_aliasing_parse(s.enhancements.anti_aliasing, mode)) {
+        note(notes, "enhancements.anti_aliasing", std::format("\"{}\" is not off, fxaa, smaa_low, smaa_medium, smaa_high or smaa_ultra: the default \"{}\" is used", s.enhancements.anti_aliasing, d.enhancements.anti_aliasing));
+        s.enhancements.anti_aliasing = d.enhancements.anti_aliasing;
+    }
     if (TextSpeed speed; !text_speed_parse(s.enhancements.text_speed, speed)) {
         note(notes, "enhancements.text_speed", std::format("\"{}\" is not default, fast, faster or instant: the default \"{}\" is used", s.enhancements.text_speed, d.enhancements.text_speed));
         s.enhancements.text_speed = d.enhancements.text_speed;
@@ -250,7 +260,7 @@ std::string settings_to_json(const Settings& s) {
     json.end_object();
     json.key("enhancements").begin_object().field("original", s.enhancements.original).key("enabled").begin_object();
     for (const auto& [name, on] : s.enhancements.enabled) json.field(name, on);
-    json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).field("resolution_scale", s.enhancements.resolution_scale).field("anisotropic_filtering", s.enhancements.anisotropic_filtering).field("aspect_ratio", s.enhancements.aspect_ratio).end_object();
+    json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).field("resolution_scale", s.enhancements.resolution_scale).field("anisotropic_filtering", s.enhancements.anisotropic_filtering).field("aspect_ratio", s.enhancements.aspect_ratio).field("anti_aliasing", s.enhancements.anti_aliasing).end_object();
     json.key("advanced").begin_object().field("show_overlay", s.advanced.show_overlay).field("vk_validation", s.advanced.vk_validation).field("robust_images", s.advanced.robust_images).end_object();
     json.end_object();
     return json.text() + "\n";
@@ -388,6 +398,7 @@ bool settings_from_json(std::string_view text, u32 supported_languages, Settings
         r.whole(*o, "resolution_scale", s.enhancements.resolution_scale);
         r.whole(*o, "anisotropic_filtering", s.enhancements.anisotropic_filtering);
         r.text(*o, "aspect_ratio", s.enhancements.aspect_ratio);
+        r.text(*o, "anti_aliasing", s.enhancements.anti_aliasing);
         if (const JsonValue* list = r.member(*o, "enabled")) {
             if (!list->is_object()) {
                 note(notes, "enhancements.enabled", "is not an object of name: true|false: the default (none) is used");
@@ -448,6 +459,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.resolution_scale = enhancement_resolution_scale(settings);
     options.faster_loading = enhancement_enabled(settings, "faster_loading");
     options.aspect_ratio = enhancement_aspect_ratio(settings);  // -> aspect_ratio_install (system/aspect_ratio.h) at start: ttyd also applies a change at once (play_host.cpp)
+    options.anti_aliasing = enhancement_anti_aliasing(settings);  // -> NvnOptions::anti_aliasing (graphics/vk_smaa.h) at start: ttyd also applies a change at once (play_host.cpp)
     options.anisotropic_filtering = enhancement_anisotropic_filtering(settings);  // -> NvnOptions::anisotropic_filtering (graphics/nvn.h) at start: ttyd also applies a change at once (play_host.cpp)
 }
 
@@ -764,13 +776,49 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
             for (const u32 height : {576u, 648u, 720u, 864u, 900u, 1080u, 2160u}) widths += std::format("{}:{} ", height, aspect_ratio_wide_width(height));
             check(std::format("aspect ratio: 21:9 widths by height are {}(the nearest even number to height * 64 / 27)", widths), widths == "576:1366 648:1536 720:1706 864:2048 900:2134 1080:2560 2160:5120 ");
         }
+        {  // the anti-aliasing: the game's own FXAA while the Original switch is on, the setting once it is off; every mode round-trips; any other text and a number are fxaa with a note; a
+           // file from before the setting has it as fxaa with no note
+            Settings a = defaults;
+            a.enhancements.anti_aliasing = "smaa_ultra";
+            const AntiAliasing while_original = enhancement_anti_aliasing(a);
+            a.enhancements.original = false;
+            std::string loaded;
+            for (const AntiAliasing mode : kAntiAliasingModes) {
+                Settings one = a;
+                one.enhancements.anti_aliasing = std::string(anti_aliasing_name(mode));
+                Settings back;
+                std::vector<SettingsNote> n2;
+                settings_from_json(settings_to_json(one), kAll, back, n2);
+                loaded += std::format("{}{}:{} ", n2.empty() && back == one && enhancement_anti_aliasing(back) == mode ? "" : "!", back.enhancements.anti_aliasing, static_cast<u32>(enhancement_anti_aliasing(back)));
+            }
+            std::string refused;
+            for (const char* text : {R"({"enhancements":{"original":false,"anti_aliasing":"msaa"}})", R"({"enhancements":{"original":false,"anti_aliasing":"SMAA_HIGH"}})", R"({"enhancements":{"original":false,"anti_aliasing":""}})",
+                                     R"({"enhancements":{"original":false,"anti_aliasing":4}})"}) {
+                Settings odd;
+                std::vector<SettingsNote> odd_notes;
+                settings_from_json(text, kAll, odd, odd_notes);
+                refused += std::format("{}{} ", has_note(odd_notes, "enhancements.anti_aliasing") ? "" : "!", odd.enhancements.anti_aliasing);
+            }
+            Settings old_file;
+            std::vector<SettingsNote> old_notes;
+            settings_from_json(R"({"enhancements":{"original":false,"frame_rate":60}})", kAll, old_file, old_notes);
+            check(std::format("settings: the anti-aliasing is the game's own FXAA while the Original switch is on and the setting once it is off; every mode round-trips ({}); \"msaa\", \"SMAA_HIGH\", an empty "
+                              "text and a number are fxaa with a note naming the field ({}); a file without the member is fxaa with no note",
+                              loaded, refused),
+                  defaults.enhancements.anti_aliasing == "fxaa" && enhancement_anti_aliasing(defaults) == AntiAliasing::GameFxaa && while_original == AntiAliasing::GameFxaa &&
+                      enhancement_anti_aliasing(a) == AntiAliasing::SmaaUltra && loaded == "off:1 fxaa:0 smaa_low:2 smaa_medium:3 smaa_high:4 smaa_ultra:5 " && refused == "fxaa fxaa fxaa fxaa " &&
+                      old_file.enhancements.anti_aliasing == "fxaa" && old_notes.empty());
+        }
         f.enhancements.resolution_scale = 4;
         f.enhancements.anisotropic_filtering = 8;
         f.enhancements.aspect_ratio = "21:9";
+        f.enhancements.anti_aliasing = "smaa_high";
         Settings restored = f;
         settings_restore_defaults(restored, "enhancements", kAll);
-        check("settings: restoring the enhancements puts the Original switch on, the frame rate back to 30, the resolution scale back to 1, the anisotropic filtering back to the game's own and the aspect ratio back to 16:9",
-              restored.enhancements.original && restored.enhancements.frame_rate == 30 && restored.enhancements.resolution_scale == 1 && restored.enhancements.anisotropic_filtering == 0 && restored.enhancements.aspect_ratio == "16:9");
+        check("settings: restoring the enhancements puts the Original switch on, the frame rate back to 30, the resolution scale back to 1, the anisotropic filtering back to the game's own, the aspect ratio back to 16:9 and "
+              "the anti-aliasing back to the game's own FXAA",
+              restored.enhancements.original && restored.enhancements.frame_rate == 30 && restored.enhancements.resolution_scale == 1 && restored.enhancements.anisotropic_filtering == 0 && restored.enhancements.aspect_ratio == "16:9" &&
+                  restored.enhancements.anti_aliasing == "fxaa");
     }
 
     // where it reaches the game
@@ -784,6 +832,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         s.enhancements.resolution_scale = 3;
         s.enhancements.anisotropic_filtering = 8;
         s.enhancements.aspect_ratio = "21:9";
+        s.enhancements.anti_aliasing = "smaa_medium";
         s.advanced.robust_images = false;
         InstallPaths paths{"unset", "unset", "data/local", "knowledge"};
         RunOptions options;
@@ -796,13 +845,14 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         check("settings: a keys folder of its own is used, and docked is the platform's default", paths.keys == fs::path("keys") && !options.handheld);
         const u32 original_rate = options.frame_rate, original_scale = options.resolution_scale, original_aniso = options.anisotropic_filtering;
         const AspectRatio original_ratio = options.aspect_ratio;
+        const AntiAliasing original_aa = options.anti_aliasing;
         const bool original_loading = options.faster_loading;
         s.enhancements.original = false;
         settings_apply(s, paths, options);
         check("settings: faster loading reaches the run only with the Original switch off", !original_loading && options.faster_loading);
-        check("settings: the frame rate, the resolution scale, the anisotropic-filtering level and the aspect ratio reach the run only with the Original switch off",
+        check("settings: the frame rate, the resolution scale, the anisotropic-filtering level, the aspect ratio and the anti-aliasing reach the run only with the Original switch off",
               original_rate == 30 && options.frame_rate == 120 && original_scale == 1 && options.resolution_scale == 3 && original_aniso == 0 && options.anisotropic_filtering == 8 && original_ratio == AspectRatio::Ratio16x9 &&
-                  options.aspect_ratio == AspectRatio::Ratio21x9);
+                  options.aspect_ratio == AspectRatio::Ratio21x9 && original_aa == AntiAliasing::GameFxaa && options.anti_aliasing == AntiAliasing::SmaaMedium);
     }
 
     // a remapped control reaches the input core

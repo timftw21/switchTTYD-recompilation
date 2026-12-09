@@ -37,6 +37,7 @@
 #include "graphics/vk_lifetime.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
+#include "graphics/vk_smaa.h"
 #include "graphics/vk_state.h"
 #include "graphics/vk_survey.h"
 #include "graphics/vk_texture.h"
@@ -3039,6 +3040,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     RecordState& r = *q.record;
     const ShaderRow& vertex = require_stage(d, 0, "vertex");
     const ShaderRow* pixel = d.program[1];
+    // The anti-aliasing enhancement (vk_smaa.h): the game's own FXAA pass is skipped, or SMAA is recorded in its place.
+    if (pixel && vk_smaa_take_draw(c, q, *pixel, draw.count, draw.instance_count)) return;
     // The game's programs have no geometry stage and no tessellation control stage (the census found none); a tessellation evaluation stage gets the runtime's own pass-through
     // control stage (tess_control_object) and the NVN state's patch size and levels.
     const ShaderRow* tess_eval = d.program[4];

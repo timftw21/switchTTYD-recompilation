@@ -19,6 +19,7 @@
 
 #include "diagnostics/perf.h"
 #include "graphics/vk_draw.h"
+#include "graphics/vk_smaa.h"
 #include "graphics/vk_framecap.h"
 #include "system/aspect_ratio.h"
 #include "system/platform_state.h"
@@ -558,6 +559,8 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
             else if (field == "display.scaling" && (value == "fit" || value == "integer" || value == "stretch")) s.display.scaling = value;
             else if (field == "display.filter" && (value == "linear" || value == "nearest")) s.display.filter = value;
             else if (field == "audio.volume") s.audio.volume = std::clamp(static_cast<float>(std::atof(value.c_str())), 0.0f, 1.0f);
+            else if (field == "enhancements.original" && flag(value, b)) s.enhancements.original = b;
+            else if (field == "enhancements.anti_aliasing" && [&] { AntiAliasing mode; return anti_aliasing_parse(value, mode); }()) s.enhancements.anti_aliasing = value;
             else if (field == "display.window") {
                 const size_t x = value.find('x');
                 if (x == std::string::npos) ok = false;
@@ -601,6 +604,7 @@ void PlayHostImpl::apply_settings(const Settings& s) {
     }
     aspect_ratio_set(enhancement_aspect_ratio(s));  // so does the aspect ratio (16:9, the game's own, while the Original switch is on): the game applies it at its next apply task, a few presents later
     text_speed_set(enhancement_text_speed(s));  // the text-speed enhancement applies at once (Default while the Original switch is on)
+    vk_set_anti_aliasing(enhancement_anti_aliasing(s));  // and the anti-aliasing (the game's own FXAA while the Original switch is on): the next frame's anti-aliasing pass follows it
     vk_set_anisotropic_filtering(enhancement_anisotropic_filtering(s));  // so does the anisotropic-filtering level (0, the game's own, while the Original switch is on): the next draw that binds a sampler made at another level writes the new one
     const bool rebind = s.input.keyboard != settings_.input.keyboard || s.input.gamepad != settings_.input.gamepad;
     settings_ = s;

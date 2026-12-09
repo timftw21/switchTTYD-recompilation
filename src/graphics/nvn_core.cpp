@@ -20,6 +20,7 @@
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
 #include "graphics/vk_shaders.h"
+#include "graphics/vk_smaa.h"
 #include "graphics/vk_texture.h"
 
 namespace ttyd {
@@ -80,6 +81,7 @@ void nvn_start(const NvnOptions& options) {
     vk_init(options);
     vk_texture_init();
     vk_masked_clear_init();
+    vk_smaa_start(options);          // the anti-aliasing enhancement: the game's FXAA stages, the SMAA passes and their lookup textures
     vk_framecap_init();
     vk_diag_gpu_sync_start(options);  // run --gpu-sync (off by default)
     vk_lifetime_start(options);       // run --lifetime-check (off by default)

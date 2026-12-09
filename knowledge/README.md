@@ -1278,6 +1278,28 @@ section stands).
 - **Measured:** no GPU cost within the noise (title 3D 6.73 ms at the game's own against 6.42 at 16x; walk 4.17 against 4.19). Validation core: 0 messages at 16x and across a live
   change. The far cobblestones of Rogueport keep their cracks and grain at 16x where the game's own filtering blurs them.
 
+## Anti-aliasing (2026-12-09)
+
+- **What the game does.** The 3D is drawn at 1600x900 per resolution step into a deferred G-buffer (two RGBA8 targets and an A2B10G10R10 target with D24S8 depth,
+  then lighting passes that read it) and lit into a B10G11R11 target. Tonemapping writes A2B10G10R10 at that size, a `filter.bfsha` stage scales it up to the output (1920x1080 per step),
+  and then one full-screen draw of an `aa.bfsha` pixel stage reads and writes that same output in place: a simple FXAA, the console variant (five taps, luma from
+  0.299/0.587/0.114, a 1/128 reduce minimum, a span of 8, two- and four-tap blends). The HUD is drawn onto the output after it. No texture of the game is multisampled
+  (all 1,732 texture records of an F9 capture at present 23,491 of play have one sample).
+- **`aa.bfsha`** holds 14 pixel stages that sample a texture (the FXAA variants) and others that do not (a 6-instruction stage that writes constant white through a
+  stencil test, drawn mid-frame). `shader_file_sampling_pixel_stages` finds the first kind at the start; the back end takes a draw as the game's anti-aliasing when its pixel
+  stage is one of them and it is one full-screen triangle.
+- **Why not MSAA.** Multisampled geometry would need the G-buffer multisampled and every sample lit by the game's own lighting passes; the resolution enhancement is the
+  supersampling.
+- **The enhancement** (setting `enhancements.anti_aliasing`: fxaa the game's own, off, smaa_low, smaa_medium, smaa_high, smaa_ultra; fxaa while Original is on;
+  `run --anti-aliasing <mode>`). Off skips the draw; SMAA 1x (third_party/smaa, the reference shader unmodified, as three compute passes) reads the output and writes an
+  image of its own, copied over the output where the draw was, so the HUD after it is untouched. Low and Medium detect edges by luma, High and Ultra by colour with
+  diagonal and corner detection. It applies at once.
+- **Measured.** The Vulkan self-test's staircase edge of slope 1/8 (64x64, SMAA High): the error against each texel's exact coverage falls from 16.00 to 2.22 along x and
+  along y, every column or row gets a blended texel, and nothing more than four texels from the edge changes. In a headless boot to the title, all 659 of the game's passes
+  were replaced, on a 1920x1080 A2B10G10R10 output. Title 3D, median GPU frame time (frames 700 to 900): off 3.38 ms, the game's FXAA 3.46, SMAA 3.65 to 3.92 (Low to Ultra,
+  within about 0.15 ms of noise); at 2x (3840x2160) the game's FXAA 4.71 and SMAA Ultra 5.28. At 1x, Low changed 21,013 texels of the title's output, Ultra 56,439, and the
+  game's FXAA 80,054. Validation core: no messages from the self-test's passes.
+
 ## Higher frame rate system audit (2026-12-02)
 
 The presentation rate, game step and media clock have different responsibilities. The following map identifies what the extra render passes touch and which behavior must be checked at its own cadence.

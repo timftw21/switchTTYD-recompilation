@@ -111,6 +111,7 @@ const std::string kAspectRatioLabels[] = {"16:9 (the game's own)", "21:9 (ultraw
 constexpr const char* kTextSpeeds[] = {"default", "fast", "faster", "instant"};
 const std::string kTextSpeedLabels[] = {"Default (the game's own)", "Fast (2x)", "Faster (4x)", "Instant"};
 const std::string kAnisotropicLabels[] = {"The game's own", "2x", "4x", "8x", "16x"};  // by enhancement_anisotropic_filtering_levels(): 0, 2, 4, 8, 16 (the device's limit, which clamps at run time, is not known here)
+const std::string kAntiAliasingLabels[] = {"Off", "FXAA (the game's own)", "SMAA Low", "SMAA Medium", "SMAA High", "SMAA Ultra"};  // by kAntiAliasingModes (graphics/anti_aliasing.h)
 constexpr std::pair<u32, u32> kWindowSizes[] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
 
 template <size_t N>
@@ -986,6 +987,18 @@ void SettingsUi::page_enhancements() {
                    "Sharper textures on surfaces seen at an angle, such as floors. The game uses 4x on some surfaces; this raises the others to the level you pick and never lowers the game's. Applies at once, and the GPU cost is small.",
                    aniso, kAnisotropicLabels))
         e.anisotropic_filtering = levels[static_cast<size_t>(aniso)];
+    {
+        AntiAliasing current = AntiAliasing::GameFxaa;
+        anti_aliasing_parse(e.anti_aliasing, current);
+        int aa = 0;
+        for (size_t i = 0; i < std::size(kAntiAliasingModes); ++i)
+            if (kAntiAliasingModes[i] == current) aa = static_cast<int>(i);
+        if (row_choice("anti_aliasing", "Anti-aliasing",
+                       "Smooths jagged edges in the world, before the menus and text are drawn. FXAA is the game's own; SMAA is sharper and smoother, and each level up finds more edges for a "
+                       "little more GPU time. Off shows the edges as drawn. A higher Resolution smooths edges too. Applies at once.",
+                       aa, kAntiAliasingLabels))
+            e.anti_aliasing = std::string(anti_aliasing_name(kAntiAliasingModes[static_cast<size_t>(aa)]));
+    }
     int ratio = index_of(kAspectRatios, e.aspect_ratio);
     if (row_choice("aspect_ratio", "Aspect ratio",
                    "21:9 shows more of the world to the left and right of the 16:9 picture on an ultrawide screen (docked 2560 by 1080, handheld 1706 by 720); the menus and text stay as designed in the middle. Applies at once.",

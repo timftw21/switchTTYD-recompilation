@@ -1,0 +1,5 @@
+#version 450
+// SMAA's second pass for the Low and Medium presets: no diagonal or corner detection (smaa_weights.inc.glsl).
+#define SMAA_DISABLE_DIAG_DETECTION
+#define SMAA_DISABLE_CORNER_DETECTION
+#include "smaa_weights.inc.glsl"

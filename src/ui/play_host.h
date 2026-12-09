@@ -42,6 +42,7 @@ public:
 
     // A scripted session (`ttyd --script <file>`, a test aid, not in the usage text): lines "<seconds> <command> ..." from the first pump on, run on the main thread:
     //   set display.fullscreen|display.vsync|audio.mute true|false      set display.scaling fit|integer|stretch      set display.filter linear|nearest
+    //   set enhancements.original true|false      set enhancements.anti_aliasing off|fxaa|smaa_low|smaa_medium|smaa_high|smaa_ultra
     //   set display.window <w>x<h>      set audio.volume <0 to 1>      ui open|close      ui page <0 to 6>      capture keyboard|gamepad <target>      mark <label>      note <text>      quit
     //   debug frame [deep] [<u>,<v>]   a frame capture (as F9; the probe at that fraction of the picture)      debug perf [<frames>]   a performance capture (as F10)
     //   ui restart   the settings window asks Restart the game? (as choosing Restart game)      restart   restarts at once (as answering yes); a restarted process skips it, so a session restarts once

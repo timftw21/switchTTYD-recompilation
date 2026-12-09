@@ -22,6 +22,7 @@
 #include "graphics/vk_png.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
+#include "graphics/vk_smaa.h"
 #include "graphics/vk_state.h"
 #include "graphics/vk_survey.h"
 #include "graphics/vk_texture.h"
@@ -1859,6 +1860,7 @@ void vk_queue_report(JsonWriter& json) {
     vk_texture_report(json);
     vk_resolution_scale_report(json);
     vk_anisotropic_filtering_report(json);
+    vk_smaa_report(json);
     vk_pools_write_report(json);
     json.end_object();
 }

@@ -728,6 +728,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         const RenderResolution& resolution = render_resolution(options.resolution_scale);
         nvn.resolution_scale = resolution.scale(!options.handheld);
         nvn.anisotropic_filtering = options.anisotropic_filtering;
+        nvn.anti_aliasing = options.anti_aliasing;
         nvn.fake_display_ms = options.fake_display_ms;
         nvn.gpu_frame_timing = options.gpu_frame_timing;
         nvn.check_recording = options.check_recording;
