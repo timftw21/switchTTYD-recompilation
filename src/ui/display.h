@@ -62,6 +62,9 @@ void picture_rectangle(const PresentedFrame& frame, const DisplayConfig& config,
 class Display {
 public:
     using Overlay = std::function<void()>;  // runs on the display thread between ImGui's NewFrame and Render
+    // The overlay's frame, likewise; true while it is moving (the settings window sliding): the display then draws a frame at every refresh, paced by the swap chain, rather than
+    // every 8 ms, which beats against the refresh (a skipped refresh every few frames, and each frame drawn at a different moment before it is shown).
+    using OverlayFrame = std::function<bool()>;
 
     explicit Display(SDL_Window* window);
     ~Display();
@@ -70,7 +73,7 @@ public:
 
     // From the main thread, once the Vulkan device exists: the surface, the swap chain and the pipeline of display_blit.comp. False with the reason.
     bool create(const DisplayConfig& config, std::string& error);
-    void set_overlay(Overlay overlay) { overlay_ = std::move(overlay); }  // before start
+    void set_overlay(OverlayFrame overlay) { overlay_ = std::move(overlay); }  // before start
     void set_overlay_setup(Overlay setup) { overlay_setup_ = std::move(setup); }  // before start: runs once on the overlay's new ImGui context (its fonts)
     // Sets the hook and starts the thread (which sets up the overlay's ImGui context). stop() ends the thread, clears the hook and releases every texture the game was kept from.
     void start();
@@ -112,7 +115,9 @@ private:
     void rectangle(const PresentedFrame& frame, s32 out_position[2], s32 out_size[2]) const;
 
     SDL_Window* window_;
-    Overlay overlay_, overlay_setup_;
+    OverlayFrame overlay_;
+    Overlay overlay_setup_;
+    bool overlay_moving_ = false;  // the display thread's: what the overlay's last frame answered
     DisplayConfig config_;
     mutable std::mutex config_lock_;
     std::atomic<bool> config_dirty_{true};

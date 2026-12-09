@@ -2,7 +2,7 @@
 // The settings window (DESIGN.txt section 8, step 5; ttyd only): a Dear ImGui overlay over the settings model (src/system/settings.h). It runs on the display thread (display.h) between
 // ImGui's NewFrame and Render, so it only edits the model's working copy and says what changed; the main thread takes the changes (take_changes), applies them (window size,
 // fullscreen, volume, display options) and saves the file. The overlay is opened and closed with F1 or the gamepad's Guide button (the host's event loop), and while it is open the
-// game's controller is released. The window slides up from below the screen as it opens and back down as it closes (about a second each way); while it slides away it is drawn
+// game's controller is released. The window slides up from below the screen as it opens and back down as it closes (half a second each way); while it slides away it is drawn
 // but takes no input, and the game has its controller back.
 //
 // It looks like the game's pause menus (settings_theme.h, in the game's own font when the game files have it: game_font.h): a coloured tab per page over a patterned paper panel in
@@ -36,8 +36,8 @@ public:
     // Right after the overlay's ImGui context is made (Display::init_imgui): ImGui's own font first (the statistics and the toasts), then the game's.
     void setup_fonts();
 
-    // The display thread.
-    void draw();
+    // The display thread. True while the window slides: the display then draws it at every refresh.
+    bool draw();
     // Any thread.
     bool is_open() const { return open_.load(std::memory_order_relaxed); }
     void set_open(bool open) { open_.store(open, std::memory_order_relaxed); }
@@ -127,7 +127,8 @@ private:
     std::atomic<bool> on_screen_{false};  // any of the window on the screen (still true while it slides away after closing)
     int open_page_ = -1;
     // the slide: 0 off the screen, 1 in place (the display thread's)
-    float slide_ = 0, slide_seconds_ = 1.0f, slide_y_ = 0;
+    float slide_ = 0, slide_seconds_ = 0.5f, slide_y_ = 0;
+    bool slide_moving_ = false;  // the last frame moved it: a slide that starts from rest does not count the time since the frame before
     // the rebinding in progress
     std::atomic<bool> capture_active_{false};
     bool capture_gamepad_ = false;

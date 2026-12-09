@@ -471,8 +471,12 @@ void Display::run() {
         bool redraw = false;
         {
             std::unique_lock lock(mail_lock_);
-            // A texture waiting for its release is looked at again within a millisecond: the game may be waiting in nvnWindowAcquireTexture for it.
-            const auto wait = !releases_.empty()                                  ? std::chrono::milliseconds(1)
+            // A texture waiting for its release is looked at again within a millisecond: the game may be waiting in nvnWindowAcquireTexture for it. A moving overlay with vsync (FIFO)
+            // does not wait here at all: its pass waits for the swap chain instead, so the passes follow the refresh (and the releases are looked at after each, within one refresh).
+            const bool paced = overlay_moving_ && present_mode_ == VK_PRESENT_MODE_FIFO_KHR;
+            const auto wait = paced                                              ? std::chrono::milliseconds(0)
+                              : !releases_.empty()                               ? std::chrono::milliseconds(1)
+                              : overlay_moving_                                  ? std::chrono::milliseconds(2)  // without vsync: at most about 500 passes a second
                               : overlay_active_.load(std::memory_order_relaxed) ? std::chrono::milliseconds(8)
                                                                                  : std::chrono::milliseconds(50);
             PerfScope zone(PerfZone::DisplayWait);
@@ -488,11 +492,12 @@ void Display::run() {
         process_releases();
         // An input event alone draws nothing: the overlay's ImGui has seen it, and the next pass shows what it changed. (Every event used to be a pass of its own: a moving stick or
         // mouse made about four presents per game frame, which with vsync (FIFO) queued up behind the vertical blank, held this thread for up to 40 ms and with it the release of
-        // the texture the game was waiting for.) Passes without a new frame (the overlay's) never wait for the swap chain: they are skipped when it is busy (pass).
+        // the texture the game was waiting for.) Passes without a new frame (the overlay's) never wait for the swap chain: they are skipped when it is busy (pass). The exception is a
+        // moving overlay's: each of those waits its turn, one per refresh.
         const bool overlay = overlay_active_.load(std::memory_order_relaxed);
         const bool forced = redraw || config_dirty_.exchange(false) || overlay != overlay_was_active;  // a resize, a setting, the overlay opening or closing
         overlay_was_active = overlay;
-        if (fresh || forced || overlay) pass(fresh.has_value(), !fresh && !forced);
+        if (fresh || forced || overlay) pass(fresh.has_value(), !fresh && !forced && !overlay_moving_);
         process_releases();
     }
     // the thread ends: whatever the game was kept from is released, and the GPU work this thread submitted is done before the overlay goes
@@ -624,7 +629,7 @@ void Display::pass(bool new_frame, bool may_skip) {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
-    if (overlay_) overlay_();
+    overlay_moving_ = overlay_ && overlay_();
     ImGui::Render();
 
     Slot& slot = slots_[slot_next_];

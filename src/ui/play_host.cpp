@@ -220,7 +220,7 @@ void PlayHostImpl::graphics_ready() {
     if (font.empty()) std::println(stderr, "play: the settings window uses ImGui's own font ({})", font_error);
     ui_->set_font_data(std::move(font));
     display_->set_overlay_setup([ui = ui_.get()] { ui->setup_fonts(); });
-    display_->set_overlay([ui = ui_.get()] { ui->draw(); });
+    display_->set_overlay([ui = ui_.get()] { return ui->draw(); });
     display_->start();  // sets the hook: from here every flip of the game's window reaches the display thread
 }
 

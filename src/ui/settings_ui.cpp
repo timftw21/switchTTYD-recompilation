@@ -1017,9 +1017,10 @@ void SettingsUi::draw_window(bool interactive) {
     s_ = std::clamp(std::min(vp->Size.x / kDesignW, vp->Size.y / kDesignH), 0.35f, 4.0f);
     f_ = font_ ? font_ : ImGui::GetFont();
     const float s = s_;
-    // the slide: eased out as it comes up (quick, then settling into place), so eased in as it goes down; at 0 the design's top edge is the screen's bottom edge
-    const float eased = 1.0f - (1.0f - slide_) * (1.0f - slide_) * (1.0f - slide_);
-    slide_y_ = std::floor((vp->Size.y + kDesignH * s) * 0.5f * (1.0f - eased));
+    // the slide: eased out as it comes up (brisk, then settling into place), so eased in as it goes down; at 0 the design's top edge is the screen's bottom edge. A sine rather
+    // than a steeper curve: its fastest step is about 1.6 times the average, not 3 times, which a half-second slide shows as a lurch.
+    const float eased = std::sin(slide_ * 1.5707964f);
+    slide_y_ = std::round((vp->Size.y + kDesignH * s) * 0.5f * (1.0f - eased));
 
     // which glyphs the hints show: the last of the keyboard and the gamepad that moved the cursor
     if (static_cast<int>(g.NavInputSource) != last_nav_source_) {
@@ -1120,7 +1121,7 @@ void SettingsUi::draw_window(bool interactive) {
     if (!open) set_open(false);
 }
 
-void SettingsUi::draw() {
+bool SettingsUi::draw() {
     std::lock_guard lock(lock_);
     if (!toasts_.empty()) {  // the debug captures' progress, bottom left, never interactive
         const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -1143,10 +1144,13 @@ void SettingsUi::draw() {
         }
         ImGui::End();
     }
-    // the slide, by the time since the last pass (at most 50 ms of it: the first pass after a long quiet spell starts the slide rather than skip it)
+    // the slide, by the time since the last pass. A slide from rest starts with a frame where it was: the pass before may be a game frame (33 ms) old, and counting that would
+    // jump the window ahead of the steps after it, which the display paces at every refresh. (At most 50 ms a frame: a stalled pass slows the slide rather than skip it.)
     const bool open = is_open();
-    const float step = slide_seconds_ > 0 ? std::min(ImGui::GetIO().DeltaTime, 0.05f) / slide_seconds_ : 1.0f;
+    const float seconds = slide_moving_ ? std::min(ImGui::GetIO().DeltaTime, 0.05f) : 0.0f;
+    const float step = slide_seconds_ > 0 ? seconds / slide_seconds_ : 1.0f;
     slide_ = std::clamp(slide_ + (open ? step : -step), 0.0f, 1.0f);
+    slide_moving_ = open ? slide_ < 1 : slide_ > 0;
     on_screen_.store(slide_ > 0, std::memory_order_relaxed);
     if (!open && was_open_) {  // closed: what was in progress ends here (an unfinished folder edit is dropped, a list or a question closes), and the window slides away as it was
         was_open_ = false;
@@ -1158,8 +1162,8 @@ void SettingsUi::draw() {
         if (g.OpenPopupStack.Size > 0) ImGui::ClosePopupToLevel(0, true);
         ImGui::ClearActiveID();
     }
-    if (slide_ <= 0) return;
-    draw_window(open);
+    if (slide_ > 0) draw_window(open);
+    return slide_moving_;
 }
 
 }  // namespace ttyd

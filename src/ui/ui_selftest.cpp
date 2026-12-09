@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <format>
 #include <string>
+#include <vector>
 
 #include "system/render_resolution.h"
 #include "ui/display.h"
@@ -235,14 +236,16 @@ int ui_selftest(JsonWriter& result) {
     ui.set_open(false);
     check("closing it again draws nothing", frame() == 0 && !ui.is_open());
     check("a rebinding is not waiting for a key unless the player asked for one", !ui.capturing());
-    {  // The window slides up from below the screen in about a second, and back down as it closes: drawn, but deaf to the keys, until it has left the screen.
+    {  // The window slides up from below the screen in half a second, in steps no more than about 1.6 times the average, and back down as it closes: drawn, but deaf to the keys,
+       // until it has left the screen. draw() asks the display for a frame at every refresh while it moves, and not at rest.
         SettingsUi slide_ui(settings, kAllLanguages, {}, {});
+        bool moving = false;
         auto draw_slide = [&](int frames) {
             int vertices = 0;
             for (int i = 0; i < frames; ++i) {
                 io.DeltaTime = 1.0f / 60.0f;
                 ImGui::NewFrame();
-                slide_ui.draw();
+                moving = slide_ui.draw();
                 ImGui::Render();
                 vertices = ImGui::GetDrawData() ? ImGui::GetDrawData()->TotalVtxCount : 0;
             }
@@ -264,17 +267,31 @@ int ui_selftest(JsonWriter& result) {
         slide_ui.open_page(1);
         slide_ui.set_open(true);
         draw_slide(1);
-        const float start = top();
-        draw_slide(29);  // half a second
-        const float halfway = top();
-        draw_slide(40);  // past the second
-        const float placed = top();
+        const bool starts_where_it_was = top() < 0 && moving;  // a slide from rest: its first frame does not count the time since the pass before
+        std::vector<float> tops;
+        bool moving_midway = false;
+        for (int i = 0; i < 40; ++i) {  // two thirds of a second
+            draw_slide(1);
+            tops.push_back(top());
+            if (i == 15) moving_midway = moving;
+        }
+        const float placed = tops.back();
+        const size_t rest = static_cast<size_t>(std::find(tops.begin(), tops.end(), placed) - tops.begin());  // the frame it came to rest on
+        float largest = 0;
+        bool upward = true;
+        for (size_t i = 1; i < tops.size(); ++i) {
+            largest = std::max(largest, tops[i - 1] - tops[i]);
+            upward &= tops[i] <= tops[i - 1];
+        }
+        const float average = (tops.front() - placed) / static_cast<float>(std::max<size_t>(rest, 1));
         // the first row takes the focus while still below the screen: nothing may scroll to bring it into view (the window would come to rest too high)
         const ImGuiWindow* window = ImGui::FindWindowByName("##settings");
         const float scrolled = window ? window->Scroll.y : -1.0f;
-        check("opening slides the window up from below the screen and it comes to rest in about a second, where it rests when shown at once",
-              start > 600 && halfway < start && placed < halfway && placed >= 0 && placed < 40 && scrolled == 0 && slide_ui.is_visible(),
-              std::format("top at the first frame {:.0f}, after half a second {:.0f}, after a second {:.0f} (window scrolled by {:.0f})", start, halfway, placed, scrolled));
+        check("opening slides the window up from below the screen in half a second, in even steps, to where it rests when shown at once",
+              starts_where_it_was && tops.front() > 600 && upward && rest >= 26 && rest <= 31 && largest <= 1.7f * average && placed >= 0 && placed < 40 && scrolled == 0 && moving_midway &&
+                  !moving && slide_ui.is_visible(),
+              std::format("top at the first frame {:.0f}, at rest {:.0f} after {} frames at 60 per second; steps of {:.1f} on average, {:.0f} at most; window scrolled by {:.0f}", tops.front(),
+                          placed, rest + 1, average, largest, scrolled));
         Settings unused;
         slide_ui.take_changes(unused);
         press_slide(ImGuiKey_RightArrow);
@@ -282,15 +299,17 @@ int ui_selftest(JsonWriter& result) {
         slide_ui.set_open(false);
         const int closing = draw_slide(1);
         const float leaving = top();
+        const bool closing_moves = moving;
         press_slide(ImGuiKey_RightArrow);
         const bool closing_takes_keys = slide_ui.take_changes(unused);
-        draw_slide(27);  // half a second after closing
+        draw_slide(12);  // a quarter of a second after closing
         const float half_gone = top();
         const bool still_shown = slide_ui.is_visible() && !slide_ui.is_open();
-        const int gone = draw_slide(35);  // past the second
-        check("closing slides the window back down, ignoring the keys, until it has left the screen", open_takes_keys && !closing_takes_keys && closing > 0 && leaving >= placed && half_gone > leaving && still_shown && gone == 0 && !slide_ui.is_visible(),
-              std::format("Right changed a setting while open {}, while closing {}; top {:.0f} as it closes, {:.0f} half a second later; drawn then {}, after a second {} vertices", open_takes_keys,
-                          closing_takes_keys, leaving, half_gone, still_shown, gone));
+        const int gone = draw_slide(20);  // past the half second
+        check("closing slides the window back down, ignoring the keys, until it has left the screen in half a second",
+              open_takes_keys && !closing_takes_keys && closing > 0 && closing_moves && leaving == placed && half_gone > leaving && still_shown && gone == 0 && !moving && !slide_ui.is_visible(),
+              std::format("Right changed a setting while open {}, while closing {}; top {:.0f} as it closes, {:.0f} a quarter of a second later; drawn then {}, after half a second {} vertices",
+                          open_takes_keys, closing_takes_keys, leaving, half_gone, still_shown, gone));
     }
     ImGui::DestroyContext();
     result.end_array();
