@@ -77,7 +77,8 @@ private:
     void draw_window(bool interactive);  // not interactive: sliding away after closing
     void set_page(int page);
     void draw_chrome(ImDrawList* dl);  // tabs, arrows, panel, title, hint bar
-    void draw_restart();
+    bool draw_restart(bool& hot);    // the button: true when chosen; `hot` while the mouse is on it or it has the focus (the help box shows its help)
+    void restart_question(bool ask);  // Restart the game? (asked when `ask` or ask_restart), after the page's rows
     void draw_help(ImDrawList* dl);
     // the pages
     void page_game();
@@ -103,7 +104,10 @@ private:
     // A question in a small window over the page, with the safe answer (`no`) picked first: true in the frame the player chose `yes`. Called each frame after ImGui::OpenPopup(id).
     bool confirm_popup(const char* id, const char* text, const char* yes, const char* no);
     std::string restart_pending() const;  // changed settings that take effect at the next start, across all pages
-    void bindings(const char* title, std::vector<BindingEntry>& list, bool gamepad);
+    // Choices side by side as buttons, the selected one in the page's colour and the others grey; choosing one selects it. When the row is the page's first, the selected one
+    // takes the focus as the page opens. True when the selection changed.
+    bool row_switch(const char* id, std::span<const char* const> labels, std::span<const char* const> helps, int& index);
+    void bindings(std::vector<BindingEntry>& list, bool gamepad);
     bool list_popup(const char* id, ImVec2 at, float width, int& index, std::span<const std::string> options);
     bool small_pill(const char* id, const char* label, ImVec2 size, const theme::Palette& palette);
     void push_font(float pixels);
@@ -129,6 +133,7 @@ private:
     // the slide: 0 off the screen, 1 in place (the display thread's)
     float slide_ = 0, slide_seconds_ = 0.5f, slide_y_ = 0;
     bool slide_moving_ = false;  // the last frame moved it: a slide that starts from rest does not count the time since the frame before
+    bool controls_gamepad_ = false;  // the Controls page shows the gamepad's bindings (Keyboard and Gamepad at its top choose)
     // the rebinding in progress
     std::atomic<bool> capture_active_{false};
     bool capture_gamepad_ = false;

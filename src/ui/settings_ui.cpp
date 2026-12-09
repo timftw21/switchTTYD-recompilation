@@ -5,7 +5,9 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include <format>
@@ -122,6 +124,20 @@ constexpr ImU32 kInk = IM_COL32(58, 58, 64, 255);        // text on the grey box
 constexpr ImU32 kWhite = IM_COL32(255, 255, 255, 255);
 constexpr ImU32 kWarn = IM_COL32(196, 86, 0, 255);
 
+// A palette's buttons in grey with a trace of their colour: a choice that is not selected (row_switch). Picked, it still brightens.
+theme::Palette muted(theme::Palette p) {
+    auto grey = [](ImU32& colour) {
+        ImVec4 c = ImGui::ColorConvertU32ToFloat4(colour);
+        const float y = 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+        c.x = y + (c.x - y) * 0.2f;
+        c.y = y + (c.y - y) * 0.2f;
+        c.z = y + (c.z - y) * 0.2f;
+        colour = ImGui::ColorConvertFloat4ToU32(c);
+    };
+    for (ImU32* c : {&p.pill, &p.pill_top, &p.pill_diamond, &p.pill_edge, &p.pill_outline, &p.pick, &p.pick_top, &p.pick_diamond, &p.pick_edge, &p.pick_outline}) grey(*c);
+    return p;
+}
+
 bool pressed_left() {
     return ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft);
 }
@@ -146,7 +162,8 @@ constexpr PageInfo kPages[SettingsUi::kPageCount] = {
     {"Console", "Console", IM_COL32(242, 196, 82, 255), "What the game believes it runs on. It reads these when it starts: a change takes effect at the next start."},
     {"Audio", "Audio", IM_COL32(107, 203, 119, 255), "The game's sound."},
     {"Controls", "Controls", IM_COL32(85, 146, 232, 255),
-     "Which of your keys and buttons press the game's buttons. Choose a binding's key to rebind it: the next key, button or stick direction you press takes its place (Escape cancels)."},
+     "Which of your keys and buttons press the game's buttons. Keyboard and Gamepad at the top choose the list. Choose a binding's key to rebind it: the next key, button or stick "
+     "direction you press takes its place (Escape cancels)."},
     {"Enhancements", "Enhancements", IM_COL32(243, 154, 61, 255),
      "Changes to the game's own code. They are off by default, and every one of them stays off while Original is on."},
     {"", "Advanced", IM_COL32(165, 139, 211, 255), "Diagnostics, the settings file's notes, and restoring every default."},
@@ -194,6 +211,7 @@ bool SettingsUi::script_capture(const std::string& target, bool gamepad) {
     const std::vector<BindingEntry>& list = gamepad ? working_.input.gamepad : working_.input.keyboard;
     for (size_t i = 0; i < list.size(); ++i) {
         if (list[i].target != target) continue;
+        controls_gamepad_ = gamepad;  // the Controls page shows the list with the binding that waits
         capture_gamepad_ = gamepad;
         capture_row_ = static_cast<int>(i);
         capture_has_result_ = false;
@@ -581,19 +599,22 @@ void SettingsUi::row_restore(const char* section) {
     }
 }
 
-void SettingsUi::draw_restart() {
-    const std::string pending = restart_pending();
-    const bool required = !pending.empty();
+bool SettingsUi::draw_restart(bool& hot) {
+    const bool required = !restart_pending().empty();
     const bool pressed = small_pill("restart", required ? "Restart to apply" : "Restart game", ImVec2(kRestartW * s_, kRestartH * s_),
                                     required ? theme::palette_for(IM_COL32(234, 111, 42, 255)) : pal_);
-    if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) help_ = "Restart the game with your current settings. Save your progress first.";
+    hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+    return pressed;
+}
+
+void SettingsUi::restart_question(bool ask) {
     constexpr const char* kQuestion = "Restart the game?";
-    if (std::exchange(ask_restart_, false) || pressed) ImGui::OpenPopup(kQuestion);
-    if (ImGui::IsPopupOpen(kQuestion)) {
-        const std::string message = required ? std::format("Restart to apply changes to {}? Progress since your last save will be lost.", pending)
-                                             : "Restart the game? Progress since your last save will be lost.";
-        if (confirm_popup(kQuestion, message.c_str(), "Restart", "Keep playing")) restart_requested_.store(true, std::memory_order_release);
-    }
+    if (std::exchange(ask_restart_, false) || ask) ImGui::OpenPopup(kQuestion);
+    if (!ImGui::IsPopupOpen(kQuestion)) return;
+    const std::string pending = restart_pending();
+    const std::string message = !pending.empty() ? std::format("Restart to apply changes to {}? Progress since your last save will be lost.", pending)
+                                                 : "Restart the game? Progress since your last save will be lost.";
+    if (confirm_popup(kQuestion, message.c_str(), "Restart", "Keep playing")) restart_requested_.store(true, std::memory_order_release);
 }
 
 std::string SettingsUi::restart_pending() const {
@@ -728,9 +749,41 @@ void SettingsUi::page_audio() {
     row_restore("audio");
 }
 
-void SettingsUi::bindings(const char* title, std::vector<BindingEntry>& list, bool gamepad) {
+bool SettingsUi::row_switch(const char* id, std::span<const char* const> labels, std::span<const char* const> helps, int& index) {
     const float s = s_;
-    row_section(title);
+    const int count = static_cast<int>(labels.size());
+    ImGui::PushID(id);
+    const RowRects r = row_rects();
+    // the buttons share the width of a setting's row, as far apart as a setting's name and its value box (where the small cursor of the second goes)
+    const float gap = kBoxGap * s, w = (r.box_b.x - r.pill_a.x - gap * static_cast<float>(count - 1)) / static_cast<float>(count), mid = (r.pill_a.y + r.pill_b.y) * 0.5f;
+    auto left = [&](int i) { return r.pill_a.x + static_cast<float>(i) * (w + gap); };
+    std::array<bool, 4> picked{};
+    const int before = index;
+    for (int i = 0; i < count && i < static_cast<int>(picked.size()); ++i) {
+        ImGui::PushID(i);
+        ImGui::SetCursorScreenPos(ImVec2(left(i), r.pill_a.y));
+        if (i == before) focus_here();
+        if (ImGui::InvisibleButton("choice", ImVec2(w, r.pill_b.y - r.pill_a.y), ImGuiButtonFlags_EnableNav)) index = i;
+        picked[static_cast<size_t>(i)] = pick(helps[static_cast<size_t>(i)], ImVec2(left(i) - (i == 0 ? 4 : 2) * s, mid), i > 0);
+        ImGui::PopID();
+    }
+    // drawn after every button has had its turn, so the frame of a click shows one selected
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const theme::Palette other = muted(pal_);
+    for (int i = 0; i < count && i < static_cast<int>(picked.size()); ++i) {
+        const theme::Palette& p = i == index ? pal_ : other;
+        const ImVec2 a(left(i), r.pill_a.y), b(left(i) + w, r.pill_b.y);
+        const bool hot = picked[static_cast<size_t>(i)];
+        theme::pill(dl, a, b, p, s, hot);
+        theme::outlined_text_centred(dl, f_, kTextPill * s, ImVec2((a.x + b.x) * 0.5f, mid), kWhite, hot ? p.pick_outline : p.pill_outline, 2.2f * s, labels[static_cast<size_t>(i)]);
+    }
+    end_row(r);
+    ImGui::PopID();
+    return index != before;
+}
+
+void SettingsUi::bindings(std::vector<BindingEntry>& list, bool gamepad) {
+    const float s = s_;
     int remove = -1;
     for (int i = 0; i < static_cast<int>(list.size()); ++i) {
         ImGui::PushID(gamepad ? 1000 + i : i);
@@ -814,8 +867,18 @@ void SettingsUi::page_controls() {
         capture_active_ = false;
         capture_has_result_ = false;
     }
-    bindings("Keyboard", working_.input.keyboard, false);
-    bindings("Gamepad", working_.input.gamepad, true);
+    // which list shows: the keyboard's or the gamepad's
+    static constexpr const char* kDevices[] = {"Keyboard", "Gamepad"};
+    static constexpr const char* kDeviceHelp[] = {"Shows the keyboard's bindings: the keys that press the game's buttons.",
+                                                  "Shows the gamepad's bindings: the buttons and stick directions that press the game's buttons."};
+    int shown = controls_gamepad_ ? 1 : 0;
+    if (row_switch("devices", kDevices, kDeviceHelp, shown)) {
+        controls_gamepad_ = shown == 1;
+        capture_active_ = false;  // a rebinding waiting in the other list ends: its row is no longer on the page
+    }
+    ImGui::Dummy(ImVec2(1.0f, 4 * s_));
+    if (controls_gamepad_) bindings(working_.input.gamepad, true);
+    else bindings(working_.input.keyboard, false);
     row_restore("input");
 }
 
@@ -1060,8 +1123,15 @@ void SettingsUi::draw_window(bool interactive) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         draw_chrome(dl);
 
-        // the page's rows, in a child that scrolls
+        // The restart button before the rows, its question after them. ImGui drops a pending focus request when the item that has the focus is submitted after it in another
+        // window, or when another request follows: drawn after the rows, the button kept the focus through a page change once it had it (its question answered), and the
+        // question's own request (its safe answer) has to come after a page's first row's.
         const float ox = origin().x, oy = origin().y;
+        ImGui::SetCursorScreenPos(ImVec2(ox + (kInnerX1 - 20 - kRestartW) * s, oy + (kInnerY0 - kRestartH * 0.5f) * s));
+        bool restart_hot = false;
+        const bool restart_pressed = draw_restart(restart_hot);
+
+        // the page's rows, in a child that scrolls
         ImGui::SetCursorScreenPos(ImVec2(ox + kRowsX0 * s, oy + kRowsY0 * s));
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12 * s);
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 6 * s);
@@ -1110,8 +1180,8 @@ void SettingsUi::draw_window(bool interactive) {
         ImGui::PopStyleColor(4);
         ImGui::PopStyleVar(2);
         hover_focus_ = std::exchange(hover_focus_next_, 0);
-        ImGui::SetCursorScreenPos(ImVec2(ox + (kInnerX1 - 20 - kRestartW) * s, oy + (kInnerY0 - kRestartH * 0.5f) * s));
-        draw_restart();
+        if (restart_hot) help_ = "Restart the game with your current settings. Save your progress first.";
+        restart_question(restart_pressed);
         draw_help(dl);
     }
     ImGui::End();

@@ -204,6 +204,57 @@ int ui_selftest(JsonWriter& result) {
               std::format("asked {}, Keep playing picked {}; after Enter still asking {}, restart taken {}, focus {}; asked again {}, restart taken {}, taken once {}, window after: {}", asked, safe_picked, still_asking,
                           taken_on_enter, focus_after_enter, asked_again, restart, once, g.NavWindow ? g.NavWindow->Name : "(none)"));
     }
+    {  // Controls: Keyboard and Gamepad at the top choose the list. The selected one is picked as the page opens, even when the restart button had the focus (Up from a page's
+       // first setting; it also has it after Keep playing): drawn after the rows, the button kept it. Right then Enter shows the gamepad's bindings, a click on Keyboard the keyboard's again.
+        ImGuiContext& g = *ImGui::GetCurrentContext();
+        auto press = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true);
+            frame();
+            io.AddKeyEvent(key, false);
+            frame();
+            frame();
+        };
+        press(ImGuiKey_UpArrow);  // from the Advanced page's first setting, where the restart question left the focus
+        const ImGuiWindow* settings_window = ImGui::FindWindowByName("##settings");
+        const bool from_restart = settings_window && g.NavId == ImGui::GetIDWithSeed("restart", nullptr, settings_window->ID);
+        ui.open_page(4);
+        for (int i = 0; i < 3; ++i) frame();
+        // the items' IDs as the page makes them: the page's own rows window (made under the page's ID), then the switch's buttons ("devices", 0 and 1) or a binding row (n for the
+        // keyboard's, 1000 + n for the gamepad's)
+        const ImGuiWindow* rows = nullptr;  // the one rows window drawn this frame
+        for (const ImGuiWindow* w : g.Windows)
+            if (w->Active && std::string_view(w->Name).starts_with("##settings/rows_")) rows = w;
+        const ImGuiID page_id = rows ? rows->ID : 0;
+        auto choice = [&](int i) { return ImGui::GetIDWithSeed("choice", nullptr, ImGui::GetIDWithSeed(i, ImGui::GetIDWithSeed("devices", nullptr, page_id))); };
+        auto target = [&](int row) { return ImGui::GetIDWithSeed("target", nullptr, ImGui::GetIDWithSeed(row, page_id)); };
+        const bool keyboard_first = g.NavId == choice(0);
+        press(ImGuiKey_DownArrow);
+        const bool keyboard_list = g.NavId == target(0);
+        press(ImGuiKey_UpArrow);
+        press(ImGuiKey_RightArrow);
+        const bool on_gamepad = g.NavId == choice(1);
+        press(ImGuiKey_Enter);
+        press(ImGuiKey_DownArrow);
+        const bool gamepad_list = g.NavId == target(1000);
+        io.AddMousePosEvent(400, 190);  // the Keyboard button, at 1280x720
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMouseButtonEvent(0, false);
+        frame();
+        frame();
+        press(ImGuiKey_DownArrow);
+        const bool keyboard_again = g.NavId == target(0);
+        Settings unchanged;
+        const bool nothing_changed = !ui.take_changes(unchanged) && unchanged == settings;
+        check("Controls shows one list at a time: Keyboard is picked as the page opens (from the restart button too), Right then Enter shows the gamepad's bindings, a click on Keyboard the "
+              "keyboard's again, and no setting changes",
+              from_restart && keyboard_first && keyboard_list && on_gamepad && gamepad_list && keyboard_again && nothing_changed,
+              std::format("came from the restart button {}; Keyboard picked first {}, then its list {}; Gamepad picked {}, its list {}; Keyboard's list after the click {}; settings unchanged {}",
+                          from_restart, keyboard_first, keyboard_list, on_gamepad, gamepad_list, keyboard_again, nothing_changed));
+        io.AddMousePosEvent(20, 400);
+        frame();
+    }
     {  // A frame rate change updates the restart button even on another page. Reverting the change restores the ordinary button.
         Settings started = settings;
         started.enhancements.original = false;
