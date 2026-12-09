@@ -32,14 +32,15 @@ u32 gpr_writes(const Insn& i) {
     switch (i.op) {
         case Op::Str: case Op::Stp: case Op::Stlr: case Op::St1: case Op::St2: case Op::St3: case Op::St4:
         case Op::Prfm: case Op::B: case Op::BCond: case Op::Cbz: case Op::Cbnz: case Op::Tbz: case Op::Tbnz:
-        case Op::Br: case Op::Ret: case Op::Svc: case Op::Hvc: case Op::Smc: case Op::Brk: case Op::Hlt:
+        case Op::Br: case Op::Ret: case Op::Hvc: case Op::Smc: case Op::Brk: case Op::Hlt:
         case Op::Hint: case Op::Dmb: case Op::Dsb: case Op::Isb: case Op::Clrex: case Op::Msr: case Op::MsrImm:
         case Op::Udf: case Op::Fcmp: case Op::Fcmpe: case Op::Ccmp: case Op::Ccmn:
             break;
         case Op::Bl: case Op::Blr:
-            m |= 1u << 30;
+        case Op::Svc:
+            m |= kCallerSaved;
             break;
-        case Op::Ldr: case Op::Ldp: case Op::Ldxr: case Op::Ldxp: case Op::Ldar: case Op::Mrs: case Op::Ldadd:
+        case Op::Ldr: case Op::Ldp: case Op::Ldxr: case Op::Ldxp: case Op::Ldar: case Op::Mrs: case Op::Sysl: case Op::Ldadd:
         case Op::Ldclr: case Op::Ldeor: case Op::Ldset: case Op::Ldsmax: case Op::Ldsmin: case Op::Ldumax:
         case Op::Ldumin: case Op::Swp:
             add(i.rt);
@@ -86,7 +87,7 @@ void ModuleAnalyzer::index_unwind() {
     std::vector<Fde> all = module().info.unwind.fdes;
     std::stable_sort(all.begin(), all.end(), [](const Fde& a, const Fde& b) { return a.start < b.start; });
     for (const Fde& f : all) {
-        if (f.start % 4 != 0 || f.size % 4 != 0 || f.size == 0 || f.start + f.size > text_size_) {
+        if (f.start % 4 != 0 || f.size % 4 != 0 || f.size == 0 || f.start > text_size_ || f.size > text_size_ - f.start) {
             report_issue(program_.fde_disagreements, "FDE range is not a whole number of instructions inside .text", f.start,
                          std::format("size 0x{:x}", f.size));
             continue;
@@ -104,6 +105,7 @@ void ModuleAnalyzer::index_unwind() {
 }
 
 void ModuleAnalyzer::add_seed(u64 target, u32 source) {
+    if (target >= text_size_ || target % 4) fail("{}: invalid function entry 0x{:x} ({})", module().nso.name, target, seed_names(source));
     seeds_[target] |= source;
     if (!by_start_.contains(target)) pending_.insert(target);
 }
@@ -113,7 +115,7 @@ void ModuleAnalyzer::add_inner(u64 function_start, u64 target, bool external) {
     if (external) inner_external_.insert(target);
     if (const size_t fi = function_index(function_start); fi != ~size_t{0}) {
         const Work& w = work_[fi];
-        if (w.explored && !w.roots.contains(target)) dirty_.insert(function_start);
+        if (w.explored && (!w.roots.contains(target) || (external && !w.external.contains(target)))) dirty_.insert(function_start);
     }
 }
 
@@ -186,6 +188,7 @@ void ModuleAnalyzer::seed_hints() {
             continue;
         }
         if (h.module != module().nso.name || !h.has_address) continue;
+        if (h.address % 4 || h.address >= text_size_) fail("hint at line {}: invalid instruction address", h.line);
         if (h.kind == "function") {
             add_seed(h.address, SeedHint);
             program_.hints_used.push_back({k, std::format("{}: seeded a function at 0x{:x}", h.module, h.address)});
@@ -195,6 +198,7 @@ void ModuleAnalyzer::seed_hints() {
             program_.hints_used.push_back({k, std::format("{}: calls to 0x{:x} end the flow", h.module, h.address)});
         } else if (h.kind == "data") {
             const u64 size = h.number("size").value_or(4);
+            if (size == 0 || size % 4 || size > text_size_ - h.address) fail("hint at line {}: invalid data extent", h.line);
             for (u64 at = h.address; at < h.address + size && at < text_size_; at += 4) hinted_data_[at] = h.get("reason");
         }
     }
@@ -205,7 +209,7 @@ void ModuleAnalyzer::collect_seeds() {
     const ModuleInfo& info = m.info;
     for (const Fde& f : fdes_) add_seed(f.start, SeedFde);
     for (const ElfSymbol& s : info.symbols) {
-        if (!s.defined() || s.name.empty() || s.value >= text_size_ || s.bind == 0) continue;
+        if (!s.has_image_offset() || s.name.empty() || s.value >= text_size_ || s.bind == 0) continue;
         if (s.type == 1 || s.type == 3 || s.type == 4 || s.type == 6) continue;  // object, section, file, tls
         if (s.value % 4 != 0) {
             report_issue(program_.other, "exported function address is not 4-byte aligned", s.value, s.name);
@@ -219,7 +223,10 @@ void ModuleAnalyzer::collect_seeds() {
         {"DT_INIT_ARRAY", "DT_INIT_ARRAYSZ", SeedInitArray}, {"DT_FINI_ARRAY", "DT_FINI_ARRAYSZ", SeedFiniArray}};
     for (const auto& [array, size, source] : arrays) {
         const auto a = info.dynamic_tags.find(array), n = info.dynamic_tags.find(size);
-        if (a == info.dynamic_tags.end() || n == info.dynamic_tags.end()) continue;
+        if (a == info.dynamic_tags.end() && n == info.dynamic_tags.end()) continue;
+        if (a == info.dynamic_tags.end() || n == info.dynamic_tags.end() || n->second % 8)
+            fail("{}: invalid {} or {}", m.nso.name, array, size);
+        slice(m.nso.image, a->second, n->second);
         for (u64 at = a->second; at < a->second + n->second; at += 8) {
             const u64 value = load<u64>(m.nso.image.data() + at);
             if (value >= m.base && value < m.base + text_size_) add_seed(value - m.base, source);
@@ -302,7 +309,7 @@ void ModuleAnalyzer::process_function(u64 start) {
                 w.leaders.insert(r);
                 stack.push_back(r);
             }
-            if (inner_external_.contains(r)) w.external.insert(r);
+            if (inner_external_.contains(r) && w.external.insert(r).second) w.flow_valid = false;
         }
         if (!w.explored) {
             stack.push_back(start);
@@ -505,6 +512,8 @@ void ModuleAnalyzer::follow(size_t fi, u64 at, std::vector<u64>& stack) {
                     // at at+8 reads; control continues there inside this function.
                     text_refs_.push_back({at + 4, 4});
                     getpc_words_.insert(at + 4);
+                    flow(at, Term::Jump, at + 8);
+                    w.leaders.insert(at + 8);
                     at += 4;
                     break;
                 }

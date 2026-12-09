@@ -99,7 +99,7 @@ void Aes128::ecb_decrypt(std::span<u8> data) const {
 }
 
 void xts_decrypt_nintendo(const Aes128& data_key, const Aes128& tweak_key, u64 sector, std::span<u8> data) {
-    if (data.size() % 16) fail("XTS sector size must be a multiple of 16 bytes");
+    if (data.empty() || data.size() % 16) fail("XTS sector must contain one or more complete 16-byte blocks");
     u8 tweak[16] = {};
     store_be64(tweak + 8, sector);
     tweak_key.encrypt_block(tweak, tweak);

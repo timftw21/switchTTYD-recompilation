@@ -651,7 +651,7 @@ bool simd_shift_immediate(Insn& i) {
     const ShiftOp sop = shift_op(u, opcode);
     if (sop.op == O::Invalid || immh == 0) return false;
     const u32 size = 31 - static_cast<u32>(std::countl_zero(immh));  // 0..3: B, H, S, D
-    const u32 esize = 8u << size;
+    const u32 esize = 8u * std::bit_floor(immh);
     i.op = sop.op;
     i.form = Form::Imm;
     switch (sop.kind) {
@@ -689,7 +689,7 @@ bool scalar_shift_immediate(Insn& i) {
     if (sop.op == O::Invalid || immh == 0 || sop.kind == K::Widen) return false;
     if ((sop.op == O::Shrn || sop.op == O::Rshrn)) return false;  // vector only
     const u32 size = 31 - static_cast<u32>(std::countl_zero(immh));
-    const u32 esize = 8u << size;
+    const u32 esize = 8u * std::bit_floor(immh);
     i.op = sop.op;
     i.form = Form::Imm;
     switch (sop.kind) {

@@ -8,12 +8,13 @@ namespace ttyd {
 
 namespace {
 
-constexpr u16 kShnCommon = 0xFFF2;
+constexpr u16 kShnAbs = 0xFFF1, kShnCommon = 0xFFF2;
 constexpr u8 kSttFile = 4;
 
 struct Export {
     size_t module = 0;  // index into the input list
     u64 value = 0, size = 0;
+    bool absolute = false;
 };
 
 const char* relocation_type_name(u32 type) {
@@ -38,8 +39,9 @@ struct Decision {
 bool is_definition(const ElfSymbol& s) { return s.defined() && s.type != kSttFile && s.section != kShnCommon && !s.name.empty(); }
 
 std::string compare_definitions(const LinkInput& a, const ElfSymbol& sa, const LinkInput& b, const Export& eb) {
-    if (sa.size == 0 || sa.size != eb.size) return "not comparable";
-    if (sa.value + sa.size > a.nso.image.size() || eb.value + eb.size > b.nso.image.size()) return "not comparable";
+    if (sa.section == kShnAbs || eb.absolute || sa.size == 0 || sa.size != eb.size) return "not comparable";
+    if (sa.value > a.nso.image.size() || sa.size > a.nso.image.size() - sa.value ||
+        eb.value > b.nso.image.size() || eb.size > b.nso.image.size() - eb.value) return "not comparable";
     return std::memcmp(a.nso.image.data() + sa.value, b.nso.image.data() + eb.value, sa.size) == 0 ? "identical" : "different";
 }
 
@@ -79,7 +81,8 @@ LinkedProgram link_program(std::vector<LinkInput> inputs, const std::set<std::st
     std::unordered_map<std::string, std::vector<Export>> exports;
     for (size_t i = 0; i < inputs.size(); ++i)
         for (const ElfSymbol& s : inputs[i].info.symbols)
-            if (is_definition(s)) exports[s.name].push_back({i, s.value, s.size});
+            if (is_definition(s) && s.bind != 0 && (s.other & 3) != 1 && (s.other & 3) != 2)
+                exports[s.name].push_back({i, s.value, s.size, s.section == kShnAbs});
 
     // Pass 1: decide what every dynamic symbol of a translated module resolves to.
     std::map<std::string, Binding> bindings;  // by symbol
@@ -97,11 +100,12 @@ LinkedProgram link_program(std::vector<LinkInput> inputs, const std::set<std::st
             const ElfSymbol& s = symbols[j];
             Decision& d = decisions[i][j];
             const bool own = is_definition(s);
-            const bool local_only = (s.other & 3) != 0;  // hidden, protected or internal
+            const bool local_only = s.bind == 0 || (s.other & 3) != 0;
+            const u64 own_value = s.section == kShnAbs ? s.value : base_of(i) + s.value;
             const Export* first = nullptr;
             if (local_only) {
-                if (own) {
-                    d = {SymbolKind::Local, base_of(i) + s.value, {}};
+                if (s.defined() && s.section != kShnCommon) {
+                    d = {SymbolKind::Local, own_value, {}};
                     continue;
                 }
             } else if (const auto it = exports.find(s.name); it != exports.end()) {
@@ -115,7 +119,7 @@ LinkedProgram link_program(std::vector<LinkInput> inputs, const std::set<std::st
             const bool provider_loaded = inputs[first->module].translated;
             if (!provider_loaded && own) {
                 // The console would bind this to the unloaded module's copy. Here the module keeps its own.
-                d = {SymbolKind::Local, base_of(i) + s.value, {}};
+                d = {SymbolKind::Local, own_value, {}};
                 if (referenced[j] && interposed.insert(s.name).second)
                     program.interpositions.push_back({s.name, names[i], names[first->module], false,
                                                       compare_definitions(inputs[i], s, inputs[first->module], *first)});
@@ -130,7 +134,7 @@ LinkedProgram link_program(std::vector<LinkInput> inputs, const std::set<std::st
                 if (std::find(b.imported_by.begin(), b.imported_by.end(), names[i]) == b.imported_by.end()) b.imported_by.push_back(names[i]);
                 continue;
             }
-            d = {first->module == i ? SymbolKind::Local : SymbolKind::Module, base_of(first->module) + first->value, {}};
+            d = {first->module == i ? SymbolKind::Local : SymbolKind::Module, first->absolute ? first->value : base_of(first->module) + first->value, {}};
             if (own && first->module != i && referenced[j] && interposed.insert(s.name).second)
                 program.interpositions.push_back({s.name, names[i], names[first->module], true, {}});
         }
@@ -171,7 +175,7 @@ LinkedProgram link_program(std::vector<LinkInput> inputs, const std::set<std::st
         places.reserve(m.info.relocation_table.size());
         for (const Relocation& r : m.info.relocation_table) {
             if (r.type == R_AARCH64_NONE) continue;
-            if (r.offset % 8 != 0 || r.offset + 8 > image.size())
+            if (r.offset % 8 != 0 || r.offset > image.size() || image.size() - r.offset < 8)
                 fail("{}: relocation at 0x{:x} is outside the image", m.nso.name, r.offset);
             if (r.offset < m.nso.text.size) fail("{}: relocation at 0x{:x} is inside .text", m.nso.name, r.offset);
             u64 value = 0;
@@ -230,7 +234,7 @@ void describe_layout(const LinkedProgram& program, JsonWriter& json) {
             json.end_object();
         }
         json.key("bss").begin_object();
-        json.field("offset", std::format("0x{:08x}", m.nso.data.memory_offset + m.nso.data.size)).field("size", m.nso.bss_size);
+        json.field("offset", std::format("0x{:08x}", u64{m.nso.data.memory_offset} + m.nso.data.size)).field("size", m.nso.bss_size);
         json.field("start", addr(place.base + m.nso.data.memory_offset + m.nso.data.size)).field("end", addr(place.end())).field("stored", false);
         json.end_object();
         json.end_object();

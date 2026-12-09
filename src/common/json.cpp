@@ -4,6 +4,11 @@
 
 namespace ttyd {
 
+const std::string& JsonWriter::text() const {
+    if (out_.empty() || !stack_.empty()) fail("JSON writer: incomplete document");
+    return out_;
+}
+
 void JsonWriter::newline() {
     out_ += '\n';
     out_.append(stack_.size() * 2, ' ');
@@ -14,7 +19,10 @@ void JsonWriter::before_value() {
         after_key_ = false;
         return;
     }
-    if (stack_.empty()) return;
+    if (stack_.empty()) {
+        if (!out_.empty()) fail("JSON writer: multiple root values");
+        return;
+    }
     if (stack_.back().kind != '[') fail("JSON writer: value without a key inside an object");
     if (stack_.back().has_items) out_ += ',';
     stack_.back().has_items = true;
@@ -48,6 +56,7 @@ JsonWriter& JsonWriter::begin_array() {
 
 JsonWriter& JsonWriter::end_object() {
     if (stack_.empty() || stack_.back().kind != '{') fail("JSON writer: unbalanced object");
+    if (after_key_) fail("JSON writer: missing value after key");
     const bool items = stack_.back().has_items;
     stack_.pop_back();
     if (items) newline();
@@ -74,7 +83,18 @@ JsonWriter& JsonWriter::value(std::string_view text) {
 
 void JsonWriter::write_string(std::string_view text) {
     out_ += '"';
-    for (const char c : text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (static_cast<u8>(c) >= 0x80) {
+            const size_t length = utf8_scalar_size(text.substr(i));
+            if (length) {
+                out_.append(text.substr(i, length));
+                i += length - 1;
+            } else {
+                out_ += "\\ufffd";  // diagnostics can include arbitrary file or guest bytes
+            }
+            continue;
+        }
         switch (c) {
             case '"': out_ += "\\\""; break;
             case '\\': out_ += "\\\\"; break;

@@ -107,7 +107,7 @@ const Function* ModuleAnalysis::function_starting(u64 offset) const {
 }
 
 bool ProgramAnalysis::ok() const {
-    if (unresolved_br.total != 0 || reachable_undecodable.total != 0) return false;
+    if (unresolved_br.total != 0 || reachable_undecodable.total != 0 || reachable_unpredictable.total != 0) return false;
     for (const ModuleAnalysis& m : modules)
         if (m.unaccounted_words != 0) return false;
     return true;

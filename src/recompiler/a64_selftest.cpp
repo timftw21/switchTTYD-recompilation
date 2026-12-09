@@ -126,6 +126,9 @@ void a64_selftest(const std::function<void(std::string_view, bool)>& check) {
         check("LDP with Rt == Rt2 is not decoded", !decode(0xa9400441).valid());
     }
 
+    const Insn ldtr = decode(0xf8400821);  // ldtr x1, [x1]
+    check("LDTR permits the destination to hold the base", ldtr.op == Op::Ldr && ldtr.unprivileged && ldtr.rn.num == 1 && ldtr.rt.num == 1);
+
     // LDR (literal)
     {
         const Insn a = decode(0x58000083);  // ldr x3, #+16

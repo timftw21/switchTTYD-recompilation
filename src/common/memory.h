@@ -8,8 +8,12 @@ namespace ttyd {
 struct MemoryUse {
     u64 working_set = 0;       // resident bytes now
     u64 peak_working_set = 0;  // largest resident size so far
-    u64 private_bytes = 0;     // committed private bytes now
-    u64 peak_private_bytes = 0;  // largest committed private size so far
+    u64 private_bytes = 0;     // Windows private commit; Linux anonymous resident and swapped bytes
+    u64 peak_private_bytes = 0;  // Windows private commit high-water mark, unavailable on Linux
+    bool within_budget(u64 limit) const {
+        const u64 peak = peak_private_bytes ? peak_private_bytes : peak_working_set;
+        return peak != 0 && peak <= limit;
+    }
 };
 
 // Reads the counters from the operating system (all zero where they are unavailable).

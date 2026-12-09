@@ -163,40 +163,49 @@ void ModuleAnalyzer::scan_lse() {
     for (auto& [start, g] : by_function) {
         std::array<u64, 31> value{};
         u32 known = 0;
-        u32 loaded_from = 0;      // register holding the flag
+        u32 loaded_from = 31;     // register still holding the flag, or 31 if none
         u64 flag = 0, load_at = 0;
         bool compared = false;
-        for (u64 at = start; at < start + 4 * 24 && at < text_size_; at += 4) {
+        const Function* function = out_.function_at(start);
+        if (!function) continue;
+        const auto entry = std::find_if(function->blocks.begin(), function->blocks.end(), [start](const Block& b) { return b.start == start; });
+        if (entry == function->blocks.end()) continue;
+        for (u64 at = start; at < std::min(entry->end, start + 4 * 24); at += 4) {
             const Insn i = decode_at(at);
-            if (!i.valid() || i.feature == a64::Feature::Lse) break;
+            if (!i.valid() || i.feature == a64::Feature::Lse || i.op == Op::Bl || i.op == Op::Blr || i.op == Op::Svc) break;
+            const u32 before = known, writes = gpr_writes(i);
+            known &= ~writes;
+            const bool reads_flag = loaded_from < 31 && i.rn.is_gpr() && i.rn.num == loaded_from;
+            if ((writes >> loaded_from) & 1) loaded_from = 31;
+            if (compared && i.op != Op::BCond) compared = false;  // recognise CMP followed by its branch
             if (i.op == Op::Adrp && i.rd.num < 31) {
                 value[i.rd.num] = (at & ~u64{0xFFF}) + static_cast<u64>(i.imm);
                 known |= 1u << i.rd.num;
                 continue;
             }
-            if (i.op == Op::Add && i.form == a64::Form::Imm && i.rn.num < 31 && i.rd.num < 31 && ((known >> i.rn.num) & 1) && i.rn.wide()) {
+            if (i.op == Op::Add && i.form == a64::Form::Imm && i.rn.num < 31 && i.rd.num < 31 && ((before >> i.rn.num) & 1) && i.rn.wide()) {
                 value[i.rd.num] = value[i.rn.num] + static_cast<u64>(i.imm);
                 known |= 1u << i.rd.num;
                 continue;
             }
-            if (i.op == Op::Ldr && i.addr == a64::AddrMode::Offset && i.rn.num < 31 && ((known >> i.rn.num) & 1) && i.rt.is_gpr() && !flag) {
+            if (i.op == Op::Ldr && i.addr == a64::AddrMode::Offset && i.rn.num < 31 && ((before >> i.rn.num) & 1) && i.rt.is_gpr() && !i.rt.is_zero()) {
                 flag = value[i.rn.num] + static_cast<u64>(i.imm);
                 load_at = at;
                 loaded_from = i.rt.num;
                 g.form = std::format("{}; ", a64::to_string(i));
                 continue;
             }
-            if (flag && (i.op == Op::Cbz || i.op == Op::Cbnz || i.op == Op::Tbz || i.op == Op::Tbnz) && i.rt.num == loaded_from) {
+            if (loaded_from < 31 && (i.op == Op::Cbz || i.op == Op::Cbnz || i.op == Op::Tbz || i.op == Op::Tbnz) && i.rt.num == loaded_from) {
                 g.check = at;
                 g.form += a64::to_string(i);
                 break;
             }
-            if (flag && i.op == Op::Sub && i.setflags && i.rn.num == loaded_from) {
+            if (reads_flag && i.op == Op::Sub && i.setflags && i.form == a64::Form::Imm && i.imm == 0) {
                 compared = true;
                 g.form += a64::to_string(i) + "; ";
                 continue;
             }
-            if (flag && compared && i.op == Op::BCond) {
+            if (compared && i.op == Op::BCond && (i.cond == a64::Cond::Eq || i.cond == a64::Cond::Ne)) {
                 g.check = at;
                 g.form += a64::to_string(i);
                 break;
@@ -207,7 +216,7 @@ void ModuleAnalyzer::scan_lse() {
             g.load = load_at;
             g.flag = flag;
             for (const ElfSymbol& s : m.info.symbols)
-                if (s.defined() && flag >= s.value && flag < s.value + std::max<u64>(s.size, 1) && s.type == 1) g.flag_symbol = s.name;
+                if (s.has_image_offset() && s.type == 1 && flag >= s.value && flag - s.value < std::max<u64>(s.size, 1)) g.flag_symbol = s.name;
         }
     }
     // Everything that reads or writes the flag.

@@ -3,7 +3,7 @@
 // the AArch64 instructions the emitter translates (DESIGN.txt section 2).
 //
 //  - memory: loads and stores are plain host accesses at the guest address (guest pointer == host
-//    pointer), written as memcpy so any alignment works; generated code builds with -fno-strict-aliasing
+//    pointer), with unaligned loads and memcpy stores; generated code builds with -fno-strict-aliasing
 //    and -fwrapv
 //  - integer: shifts masked like AArch64, division with AArch64 results (x/0 = 0, INT_MIN/-1 = INT_MIN),
 //    multiply-high, bit counting and reversal, CRC32
@@ -56,10 +56,10 @@ template<class T> G_INLINE void check_atomic_alignment(u64 address) {
 }
 
 template <class T>
-G_INLINE T ld(u64 a) {
-    T v;
-    __builtin_memcpy(&v, reinterpret_cast<const void*>(a), sizeof(T));
-    return v;
+G_INLINE T ld(u64 address) {
+    // A guest read must still fault when the destination is discarded or immediately overwritten.
+    using Unaligned [[gnu::aligned(1), gnu::may_alias]] = T;
+    return *reinterpret_cast<const volatile Unaligned*>(address);
 }
 
 template <class T>
@@ -134,10 +134,10 @@ G_INLINE void fence_full() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 G_INLINE void fence_acquire() { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
 G_INLINE void fence_release() { __atomic_thread_fence(__ATOMIC_RELEASE); }
 
-template <class T>
-G_INLINE T ld_acq(u64 a) {
+template <class T, int Order>
+G_INLINE T ld_ordered(u64 a) {
     check_atomic_alignment<T>(a);
-    return __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
+    return __atomic_load_n(reinterpret_cast<const volatile T*>(a), Order);
 }
 template <class T>
 G_INLINE void st_rel(u64 a, T v) {
@@ -243,11 +243,14 @@ G_INLINE T atomic_rmw(u64 a, T v, int order) {
     }
 }
 // CAS: compares *a with `expected`, stores `desired` when equal; returns the value read.
+G_INLINE int cas_load_order(int order) {
+    return order == __ATOMIC_ACQUIRE || order == __ATOMIC_ACQ_REL ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED;
+}
 template <class T>
 G_INLINE T atomic_cas(u64 a, T expected, T desired, int order) {
     check_atomic_alignment<T>(a);
     ReservationGuard guard(a);
-    if (__atomic_compare_exchange_n(reinterpret_cast<T*>(a), &expected, desired, false, order, __ATOMIC_RELAXED)) ++guard.slot.generation;
+    if (__atomic_compare_exchange_n(reinterpret_cast<T*>(a), &expected, desired, false, order, cas_load_order(order))) ++guard.slot.generation;
     return expected;
 }
 // CASP: the same for a pair of registers (32-bit pairs use 64-bit compare-exchange, 64-bit pairs 128-bit).
@@ -259,7 +262,7 @@ G_INLINE void atomic_casp(u64 a, u64 exp_lo, u64 exp_hi, u64 new_lo, u64 new_hi,
     const P desired = static_cast<P>(new_lo) | (static_cast<P>(new_hi) << kBits);
     check_atomic_alignment<P>(a);
     ReservationGuard guard(a);
-    if (__atomic_compare_exchange_n(reinterpret_cast<P*>(a), &expected, desired, false, order, __ATOMIC_RELAXED)) ++guard.slot.generation;
+    if (__atomic_compare_exchange_n(reinterpret_cast<P*>(a), &expected, desired, false, order, cas_load_order(order))) ++guard.slot.generation;
     old_lo = static_cast<T>(expected);
     old_hi = static_cast<T>(expected >> kBits);
 }

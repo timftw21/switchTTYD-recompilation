@@ -20,7 +20,7 @@ void lz4_decompress(std::span<const u8> in, std::span<u8> out) {
         const u8 token = in[ip++];
         const size_t literals = length(token >> 4);
         if (literals > in.size() - ip || literals > out.size() - op) fail("LZ4: literal run out of range");
-        std::memcpy(out.data() + op, in.data() + ip, literals);
+        if (literals) std::memcpy(out.data() + op, in.data() + ip, literals);
         ip += literals;
         op += literals;
         if (ip == in.size()) break;  // the last sequence has literals only

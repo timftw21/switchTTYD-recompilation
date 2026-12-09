@@ -27,6 +27,8 @@
 
 namespace ttyd {
 
+std::optional<u64> parse_hint_number(std::string_view text);
+
 struct Hint {
     std::string kind, module;
     u64 address = 0;

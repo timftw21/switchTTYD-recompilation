@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 
 #include "common/sha256.h"
 #include "recompiler/emit_internal.h"
@@ -53,7 +54,25 @@ struct Entry {
 
 }  // namespace
 
+u64 emit::remove_stale_sources(const fs::path& dir, const std::set<std::string>& produced, std::string_view header) {
+    const size_t end = header.find('\n');
+    if (end == 0 || end == std::string_view::npos) fail("generated source header needs a nonempty first line");
+    const auto marker = header.substr(0, end + 1);
+    std::string prefix(marker.size(), '\0');
+    u64 removed = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().extension() != ".cpp" || produced.contains(entry.path().filename().string()) ||
+            entry.is_symlink() || !entry.is_regular_file()) continue;
+        std::ifstream file(entry.path(), std::ios::binary);
+        if (!file.read(prefix.data(), static_cast<std::streamsize>(prefix.size())) || prefix != marker) continue;
+        file.close();
+        removed += fs::remove(entry.path());
+    }
+    return removed;
+}
+
 bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const GenerateOptions& options, JsonWriter& result) {
+    if (!options.shard_window) fail("shard window must be nonzero");
     const auto start = std::chrono::steady_clock::now();
     std::set<u32> trap_words;
     for (const Hint& h : hints.rows)
@@ -218,14 +237,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
         text += ")\n";
         out.put("sources.cmake", text);
     }
-    u64 removed = 0;
-    for (const auto& entry : fs::directory_iterator(out.dir)) {
-        const std::string name = entry.path().filename().string();
-        if (entry.is_regular_file() && name.ends_with(".cpp") && !out.produced.contains(name)) {
-            fs::remove(entry.path());
-            ++removed;
-        }
-    }
+    const u64 removed = emit::remove_stale_sources(out.dir, out.produced, kHeader);
 
     // ---- result ----------------------------------------------------------------------------------------------------------------
     u64 analysis_words = 0;
@@ -252,8 +264,7 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     result.field("direct", stats.direct_calls).field("bindings", stats.binding_calls).field("indirect_blr", stats.indirect_calls);
     result.field("tail_calls", stats.tail_calls).field("indirect_tail_calls", stats.indirect_tail_calls).field("jump_table_switches", stats.jump_table_switches);
     result.field("getpc_idioms", stats.getpc_idioms).end_object();
-    // `br x30` sites emitted as a return when x30 is what it was at entry (the dispatch otherwise): per module, the sites and the functions
-    // that keep the entry value, and up to 20 site addresses.
+    // Returns that check the target against the incoming link address.
     result.key("checked_returns").begin_object();
     result.key("sites").begin_object();
     for (const auto& [module_name, n] : stats.checked_return_sites) result.field(module_name, n);

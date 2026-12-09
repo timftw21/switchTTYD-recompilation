@@ -62,6 +62,11 @@ void FunctionEmitter::wr_gpr(const Reg& r, const std::string& expr) {
     line(r.wide() ? std::format("x{} = {};", r.num, expr) : std::format("x{} = (u32)({});", r.num, expr));
 }
 
+void FunctionEmitter::wr_effect(const Reg& r, const std::string& expr) {
+    if (r.is_zero()) line(std::format("(void)({});", expr));
+    else wr_gpr(r, expr);
+}
+
 std::string FunctionEmitter::vreg(u32 n, bool read, bool write) {
     if (read) v_read_ |= 1u << n;
     if (write) v_written_ |= 1u << n;
@@ -196,12 +201,12 @@ std::string FunctionEmitter::addr_of(const Inst& in, std::string& post) {
         return std::format("x{} {}= {};", i.rn.num, minus ? "-" : "+", amount);
     };
     switch (i.addr) {
+        case AddrMode::PreIndex:
+            post = add_to_base(std::format("{}ull", i.imm < 0 ? -i.imm : i.imm), i.imm < 0);
+            [[fallthrough]];
         case AddrMode::Offset: case AddrMode::Unscaled:
             if (i.imm == 0) return base;
             return i.imm > 0 ? std::format("{} + {}ull", base, i.imm) : std::format("{} - {}ull", base, -i.imm);
-        case AddrMode::PreIndex:
-            line(add_to_base(std::format("{}ull", i.imm < 0 ? -i.imm : i.imm), i.imm < 0));
-            return base;
         case AddrMode::PostIndex:
             post = add_to_base(std::format("{}ull", i.imm < 0 ? -i.imm : i.imm), i.imm < 0);
             return base;
@@ -330,7 +335,8 @@ void FunctionEmitter::emit_arith(const Inst& in) {
             return;
         }
         ++stats_.flag_defs_emitted;
-        line(std::format("{{ {} a = {}, b = {}, r, co; r = __builtin_{}(a, b, ({})cf, &co);", ty, a, b, wide ? "addcll" : "addc", ty));
+        line(std::format("{{ {} a = {}, b = {}, r; {} co; r = __builtin_{}(a, b, ({})cf, &co);",
+                         ty, a, b, wide ? "unsigned long long" : "unsigned int", wide ? "addcll" : "addc", ty));
         std::string t = flags_logic(wide, static_cast<u8>(need & (kN | kZ)), "r");
         if (need & kC) t += "cf = co != 0; ";
         if (need & kV) t += std::format("vf = ({})((a ^ r) & (b ^ r)) < 0; ", wide ? "s64" : "s32");
@@ -551,7 +557,7 @@ void FunctionEmitter::emit_ldst(const Inst& in) {
     if (load && i.addr == AddrMode::Literal) {
         const u64 target = in.off + static_cast<u64>(i.imm);
         const auto& lm = *program_.analysis.modules[module_].module;
-        if (target + bytes <= lm.text_size()) {  // the text is read-only: fold the literal
+        if (target <= lm.text_size() && bytes <= lm.text_size() - target) {  // the text is read-only: fold the literal
             const u8* p = lm.nso.image.data() + target;
             if (gpr) {
                 u64 v = 0;
@@ -570,7 +576,7 @@ void FunctionEmitter::emit_ldst(const Inst& in) {
             }
         } else {
             const std::string ea = std::format("0x{:x}ull", abs(target));
-            if (gpr) wr_gpr(i.rt, i.sign_extend ? std::format("(u64)(s64)ld<s32>({})", ea) : std::format("ld<u{}>({})", bits, ea));
+            if (gpr) wr_effect(i.rt, i.sign_extend ? std::format("(u64)(s64)ld<s32>({})", ea) : std::format("ld<u{}>({})", bits, ea));
             else wr_fp(i.rt, bytes == 16 ? std::format("ld<V128>({})", ea) : std::format("ld<u{}>({})", bits, ea));
         }
         return;
@@ -579,8 +585,8 @@ void FunctionEmitter::emit_ldst(const Inst& in) {
     const std::string ea = addr_of(in, post);
     if (load) {
         if (gpr) {
-            if (i.sign_extend) wr_gpr(i.rt, i.rt.wide() ? std::format("(u64)(s64)ld<s{}>({})", bits, ea) : std::format("(u32)(s32)ld<s{}>({})", bits, ea));
-            else wr_gpr(i.rt, std::format("ld<u{}>({})", bits, ea));
+            if (i.sign_extend) wr_effect(i.rt, i.rt.wide() ? std::format("(u64)(s64)ld<s{}>({})", bits, ea) : std::format("(u32)(s32)ld<s{}>({})", bits, ea));
+            else wr_effect(i.rt, std::format("ld<u{}>({})", bits, ea));
         } else {
             wr_fp(i.rt, bytes == 16 ? std::format("ld<V128>({})", ea) : std::format("ld<u{}>({})", bits, ea));
         }
@@ -605,8 +611,8 @@ void FunctionEmitter::emit_pair(const Inst& in) {
         const std::string at = index == 0 ? "a" : std::format("a + {}", bytes);
         if (load) {
             if (gpr) {
-                if (i.sign_extend) wr_gpr(r, std::format("(u64)(s64)ld<s32>({})", at));
-                else wr_gpr(r, std::format("ld<u{}>({})", bits, at));
+                if (i.sign_extend) wr_effect(r, std::format("(u64)(s64)ld<s32>({})", at));
+                else wr_effect(r, std::format("ld<u{}>({})", bits, at));
             } else {
                 wr_fp(r, bytes == 16 ? std::format("ld<V128>({})", at) : std::format("ld<u{}>({})", bits, at));
             }
@@ -636,23 +642,20 @@ const char* order_rmw(bool acquire, bool release) {
 
 void FunctionEmitter::emit_exclusive(const Inst& in) {
     const Insn& i = in.insn;
-    std::string post;
     const std::string ea = std::format("{}", rd_gpr64(i.rn));
     const u32 bits = (i.op == Op::Ldxp || i.op == Op::Stxp) ? (i.rt.wide() ? 64 : 32) : i.access * 8;
     switch (i.op) {
         case Op::Ldar:
-            if (i.rt.num == 31 && (i.rt.kind == RegKind::X || i.rt.kind == RegKind::W)) line(std::format("(void)ld_acq<u{}>({});", bits, ea));  // LDAR into the zero register is still an acquire
-            else wr_gpr(i.rt, std::format("ld_acq<u{}>({})", bits, ea));
+            wr_effect(i.rt, std::format("ld_ordered<u{}, {}>({})", bits, order_load(!i.rt.is_zero()), ea));
             break;
         case Op::Stlr:
             line(std::format("st_rel<u{}>({}, (u{}){});", bits, ea, bits, rd_gpr64(i.rt)));
             break;
         case Op::Ldxr:
-            if (i.rt.num == 31 && (i.rt.kind == RegKind::X || i.rt.kind == RegKind::W)) line(std::format("(void)ldxr<u{}>(c, {}, {});", bits, ea, order_load(i.acquire)));  // the monitor is still armed
-            else wr_gpr(i.rt, std::format("ldxr<u{}>(c, {}, {})", bits, ea, order_load(i.acquire)));
+            wr_effect(i.rt, std::format("ldxr<u{}>(c, {}, {})", bits, ea, order_load(i.acquire && !i.rt.is_zero())));
             break;
         case Op::Stxr:
-            wr_gpr(i.rs, std::format("stxr<u{}>(c, {}, (u{}){}, {})", bits, ea, bits, rd_gpr64(i.rt), order_store(i.release)));
+            wr_effect(i.rs, std::format("stxr<u{}>(c, {}, (u{}){}, {})", bits, ea, bits, rd_gpr64(i.rt), order_store(i.release)));
             break;
         case Op::Ldxp:
             line(std::format("{{ u64 lo, hi; ldxp<u{}>(c, {}, {}, lo, hi);", bits, ea, order_load(i.acquire)));
@@ -661,7 +664,7 @@ void FunctionEmitter::emit_exclusive(const Inst& in) {
             line("}");
             break;
         default:  // Stxp
-            wr_gpr(i.rs, std::format("stxp<u{}>(c, {}, {}, {}, {})", bits, ea, rd_gpr64(i.rt), rd_gpr64(i.rt2), order_store(i.release)));
+            wr_effect(i.rs, std::format("stxp<u{}>(c, {}, {}, {}, {})", bits, ea, rd_gpr64(i.rt), rd_gpr64(i.rt2), order_store(i.release)));
             break;
     }
 }
@@ -669,7 +672,9 @@ void FunctionEmitter::emit_exclusive(const Inst& in) {
 void FunctionEmitter::emit_lse(const Inst& in) {
     const Insn& i = in.insn;
     const std::string ea = rd_gpr64(i.rn);
-    const std::string order = order_rmw(i.acquire, i.release);
+    const bool compare_swap = i.op == Op::Cas || i.op == Op::Casp;
+    const Reg& result = compare_swap ? i.rs : i.rt;
+    const std::string order = order_rmw(i.acquire && !result.is_zero(), i.release);
     if (i.op == Op::Casp) {
         const u32 bits = i.rt.wide() ? 64 : 32;
         Reg rs2 = i.rs;
@@ -682,10 +687,10 @@ void FunctionEmitter::emit_lse(const Inst& in) {
     }
     const u32 bits = i.access * 8;
     if (i.op == Op::Cas) {
-        wr_gpr(i.rs, std::format("atomic_cas<u{}>({}, (u{}){}, (u{}){}, {})", bits, ea, bits, rd_gpr64(i.rs), bits, rd_gpr64(i.rt), order));
+        wr_effect(i.rs, std::format("atomic_cas<u{}>({}, (u{}){}, (u{}){}, {})", bits, ea, bits, rd_gpr64(i.rs), bits, rd_gpr64(i.rt), order));
         return;
     }
-    const char* rmw = "Add";
+    const char* rmw;
     switch (i.op) {
         case Op::Ldadd: rmw = "Add"; break;
         case Op::Ldclr: rmw = "Clr"; break;
@@ -698,8 +703,7 @@ void FunctionEmitter::emit_lse(const Inst& in) {
         default: rmw = "Swp"; break;
     }
     const std::string expr = std::format("atomic_rmw<u{}, Rmw::{}>({}, (u{}){}, {})", bits, rmw, ea, bits, rd_gpr64(i.rs), order);
-    if (i.rt.num == 31 && (i.rt.kind == RegKind::X || i.rt.kind == RegKind::W)) line(std::format("(void){};", expr));  // ST<op>: the old value is discarded
-    else wr_gpr(i.rt, expr);
+    wr_effect(i.rt, expr);
 }
 
 // ---- Advanced SIMD structure loads and stores ---------------------------------------------------------------------

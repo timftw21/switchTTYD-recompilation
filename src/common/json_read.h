@@ -3,10 +3,11 @@
 
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace ttyd {
+
+struct JsonMember;
 
 struct JsonValue {
     enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
@@ -14,7 +15,7 @@ struct JsonValue {
     double number = 0;
     std::string string;
     std::vector<JsonValue> array;
-    std::vector<std::pair<std::string, JsonValue>> object;
+    std::vector<JsonMember> object;
 
     bool is_null() const { return kind == Kind::Null; }
     bool is_string() const { return kind == Kind::String; }
@@ -29,7 +30,12 @@ struct JsonValue {
     bool bool_or(std::string_view name, bool fallback) const;
 };
 
-// Parses `text` (one value, optionally surrounded by white space). False with a message that names the line and column when it is not valid JSON.
+struct JsonMember {
+    std::string name;
+    JsonValue value;
+};
+
+// Parses one value surrounded by optional whitespace. On failure, retains out and reports the line and column.
 bool json_parse(std::string_view text, JsonValue& out, std::string& error);
 
 }  // namespace ttyd

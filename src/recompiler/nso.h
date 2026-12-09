@@ -38,6 +38,7 @@ struct ElfSymbol {
     u8 other = 0;  // st_other: bits 0-1 are the visibility (0 default, 1 internal, 2 hidden, 3 protected)
     u16 section = 0;
     bool defined() const { return section != 0; }
+    bool has_image_offset() const { return defined() && section < 0xff00 && type != 4 && type != 6; }
 };
 
 // AArch64 ELF relocation types the Switch toolchain emits ("ELF for the Arm 64-bit

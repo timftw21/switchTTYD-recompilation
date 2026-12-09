@@ -361,13 +361,14 @@ u32 thread_block(std::unique_lock<std::mutex>& lock, KThread& t, s64 timeout_ns)
     t.state.store(ThreadState::Blocked, std::memory_order_release);
     lock.unlock();
     // the guest's timeout, in the real time it takes on the host (run --time-scale: the guest's clock runs faster than the host's)
-    const auto deadline = timeout_ns >= 0 ? std::chrono::steady_clock::now() + std::chrono::nanoseconds(guest_to_real_ns(static_cast<u64>(timeout_ns))) : std::chrono::steady_clock::time_point{};
+    const auto start = std::chrono::steady_clock::now();
+    const s64 duration = timeout_ns < 0 ? -1 : static_cast<s64>(guest_to_real_ns(static_cast<u64>(timeout_ns)));
     while (t.wake.load(std::memory_order_acquire) == 0) {
         if (timeout_ns < 0) {
             host_park(t.wake, 0, -1);
             continue;
         }
-        const s64 left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now()).count();
+        const s64 left = duration - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
         if (left <= 0) break;
         host_park(t.wake, 0, left);
     }

@@ -128,7 +128,9 @@ bool table_shape(const TraceResult& t, TableShape& out, std::string& why) {
     // The nearest bounds check on the index wins over a mask on it.
     for (auto it = t.guards.rbegin(); it != t.guards.rend(); ++it) {
         const Guard& g = *it;
-        if (!g.valid || g.rhs < 0 || node(g.rhs).kind != Node::Const || !same(pool, core(pool, g.lhs), core(pool, effective))) continue;
+        if (!g.valid || g.rhs < 0 || node(g.rhs).kind != Node::Const) continue;
+        const bool word_index = address.ext == a64::Extend::Uxtw || address.ext == a64::Extend::Sxtw;
+        if (!same(pool, g.lhs, index) && !(word_index && same(pool, core(pool, g.lhs), core(pool, index)))) continue;
         const u64 limit = node(g.rhs).c;
         u64 count = 0;
         switch (g.cond) {
@@ -309,7 +311,7 @@ TraceResult ModuleAnalyzer::evaluate(size_t fi, const Path& path, bool want_guar
             g.branch = at;
             g.cond = insn.cond;
             g.taken = addrs[k + 1] == at + static_cast<u64>(insn.imm) && at + static_cast<u64>(insn.imm) != at + 4;
-            g.valid = e.flags_valid;
+            g.valid = e.flags_valid && insn.imm != 4;
             g.lhs = e.flag_lhs;
             g.rhs = e.flag_rhs;
             g.compare = e.flag_site;
@@ -332,14 +334,14 @@ TraceResult ModuleAnalyzer::evaluate(size_t fi, const Path& path, bool want_guar
 bool ModuleAnalyzer::table_target(const Work& w, const TableShape& shape, u64 addr, u64& target, std::string& why) const {
     const LinkedModule& m = module();
     target = ~u64{0};
-    if (addr + shape.entry_size > m.nso.image.size()) {
+    if (addr > m.nso.image.size() || shape.entry_size > m.nso.image.size() - addr) {
         why = "table extends past the image";
         return false;
     }
     u64 raw = 0;
     std::memcpy(&raw, m.nso.image.data() + addr, shape.entry_size);
     u64 v = raw;
-    if (shape.sign) v = apply_extend(raw, shape.entry_size == 1 ? a64::Extend::Sxtb : shape.entry_size == 2 ? a64::Extend::Sxth : a64::Extend::Sxtw);
+    if (shape.sign && shape.entry_size < 8) v = apply_extend(raw, shape.entry_size == 1 ? a64::Extend::Sxtb : shape.entry_size == 2 ? a64::Extend::Sxth : a64::Extend::Sxtw);
     if (!shape.absolute) target = shape.base + (apply_extend(v, shape.ext) << shape.shift);
     else if (v >= m.base) target = v - m.base;
     auto bad = [&](const char* reason) {
@@ -364,7 +366,7 @@ bool ModuleAnalyzer::commit_table(size_t fi, u64 site, const TableShape& shape, 
         why = std::format("table of {} entries is implausible", entries.empty() ? shape.count : entries.size());
         return false;
     }
-    if (entries.empty() && shape.table + shape.count * shape.entry_size > module().nso.image.size()) {
+    if (entries.empty() && (!shape.count || shape.table > module().nso.image.size() || shape.count * shape.entry_size > module().nso.image.size() - shape.table)) {
         why = "table extends past the image";
         return false;
     }
@@ -473,27 +475,39 @@ bool ModuleAnalyzer::apply_hint_br(size_t fi, u64 site) {
                 while (pos < list.size()) {
                     size_t comma = list.find(',', pos);
                     if (comma == std::string::npos) comma = list.size();
-                    jt.targets.push_back(std::stoull(list.substr(pos, comma - pos), nullptr, 0));
+                    const auto target = parse_hint_number(std::string_view(list).substr(pos, comma - pos));
+                    if (!target) fail("hint at line {}: invalid branch target", h.line);
+                    jt.targets.push_back(*target);
                     pos = comma + 1;
                 }
+                if (jt.targets.empty() || list.back() == ',' || jt.targets.size() > kMaxTableEntries) fail("hint at line {}: invalid target list", h.line);
                 jt.count = static_cast<u32>(jt.targets.size());
                 jt.pattern = "hint: explicit targets";
             } else {
-                jt.table = h.number("table").value_or(0);
-                jt.entry_size = static_cast<u8>(h.number("entry").value_or(4));
-                jt.entry_signed = h.number("signed").value_or(0) != 0;
-                jt.shift = static_cast<u8>(h.number("shift").value_or(0));
+                const auto table = h.number("table");
+                const u64 entry = h.number("entry").value_or(4), shift = h.number("shift").value_or(0), sign = h.number("signed").value_or(0);
+                if (!table || (entry != 1 && entry != 2 && entry != 4 && entry != 8) || shift >= 64 || sign > 1)
+                    fail("hint at line {}: invalid jump-table description", h.line);
+                jt.table = *table;
+                jt.entry_size = static_cast<u8>(entry);
+                jt.entry_signed = sign != 0;
+                jt.shift = static_cast<u8>(shift);
                 const std::string base = h.get("base");
-                jt.base = base == "table" ? jt.table : base == "abs" ? 0 : std::stoull(base, nullptr, 0);
+                if (base == "table") jt.base = jt.table;
+                else if (base != "abs") {
+                    const auto address = parse_hint_number(base);
+                    if (!address) fail("hint at line {}: invalid table base", h.line);
+                    jt.base = *address;
+                }
                 jt.count = static_cast<u32>(std::min<u64>(h.number("count").value_or(0), kMaxTableEntries + 1));
-                if (jt.count > kMaxTableEntries) fail("hint at line {}: table of more than {} entries", h.line, kMaxTableEntries);
+                if (!jt.count || jt.count > kMaxTableEntries) fail("hint at line {}: invalid table entry count", h.line);
                 jt.pattern = "hint: table description";
                 const LinkedModule& m = module();
+                const auto contents = slice(m.nso.image, jt.table, u64{jt.count} * jt.entry_size);
                 for (u32 n = 0; n < jt.count; ++n) {
                     u64 raw = 0;
-                    if (jt.table + u64{n + 1} * jt.entry_size > m.nso.image.size()) fail("hint at line {}: table runs past the image", h.line);
-                    std::memcpy(&raw, m.nso.image.data() + jt.table + u64{n} * jt.entry_size, jt.entry_size);
-                    if (jt.entry_signed) raw = apply_extend(raw, jt.entry_size == 1 ? a64::Extend::Sxtb : jt.entry_size == 2 ? a64::Extend::Sxth : a64::Extend::Sxtw);
+                    std::memcpy(&raw, contents.data() + u64{n} * jt.entry_size, jt.entry_size);
+                    if (jt.entry_signed && jt.entry_size < 8) raw = apply_extend(raw, jt.entry_size == 1 ? a64::Extend::Sxtb : jt.entry_size == 2 ? a64::Extend::Sxth : a64::Extend::Sxtw);
                     jt.targets.push_back(base == "abs" ? raw - m.base : jt.base + (raw << jt.shift));
                 }
             }
@@ -554,7 +568,7 @@ bool ModuleAnalyzer::resolve_deferred_tables() {
         if (const auto it = starts.upper_bound(shape.table); it != starts.end()) limit = std::min(limit, *it);
         u64 count = 0, target = 0;
         std::string why;
-        while (count < kMaxTableEntries && shape.table + (count + 1) * shape.entry_size <= limit && table_target(w, shape, shape.table + count * shape.entry_size, target, why)) ++count;
+        while (count < kMaxTableEntries && shape.table <= limit && (count + 1) * shape.entry_size <= limit - shape.table && table_target(w, shape, shape.table + count * shape.entry_size, target, why)) ++count;
         if (count < std::max<u64>(shape.count, 1)) {
             give_up(d, count == 0 && !why.empty() ? "no bounds check, and the first entry is not a case label: " + why : "no bounds check, and the table is shorter than the paths require");
             continue;
@@ -607,7 +621,7 @@ void ModuleAnalyzer::validate_tables() {
                 differs = true;
         }
         if (any && differs)
-            program_.other.add("a recovered jump table differs when re-derived from the final control-flow graph", index_, jt.branch,
+            program_.unresolved_br.add("a recovered jump table differs when re-derived from the final control-flow graph", index_, jt.branch,
                                std::format("table 0x{:x}, {} entries, {}", jt.table, jt.count, jt.bound));
     }
 }

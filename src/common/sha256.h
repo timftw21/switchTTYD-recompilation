@@ -11,7 +11,7 @@ public:
 
     Sha256();
     void update(std::span<const u8> data);
-    Digest finish();
+    Digest finish() const;  // digest of the bytes supplied so far
     static Digest of(std::span<const u8> data);
 
 private:

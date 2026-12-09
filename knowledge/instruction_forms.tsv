@@ -60,7 +60,7 @@ ldr w, [x]	16	5786	5215	6390	17407
 tbnz w, #, #	3	8758	2897	5659	17317
 strb wzr, [x, #]	1	14349	1315	1473	17138
 ldr s, [x, #]	0	15535	258	952	16745
-mov v.#, v.#	0	12706	1035	2816	16557
+mov v.16b, v.16b	0	12706	1035	2815	16556
 sub sp, sp, #	4	5636	2431	8341	16412
 ldr x, [x, x, lsl #]	0	14507	507	790	15804
 fadd s, s, s	0	12713	438	2290	15441
@@ -105,7 +105,6 @@ ldr x, [x, x]	2	6736	420	728	7886
 lsl w, w, w	0	409	2591	4566	7566
 lsr w, w, #	2	753	3316	3370	7441
 orr w, w, w	0	1880	2103	3365	7348
-fmul v.#, v.#, v.#	0	6721	0	588	7309
 strb w, [x]	1	3929	1158	2159	7247
 mov v.s[#], v.s[#]	0	6851	7	189	7047
 ldp w, w, [x, #]	1	1826	2076	3137	7040
@@ -113,6 +112,7 @@ b.ls #	4	2680	1328	2868	6880
 stur w, [x, #]	1	2601	1801	2341	6744
 b.le #	0	3210	1477	2009	6696
 str q, [x, #]	0	6376	0	111	6487
+fmul v.4s, v.4s, v.4s	0	5838	0	570	6408
 b.gt #	1	2142	1704	2418	6265
 str xzr, [sp, #]	0	4041	545	1646	6232
 ldrb w, [sp, #]	0	4155	614	1440	6209
@@ -125,7 +125,6 @@ stp xzr, xzr, [sp, #]	0	3305	245	1997	5547
 ldurb w, [x, #]	0	2923	934	1633	5490
 str xzr, [x]	0	2723	1162	1414	5299
 csel x, x, xzr, eq	0	5133	45	92	5270
-fadd v.#, v.#, v.#	0	4251	0	829	5080
 stp w, w, [x, #]	6	631	1962	2275	4874
 strb w, [sp, #]	0	2316	521	1823	4660
 stur xzr, [x, #]	0	2566	608	1435	4609
@@ -143,6 +142,7 @@ ldr q, [sp, #]	0	2914	0	877	3791
 cmn w, #	0	1229	1068	1426	3723
 ldr w, [x, x]	1	1085	1204	1404	3694
 ldrsh w, [x, #]	0	794	1410	1267	3471
+fadd v.4s, v.4s, v.4s	0	2594	0	822	3416
 cset w, ne	0	1396	847	1138	3381
 asr x, x, #	3	1870	529	964	3366
 str wzr, [sp, #]	0	1792	730	771	3293
@@ -152,13 +152,13 @@ ldr x, [sp]	2	1003	790	1311	3106
 madd w, w, w, w	0	323	1296	1482	3101
 mov s, v.s[#]	0	3076	0	8	3084
 strb w, [x, x]	0	485	961	1618	3064
-fmul v.#, v.#, v.s[#]	0	2679	0	289	2968
-fmla v.#, v.#, v.s[#]	0	2901	0	2	2903
-ext v.#, v.#, v.#, #	0	2327	0	571	2898
+fmul v.4s, v.4s, v.s[#]	0	2638	0	289	2927
+fmla v.4s, v.4s, v.s[#]	0	2900	0	2	2902
 ldp d, d, [sp, #]	0	2492	43	360	2895
 bfi w, w, #, #	0	309	1373	1200	2882
+ext v.16b, v.16b, v.16b, #	0	2309	0	555	2864
 csel x, x, x, lo	1	2067	141	649	2858
-fsub v.#, v.#, v.#	0	2063	0	732	2795
+fsub v.4s, v.4s, v.4s	0	2000	0	728	2728
 csel w, w, w, gt	0	203	1190	1305	2698
 ldp s, s, [x, #]	0	2281	48	356	2685
 ld1 { v.s }[#], [x]	0	2661	0	18	2679
@@ -169,7 +169,7 @@ sturb w, [x, #]	4	1227	408	906	2545
 ubfx w, w, #, #	0	570	404	1566	2540
 str q, [sp, #]	0	2008	0	512	2520
 b.pl #	0	2203	54	247	2504
-tbl v.#, { v.# }, v.#	0	2463	0	20	2483
+tbl v.8b, { v.16b }, v.8b	0	2463	0	0	2463
 ldarb w, [x]	0	1619	15	824	2458
 csel x, xzr, x, eq	0	1753	58	644	2455
 ldrh w, [x]	0	626	524	1272	2422
@@ -182,9 +182,9 @@ add w, w, w, lsl #	0	159	1138	993	2290
 stp d, d, [sp, #]	0	2006	41	237	2284
 scvtf s, w	0	1739	91	413	2243
 ldr q, [x]	0	2017	0	208	2225
-movi v.#, #	0	1961	0	230	2191
 ldr d, [x, #]	0	1137	136	895	2168
 ldr s, [sp, #]	0	1826	134	191	2151
+movi v.2d, #	0	1956	0	187	2143
 eor w, w, w	3	631	400	1092	2126
 mvn w, w	0	533	396	1180	2109
 str x, [sp]	1	954	379	766	2100
@@ -210,14 +210,14 @@ tst w, w	0	711	633	386	1730
 str wzr, [x]	0	469	642	616	1727
 strb wzr, [x, x]	0	1361	111	252	1724
 smull x, w, w	0	211	579	895	1685
+fadd v.2s, v.2s, v.2s	0	1657	0	5	1662
 subs w, w, w	0	134	899	619	1652
-faddp v.#, v.#, v.#	0	1648	0	1	1649
+faddp v.2s, v.2s, v.2s	0	1648	0	1	1649
 stp q, q, [x, #]	0	1322	0	306	1628
 bic w, w, w	0	218	110	1297	1625
 ldp q, q, [x, #]	0	1346	0	278	1624
 stp w, w, [x]	0	85	396	1114	1595
 str xzr, [x, x]	0	1444	87	39	1570
-dup v.#, v.s[#]	0	1483	0	82	1565
 str x, [x], #	0	661	132	767	1560
 ldr x, [x], #	20	1132	149	247	1548
 scvtf s, s	0	1225	61	256	1542
@@ -246,6 +246,7 @@ ldaxr x, [x]	2	1060	2	222	1286
 eor x, x, x	1	473	21	784	1279
 ldrsh w, [x]	0	49	565	654	1268
 ldurh w, [x, #]	0	329	199	717	1245
+dup v.4s, v.s[#]	0	1169	0	75	1244
 tbnz x, #, #	0	103	785	343	1231
 csel w, w, w, lo	0	111	447	653	1211
 neg x, x	0	561	211	438	1210
@@ -259,7 +260,6 @@ csel w, w, w, hi	0	50	392	703	1145
 strh w, [sp, #]	0	486	265	375	1126
 ldr q, [sp]	0	949	0	176	1125
 ldr d, [sp, #]	0	732	60	296	1088
-add v.#, v.#, v.#	0	0	51	1031	1082
 eor w, w, #	0	618	176	288	1082
 csel w, w, w, ne	0	160	618	289	1067
 ldr w, [x, #]!	0	362	258	440	1060
@@ -267,7 +267,7 @@ str d, [sp, #]!	0	918	28	113	1059
 ands w, w, #	0	477	158	417	1052
 stp xzr, x, [sp, #]	0	680	44	325	1049
 ldrb w, [x], #	4	145	113	753	1015
-frsqrts v.#, v.#, v.#	0	1010	0	2	1012
+frsqrts v.4s, v.4s, v.4s	0	1010	0	2	1012
 ldur q, [x, #]	0	680	0	332	1012
 ldrsh x, [x, #]	0	275	198	526	999
 ldp s, s, [x]	0	851	11	130	992
@@ -288,19 +288,21 @@ stp x, xzr, [sp, #]	0	720	48	146	914
 ldr s, [x, x]	0	756	26	130	912
 ldr x, [x, w, uxtw #]	0	683	96	130	909
 str w, [x, x, lsl #]	0	171	292	439	902
+fmul v.2s, v.2s, v.2s	0	883	0	16	899
 fmov d, #	0	331	169	394	894
+add v.4s, v.4s, v.4s	0	0	51	841	892
 add x, x, w, sxtw	0	97	393	396	886
-fmla v.#, v.#, v.#	0	880	0	0	880
 strh w, [x, x]	0	202	256	415	873
 stur x, [sp, #]	2	619	77	175	873
 add w, w, w, lsr #	0	92	225	546	863
 sdiv w, w, w	0	154	322	386	862
+fmla v.4s, v.4s, v.4s	0	854	0	0	854
 str x, [x, x, lsl #]	0	466	112	272	850
 add w, w, w, asr #	0	28	341	462	831
 ldrsb w, [x, #]	0	177	258	395	830
 fcsel s, s, s, mi	0	597	59	161	817
 msub w, w, w, w	0	251	205	358	814
-bic v.#, v.#, v.#	0	784	0	19	803
+bic v.16b, v.16b, v.16b	0	784	0	19	803
 ldp q, q, [sp, #]	0	731	0	70	801
 cinc w, w, ne	0	187	367	246	800
 cset w, lo	0	375	111	283	769
@@ -310,8 +312,6 @@ bic w, w, w, asr #	0	148	371	204	723
 ldr w, [x], #	0	104	212	405	721
 sturb wzr, [x, #]	0	463	48	208	719
 str xzr, [x, #]!	0	384	102	231	717
-sub v.#, v.#, v.#	0	0	53	659	712
-zip1 v.#, v.#, v.#	0	678	0	34	712
 ldp s, s, [sp, #]	0	505	97	105	707
 csel x, x, x, ne	0	458	66	182	706
 ldpsw x, x, [x, #]	0	17	279	405	701
@@ -322,7 +322,6 @@ stp s, s, [sp, #]	0	469	100	123	692
 str q, [sp]	0	568	0	121	689
 csel w, wzr, w, eq	0	161	211	313	685
 umov w, v.h[#]	0	684	0	1	685
-st2 { v.#, v.# }, [x]	0	202	6	476	684
 fcmp d, d	0	105	145	427	677
 strb w, [x], #	0	172	103	398	673
 bfxil w, w, #, #	0	80	265	317	662
@@ -343,21 +342,22 @@ stp xzr, xzr, [sp]	0	314	21	295	630
 ccmp w, #, #, ne	0	422	89	110	621
 ldursh w, [x, #]	0	54	289	276	619
 tst x, #	9	112	30	467	618
-xtn v.#, v.#	0	530	0	79	609
 umull x, w, w	0	128	94	376	598
 eor w, w, w, lsr #	0	416	37	143	596
 ldur d, [x, #]	0	270	4	320	594
 str d, [x, #]	0	111	106	374	591
+zip1 v.4s, v.4s, v.4s	0	554	0	34	588
 csel x, x, x, lt	0	283	111	191	585
 sbfx x, x, #, #	0	153	138	293	584
 ldp d, d, [sp], #	0	479	14	83	576
 ldrsh w, [x, x]	0	118	231	223	572
 stur s, [x, #]	0	474	9	89	572
-fsqrt v.#, v.#	0	571	0	0	571
-fcmeq v.#, v.#, #	0	568	0	1	569
+fsqrt v.4s, v.4s	0	571	0	0	571
+sub v.4s, v.4s, v.4s	0	0	52	518	570
+fcmeq v.4s, v.4s, #	0	568	0	1	569
 strh w, [x, x, lsl #]	0	182	185	192	559
-mvn v.#, v.#	0	553	0	2	555
 ldr w, [x, w, sxtw #]	0	160	110	284	554
+mvn v.16b, v.16b	0	552	0	2	554
 ldrh w, [sp, #]	0	285	107	161	553
 fsub d, d, d	0	226	33	293	552
 eor w, w, w, asr #	0	0	276	274	550
@@ -369,20 +369,20 @@ fmov w, s	0	122	11	408	541
 sub x, x, x, lsl #	0	220	58	263	541
 ldrb w, [sp]	0	431	13	93	537
 cinc w, w, lt	0	166	116	252	534
+xtn v.4h, v.4s	0	530	0	1	531
 ldrsh w, [x, x, lsl #]	0	29	291	207	527
-zip2 v.#, v.#, v.#	0	500	0	24	524
-fcmeq v.#, v.#, v.#	0	523	0	0	523
+fcmeq v.4s, v.4s, v.4s	0	523	0	0	523
+zip2 v.4s, v.4s, v.4s	0	498	0	24	522
 stp q, q, [x]	0	366	0	153	519
 stur xzr, [sp, #]	0	212	110	197	519
 str xzr, [sp]	0	203	81	230	514
 fdiv d, d, d	0	36	141	334	511
 cset w, lt	0	174	209	126	509
-frsqrte v.#, v.#	0	506	0	1	507
+frsqrte v.4s, v.4s	0	506	0	1	507
 fcvtzs s, s	0	493	4	9	506
 cmp x, x, asr #	0	361	25	117	503
 ldur x, [sp, #]	0	104	10	380	494
 fcsel s, s, s, ge	0	463	0	26	489
-fcmgt v.#, v.#, v.#	0	472	0	14	486
 tst x, x	0	271	68	143	482
 fcvtzs w, d	0	306	78	97	481
 cmp w, w, uxtb	0	17	106	356	479
@@ -393,12 +393,12 @@ ldaxr w, [x]	0	91	4	358	453
 add x, x, w, uxtw	0	49	144	259	452
 strh w, [x], #	0	46	183	218	447
 strh wzr, [x]	0	315	59	65	439
-and v.#, v.#, v.#	0	328	2	108	438
+fcmgt v.4s, v.4s, v.4s	0	426	0	8	434
 sbfx w, w, #, #	0	63	94	275	432
+and v.16b, v.16b, v.16b	0	322	2	102	426
 cset w, hi	0	165	76	185	426
 strh wzr, [sp, #]	0	260	47	117	424
 fsqrt s, s	0	321	43	57	421
-ld2 { v.#, v.# }, [x]	0	0	11	410	421
 stp w, wzr, [x]	0	35	5	378	418
 fcvt s, d	0	172	58	183	413
 strb w, [sp]	0	162	28	223	413
@@ -406,7 +406,7 @@ adds w, w, #	0	115	112	183	410
 cmp w, w, uxth	0	82	30	298	410
 stp d, d, [sp, #]!	0	351	13	46	410
 add x, x, #, lsl #	0	82	48	277	407
-fmls v.#, v.#, v.#	0	403	0	0	403
+fmls v.4s, v.4s, v.4s	0	401	0	0	401
 ucvtf s, w	0	310	35	55	400
 sxth x, w	0	8	201	190	399
 ands x, x, #	0	130	121	147	398
@@ -423,29 +423,30 @@ cset w, ge	0	88	196	100	384
 clrex	0	0	2	374	376
 ldr x, [x, w, sxtw #]	0	188	63	125	376
 ror w, w, #	0	22	81	273	376
-rev64 v.#, v.#	0	142	0	233	375
 fabd s, s, s	0	366	0	6	372
 stp q, q, [sp]	0	221	15	134	370
-sqrdmulh v.#, v.#, v.#	0	0	0	368	368
+sqrdmulh v.4s, v.4s, v.4s	0	0	0	368	368
 ldrb w, [x, w, uxtw]	0	7	148	210	365
 ccmp w, #, #, eq	0	123	45	195	363
-dup v.#, w	0	100	5	256	361
 fmax s, s, s	0	320	13	27	360
 ubfiz w, w, #, #	0	23	119	217	359
 ldr s, [x, w, sxtw #]	0	343	6	8	357
+ld2 { v.4s, v.4s }, [x]	0	0	9	346	355
+st2 { v.4s, v.4s }, [x]	0	0	6	348	354
 bfxil x, x, #, #	0	1	116	233	350
 csel w, w, w, ge	0	22	166	162	350
 ucvtf s, s	0	263	34	51	348
 ldr w, [sp]	0	133	70	142	345
 sxtb w, w	0	80	108	148	336
 ldrsb w, [x]	0	59	72	201	332
-bsl v.#, v.#, v.#	0	305	0	20	325
 fminnm s, s, s	0	296	5	22	323
+dup v.2s, v.s[#]	0	314	0	7	321
 csinc w, w, wzr, gt	0	53	109	158	320
-bit v.#, v.#, v.#	0	199	0	119	318
 fmin s, s, s	0	269	9	36	314
 csel x, x, x, gt	0	95	95	122	312
+bsl v.16b, v.16b, v.16b	0	300	0	8	308
 fcsel s, s, s, pl	0	307	0	1	308
+bit v.16b, v.16b, v.16b	0	187	0	119	306
 fmaxnm s, s, s	0	281	5	19	305
 str d, [x]	0	48	24	231	303
 cmp x, #, lsl #	0	131	61	109	301
@@ -455,8 +456,7 @@ smulh x, x, x	3	70	94	132	299
 eor x, x, #	0	199	17	82	298
 str w, [x, w, sxtw #]	0	98	30	170	298
 add x, x, x, asr #	0	208	25	63	296
-tbl v.#, { v.#, v.# }, v.#	0	288	0	7	295
-sqdmulh v.#, v.#, v.#	0	0	38	256	294
+tbl v.8b, { v.16b, v.16b }, v.8b	0	288	0	7	295
 str s, [x, x]	0	209	15	68	292
 fcsel s, s, s, le	0	288	1	2	291
 stlxr w, w, [x]	0	91	4	195	290
@@ -464,10 +464,10 @@ add x, sp, #, lsl #	0	236	22	31	289
 and w, w, w, lsl #	0	258	6	23	287
 stur d, [x, #]	0	110	0	175	285
 csel w, wzr, w, lt	0	18	152	113	283
-movi v.#, #, lsl #	0	222	0	58	280
 cmp w, w, sxth	0	43	144	90	277
 scvtf d, w	0	12	35	230	277
-fneg v.#, v.#	0	123	0	146	269
+dup v.4s, w	0	94	5	177	276
+rev64 v.2s, v.2s	0	87	0	187	274
 cmn w, #, lsl #	0	5	129	132	266
 strb w, [x, w, uxtw]	0	12	233	20	265
 ldrsb w, [x, x]	0	81	101	82	264
@@ -477,26 +477,25 @@ nop	3	70	61	124	258
 csel w, w, wzr, gt	0	74	79	101	254
 ldrb w, [x, w, sxtw]	0	13	170	70	253
 cmp x, w, uxtw	0	141	53	58	252
+st2 { v.2s, v.2s }, [x]	0	202	0	50	252
+movi v.4s, #, lsl #	0	201	0	47	248
 csneg w, w, w, ge	0	238	9	0	247
 extr w, w, w, #	0	0	185	59	244
 str w, [x, #]!	0	63	137	44	244
 str w, [x, w, uxtw #]	0	93	50	101	244
 str x, [x, w, uxtw #]	0	127	29	86	242
 cset w, le	0	47	173	20	240
-shadd v.#, v.#, v.#	0	0	0	240	240
-shsub v.#, v.#, v.#	0	0	0	240	240
-bif v.#, v.#, v.#	0	222	0	17	239
 stp wzr, w, [x, #]	0	146	28	62	236
 csinv w, w, w, ls	0	0	233	0	233
+fneg v.4s, v.4s	0	114	0	114	228
 ldrsh x, [x]	0	31	88	108	227
 ldrh w, [x], #	0	41	70	115	226
 adds x, x, x	0	6	21	198	225
+bif v.16b, v.16b, v.16b	0	221	0	4	225
 stlrb w, [x]	0	0	1	224	225
 str wzr, [x, x]	0	124	53	47	224
 ldr x, [sp], #	0	100	43	78	221
 stur w, [sp, #]	0	159	4	53	216
-sshll v.#, v.#, #	0	106	21	88	215
-trn2 v.#, v.#, v.#	0	62	0	152	214
 bic x, x, x	2	18	8	185	213
 ccmp x, #, #, ne	0	120	30	63	213
 orr x, x, x, lsl #	0	4	104	105	213
@@ -513,104 +512,109 @@ csinc w, w, wzr, eq	0	49	66	83	198
 ldp x, x, [x, #]!	0	110	12	74	196
 strb wzr, [sp]	0	143	10	38	191
 tbz x, #, #	0	19	114	58	191
+trn2 v.4s, v.4s, v.4s	0	62	0	128	190
 csel w, wzr, w, lo	0	6	28	154	188
 ccmp w, w, #, ne	6	43	34	103	186
 stxr w, w, [x]	0	0	0	184	184
 sub w, w, w, asr #	0	3	87	94	184
-fmov v.#, #	0	168	0	13	181
 stp w, wzr, [x, #]	0	46	66	67	179
 stp s, s, [x]	0	97	1	79	177
 ucvtf s, x	0	123	8	41	172
 bics wzr, w, w	0	62	13	96	171
 orr w, wzr, #	0	4	77	90	171
-addv b, v.#	0	39	0	131	170
-cmeq v.#, v.#, v.#	0	56	0	112	168
+addv b, v.8b	0	39	0	131	170
 cneg w, w, lt	0	51	53	64	168
 csinc x, x, xzr, hi	0	137	11	18	166
-fmls v.#, v.#, v.s[#]	0	166	0	0	166
 ldar w, [x]	0	24	15	127	166
+sqdmulh v.4s, v.4s, v.4s	0	0	38	128	166
 str wzr, [sp]	0	67	27	72	166
 ccmp x, x, #, eq	0	124	8	33	165
 sturh w, [sp, #]	0	125	5	35	165
-ld1r { v.# }, [x]	0	78	0	85	163
 and w, w, w, asr #	0	20	93	48	161
-sqrdmulh v.#, v.#, v.s[#]	0	0	0	160	160
+sqrdmulh v.4s, v.4s, v.s[#]	0	0	0	160	160
+fmls v.4s, v.4s, v.s[#]	0	159	0	0	159
 add w, w, w, uxtb	2	9	75	71	157
+fmov v.4s, #	0	149	0	6	155
 fmov x, d	0	5	1	149	155
 ldrsw x, [x], #	0	11	62	82	155
-orr v.#, v.#, v.#	0	20	0	134	154
 ldpsw x, x, [x]	0	4	64	85	153
 ldrh w, [x, w, uxtw #]	0	8	37	108	153
+sshll v.4s, v.4h, #	0	102	4	47	153
 stp x, xzr, [sp]	0	120	15	18	153
-trn1 v.#, v.#, v.#	0	0	0	152	152
 str xzr, [x, x, lsl #]	0	89	32	28	149
 csel x, x, xzr, lo	0	6	5	137	148
-aese v.#, v.#	0	0	0	146	146
+aese v.16b, v.16b	0	0	0	146	146
 ldp d, d, [x, #]	0	8	26	112	146
 stp d, d, [x, #]	0	3	10	132	145
-ld2 { v.#, v.# }, [x], x	0	0	0	144	144
-frecps v.#, v.#, v.#	0	134	0	8	142
-sqadd v.#, v.#, v.#	0	0	26	114	140
-aesimc v.#, v.#	0	0	0	138	138
+aesimc v.16b, v.16b	0	0	0	138	138
+frecps v.4s, v.4s, v.4s	0	134	0	4	138
 ldr h, [x, #]	0	100	6	32	138
+orr v.16b, v.16b, v.16b	0	16	0	122	138
 cmn x, x	0	5	34	98	137
+shadd v.4s, v.4s, v.4s	0	0	0	136	136
+shsub v.4s, v.4s, v.4s	0	0	0	136	136
 str x, [sp, #]!	1	41	34	60	136
 ldrsh w, [sp, #]	0	40	55	39	134
 ldr q, [x, x]	0	107	0	26	133
-aesmc v.#, v.#	0	0	0	132	132
+aesmc v.16b, v.16b	0	0	0	132	132
 ccmp w, #, #, ls	0	71	24	37	132
 ldursh x, [x, #]	0	16	54	62	132
 stp x, x, [x], #	0	35	41	56	132
-addv s, v.#	0	14	1	116	131
+addv s, v.4s	0	14	1	116	131
 cmp w, w, lsl #	0	2	75	54	131
 sub w, w, #, lsl #	0	15	32	84	131
 clz x, x	1	36	10	83	130
+cmeq v.16b, v.16b, v.16b	0	31	0	99	130
 orr w, w, w, lsr #	0	25	42	62	129
+add v.4h, v.4h, v.4h	0	0	0	128	128
 cset w, mi	0	118	2	8	128
 ldp x, x, [x], #	0	8	86	34	128
-smull v.#, v.#, v.#	0	0	12	116	128
+sub v.4h, v.4h, v.4h	0	0	0	128	128
+trn1 v.4s, v.4s, v.4s	0	0	0	128	128
 cset w, hs	0	13	15	98	126
 csel w, w, wzr, lt	0	37	38	50	125
 fneg d, d	0	3	0	122	125
 rev x, x	0	11	31	82	124
+zip1 v.2s, v.2s, v.2s	0	124	0	0	124
 eor x, x, x, lsr #	0	32	0	91	123
 mrs x, TPIDRRO_EL0	0	0	0	123	123
 str q, [x], #	0	51	0	72	123
 sub x, x, w, sxtw	0	9	73	41	123
 ands w, w, w	0	49	14	58	121
 fcsel d, d, d, eq	0	18	0	103	121
-st2 { v.#, v.# }, [x], #	0	36	0	85	121
 str wzr, [x, x, lsl #]	0	14	24	83	121
-smlal v.#, v.#, v.#	0	0	0	120	120
 csel w, wzr, w, ne	0	44	22	53	119
 dmb ish	0	0	0	118	118
+smlal v.4s, v.4h, v.4h	0	0	0	118	118
 extr x, x, x, #	0	0	0	117	117
-aesd v.#, v.#	0	0	0	116	116
+aesd v.16b, v.16b	0	0	0	116	116
 ccmp x, x, #, hs	0	100	3	13	116
 cinc x, x, ne	0	29	43	43	115
-fmax v.#, v.#, v.#	0	111	0	4	115
-fmin v.#, v.#, v.#	0	111	0	4	115
 ldrh w, [x, w, sxtw #]	0	24	46	45	115
 eor w, w, w, lsl #	0	11	46	57	114
 csinc x, x, xzr, ne	0	80	7	26	113
+fmax v.4s, v.4s, v.4s	0	111	0	2	113
+fmin v.4s, v.4s, v.4s	0	111	0	2	113
 ccmp w, #, #, hs	0	10	15	87	112
-sha256h q, q, v.#	0	0	0	112	112
-sha256h2 q, q, v.#	0	0	0	112	112
+sha256h q, q, v.4s	0	0	0	112	112
+sha256h2 q, q, v.4s	0	0	0	112	112
+sqdmulh v.4h, v.4h, v.4h	0	0	0	112	112
 str xzr, [x], #	0	42	23	47	112
 stp w, w, [sp]	0	20	36	55	111
 csel w, w, wzr, lo	0	34	17	59	110
 cinc x, x, lt	0	56	30	23	109
 ldr q, [x], #	0	37	0	72	109
 ldrsh w, [x, w, sxtw #]	0	1	60	48	109
-eor v.#, v.#, v.#	0	4	0	104	108
+eor v.16b, v.16b, v.16b	0	4	0	104	108
 ldarh w, [x]	0	0	0	108	108
-smlal2 v.#, v.#, v.#	0	0	0	108	108
+smlal2 v.4s, v.8h, v.8h	0	0	0	108	108
 stlrh w, [x]	0	0	0	108	108
 adc x, x, xzr	0	0	0	107	107
 cneg w, w, ne	0	5	46	56	107
 ldr s, [x], #	0	31	34	42	107
 ldrsw x, [x, w, sxtw #]	0	24	38	44	106
 orn w, w, w	0	32	17	57	106
+smull v.2d, v.2s, v.2s	0	0	0	106	106
 str d, [sp]	0	106	0	0	106
 fcmp d, #	0	5	21	79	105
 ldrsb x, [x, #]	0	12	24	69	105
@@ -620,9 +624,9 @@ strh w, [x, w, sxtw #]	0	6	59	40	105
 csel x, x, xzr, ne	0	36	22	46	104
 stlr wzr, [x]	0	22	2	80	104
 ccmp x, #, #, ls	0	26	5	71	102
-cmeq v.#, v.#, #	0	13	0	89	102
 cset w, ls	0	63	7	32	102
 csinc w, w, w, lt	0	45	20	37	102
+ld1r { v.4s }, [x]	0	78	0	24	102
 stp xzr, x, [sp]	0	9	6	87	102
 add w, w, w, uxth	0	0	69	32	101
 sha1h s, s	0	0	0	100	100
@@ -632,8 +636,11 @@ cmn w, w	0	10	19	68	97
 ldr d, [x, x, lsl #]	0	0	9	88	97
 ccmp x, #, #, eq	0	41	21	34	96
 csinv w, w, wzr, ne	0	53	18	25	96
+ld2 { v.4s, v.4s }, [x], x	0	0	0	96	96
 ldrsh w, [x, w, uxtw #]	0	2	23	71	96
 neg x, x, lsl #	0	2	29	65	96
+shadd v.4h, v.4h, v.4h	0	0	0	96	96
+shsub v.4h, v.4h, v.4h	0	0	0	96	96
 fabs d, d	0	0	11	84	95
 cinc x, x, eq	0	20	35	39	94
 stp wzr, w, [sp, #]	0	60	16	18	94
@@ -641,12 +648,11 @@ cneg w, w, le	0	21	44	28	93
 fcvtzs w, s, #	0	17	4	72	93
 sbfiz w, w, #, #	0	0	45	48	93
 ldr q, [x, #]!	0	86	0	5	91
-ld2 { v.#, v.# }, [x], #	0	0	3	86	89
 add sp, sp, #, lsl #	0	23	20	45	88
 add w, w, w, sxth	0	0	66	22	88
 add x, x, w, uxtb #	0	53	9	26	88
 csel x, xzr, x, ne	0	7	13	68	88
-fcmge v.#, v.#, v.#	0	85	0	3	88
+fcmge v.4s, v.4s, v.4s	0	84	0	3	87
 str x, [x, w, sxtw #]	0	2	24	61	87
 ucvtf d, w	0	6	50	31	87
 asr x, x, x	0	6	35	45	86
@@ -657,23 +663,22 @@ cinc x, x, ls	0	0	0	85	85
 ldrsh x, [x, x, lsl #]	0	2	51	32	85
 scvtf d, d	0	9	34	42	85
 csinc w, w, w, ge	0	35	25	24	84
-sha256su0 v.#, v.#	0	0	0	84	84
-sha256su1 v.#, v.#, v.#	0	0	0	84	84
+sha256su0 v.4s, v.4s	0	0	0	84	84
+sha256su1 v.4s, v.4s, v.4s	0	0	0	84	84
 ccmp w, #, #, le	0	10	64	9	83
 ccmp w, w, #, eq	0	32	21	30	83
 rbit w, w	0	13	4	66	83
 strh wzr, [x, x]	0	31	17	34	82
+ld2 { v.4s, v.4s }, [x], #	0	0	3	78	81
 ldrsh x, [x], #	0	4	22	55	81
-sqrshrn v.#, v.#, #	0	0	0	81	81
+sqrshrn v.2s, v.2d, #	0	0	0	81	81
 sub sp, sp, #, lsl #	0	23	17	41	81
 cmp x, w, uxtb	0	3	43	34	80
-fcvtzs v.#, v.#	0	53	0	27	80
 ldr b, [x, #]	0	75	2	3	80
-scvtf v.#, v.#	0	53	0	27	80
-sha1su0 v.#, v.#, v.#	0	0	0	80	80
-sha1su1 v.#, v.#	0	0	0	80	80
+sha1su0 v.4s, v.4s, v.4s	0	0	0	80	80
+sha1su1 v.4s, v.4s	0	0	0	80	80
 str s, [x, x, lsl #]	0	41	4	35	80
-neg v.#, v.#	0	0	0	79	79
+rev64 v.4s, v.4s	0	55	0	24	79
 scvtf s, x	0	28	28	23	79
 ldp w, w, [x], #	1	4	30	43	78
 neg w, w, lsl #	0	12	44	22	78
@@ -681,10 +686,14 @@ csinc w, w, wzr, hs	0	5	66	6	77
 ldrsw x, [x, #]!	0	44	11	22	77
 ldrsh w, [x, #]!	0	5	35	35	75
 ldursb w, [x, #]	0	8	32	35	75
+neg v.4s, v.4s	0	0	0	75	75
 ucvtf d, d	0	2	45	28	75
 add x, x, w, uxth #	0	3	9	62	74
 csel w, w, wzr, hi	0	2	52	20	74
 fcvtpu x, s	0	70	4	0	74
+fcvtzs v.4s, v.4s	0	47	0	27	74
+scvtf v.4s, v.4s	0	47	0	27	74
+cmeq v.4s, v.4s, #	0	13	0	60	73
 csel x, x, x, ge	0	1	47	25	73
 csinc w, w, wzr, lt	0	26	14	33	73
 prfm pldl1keep, [x, #]	0	5	33	35	73
@@ -693,21 +702,26 @@ frintm d, d	0	0	3	69	72
 ldaxrb w, [x]	0	0	3	69	72
 ldp d, d, [x]	0	1	7	64	72
 ldxr w, [x]	0	0	0	72	72
+st2 { v.4s, v.4s }, [x], #	0	0	0	72	72
 stp w, wzr, [sp, #]	0	16	31	25	72
 cinc w, w, gt	0	7	21	43	71
-frecpe v.#, v.#	0	67	0	4	71
 rev16 w, w	0	0	2	69	71
 cmp w, w, lsr #	0	11	25	34	70
 fccmp s, s, #, pl	0	59	5	6	70
 frintm s, s	0	62	3	5	70
+sqadd v.2s, v.2s, v.2s	0	0	0	70	70
+sqadd v.4s, v.4s, v.4s	0	0	26	44	70
 strh wzr, [x, x, lsl #]	0	2	15	53	70
 bic w, w, w, lsr #	0	22	16	31	69
 csinc w, w, wzr, hi	0	13	17	39	69
 fcsel s, s, s, hi	0	64	0	5	69
+frecpe v.4s, v.4s	0	67	0	2	69
 sub w, w, w, lsr #	0	0	11	58	69
 mov w, v.s[#]	0	18	13	37	68
+st2 { v.4h, v.4h }, [x]	0	0	0	68	68
 stlxrb w, w, [x]	0	0	3	65	68
 fccmp s, s, #, ge	0	63	0	4	67
+fsub v.2s, v.2s, v.2s	0	63	0	4	67
 bic x, x, x, asr #	0	11	40	14	65
 cinv w, w, ge	0	0	52	13	65
 csel w, w, w, mi	0	27	16	22	65
@@ -719,45 +733,50 @@ fsqrt d, d	0	28	10	25	63
 stlxp w, x, x, [x]	0	0	0	63	63
 ldr d, [x], #	0	6	1	55	62
 mov v.s[#], w	0	0	10	52	62
+sshll v.2d, v.2s, #	0	4	17	41	62
 str s, [x], #	0	46	7	9	62
 cmp w, w, asr #	0	7	33	21	61
 cmp w, w, sxtb	0	33	9	19	61
 csinc w, wzr, w, ge	0	49	2	9	60
 str d, [x], #	0	10	1	49	60
+xtn v.2s, v.2d	0	0	0	60	60
 fccmp s, s, #, mi	0	56	1	2	59
 fcvtzs x, s	0	33	16	10	59
 ldaxrh w, [x]	0	0	0	59	59
 stlr xzr, [x]	0	1	2	56	59
+ld1r { v.16b }, [x]	0	0	0	58	58
 csinc x, x, x, eq	0	34	0	23	57
+dup v.2s, w	0	2	0	55	57
 mov sp, x	0	0	37	20	57
 cset w, pl	0	55	1	0	56
+ld2 { v.4h, v.4h }, [x]	0	0	0	56	56
 stlr w, [x]	0	5	15	36	56
 str wzr, [x, w, sxtw #]	0	8	5	43	56
 csel w, wzr, w, hi	0	7	20	28	55
 csetm w, ne	0	30	10	15	55
 fccmp s, s, #, ls	0	53	0	2	55
-fcmge v.#, v.#, #	0	53	0	2	55
 ldr q, [x, x, lsl #]	0	52	0	3	55
 stlxrh w, w, [x]	0	0	0	55	55
 csel w, w, w, le	0	1	27	26	54
-fdiv v.#, v.#, v.#	0	54	0	0	54
 fnmul s, s, s	0	51	0	3	54
-rev32 v.#, v.#	0	0	0	54	54
-shrn v.#, v.#, #	0	0	0	54	54
+rev32 v.16b, v.16b	0	0	0	54	54
+shrn v.2s, v.2d, #	0	0	0	54	54
 cmp x, x, lsr #	6	7	10	30	53
 csel w, wzr, w, gt	0	7	21	25	53
 eor x, x, x, ror #	0	0	0	53	53
 str wzr, [x], #	0	9	15	29	53
 ucvtf d, x	0	1	39	13	53
+fcmgt v.2s, v.2s, v.2s	0	46	0	6	52
 sub x, x, w, sxtw #	0	1	22	29	52
 csneg w, w, w, le	0	1	23	27	51
 ldr d, [x, x]	0	1	9	41	51
 csinv w, w, wzr, eq	0	14	12	24	50
 fccmp s, s, #, gt	0	48	1	1	50
-sha1p q, s, v.#	0	0	0	50	50
-sshr v.#, v.#, #	0	5	26	19	50
+sha1p q, s, v.4s	0	0	0	50	50
 strh w, [sp]	0	2	23	25	50
 csinc w, w, w, hs	0	23	5	21	49
+fcmge v.4s, v.4s, #	0	47	0	2	49
+ld2 { v.4h, v.4h }, [x], x	0	0	0	48	48
 ldaxp x, x, [x]	0	0	0	48	48
 orr x, x, x, lsr #	0	0	23	25	48
 str q, [x, x]	0	37	0	11	48
@@ -766,7 +785,6 @@ b.vc #	0	11	9	27	47
 cinc w, w, ge	0	15	23	9	47
 stp wzr, w, [x]	0	5	39	3	47
 strh w, [x, #]!	0	13	21	13	47
-cmhi v.#, v.#, v.#	0	5	1	40	46
 ldr s, [sp]	0	41	3	2	46
 add x, x, w, uxtb	0	3	25	17	45
 stlrb wzr, [x]	0	0	2	43	45
@@ -778,12 +796,12 @@ csinv x, x, xzr, ne	0	18	9	16	43
 eor w, w, w, ror #	0	0	0	43	43
 ldr h, [x]	0	21	2	20	43
 mov v.d[#], x	0	0	10	33	43
-st4 { v.#, v.#, v.#, v.# }, [x]	0	24	0	19	43
 ccmp w, w, #, ge	0	6	24	12	42
 add w, w, w, sxth #	0	0	15	26	41
 ccmp w, #, #, lt	0	9	10	22	41
 cinc w, w, hs	0	4	18	19	41
 cinc w, w, le	0	2	28	11	41
+fmul v.2s, v.2s, v.s[#]	0	41	0	0	41
 str q, [x, #]!	0	30	0	11	41
 adcs x, x, xzr	0	0	0	40	40
 ldrsw x, [x, w, uxtw #]	0	2	19	19	40
@@ -809,11 +827,12 @@ wfe	0	0	0	37	37
 ccmp x, #, #, pl	0	34	2	0	36
 csinc w, w, w, gt	0	5	4	27	36
 sqrshrn h, s, #	0	0	0	36	36
+st2 { v.2s, v.2s }, [x], #	0	36	0	0	36
 fcvtms w, s	0	24	3	8	35
-shl v.#, v.#, #	0	2	0	33	35
 stlr x, [x]	0	7	3	25	35
 stxrb w, w, [x]	0	0	0	35	35
 cneg w, w, ge	0	15	7	12	34
+ext v.8b, v.8b, v.8b, #	0	18	0	16	34
 fccmp d, d, #, ls	0	1	0	33	34
 ldp d, d, [x], #	0	1	1	32	34
 ldp w, w, [sp]	0	15	9	10	34
@@ -826,15 +845,19 @@ fcsel d, d, d, vs	0	0	0	33	33
 ld1 { v.s }[#], [x], #	0	33	0	0	33
 ldp q, q, [x], #	0	0	0	33	33
 scvtf d, x	0	3	25	5	33
+sshr v.4s, v.4s, #	0	2	26	5	33
 strb wzr, [x, #]!	0	11	3	19	33
 csel x, xzr, x, lo	0	15	4	13	32
 csel x, xzr, x, lt	0	14	11	7	32
 csinv x, x, xzr, ge	0	5	27	0	32
+fdiv v.4s, v.4s, v.4s	0	32	0	0	32
+fneg v.2d, v.2d	0	0	0	32	32
 ldr d, [x, w, sxtw #]	0	0	3	29	32
 ldrsb x, [x]	0	3	16	13	32
 mov x, v.d[#]	0	0	4	28	32
 neg w, w, asr #	0	1	10	21	32
 ccmp w, w, #, gt	0	5	11	15	31
+cmeq v.4s, v.4s, v.4s	0	20	0	11	31
 csdb	0	0	31	0	31
 ldxrb w, [x]	0	0	0	31	31
 sbc x, x, x	0	0	31	0	31
@@ -847,13 +870,13 @@ csinv w, w, w, lo	0	0	30	0	30
 fcsel d, d, d, ge	0	0	0	30	30
 ldrsh x, [sp, #]	0	0	15	15	30
 ldxrh w, [x]	0	0	0	30	30
+movi v.2s, #, lsl #	0	21	0	9	30
 sub w, w, w, sxth	0	1	19	10	30
 cmp x, w, uxth	0	18	2	9	29
 fcvtzu w, d	0	0	20	9	29
 fcvtzu x, d, #	0	0	0	29	29
 frinta s, s	0	24	0	5	29
 str q, [x, x, lsl #]	0	12	0	17	29
-ushll v.#, v.#, #	0	2	0	27	29
 ccmp w, #, #, gt	0	5	4	19	28
 ldur h, [x, #]	0	17	0	11	28
 stp d, d, [x], #	0	0	0	28	28
@@ -862,7 +885,7 @@ str d, [x, x, lsl #]	0	1	7	20	28
 adc x, xzr, xzr	0	0	0	27	27
 csinc x, x, x, ls	0	20	0	7	27
 csinv w, w, wzr, lo	0	2	1	24	27
-dup v.#, v.h[#]	0	27	0	0	27
+dup v.4h, v.h[#]	0	27	0	0	27
 fccmp s, s, #, eq	0	27	0	0	27
 ldrsb w, [sp, #]	0	0	23	4	27
 prfm pstl1keep, [x]	0	0	5	22	27
@@ -870,7 +893,8 @@ st4 { v.s, v.s, v.s, v.s }[#], [x], #	0	0	24	3	27
 cmp xzr, x	0	8	8	10	26
 crc32b w, w, w	0	13	0	13	26
 csinc x, x, x, hs	0	2	0	24	26
-faddp s, v.#	0	26	0	0	26
+faddp s, v.2s	0	26	0	0	26
+fmla v.2s, v.2s, v.2s	0	26	0	0	26
 frintp s, s	0	25	0	1	26
 ldrsb w, [x], #	0	7	7	12	26
 ccmp w, #, #, lo	0	5	4	16	25
@@ -880,20 +904,21 @@ csel x, x, xzr, hi	0	19	2	4	25
 csneg w, w, w, gt	0	0	13	12	25
 csneg w, w, w, lt	0	0	14	11	25
 fcvtzu x, d	0	1	14	10	25
+fmov v.2s, #	0	19	0	6	25
 ldp q, q, [sp], #	4	0	0	21	25
-pmull v.#, v.#, v.#	0	0	0	25	25
-sha1c q, s, v.#	0	0	0	25	25
-sha1m q, s, v.#	0	0	0	25	25
-smax v.#, v.#, v.#	0	0	7	18	25
+pmull v.1q, v.1d, v.1d	0	0	0	25	25
+sha1c q, s, v.4s	0	0	0	25	25
+sha1m q, s, v.4s	0	0	0	25	25
 sub w, w, w, uxth	0	16	4	5	25
+add v.8b, v.8b, v.8b	0	0	0	24	24
 ccmp x, x, #, ls	0	1	6	17	24
 cneg w, w, eq	0	3	8	13	24
 fcvtzs x, d	0	8	14	2	24
-ld1 { v.#, v.# }, [x]	0	7	0	17	24
-ld1r { v.# }, [x], #	0	2	0	22	24
 ld4 { v.s, v.s, v.s, v.s }[#], [x], #	0	0	24	0	24
+st4 { v.4s, v.4s, v.4s, v.4s }, [x]	0	24	0	0	24
 sub x, x, w, uxtw #	0	2	3	19	24
-uabd v.#, v.#, v.#	0	0	0	24	24
+trn1 v.8h, v.8h, v.8h	0	0	0	24	24
+trn2 v.8h, v.8h, v.8h	0	0	0	24	24
 and w, wzr, #	0	14	4	5	23
 cmp xzr, x, lsr #	0	4	13	6	23
 csel w, w, w, pl	0	5	9	9	23
@@ -904,14 +929,16 @@ ldr d, [x, w, uxtw #]	0	0	0	23	23
 str s, [sp]	0	22	1	0	23
 ccmp wzr, #, #, eq	0	0	0	22	22
 cinc x, x, hs	0	0	16	6	22
+cmhi v.8h, v.8h, v.8h	0	0	0	22	22
 csinc w, w, wzr, le	0	14	6	2	22
 fcsel s, s, s, ls	0	22	0	0	22
+fdiv v.2s, v.2s, v.2s	0	22	0	0	22
 ldrsb w, [x, #]!	0	4	1	17	22
 ldrsh x, [x, w, sxtw #]	0	0	11	11	22
 ldxp x, x, [x]	0	0	0	22	22
 rbit x, x	1	0	0	21	22
-sqrshrn2 v.#, v.#, #	0	0	0	22	22
-st2 { v.#, v.# }, [x], x	0	0	0	22	22
+smull v.4s, v.4h, v.4h	0	0	12	10	22
+sqrshrn2 v.4s, v.2d, #	0	0	0	22	22
 stp wzr, wzr, [sp, #]	0	12	6	4	22
 str wzr, [x, w, uxtw #]	0	2	9	11	22
 strb wzr, [x], #	0	6	2	14	22
@@ -922,65 +949,81 @@ dsb sy	0	0	16	5	21
 fmov s, wzr	0	21	0	0	21
 ldr q, [sp], #	0	0	0	21	21
 ccmp w, w, #, lt	0	5	10	5	20
-dup v.#, v.b[#]	0	20	0	0	20
+dup v.16b, v.b[#]	0	20	0	0	20
 fcvtps w, s	0	11	0	9	20
 ldrsh x, [x, w, uxtw #]	0	2	0	18	20
 prfm pldl1keep, [x]	0	2	15	3	20
-smull2 v.#, v.#, v.#	0	0	12	8	20
 stp wzr, wzr, [x, #]	0	3	3	14	20
 stp xzr, xzr, [x, #]!	0	1	4	15	20
+tbl v.16b, { v.16b }, v.16b	0	0	0	20	20
 ccmp w, w, #, hs	0	3	7	9	19
-cmgt v.#, v.#, v.#	0	4	0	15	19
 csel x, x, x, ls	0	5	0	14	19
-dup v.#, wzr	0	0	19	0	19
 fccmp s, s, #, ne	0	18	0	1	19
 ldr b, [x]	0	12	0	7	19
 ldrh w, [x, w, uxtw]	0	0	9	10	19
 prfm pldl1strm, [x, #]	0	0	12	7	19
-st1 { v.#, v.# }, [x]	0	7	0	12	19
-st1 { v.#, v.# }, [x], #	0	0	1	18	19
 strh wzr, [x], #	0	2	8	9	19
 add x, x, w, sxth	0	2	5	11	18
 add x, x, w, sxth #	0	0	13	5	18
 add x, x, w, uxth	0	2	0	16	18
 ccmp w, w, #, ls	0	0	6	12	18
+cmeq v.16b, v.16b, #	0	0	0	18	18
 csinc x, x, xzr, gt	0	0	3	15	18
 csinv w, w, wzr, ls	0	8	7	3	18
 csneg w, w, w, eq	0	0	10	8	18
-ld4 { v.#, v.#, v.#, v.# }, [x]	0	2	4	12	18
-st1 { v.#, v.#, v.#, v.# }, [x], #	0	0	0	18	18
+movi v.2s, #	0	0	0	18	18
+shl v.4s, v.4s, #	0	2	0	16	18
+smax v.4s, v.4s, v.4s	0	0	0	18	18
+st1 { v.8h, v.8h, v.8h, v.8h }, [x], #	0	0	0	18	18
+st2 { v.4s, v.4s }, [x], x	0	0	0	18	18
+xtn v.8b, v.8h	0	0	0	18	18
+bsl v.8b, v.8b, v.8b	0	5	0	12	17
 cneg x, x, lt	0	4	8	5	17
 csinc w, wzr, w, ne	0	4	9	4	17
-ld1 { v.#, v.#, v.#, v.# }, [x]	0	5	0	12	17
 ldrsb x, [x, x]	0	3	6	8	17
 ldur q, [sp, #]	0	0	0	17	17
 mneg w, w, w	0	1	1	15	17
-pmull2 v.#, v.#, v.#	0	0	0	17	17
+movi v.4s, #	0	0	0	17	17
+pmull2 v.1q, v.2d, v.2d	0	0	0	17	17
 stlxr w, wzr, [x]	0	0	0	17	17
 str xzr, [x, w, uxtw #]	0	8	1	8	17
 sub w, w, w, uxtb	1	0	4	12	17
+add v.2s, v.2s, v.2s	0	0	0	16	16
+add v.8h, v.8h, v.8h	0	0	0	16	16
 add w, w, w, sxtb	0	12	0	4	16
 bics w, w, w	0	6	4	6	16
 csinc w, w, w, ls	0	2	14	0	16
 csinc w, w, wzr, ge	0	6	6	4	16
 csinc w, wzr, w, ls	0	3	8	5	16
-ld1 { v.# }, [x], #	0	0	16	0	16
 ldr q, [x, w, sxtw #]	0	16	0	0	16
-sshl v.#, v.#, v.#	0	0	0	16	16
+orr v.8b, v.8b, v.8b	0	4	0	12	16
+rev64 v.8h, v.8h	0	0	0	16	16
+sqdmulh v.8h, v.8h, v.8h	0	0	0	16	16
+sshl v.4s, v.4s, v.4s	0	0	0	16	16
+sshr v.16b, v.16b, #	0	3	0	13	16
+st1 { v.8h, v.8h }, [x], #	0	0	0	16	16
 stp d, d, [x]	0	3	1	12	16
-uabdl v.#, v.#, v.#	0	0	0	16	16
+uabd v.8b, v.8b, v.8b	0	0	0	16	16
+uabdl v.8h, v.8b, v.8b	0	0	0	16	16
 ccmp w, #, #, mi	0	15	0	0	15
 ccmp x, x, #, gt	0	0	11	4	15
 csneg w, w, w, ne	0	0	10	5	15
-ld3 { v.#, v.#, v.# }, [x]	0	0	0	15	15
+dup v.16b, w	0	4	0	11	15
+dup v.4s, wzr	0	0	15	0	15
+ld1 { v.8h, v.8h }, [x]	0	0	0	15	15
+ld3 { v.16b, v.16b, v.16b }, [x]	0	0	0	15	15
 ldr d, [x, #]!	0	1	0	14	15
 ldur b, [x, #]	0	9	0	6	15
+st4 { v.16b, v.16b, v.16b, v.16b }, [x]	0	0	0	15	15
 stp s, s, [sp]	0	14	0	1	15
+bif v.8b, v.8b, v.8b	0	1	0	13	14
 ccmp w, w, #, lo	0	1	4	9	14
 cinc w, w, lo	0	8	3	3	14
 csel x, x, x, hs	0	3	0	11	14
 csinv x, x, xzr, lo	0	0	3	11	14
+ld1r { v.16b }, [x], #	0	0	0	14	14
 ldr h, [sp, #]	0	6	8	0	14
+ushll v.2d, v.2s, #	0	0	0	14	14
 adcs x, xzr, xzr	0	0	0	13	13
 and x, x, x, asr #	0	2	0	11	13
 ccmp w, w, #, hi	0	3	5	5	13
@@ -988,17 +1031,19 @@ crc32cb w, w, w	0	0	0	13	13
 csel w, w, w, hs	0	2	2	9	13
 csinc w, w, wzr, ls	0	6	3	4	13
 csinc w, wzr, w, gt	0	10	0	3	13
-dup v.#, x	0	1	0	12	13
+dup v.2d, x	0	1	0	12	13
 fcsel d, d, d, mi	0	0	0	13	13
+ld1 { v.8h }, [x], #	0	0	13	0	13
 ldp s, s, [x], #	0	1	1	11	13
 ldr q, [x, w, uxtw #]	0	7	0	6	13
 orr w, w, w, asr #	0	0	13	0	13
 str q, [sp, #]!	0	0	0	13	13
 str xzr, [x, w, sxtw #]	0	1	1	11	13
 sub w, w, w, sxtb	0	1	6	6	13
-uzp1 v.#, v.#, v.#	0	11	0	2	13
+and v.8b, v.8b, v.8b	0	6	0	6	12
 ands x, x, x	0	5	0	7	12
 bics xzr, x, x	0	0	0	12	12
+bit v.8b, v.8b, v.8b	0	12	0	0	12
 ccmp x, #, #, lo	0	6	0	6	12
 csel w, w, w, ls	0	4	1	7	12
 csel w, w, w, vs	0	0	0	12	12
@@ -1009,16 +1054,19 @@ eor x, x, x, lsl #	0	0	0	12	12
 fccmp s, s, #, vc	0	12	0	0	12
 fcsel d, d, d, gt	0	0	7	5	12
 fcsel d, d, d, ne	0	0	0	12	12
-ld1 { v.#, v.# }, [x], #	0	0	0	12	12
-ld1 { v.#, v.#, v.#, v.# }, [x], #	0	0	0	12	12
+ld1 { v.8h, v.8h, v.8h, v.8h }, [x]	0	0	0	12	12
+ld1 { v.8h, v.8h, v.8h, v.8h }, [x], #	0	0	0	12	12
+ld4 { v.2s, v.2s, v.2s, v.2s }, [x]	0	0	0	12	12
 ld4 { v.h, v.h, v.h, v.h }[#], [x]	0	0	0	12	12
 ldp d, d, [sp]	0	0	0	12	12
 ldp s, s, [sp]	0	11	0	1	12
 ldp w, w, [x, #]!	0	0	8	4	12
-sqshrn v.#, v.#, #	0	0	0	12	12
+smull2 v.4s, v.8h, v.8h	0	0	12	0	12
+sqshrn v.2s, v.2d, #	0	0	0	12	12
 st2 { v.h, v.h }[#], [x], #	0	0	0	12	12
 stp w, w, [x, #]!	0	6	4	2	12
 stp x, xzr, [x], #	0	7	1	4	12
+sub v.8h, v.8h, v.8h	0	0	0	12	12
 ccmp w, #, #, hi	0	6	1	4	11
 ccmp x, #, #, ge	0	3	6	2	11
 ccmp x, x, #, hi	0	5	0	6	11
@@ -1029,33 +1077,38 @@ csinv w, w, wzr, le	0	1	3	7	11
 ld4 { v.h, v.h, v.h, v.h }[#], [x], #	0	0	0	11	11
 ldur d, [sp, #]	0	8	0	3	11
 neg w, w, lsr #	0	0	4	7	11
-st1 { v.#, v.#, v.#, v.# }, [x]	0	3	0	8	11
 stp xzr, xzr, [x], #	0	6	1	4	11
 stur q, [sp, #]	0	0	0	11	11
+uzp1 v.4s, v.4s, v.4s	0	11	0	0	11
 ccmn x, #, #, ne	0	10	0	0	10
+cmeq v.8h, v.8h, #	0	0	0	10	10
 cmp x, w, sxth	0	0	6	4	10
-cnt v.#, v.#	0	3	0	7	10
+cnt v.8b, v.8b	0	3	0	7	10
 csetm w, lo	0	9	1	0	10
 csetm w, lt	0	6	2	2	10
 csinc w, w, w, hi	0	3	3	4	10
 csinc w, wzr, w, hs	0	4	4	2	10
 csinc x, xzr, x, eq	0	1	0	9	10
+dup v.4h, w	0	0	0	10	10
 fccmp d, d, #, ge	0	0	0	10	10
 fcsel s, s, s, lo	0	8	0	2	10
 fcvtzu w, s, #	0	2	2	6	10
+ld1 { v.8h, v.8h }, [x], #	0	0	0	10	10
 ld2 { v.h, v.h }[#], [x], #	0	0	0	10	10
 ldr d, [sp]	0	7	1	2	10
 ldrh w, [sp]	0	3	2	5	10
 prfm pstl1keep, [x, #]	0	0	3	7	10
 prfm pstl1strm, [x, #]	0	0	0	10	10
-sqsub v.#, v.#, v.#	0	0	4	6	10
+st1 { v.8h, v.8h }, [x]	0	0	0	10	10
 strb wzr, [x, w, sxtw]	0	1	6	3	10
 strh wzr, [sp]	0	7	1	2	10
 sturh wzr, [sp, #]	0	3	0	7	10
+ushll v.8h, v.8b, #	0	0	0	10	10
 adds w, w, w, lsl #	0	0	7	2	9
 cbz wzr, #	0	0	1	8	9
 ccmp x, x, #, ge	0	1	4	4	9
 cinc w, w, ls	0	4	4	1	9
+cmhi v.16b, v.16b, v.16b	0	3	0	6	9
 csel w, w, wzr, ls	0	1	0	8	9
 csel w, wzr, w, le	0	0	1	8	9
 csetm w, le	0	0	9	0	9
@@ -1063,29 +1116,39 @@ csinc w, wzr, w, lt	0	0	3	6	9
 csinv w, w, w, ge	0	0	4	5	9
 fcsel s, s, s, vs	0	0	0	9	9
 fcvtas x, d	0	0	0	9	9
+fneg v.2s, v.2s	0	9	0	0	9
 isb	0	0	4	5	9
-ld1 { v.# }, [x]	0	0	9	0	9
+ld1r { v.4s }, [x], #	0	2	0	7	9
 ldpsw x, x, [x], #	0	1	4	4	9
+movi v.16b, #	0	5	0	4	9
 prfm pldl1strm, [x]	0	0	3	6	9
 ror x, x, x	0	1	0	8	9
-smin v.#, v.#, v.#	0	0	0	9	9
 str s, [x, w, sxtw #]	0	7	0	2	9
-ushl v.#, v.#, v.#	0	0	2	7	9
 adds w, w, w, asr #	0	8	0	0	8
+cmgt v.4s, v.4s, v.4s	0	2	0	6	8
+cmhi v.8b, v.8b, v.8b	0	0	0	8	8
 cneg x, x, le	0	0	8	0	8
 csinv w, w, wzr, gt	0	2	2	4	8
 frinta d, d	0	0	0	8	8
-ld1 { v.#, v.# }, [sp], #	0	0	0	8	8
-ld1 { v.#, v.#, v.#, v.# }, [sp], #	0	0	0	8	8
+ld1 { v.8h, v.8h }, [sp], #	0	0	0	8	8
+ld1 { v.8h, v.8h, v.8h, v.8h }, [sp], #	0	0	0	8	8
+ld2 { v.8h, v.8h }, [x], #	0	0	0	8	8
 ld2 { v.s, v.s }[#], [x], #	0	0	8	0	8
 ldrsb w, [x, w, uxtw]	0	0	7	1	8
-srshr v.#, v.#, #	0	0	8	0	8
+shadd v.8h, v.8h, v.8h	0	0	0	8	8
+shl v.16b, v.16b, #	0	0	0	8	8
+shsub v.8h, v.8h, v.8h	0	0	0	8	8
+smull2 v.2d, v.4s, v.4s	0	0	0	8	8
+srshr v.4s, v.4s, #	0	0	8	0	8
+st1 { v.8h, v.8h, v.8h, v.8h }, [x]	0	0	0	8	8
+st2 { v.4h, v.4h }, [x], #	0	0	0	8	8
 st2 { v.s, v.s }[#], [x], #	0	0	8	0	8
 str d, [x, w, sxtw #]	0	0	0	8	8
 strh wzr, [x, #]!	0	4	2	2	8
 sub w, w, w, uxth #	0	0	8	0	8
-uaddl v.#, v.#, v.#	0	0	0	8	8
-uhadd v.#, v.#, v.#	0	0	0	8	8
+uabd v.8h, v.8h, v.8h	0	0	0	8	8
+uaddl v.8h, v.8b, v.8b	0	0	0	8	8
+uhadd v.8b, v.8b, v.8b	0	0	0	8	8
 add w, w, w, uxth #	0	0	2	5	7
 ands w, w, w, lsr #	0	0	2	5	7
 cneg w, w, gt	0	1	2	4	7
@@ -1100,6 +1163,8 @@ csinc x, xzr, x, hs	0	7	0	0	7
 fccmp d, d, #, ne	0	0	0	7	7
 fcsel d, d, d, hi	0	0	2	5	7
 fcvtzu x, s	0	4	0	3	7
+fmls v.2s, v.2s, v.s[#]	0	7	0	0	7
+ld1 { v.2d, v.2d }, [x]	0	7	0	0	7
 ld3 { v.b, v.b, v.b }[#], [x]	0	0	0	7	7
 ldr h, [x, x]	0	6	0	1	7
 ldr w, [x, w, uxtw]	0	3	4	0	7
@@ -1107,13 +1172,17 @@ ldrsb w, [x, w, sxtw]	0	1	3	3	7
 ldrsb x, [x], #	0	0	4	3	7
 ldrsw x, [sp]	0	2	5	0	7
 mrs x, FPSR	0	0	0	7	7
-shll v.#, v.#, #	0	0	0	7	7
+shl v.2s, v.2s, #	0	0	0	7	7
+shll v.2d, v.2s, #	0	0	0	7	7
+smax v.8h, v.8h, v.8h	0	0	7	0	7
+st1 { v.2d, v.2d }, [x]	0	7	0	0	7
 stp x, xzr, [x, #]!	0	6	0	1	7
 add sp, sp, x	0	6	0	0	6
 add x, x, w, sxtb #	0	1	2	3	6
 adds w, w, #, lsl #	0	0	3	3	6
 adds x, x, x, lsl #	0	0	1	5	6
-addv h, v.#	0	0	0	6	6
+addv h, v.8h	0	0	0	6	6
+cmhi v.4s, v.4s, v.4s	0	1	1	4	6
 csel w, w, wzr, hs	0	0	0	6	6
 csetm w, hs	0	0	3	3	6
 csinv w, w, w, eq	0	1	1	4	6
@@ -1122,13 +1191,21 @@ eon w, w, w	0	0	1	5	6
 fccmp d, d, #, le	0	1	0	5	6
 fccmp d, d, #, vs	0	0	0	6	6
 fccmp s, s, #, hi	0	6	0	0	6
+fcmge v.2s, v.2s, #	0	6	0	0	6
 fcsel d, d, d, lo	0	0	0	6	6
-fcvtzs v.#, v.#, #	0	0	0	6	6
+fcvtzs v.2s, v.2s	0	6	0	0	6
+ld1 { v.8h }, [x]	0	0	6	0	6
+ld2 { v.8h, v.8h }, [x]	0	0	2	4	6
+ld4 { v.4s, v.4s, v.4s, v.4s }, [x]	0	2	4	0	6
 ldr b, [x, x]	0	2	2	2	6
 ldur q, [x]	0	6	0	0	6
 mrs x, FPCR	0	0	0	6	6
-orn v.#, v.#, v.#	0	0	0	6	6
+orn v.16b, v.16b, v.16b	0	0	0	6	6
+rev64 v.16b, v.16b	0	0	0	6	6
+scvtf v.2s, v.2s	0	6	0	0	6
 smsubl x, w, w, x	0	0	0	6	6
+sqsub v.2s, v.2s, v.2s	0	0	0	6	6
+st2 { v.2d, v.2d }, [x]	0	0	0	6	6
 stp wzr, w, [sp]	0	4	0	2	6
 stp xzr, x, [x, #]!	0	5	1	0	6
 strh wzr, [x, w, uxtw #]	0	2	0	4	6
@@ -1137,11 +1214,13 @@ stur q, [x]	0	6	0	0	6
 sub sp, sp, x	0	6	0	0	6
 sub x, x, w, sxth	0	0	1	5	6
 sub x, x, x, asr #	0	4	2	0	6
-ushr v.#, v.#, #	0	0	0	6	6
+ushr v.4s, v.4s, #	0	0	0	6	6
+add v.2d, v.2d, v.2d	0	0	0	5	5
 ccmn x, #, #, hs	0	0	0	5	5
 ccmp x, #, #, hi	0	3	0	2	5
 ccmp x, #, #, hs	0	0	1	4	5
 cinc x, x, hi	0	0	0	5	5
+cmeq v.2d, v.2d, v.2d	0	5	0	0	5
 cmp x, w, sxtw #	0	0	1	4	5
 cneg w, w, hs	0	1	1	3	5
 cneg x, x, ne	0	3	0	2	5
@@ -1151,12 +1230,13 @@ cset w, vs	0	3	0	2	5
 csinc w, w, wzr, pl	0	4	1	0	5
 csinc x, x, x, le	0	0	2	3	5
 csinv x, x, x, eq	0	0	0	5	5
-dup v.#, v.d[#]	0	5	0	0	5
+dup v.2d, v.d[#]	0	5	0	0	5
 fccmp d, d, #, mi	0	0	2	3	5
 fccmp s, s, #, lt	0	5	0	0	5
 fcsel d, d, d, lt	0	1	0	4	5
 fnmul d, d, d	0	0	0	5	5
 frintx s, s	0	1	0	4	5
+ld1 { v.2d, v.2d, v.2d, v.2d }, [x]	0	5	0	0	5
 ldar wzr, [x]	0	1	0	4	5
 ldurh w, [sp, #]	0	0	1	4	5
 ldursb x, [x, #]	0	0	4	1	5
@@ -1165,46 +1245,58 @@ negs x, x	0	0	0	5	5
 prfm pldl1keep, [x, x]	0	0	5	0	5
 prfm pldl2strm, [x]	0	0	0	5	5
 prfm pstl2strm, [x]	0	0	0	5	5
-rev16 v.#, v.#	0	0	0	5	5
-saddlv d, v.#	0	0	5	0	5
+rev16 v.16b, v.16b	0	0	0	5	5
+saddlv d, v.4s	0	0	5	0	5
+smin v.2s, v.2s, v.2s	0	0	0	5	5
 sqadd s, s, s	0	0	5	0	5
 sub w, w, w, sxth #	0	0	5	0	5
 sub x, sp, #	0	0	0	5	5
 subs w, w, #, lsl #	0	0	2	3	5
 subs w, w, w, lsr #	0	0	1	4	5
 subs x, x, #, lsl #	0	2	2	1	5
+ushll v.4s, v.4h, #	0	2	0	3	5
 add w, wzr, w	0	1	3	0	4
 bfi w, wzr, #, #	0	0	4	0	4
 ccmn w, #, #, ne	0	1	3	0	4
 cinv x, x, lt	0	0	0	4	4
+cmgt v.16b, v.16b, v.16b	0	2	0	2	4
+cmgt v.8h, v.8h, v.8h	0	0	0	4	4
 cmn x, #, lsl #	0	0	2	2	4
 csetm w, hi	0	4	0	0	4
 csinc w, wzr, w, hi	0	2	1	1	4
 dsb ish	0	0	0	4	4
+dup v.8h, wzr	0	0	4	0	4
 eor x, x, x, asr #	0	0	0	4	4
-fabs v.#, v.#	0	0	0	4	4
 fcvtzu d, d	0	0	0	4	4
 fcvtzu w, d, #	0	0	4	0	4
 fmax d, d, d	0	4	0	0	4
 fmin d, d, d	0	4	0	0	4
+frecps v.2s, v.2s, v.2s	0	0	0	4	4
 frintx d, d	0	0	0	4	4
 ld1 { v.h }[#], [x], #	0	0	0	4	4
+ld2 { v.2d, v.2d }, [x]	0	0	0	4	4
 ld4 { v.h, v.h, v.h, v.h }[#], [x], x	0	0	0	4	4
 ldar xzr, [x]	0	0	0	4	4
 ldp q, q, [x, #]!	0	1	0	3	4
 ldrsh w, [x, w, uxtw]	0	0	2	2	4
 ldxp xzr, x, [x]	0	0	0	4	4
 mov v.d[#], xzr	0	0	0	4	4
+movi v.8h, #	0	0	0	4	4
 ngcs x, x	0	0	0	4	4
-orr v.#, #, lsl #	0	0	0	4	4
+orr v.4s, #, lsl #	0	0	0	4	4
 rev16 x, x	0	0	4	0	4
 rev32 x, x	0	0	4	0	4
 ror w, w, w	0	0	2	2	4
-scvtf v.#, v.#, #	0	0	0	4	4
-sqabs v.#, v.#	0	0	4	0	4
-sqrshl v.#, v.#, v.#	0	0	4	0	4
+smin v.4s, v.4s, v.4s	0	0	0	4	4
+sqabs v.8h, v.8h	0	0	4	0	4
+sqrshl v.4s, v.4s, v.4s	0	0	4	0	4
+sqsub v.4s, v.4s, v.4s	0	0	4	0	4
 st1 { v.h }[#], [x], #	0	0	0	4	4
-ushll2 v.#, v.#, #	0	0	0	4	4
+st2 { v.4h, v.4h }, [x], x	0	0	0	4	4
+st2 { v.8h, v.8h }, [x]	0	0	0	4	4
+st2 { v.8h, v.8h }, [x], #	0	0	0	4	4
+st4 { v.2s, v.2s, v.2s, v.2s }, [x]	0	0	0	4	4
+ushl v.2d, v.2d, v.2d	0	0	0	4	4
 uxtb w, w	0	0	0	4	4
 uxth w, w	0	0	0	4	4
 add w, w, w, uxtb #	0	1	2	0	3
@@ -1215,7 +1307,8 @@ cinc x, x, ge	0	0	1	2	3
 cinv w, w, lt	0	0	0	3	3
 cinv w, w, ne	0	0	0	3	3
 cinv x, x, le	0	0	1	2	3
-cmge v.#, v.#, #	0	0	0	3	3
+cmge v.2s, v.2s, #	0	0	0	3	3
+cmgt v.2s, v.2s, v.2s	0	0	0	3	3
 cneg w, w, lo	0	1	1	1	3
 cneg w, w, pl	0	1	1	1	3
 csel w, wzr, wzr, hi	0	0	0	3	3
@@ -1226,28 +1319,34 @@ csinc w, w, w, lo	0	0	2	1	3
 csinc w, w, w, mi	0	3	0	0	3
 csinv w, w, w, gt	0	0	2	1	3
 dmb ishst	0	1	0	2	3
+dup v.8h, w	0	0	0	3	3
 fccmp s, s, #, vs	0	0	0	3	3
 fcvtas w, s	0	3	0	0	3
 fmaxnm d, d, d	0	0	0	3	3
 frintp d, d	0	0	1	2	3
 hint #	0	0	0	3	3
+ld1 { v.4s }, [x]	0	0	3	0	3
+ld1 { v.4s }, [x], #	0	0	3	0	3
+ld1r { v.2s }, [x]	0	0	0	3	3
 ldr h, [x, x, lsl #]	0	1	1	1	3
 ldrsh w, [sp]	0	0	2	1	3
 mrs x, CTR_EL0	0	0	0	3	3
 msr FPCR, x	0	0	0	3	3
 msr TPIDR_EL0, x	0	0	0	3	3
-mul v.#, v.#, v.#	0	0	1	2	3
-mvni v.#, #, lsl #	0	0	0	3	3
+mul v.4s, v.4s, v.4s	0	0	1	2	3
+mvni v.8h, #, lsl #	0	0	0	3	3
 prfm pldl2keep, [x, #]	0	3	0	0	3
 prfm pldl2keep, [x]	0	3	0	0	3
 prfum pldl1keep, [x, #]	0	2	0	1	3
 sqxtn s, d	0	0	3	0	3
-st4 { v.#, v.#, v.#, v.# }, [x], #	0	2	0	1	3
+st1 { v.2d, v.2d, v.2d, v.2d }, [x]	0	3	0	0	3
+st1 { v.4s, v.4s }, [x], #	0	0	1	2	3
 stp s, s, [x], #	0	1	0	2	3
 str s, [x, w, uxtw #]	0	1	1	1	3
 str w, [sp, #]!	0	0	0	3	3
 sub x, x, w, uxth	0	0	1	2	3
 tbnz wzr, #, #	0	0	0	3	3
+ushl v.4s, v.4s, v.4s	0	0	1	2	3
 adds x, x, w, uxtw	0	0	0	2	2
 cbnz wzr, #	0	0	1	1	2
 ccmn w, #, #, ge	0	0	0	2	2
@@ -1255,6 +1354,7 @@ ccmp x, #, #, lt	0	0	2	0	2
 cinv w, w, eq	0	0	0	2	2
 cinv w, w, hs	0	0	1	1	2
 cinv w, w, le	0	0	1	1	2
+cmeq v.8h, v.8h, v.8h	0	0	0	2	2
 crc32x w, w, x	0	1	0	1	2
 csel w, w, wzr, mi	0	2	0	0	2
 csel w, wzr, w, ge	0	1	1	0	2
@@ -1279,21 +1379,34 @@ csneg w, wzr, w, lt	0	0	0	2	2
 csneg x, xzr, x, eq	0	0	2	0	2
 dmb sy	0	0	0	2	2
 fabd d, d, d	0	0	2	0	2
+fabs v.2s, v.2s	0	0	0	2	2
+fabs v.4s, v.4s	0	0	0	2	2
+fadd v.2d, v.2d, v.2d	0	0	0	2	2
 fccmp d, d, #, eq	0	0	0	2	2
 fccmp d, d, #, gt	0	0	2	0	2
 fcvtas x, s	0	0	0	2	2
-fcvtl v.#, v.#	0	0	0	2	2
+fcvtl v.2d, v.2s	0	0	0	2	2
 fcvtms x, d	0	0	0	2	2
 fcvtpu w, s	0	2	0	0	2
 fcvtzs d, d	0	1	0	1	2
+fcvtzs v.2d, v.2d, #	0	0	0	2	2
+fcvtzs v.2s, v.2s, #	0	0	0	2	2
+fcvtzs v.4s, v.4s, #	0	0	0	2	2
 fcvtzs x, s, #	0	0	2	0	2
-fcvtzu v.#, v.#	0	0	0	2	2
-fminnm v.#, v.#, v.#	0	0	0	2	2
+fcvtzu v.4s, v.4s	0	0	0	2	2
+fmax v.2s, v.2s, v.2s	0	0	0	2	2
+fmin v.2s, v.2s, v.2s	0	0	0	2	2
+fminnm v.4s, v.4s, v.4s	0	0	0	2	2
+fmls v.2s, v.2s, v.2s	0	2	0	0	2
+fmul v.2d, v.2d, v.2d	0	0	0	2	2
+frecpe v.2s, v.2s	0	0	0	2	2
 frinti s, s	0	1	0	1	2
-frintm v.#, v.#	0	0	0	2	2
+frintm v.2d, v.2d	0	0	0	2	2
 frintz s, s	0	1	0	1	2
 ic ivau, x	0	0	0	2	2
-ld4 { v.#, v.#, v.#, v.# }, [x], #	0	0	0	2	2
+ld1 { v.4s, v.4s }, [x]	0	0	0	2	2
+ld1 { v.4s, v.4s }, [x], #	0	0	0	2	2
+ld4 { v.4s, v.4s, v.4s, v.4s }, [x], #	0	0	0	2	2
 ldaxp xzr, x, [x]	0	0	0	2	2
 ldp s, s, [x, #]!	0	1	0	1	2
 ldp x, xzr, [sp], #	1	0	0	1	2
@@ -1304,38 +1417,54 @@ ldrb wzr, [x]	0	2	0	0	2
 ldrsh x, [sp]	0	0	1	1	2
 lsl w, w, wzr	0	0	0	2	2
 lsl w, wzr, #	0	0	1	1	2
-movi v.#, #, msl #	0	0	0	2	2
+movi v.4s, #, msl #	0	0	0	2	2
+movi v.8h, #, lsl #	0	0	0	2	2
 mrs x, TPIDR_EL0	0	0	0	2	2
-mvni v.#, #	0	0	0	2	2
-mvni v.#, #, msl #	0	0	0	2	2
+mvni v.4s, #	0	0	0	2	2
+mvni v.4s, #, msl #	0	0	0	2	2
+neg v.4h, v.4h	0	0	0	2	2
+neg v.8h, v.8h	0	0	0	2	2
 neg x, x, lsr #	0	0	2	0	2
 negs w, w	0	0	1	1	2
-smaxv s, v.#	0	0	0	2	2
+scvtf v.2s, v.2s, #	0	0	0	2	2
+scvtf v.4s, v.4s, #	0	0	0	2	2
+shl v.2d, v.2d, #	0	0	0	2	2
+smaxv s, v.4s	0	0	0	2	2
+smlal v.2d, v.2s, v.2s	0	0	0	2	2
 sqrshrn s, d, #	0	0	2	0	2
 sqshl s, s, s	0	0	2	0	2
 sqxtn h, s	0	0	2	0	2
+st1 { v.4s, v.4s }, [x]	0	0	0	2	2
 st1 { v.s }[#], [x], #	0	0	0	2	2
+st4 { v.4s, v.4s, v.4s, v.4s }, [x], #	0	2	0	0	2
 st4 { v.h, v.h, v.h, v.h }[#], [x], #	0	0	0	2	2
 stp x, xzr, [sp, #]!	1	0	0	1	2
 str d, [x, #]!	0	0	0	2	2
 str d, [x, w, uxtw #]	0	0	0	2	2
 str w, [x, w, sxtw]	0	0	0	2	2
 stxr w, wzr, [x]	0	0	0	2	2
+sub v.2s, v.2s, v.2s	0	0	1	1	2
 subs w, w, w, lsl #	0	0	1	1	2
 svc #0x26	1	0	0	1	2
 svc #0x27	1	0	0	1	2
 svc #0x28	1	0	0	1	2
 svc #0x6	1	0	0	1	2
 tbz xzr, #, #	0	0	2	0	2
-uaddlv h, v.#	0	0	0	2	2
+uaddlv h, v.8b	0	0	0	2	2
 umsubl x, w, w, x	0	0	1	1	2
+ushl v.2s, v.2s, v.2s	0	0	1	1	2
+ushll2 v.4s, v.8h, #	0	0	0	2	2
+ushll2 v.8h, v.16b, #	0	0	0	2	2
+uzp1 v.4h, v.4h, v.4h	0	0	0	2	2
+zip2 v.2s, v.2s, v.2s	0	2	0	0	2
 adcs w, w, w	0	0	0	1	1
+add v.16b, v.16b, v.16b	0	0	0	1	1
 add x, x, wzr, uxtw	0	0	0	1	1
 add x, x, xzr	0	0	1	0	1
 and w, wzr, w, lsr #	0	1	0	0	1
 and x, x, x, lsr #	0	0	1	0	1
 bfxil w, wzr, #, #	0	0	1	0	1
-bic v.#, #	0	0	1	0	1
+bic v.4s, #	0	0	1	0	1
 cbnz xzr, #	0	0	0	1	1
 ccmn w, #, #, eq	0	0	1	0	1
 ccmn x, #, #, eq	0	0	1	0	1
@@ -1344,7 +1473,9 @@ ccmp x, #, #, gt	0	0	1	0	1
 ccmp x, x, #, lt	0	0	0	1	1
 cinc x, x, lo	0	0	1	0	1
 cinv x, x, ne	0	0	0	1	1
-cmhs v.#, v.#, v.#	0	0	1	0	1
+cmeq v.4h, v.4h, #	0	0	0	1	1
+cmhi v.2d, v.2d, v.2d	0	1	0	0	1
+cmhs v.4s, v.4s, v.4s	0	0	1	0	1
 cmn w, w, lsl #	0	0	0	1	1
 cmn x, x, lsl #	0	0	0	1	1
 cmp x, w, sxtb	0	0	0	1	1
@@ -1378,37 +1509,46 @@ dc cvau, x	0	0	0	1	1
 dmb st	0	0	0	1	1
 fccmp d, d, #, lt	0	0	1	0	1
 fccmp d, d, #, pl	0	0	0	1	1
+fcmge v.2s, v.2s, v.2s	0	1	0	0	1
 fcsel d, d, d, ls	0	0	0	1	1
 fcvtps w, d	0	1	0	0	1
 fmadd d, d, d, d	0	0	0	1	1
 fmadd s, s, s, s	0	0	0	1	1
 fminnm d, d, d	0	0	0	1	1
+fmla v.2s, v.2s, v.s[#]	0	1	0	0	1
 fmov d, xzr	0	1	0	0	1
+fmov v.2d, #	0	0	0	1	1
 frinti d, d	0	0	0	1	1
 frintz d, d	0	0	0	1	1
 ld1 { v.s }[#], [x], x	0	0	0	1	1
-ld3 { v.#, v.#, v.# }, [x], #	0	0	0	1	1
-ld3r { v.#, v.#, v.# }, [x]	0	0	0	1	1
+ld1r { v.2s }, [x], #	0	0	0	1	1
+ld3 { v.16b, v.16b, v.16b }, [x], #	0	0	0	1	1
+ld3r { v.8b, v.8b, v.8b }, [x]	0	0	0	1	1
 ldaxr wzr, [x]	0	0	0	1	1
 ldpsw x, x, [sp]	0	0	0	1	1
 ldr h, [sp]	0	0	0	1	1
 ldr h, [x, w, uxtw #]	0	1	0	0	1
 ldr w, [x, w, sxtw]	0	0	0	1	1
 ldrb wzr, [x, x]	0	1	0	0	1
+mov v.8b, v.8b	0	0	0	1	1
 msr NZCV, x	0	0	0	1	1
 msr NZCV, xzr	0	0	0	1	1
+mvn v.8b, v.8b	0	1	0	0	1
 neg w, wzr	0	0	0	1	1
 orr x, x, xzr	0	0	0	1	1
 prfm pstl1keep, [x, x]	0	0	1	0	1
 sbcs w, w, w	0	0	0	1	1
 sevl	0	0	0	1	1
-smaxv h, v.#	0	0	1	0	1
-smlal v.#, v.#, v.s[#]	0	0	0	1	1
+smaxv h, v.8h	0	0	1	0	1
+smlal v.2d, v.2s, v.s[#]	0	0	0	1	1
 sqdmulh s, s, s	0	0	1	0	1
-sqxtn v.#, v.#	0	0	0	1	1
+sqxtn v.4h, v.4s	0	0	0	1	1
+sshr v.2s, v.2s, #	0	0	0	1	1
 st1 { v.d }[#], [x]	0	0	0	1	1
-st3 { v.#, v.#, v.# }, [x]	0	0	0	1	1
-st3 { v.#, v.#, v.# }, [x], #	0	0	0	1	1
+st2 { v.2d, v.2d }, [x], #	0	0	0	1	1
+st3 { v.4s, v.4s, v.4s }, [x], #	0	0	0	1	1
+st3 { v.8b, v.8b, v.8b }, [x]	0	0	0	1	1
+st4 { v.16b, v.16b, v.16b, v.16b }, [x], #	0	0	0	1	1
 stlxr w, xzr, [x]	0	0	0	1	1
 stp d, d, [sp]	0	0	0	1	1
 stp q, q, [x, #]!	0	1	0	0	1
@@ -1484,8 +1624,8 @@ svc #0xe	0	0	0	1	1
 svc #0xf	0	0	0	1	1
 tbnz xzr, #, #	0	0	1	0	1
 tbz wzr, #, #	0	0	0	1	1
-uaddw v.#, v.#, v.#	0	0	0	1	1
+uaddw v.4s, v.4s, v.4h	0	0	0	1	1
 umov w, v.b[#]	0	0	0	1	1
-uqxtn v.#, v.#	0	0	0	1	1
-usra v.#, v.#, #	0	0	0	1	1
-xtn2 v.#, v.#	0	0	0	1	1
+uqxtn v.4h, v.4s	0	0	0	1	1
+usra v.4s, v.4s, #	0	0	0	1	1
+xtn2 v.16b, v.8h	0	0	0	1	1

@@ -9,6 +9,11 @@ with its evidence: `hints/recompiler_hints.tsv` (facts the recompiler cannot
 derive, such as trap words and data inside `.text`) and
 `platform-bindings.tsv` (native bindings that do nothing on purpose).
 
+The [common utility correctness audit](common-correctness-audit.md) covers all 17 files in `src/common`, with package verification and native checks on Windows and Linux.
+
+The [recompiler correctness audit](recompiler-correctness-audit.md) covers all 42
+files in `src/recompiler`, the repairs, and checks against the 1.0.1 game and Arm instruction semantics.
+
 The [graphics correctness audit](graphics-correctness-audit.md) covers all 92 graphics
 source files as of November 29, 2026. It includes the game-package checks, the
 frame-capture synchronization error and the rendering issues found with small,

@@ -18,7 +18,7 @@
         "undecodable_words": 39,
         "undecodable_but_later_isa": 0,
         "mnemonics": 187,
-        "forms": 987,
+        "forms": 1025,
         "svc_instructions": 0
       },
       {
@@ -27,7 +27,7 @@
         "undecodable_words": 314,
         "undecodable_but_later_isa": 0,
         "mnemonics": 177,
-        "forms": 940,
+        "forms": 947,
         "svc_instructions": 0
       },
       {
@@ -36,7 +36,7 @@
         "undecodable_words": 382,
         "undecodable_but_later_isa": 100,
         "mnemonics": 284,
-        "forms": 1338,
+        "forms": 1445,
         "svc_instructions": 60
       }
     ],

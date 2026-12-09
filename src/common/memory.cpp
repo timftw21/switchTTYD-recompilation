@@ -23,15 +23,15 @@ MemoryUse memory_use() {
         use.peak_private_bytes = counters.PeakPagefileUsage;
     }
 #else
-    // /proc/self/status: VmRSS and VmHWM are resident sizes, VmData and VmPeak approximate the private commit.
+    // VmPeak includes the reserved guest address space. Linux supplies a resident high-water mark.
     if (std::FILE* f = std::fopen("/proc/self/status", "r")) {
         char line[256];
         while (std::fgets(line, sizeof line, f)) {
             unsigned long long kb = 0;
             if (std::sscanf(line, "VmRSS: %llu", &kb) == 1) use.working_set = kb * 1024;
             else if (std::sscanf(line, "VmHWM: %llu", &kb) == 1) use.peak_working_set = kb * 1024;
-            else if (std::sscanf(line, "VmData: %llu", &kb) == 1) use.private_bytes = kb * 1024;
-            else if (std::sscanf(line, "VmPeak: %llu", &kb) == 1) use.peak_private_bytes = kb * 1024;
+            else if (std::sscanf(line, "RssAnon: %llu", &kb) == 1 || std::sscanf(line, "VmSwap: %llu", &kb) == 1)
+                use.private_bytes += kb * 1024;
         }
         std::fclose(f);
     }
@@ -47,7 +47,10 @@ bool host_region(u64 address, HostRegion& out) {
     out.size = info.RegionSize;
     out.protect = info.Protect;
     out.type = info.Type;
-    out.readable = info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+    const DWORD basic = info.Protect & 0xff;
+    out.readable = info.State == MEM_COMMIT && !(info.Protect & PAGE_GUARD) &&
+                   (basic == PAGE_READONLY || basic == PAGE_READWRITE || basic == PAGE_WRITECOPY ||
+                    basic == PAGE_EXECUTE_READ || basic == PAGE_EXECUTE_READWRITE || basic == PAGE_EXECUTE_WRITECOPY);
     return true;
 #else
     (void)address;

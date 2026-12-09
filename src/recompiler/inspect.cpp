@@ -47,11 +47,16 @@ std::optional<Tsv> read_tsv(const fs::path& path) {
     while (start < text.size()) {
         size_t end = text.find('\n', start);
         if (end == std::string_view::npos) end = text.size();
-        const std::string_view line = text.substr(start, end - start);
+        std::string_view line = text.substr(start, end - start);
+        if (line.ends_with('\r')) line.remove_suffix(1);
         start = end + 1;
         if (line.empty()) continue;
         if (tsv.columns.empty()) tsv.columns = split_tabs(line);
-        else tsv.rows.push_back(split_tabs(line));
+        else {
+            auto row = split_tabs(line);
+            if (row.size() != tsv.columns.size()) fail("{}: incomplete analysis row", display(path));
+            tsv.rows.push_back(std::move(row));
+        }
     }
     return tsv;
 }
@@ -147,6 +152,7 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
             if (module_name == name) {
                 guest_base = next;
                 translated = true;
+                break;
             }
             const fs::path p = paths.local / "exefs" / name;
             if (!fs::exists(p)) break;
@@ -159,15 +165,24 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
     if (where.starts_with("callers:")) {
         const std::string wanted(where.substr(8));
         std::set<u64> targets;
-        if (const auto number = wanted.starts_with("0x") ? parse_offset(wanted) : std::nullopt) {
-            targets.insert(*number);
+        if (wanted.starts_with("0x") || wanted.starts_with("0X")) {
+            const auto number = parse_offset(wanted);
+            if (!number) fail("'{}' is not a hex number", wanted);
+            u64 target = *number;
+            if (translated && target >= layout::kArenaBase) {
+                if (target < guest_base) fail("guest address 0x{:x} is below {}", target, module_name);
+                target -= guest_base;
+            }
+            if (target >= nso.text.size || target % 4) fail("caller target 0x{:x} is outside text or misaligned", target);
+            targets.insert(target);
         } else {
             for (const ElfSymbol& s : info.symbols)
-                if (s.defined() && s.name == wanted) targets.insert(s.value);
+                if (s.has_image_offset() && s.name == wanted) targets.insert(s.value);
             if (const auto plt = read_tsv(paths.local / "recompiler" / "analysis" / "plt_stubs.tsv")) {
                 const int module_column = plt->column("module"), stub_column = plt->column("stub"), symbol_column = plt->column("symbol");
+                if (module_column < 0 || stub_column < 0 || symbol_column < 0) fail("invalid PLT analysis header");
                 for (const auto& row : plt->rows)
-                    if (module_column >= 0 && row[static_cast<size_t>(module_column)] == module_name && row[static_cast<size_t>(symbol_column)] == wanted)
+                    if (row[static_cast<size_t>(module_column)] == module_name && row[static_cast<size_t>(symbol_column)] == wanted)
                         if (const auto stub = parse_offset(row[static_cast<size_t>(stub_column)])) targets.insert(*stub);
             }
         }
@@ -199,6 +214,7 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
     if (!number) {
         for (const ElfSymbol& s : info.symbols)
             if (s.defined() && s.name == where) {
+                if (!s.has_image_offset()) fail("'{}' has no address in {}'s module image", where, module_name);
                 number = s.value;
                 symbol_requested = s.name;
                 break;
@@ -209,7 +225,7 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
         std::string near;
         int found = 0;
         for (const ElfSymbol& s : info.symbols)
-            if (s.defined() && s.name.find(where) != std::string::npos && found++ < 5) near += (near.empty() ? "" : ", ") + s.name;
+            if (s.has_image_offset() && s.name.find(where) != std::string::npos && found++ < 5) near += (near.empty() ? "" : ", ") + s.name;
         fail("'{}' is not an address or an exported symbol of {}{}", where, module_name, near.empty() ? "" : "; similar: " + near);
     }
     offset = *number;
@@ -221,9 +237,8 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
 
     const char* section = "none";
     if (offset < nso.text.size) section = "text";
-    else if (offset >= nso.rodata.memory_offset && offset < nso.rodata.memory_offset + nso.rodata.size) section = "rodata";
-    else if (offset >= nso.data.memory_offset && offset < nso.data.memory_offset + nso.data.size) section = "data";
-    else if (offset >= nso.data.memory_offset + nso.data.size) section = "bss";
+    else if (offset >= nso.rodata.memory_offset && offset - nso.rodata.memory_offset < nso.rodata.size) section = "rodata";
+    else if (offset >= nso.data.memory_offset) section = offset - nso.data.memory_offset < nso.data.size ? "data" : "bss";
 
     result.field("module", std::string(module_name));
     result.field("offset", hex8(offset));
@@ -234,7 +249,7 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
     // Symbols: the one containing the address and the nearest on each side.
     std::vector<const ElfSymbol*> defined;
     for (const ElfSymbol& s : info.symbols)
-        if (s.defined() && s.type != 4 && s.type != 3) defined.push_back(&s);
+        if (s.has_image_offset() && s.type != 3) defined.push_back(&s);
     std::stable_sort(defined.begin(), defined.end(), [](const ElfSymbol* a, const ElfSymbol* b) { return std::pair(a->value, a->name) < std::pair(b->value, b->name); });
     auto write_symbol = [&](const ElfSymbol& s) {
         result.begin_object().field("name", s.name).field("value", hex8(s.value)).field("size", s.size);
@@ -247,12 +262,11 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
         bool written = false;
         for (auto it = upper; it != defined.begin();) {
             --it;
-            if ((*it)->size && offset < (*it)->value + (*it)->size) {
+            if (offset - (*it)->value < (*it)->size) {
                 write_symbol(**it);
                 written = true;
                 break;
             }
-            if (upper - it > 64) break;
         }
         if (!written) result.null();
     }
@@ -299,6 +313,7 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
         std::map<u64, std::string> function_starts;
         if (a.functions) {
             const int module_column = a.functions->column("module"), start_column = a.functions->column("start"), seeds_column = a.functions->column("seeds");
+            if (module_column < 0 || start_column < 0 || seeds_column < 0) fail("invalid function analysis header");
             for (const auto& row : a.functions->rows) {
                 if (row[static_cast<size_t>(module_column)] != a.module) continue;
                 const auto start = parse_offset(row[static_cast<size_t>(start_column)]);
@@ -342,10 +357,14 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
     } else {
         // Data: 8-byte words around the address, with the raw bytes.
         const u64 first = aligned > u64{8} * static_cast<u64>(window) ? (aligned & ~u64{7}) - u64{8} * static_cast<u64>(window) : 0;
-        const u64 last = std::min<u64>(nso.image.size(), (aligned & ~u64{7}) + u64{8} * static_cast<u64>(window) + 8);
+        const u64 last = std::min(nso.image_end(), (aligned & ~u64{7}) + u64{8} * static_cast<u64>(window) + 8);
+        // The initial image has a zero-filled BSS, including any partial word at the data boundary.
+        std::vector<u8> contents(last - first, 0);
+        if (first < nso.image.size())
+            std::copy_n(nso.image.data() + first, std::min<u64>(last, nso.image.size()) - first, contents.data());
         result.key("words").begin_array();
         for (u64 at = first; at + 8 <= last; at += 8) {
-            result.begin_object().field("offset", hex8(at)).field("value", std::format("0x{:016x}", load<u64>(nso.image.data() + at)));
+            result.begin_object().field("offset", hex8(at)).field("value", std::format("0x{:016x}", load<u64>(contents.data() + (at - first))));
             if (offset >= at && offset < at + 8) result.field("here", true);
             // The dynamic relocation that fills this place at load time, if any.
             for (const Relocation& r : info.relocation_table) {
@@ -358,7 +377,7 @@ int command_inspect(const InstallPaths& paths, std::string_view module_name, std
             result.end_object();
         }
         result.end_array();
-        if (last > first) result.field("bytes", hex(std::span(nso.image).subspan(first, last - first)));
+        result.field("bytes", hex(contents));
     }
     return 0;
 }

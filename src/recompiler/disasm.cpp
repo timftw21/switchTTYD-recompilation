@@ -32,8 +32,8 @@ void* open_library(std::string& path) {
     for (const char* c : candidates)
         if (HMODULE h = LoadLibraryA(c)) {
             char buffer[MAX_PATH];
-            GetModuleFileNameA(h, buffer, MAX_PATH);
-            path = buffer;
+            const DWORD length = GetModuleFileNameA(h, buffer, MAX_PATH);
+            path.assign(buffer, length);
             return h;
         }
 #else
@@ -94,7 +94,10 @@ bool Disassembler::disassemble(u32 word, u64 pc, std::string& text) const {
     u8 bytes[4];
     std::memcpy(bytes, &word, 4);
     char buffer[256];
-    if (llvm().instruction(context_, bytes, 4, pc, buffer, sizeof buffer) != 4) return false;
+    if (llvm().instruction(context_, bytes, 4, pc, buffer, sizeof buffer) != 4) {
+        text.clear();
+        return false;
+    }
     text = buffer;
     return true;
 }

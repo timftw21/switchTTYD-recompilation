@@ -3,6 +3,9 @@
 #include <charconv>
 #include <cmath>
 #include <format>
+#include <utility>
+
+#include "common/bytes.h"
 
 namespace ttyd {
 
@@ -39,8 +42,17 @@ struct Parser {
         if (!error.empty()) return false;
         size_t line = 1, column = 1;
         for (size_t i = 0; i < at && i < text.size(); ++i) {
-            if (text[i] == '\n') ++line, column = 1;
-            else ++column;
+            if (text[i] == '\r' || text[i] == '\n') {
+                if (text[i] == '\r' && i + 1 < at && text[i + 1] == '\n') ++i;
+                ++line;
+                column = 1;
+            } else {
+                if (static_cast<u8>(text[i]) >= 0x80) {
+                    const size_t length = utf8_scalar_size(text.substr(i));
+                    if (length) i += length - 1;
+                }
+                ++column;
+            }
         }
         error = std::format("line {}, column {}: {}", line, column, why);
         return false;
@@ -71,15 +83,18 @@ struct Parser {
         }
     }
     bool hex4(unsigned& code) {
-        if (at + 4 > text.size()) return fail("a \\u escape is cut short");
         code = 0;
+        if (text.size() - at < 4) return fail("a \\u escape is cut short");
         for (int i = 0; i < 4; ++i) {
             const char c = text[at++];
             code <<= 4;
             if (c >= '0' && c <= '9') code |= static_cast<unsigned>(c - '0');
             else if (c >= 'a' && c <= 'f') code |= static_cast<unsigned>(c - 'a' + 10);
             else if (c >= 'A' && c <= 'F') code |= static_cast<unsigned>(c - 'A' + 10);
-            else return fail("a \\u escape needs four hex digits");
+            else {
+                --at;
+                return fail("a \\u escape needs four hex digits");
+            }
         }
         return true;
     }
@@ -89,7 +104,18 @@ struct Parser {
         while (at < text.size()) {
             const char c = text[at++];
             if (c == '"') return true;
-            if (static_cast<unsigned char>(c) < 0x20) return fail("a control character in a string");
+            if (static_cast<unsigned char>(c) < 0x20) {
+                --at;
+                return fail("a control character in a string");
+            }
+            if (static_cast<u8>(c) >= 0x80) {
+                --at;
+                const size_t length = utf8_scalar_size(text.substr(at));
+                if (!length) return fail("invalid UTF-8 in a string");
+                out.append(text.substr(at, length));
+                at += length;
+                continue;
+            }
             if (c != '\\') {
                 out += c;
                 continue;
@@ -115,20 +141,22 @@ struct Parser {
                         if (!hex4(low)) return false;
                         if (low < 0xDC00 || low > 0xDFFF) return fail("a high surrogate without a low one");
                         code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                    }
+                    } else if (code >= 0xDC00 && code <= 0xDFFF) return fail("an isolated low surrogate");
                     put_utf8(out, code);
                     break;
                 }
-                default: return fail("an unknown escape in a string");
+                default:
+                    --at;
+                    return fail("an unknown escape in a string");
             }
         }
         return fail("a string that never ends");
     }
     bool value(JsonValue& out, int depth) {
-        if (depth > 64) return fail("nested more than 64 levels deep");
         skip();
         if (at >= text.size()) return fail("a value was expected");
         const char c = text[at];
+        if (depth >= 64 && (c == '{' || c == '[')) return fail("nested more than 64 levels deep");
         if (c == '{') {
             ++at;
             out.kind = JsonValue::Kind::Object;
@@ -204,7 +232,21 @@ struct Parser {
         if (c == '-' || (c >= '0' && c <= '9')) {
             const size_t start = at;
             if (text[at] == '-') ++at;
-            while (at < text.size() && ((text[at] >= '0' && text[at] <= '9') || text[at] == '.' || text[at] == 'e' || text[at] == 'E' || text[at] == '+' || text[at] == '-')) ++at;
+            const auto digit = [&] { return at < text.size() && text[at] >= '0' && text[at] <= '9'; };
+            if (!digit()) return fail("a digit was expected");
+            if (text[at] == '0') ++at;
+            else while (digit()) ++at;
+            if (at < text.size() && text[at] == '.') {
+                ++at;
+                if (!digit()) return fail("a digit was expected after the decimal point");
+                while (digit()) ++at;
+            }
+            if (at < text.size() && (text[at] == 'e' || text[at] == 'E')) {
+                ++at;
+                if (at < text.size() && (text[at] == '+' || text[at] == '-')) ++at;
+                if (!digit()) return fail("a digit was expected in the exponent");
+                while (digit()) ++at;
+            }
             double number = 0;
             const auto [end, ec] = std::from_chars(text.data() + start, text.data() + at, number);
             if (ec != std::errc() || end != text.data() + at || !std::isfinite(number)) {
@@ -224,8 +266,8 @@ struct Parser {
 bool json_parse(std::string_view text, JsonValue& out, std::string& error) {
     Parser p;
     p.text = text;
-    out = JsonValue{};
-    if (!p.value(out, 0)) {
+    JsonValue parsed;
+    if (!p.value(parsed, 0)) {
         error = p.error;
         return false;
     }
@@ -235,6 +277,8 @@ bool json_parse(std::string_view text, JsonValue& out, std::string& error) {
         error = p.error;
         return false;
     }
+    out = std::move(parsed);
+    error.clear();
     return true;
 }
 

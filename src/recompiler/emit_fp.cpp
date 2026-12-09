@@ -126,9 +126,12 @@ void FunctionEmitter::emit_fp(const Inst& in) {
         case Op::Fcmp: case Op::Fcmpe: {
             ++stats_.flag_defs_total;
             const u8 need = in.need;
-            if (need == 0) return;
-            ++stats_.flag_defs_emitted;
             const std::string a = rdf(i.rn), b = i.form == Form::Zero ? std::format("({})0.0", F(i.size)) : rdf(i.rm);
+            if (!need) {
+                line(std::format("(void)fcmp_nzcv(c, {}, {}, {});", a, b, i.op == Op::Fcmpe));
+                return;
+            }
+            ++stats_.flag_defs_emitted;
             std::string t = std::format("{{ u32 t = fcmp_nzcv(c, {}, {}, {}); ", a, b, i.op == Op::Fcmpe);
             if (need & kN) t += "nf = (t >> 3) & 1; ";
             if (need & kZ) t += "zf = (t >> 2) & 1; ";
@@ -140,7 +143,10 @@ void FunctionEmitter::emit_fp(const Inst& in) {
         case Op::Fccmp: case Op::Fccmpe: {
             ++stats_.flag_defs_total;
             const u8 need = in.need;
-            if (need == 0) return;
+            if (!need) {
+                line(std::format("if ({}) (void)fcmp_nzcv(c, {}, {}, {});", cond_expr(i.cond), rdf(i.rn), rdf(i.rm), i.op == Op::Fccmpe));
+                return;
+            }
             ++stats_.flag_defs_emitted;
             use_flags(static_cast<u32>(in.flag_use));
             std::string t = std::format("if ({}) {{ u32 t = fcmp_nzcv(c, {}, {}, {}); ", cond_expr(i.cond), rdf(i.rn), rdf(i.rm), i.op == Op::Fccmpe);
@@ -186,7 +192,7 @@ void FunctionEmitter::emit_fp(const Inst& in) {
                 const bool un = cvt_unsigned(i.op), w = i.rd.wide();
                 const std::string ity = un ? U(w ? 64 : 32) : S(w ? 64 : 32);
                 const u32 fbits = i.form == Form::FixedPoint ? static_cast<u32>(i.imm) : 0;
-                wr_gpr(i.rd, std::format("fp_to_int<{}, {}>(c, {}, {})", ity, round_mode(i.op), rdf(i.rn), fbits));
+                wr_effect(i.rd, std::format("fp_to_int<{}, {}>(c, {}, {})", ity, round_mode(i.op), rdf(i.rn), fbits));
                 return;
             }
             if (scalar) {  // SIMD scalar form: the integer lands in the register
@@ -496,7 +502,7 @@ void FunctionEmitter::emit_simd_shift(const Inst& in) {
         case Op::Smlal: case Op::Umlal: case Op::Smlsl: case Op::Umlsl: case Op::Sabal: case Op::Uabal: {
             const bool sg = i.op == Op::Saddl || i.op == Op::Ssubl || i.op == Op::Smull || i.op == Op::Sabdl || i.op == Op::Smlal || i.op == Op::Smlsl || i.op == Op::Sabal;
             const std::string T = sg ? S(sesz) : U(sesz);
-            const char* fn = "vaddl";
+            const char* fn;
             bool acc = false;
             switch (i.op) {
                 case Op::Saddl: case Op::Uaddl: fn = "vaddl"; break;
@@ -569,7 +575,11 @@ void FunctionEmitter::emit_simd_float(const Inst& in) {
     const bool elem = i.form == Form::Element;
     // Operands of the vector forms.
     auto vn = [&]() { return rd_vec(i.rn); };
-    auto vm = [&]() { return elem ? std::format("vdup<{}>({}, {})", U(bits), vreg(i.rm.num, true, false), i.rm.idx) : rd_vec(i.rm); };
+    auto vm = [&]() {
+        if (!elem) return rd_vec(i.rm);
+        const std::string v = std::format("vdup<{}>({}, {})", U(bits), vreg(i.rm.num, true, false), i.rm.idx);
+        return a64::arr_bits(i.rd.arr) == 64 ? "m64(" + v + ")" : v;
+    };
     // The scalar second operand of a by-element scalar form.
     auto sm = [&]() { return elem ? std::format("fv(lane<{}>({}, {}))", U(bits), vreg(i.rm.num, true, false), i.rm.idx) : sfp(i.rm); };
     const u32 lanes = scalar ? 1 : a64::arr_lanes(i.rd.arr);
@@ -619,7 +629,7 @@ void FunctionEmitter::emit_simd_float(const Inst& in) {
         case Op::Frecpe: case Op::Frsqrte: case Op::Frecpx: {
             const char* sfn = i.op == Op::Frecpe ? "frecpe" : i.op == Op::Frsqrte ? "frsqrte" : "frecpx";
             if (scalar) wsf(std::format("{}(c, {})", sfn, sfp(i.rn)));
-            else wv(std::format("{}<{}>(c, {})", i.op == Op::Frecpe ? "vfrecpe" : "vfrsqrte", Fp, vn()));
+            else wv(std::format("{}<{}, {}>(c, {})", i.op == Op::Frecpe ? "vfrecpe" : "vfrsqrte", Fp, lanes, vn()));
             return;
         }
         case Op::Urecpe: wv(std::format("vurecpe({})", vn())); return;
@@ -690,7 +700,7 @@ void FunctionEmitter::emit_simd_float(const Inst& in) {
         case Op::Fcvtn: case Op::Fcvtxn: {
             const bool half_dst = i.rd.arr == Arr::H4 || i.rd.arr == Arr::H8;
             std::string r;
-            if (i.op == Op::Fcvtxn) r = std::format("vfcvtxn(c, {})", rd_vec(i.rn));
+            if (i.op == Op::Fcvtxn) r = std::format("vfcvtxn(c, {})", scalar ? std::format("mk64({})", rd_fp(i.rn)) : rd_vec(i.rn));
             else r = half_dst ? std::format("vfcvtn_f32_f16(c, {})", rd_vec(i.rn)) : std::format("vfcvtn_f64_f32(c, {})", rd_vec(i.rn));
             if (scalar) line(std::format("{} = sc<u32>({});", vreg(i.rd.num, false, true), r));  // FCVTXN Sd, Dn
             else if (i.part2) line(std::format("{} = ins_hi64({}, {});", vreg(i.rd.num, true, true), vreg(i.rd.num, true, false), r));

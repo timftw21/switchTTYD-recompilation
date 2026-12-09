@@ -17,7 +17,7 @@ public:
     JsonWriter& key(std::string_view name);
 
     JsonWriter& value(std::string_view text);
-    JsonWriter& value(const char* text) { return value(std::string_view(text)); }
+    JsonWriter& value(const char* text) { return text ? value(std::string_view(text)) : null(); }
     JsonWriter& value(const std::string& text) { return value(std::string_view(text)); }
     JsonWriter& value(bool flag);
     JsonWriter& value(double number);
@@ -36,7 +36,7 @@ public:
         return value(v);
     }
 
-    const std::string& text() const { return out_; }
+    const std::string& text() const;
 
 private:
     JsonWriter& raw(std::string_view token);

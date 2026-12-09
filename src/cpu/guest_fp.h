@@ -203,11 +203,11 @@ G_INLINE F fpminnm(Context& c, F a, F b) {
 }
 
 // FCMP / FCMPE: the NZCV nibble (N = bit 3) for a compared with b. FCMPE (`signalling`) raises IOC for any NaN; FCMP only
-// for a signalling NaN, which the host's unordered compare raises itself.
+// for a signalling NaN. Record the exception even if the caller discards NZCV.
 template <class F>
 G_INLINE u32 fcmp_nzcv(Context& c, F a, F b, bool signalling) {
-    if (__builtin_expect(a != a || b != b, 0)) {
-        if (signalling) c.fpsr |= kFpsrIoc;
+    if (__builtin_expect(is_nan_bits(a) || is_nan_bits(b), 0)) {
+        if (signalling || (is_nan_bits(a) && !is_qnan(a)) || (is_nan_bits(b) && !is_qnan(b))) c.fpsr |= kFpsrIoc;
         return 0x3;
     }
     if (a == b) return 0x6;

@@ -17,19 +17,20 @@ std::vector<std::string_view> split(std::string_view text, char separator) {
     }
 }
 
-std::optional<u64> parse_number(std::string_view text) {
+}  // namespace
+
+std::optional<u64> parse_hint_number(std::string_view text) {
     int base = 10;
     if (text.starts_with("0x") || text.starts_with("0X")) {
         text.remove_prefix(2);
         base = 16;
     }
+    if (text.empty()) return std::nullopt;
     u64 value = 0;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, base);
-    if (error != std::errc{} || end != text.data() + text.size() || text.empty()) return std::nullopt;
+    if (error != std::errc{} || end != text.data() + text.size()) return std::nullopt;
     return value;
 }
-
-}  // namespace
 
 std::string Hint::get(const std::string& key) const {
     const auto it = values.find(key);
@@ -38,7 +39,10 @@ std::string Hint::get(const std::string& key) const {
 
 std::optional<u64> Hint::number(const std::string& key) const {
     const auto it = values.find(key);
-    return it == values.end() ? std::nullopt : parse_number(it->second);
+    if (it == values.end()) return std::nullopt;
+    const auto value = parse_hint_number(it->second);
+    if (!value) fail("hint at line {}: {} is not a number", line, key);
+    return value;
 }
 
 std::set<std::string> Hints::native_exports() const {
@@ -68,7 +72,7 @@ Hints load_hints(const fs::path& file) {
         h.module = std::string(columns[1]);
         h.line = line_no;
         if (columns[2] != "-") {
-            const auto address = parse_number(columns[2]);
+            const auto address = parse_hint_number(columns[2]);
             if (!address) fail("{}:{}: address '{}' is not a number", hints.file, line_no, columns[2]);
             h.address = *address;
             h.has_address = true;
@@ -78,12 +82,17 @@ Hints load_hints(const fs::path& file) {
             for (const std::string_view pair : split(columns[3], ';')) {
                 const size_t eq = pair.find('=');
                 if (eq == std::string_view::npos) fail("{}:{}: '{}' is not key=value", hints.file, line_no, pair);
-                h.values[std::string(pair.substr(0, eq))] = std::string(pair.substr(eq + 1));
+                if (!eq || !h.values.emplace(pair.substr(0, eq), pair.substr(eq + 1)).second)
+                    fail("{}:{}: empty or duplicate hint key", hints.file, line_no);
             }
         h.evidence = std::string(columns[4]);
         if (h.evidence.empty() || h.evidence == "-") fail("{}:{}: a hint row needs evidence", hints.file, line_no);
         static const std::set<std::string> kinds = {"function", "jump_table", "br_targets", "indirect_tail", "data", "noreturn", "native_export", "trap_word"};
         if (!kinds.contains(h.kind)) fail("{}:{}: unknown hint kind '{}'", hints.file, line_no, h.kind);
+        if (h.module != "main" && h.module != "sdk" && !(h.module == "-" && h.kind == "trap_word") &&
+            !(h.module == "subsdk0" && h.kind == "native_export")) fail("{}:{}: invalid module '{}'", hints.file, line_no, h.module);
+        if (h.kind == "native_export" && h.get("symbol").empty()) fail("{}:{}: native_export needs a symbol", hints.file, line_no);
+        if (h.kind != "trap_word" && h.kind != "native_export" && !h.has_address) fail("{}:{}: missing address", hints.file, line_no);
         hints.rows.push_back(std::move(h));
     }
     return hints;

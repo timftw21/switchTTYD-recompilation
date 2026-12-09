@@ -26,7 +26,7 @@ void ModuleAnalyzer::scan_plt_stubs() {
         // PLT0, the first entry, is the same four instructions after `stp x16, x30, [sp, #-16]!`.
         if (at >= 4) {
             const Insn prev = decode_at(at - 4);
-            if (prev.op == Op::Stp && prev.rt.num == 16 && prev.rt2.num == 30 && prev.addr == a64::AddrMode::PreIndex && prev.rn.is_sp() && prev.imm == -16) {
+            if (prev.op == Op::Stp && prev.rt.wide() && prev.rt.num == 16 && prev.rt2.num == 30 && prev.addr == a64::AddrMode::PreIndex && prev.rn.is_sp() && prev.imm == -16) {
                 plt0_.push_back(at - 4);
                 continue;
             }

@@ -104,9 +104,12 @@ std::atomic<u64> g_peak_host{0}, g_peak_vram{0};
 // The host bytes now (and the VRAM they were measured with); keeps the peaks for the report.
 u64 host_memory_now(u64* vram_out = nullptr) {
     const u64 vram = nvn_vram_use_bytes();
-    const u64 priv = memory_use().private_bytes;
+    u64 priv = memory_use().private_bytes;
+#ifdef _WIN32
+    priv -= std::min(priv, vram);  // Windows charges device-local allocations to private commit.
+#endif
     // Pagefile sections on Windows and shared memfd mappings on Linux are outside the private counter.
-    const u64 host = (priv > vram ? priv - vram : 0) + arena_demand_committed();
+    const u64 host = priv + arena_demand_committed();
     for (u64 seen = g_peak_host.load(); host > seen && !g_peak_host.compare_exchange_weak(seen, host);) {}
     for (u64 seen = g_peak_vram.load(); vram > seen && !g_peak_vram.compare_exchange_weak(seen, vram);) {}
     if (vram_out) *vram_out = vram;
@@ -410,7 +413,7 @@ struct Ending {
     u64 vram_final = 0;
     const u64 host_final = host_memory_now(&vram_final);
     json.field("host_bytes", host_final).field("peak_host_bytes", g_peak_host.load()).field("vram_bytes", vram_final).field("peak_vram_bytes", g_peak_vram.load());
-    json.field("limit_bytes", private_memory_limit()).field("limit_is_on", "host_bytes (private minus vram, plus committed shared guest pages)").field("within_limit", g_peak_host.load() <= private_memory_limit());
+    json.field("limit_bytes", private_memory_limit()).field("limit_is_on", "host_bytes (host private memory plus committed shared guest pages)").field("within_limit", g_peak_host.load() <= private_memory_limit());
     json.field("vram_limit_bytes", kVramLimit).field("vram_within_limit", g_peak_vram.load() <= kVramLimit + nvn_scaled_vram_bytes());
     json.field("vram_scaled_images_bytes", nvn_scaled_vram_bytes()).field("vram_limit_with_scaled_images_bytes", vram_limit());
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
@@ -789,13 +792,12 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     AudioOptions audio;  // the SDK's renderer, driven natively (bind_audio.cpp); muted, with --capture full it also writes audio.wav
     audio.capture_full = options.capture_full;
     audio.capture_dir = paths.local / "captures" / "latest";
-    audio_start(audio);
-
     g_run.started = std::chrono::steady_clock::now();
-    if (options.time_scale_milli != 1000) {  // run --time-scale: from here on the guest's clock runs faster than the host's (common/time_scale.h)
-        time_scale_set(options.time_scale_milli, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(g_run.started.time_since_epoch()).count()));
+    time_scale_set(options.time_scale_milli, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(g_run.started.time_since_epoch()).count()));
+    if (options.time_scale_milli != 1000) {
         std::println(stderr, "run: the guest's clock runs {:.2f} times as fast as the host's", options.time_scale_milli / 1000.0);
     }
+    audio_start(audio);
     g_run.cpu_at_start = host_process_cpu_seconds();
     const u64 stack_base = memory_alloc_main_stack(config.main_stack_size);
     const u64 entry = options.selftest.empty() ? runtime_entry_address(kEntryStart) : selftest_install(options.selftest);

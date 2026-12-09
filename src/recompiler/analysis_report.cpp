@@ -85,7 +85,7 @@ void write_queue(JsonWriter& json, const ProgramAnalysis& analysis, const Disass
         for (const QueueExample& x : e->examples) {
             const LinkedModule& m = analysis.program->modules[x.module];
             json.begin_object().field("module", m.nso.name).field("offset", hex8(x.offset)).field("guest", hex16(m.base + x.offset));
-            if (x.offset < m.text_size()) {
+            if (x.offset <= m.text_size() && m.text_size() - x.offset >= 4) {
                 const u32 word = load<u32>(m.nso.image.data() + x.offset);
                 std::string theirs;
                 json.field("word", std::format("{:08x}", word));
@@ -106,12 +106,11 @@ void write_queue(JsonWriter& json, const ProgramAnalysis& analysis, const Disass
 
 void describe_analysis(const ProgramAnalysis& analysis, const Hints& hints, JsonWriter& json) {
     const Disassembler llvm;
-    json.field("ok", analysis.ok());
     json.key("gate").begin_object();
     u64 unaccounted = 0;
     for (const ModuleAnalysis& m : analysis.modules) unaccounted += m.unaccounted_words;
     json.field("unresolved_br", analysis.unresolved_br.total).field("reachable_undecodable", analysis.reachable_undecodable.total);
-    json.field("unaccounted_text_words", unaccounted);
+    json.field("reachable_unpredictable", analysis.reachable_unpredictable.total).field("unaccounted_text_words", unaccounted);
     json.end_object();
 
     json.key("modules").begin_array();
@@ -184,7 +183,7 @@ void describe_analysis(const ProgramAnalysis& analysis, const Hints& hints, Json
     json.end_array();
 
     json.key("lse_atomics").begin_object();
-    json.field("note", "ARMv8.1 LSE instructions the Cortex-A57 cannot execute; each function below selects them with a runtime check");
+    json.field("note", "ARMv8.1 LSE instructions and the selecting branches identified in their functions");
     json.key("functions").begin_array();
     for (const ModuleAnalysis& m : analysis.modules)
         for (const LseGuard& g : m.lse) {

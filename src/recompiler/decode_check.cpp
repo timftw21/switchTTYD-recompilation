@@ -317,8 +317,8 @@ LlvmText split_llvm(std::string_view text) {
 
 // Named system registers. LLVM-C offers no name table, so only these well-known registers,
 // whose encodings are fixed by the Arm ARM, are checked by name; for every other name the
-// register operand is accepted unchecked (an exemption: the 15-bit field is a plain bit
-// extraction of the word, and generic S<op0>_<op1>_C<n>_C<m>_<op2> spellings are compared).
+// packed field is checked against the instruction bits. Generic S<op0>_<op1>_C<n>_C<m>_<op2>
+// spellings are compared directly.
 struct KnownSysreg {
     std::string_view name;
     u32 op0, op1, crn, crm, op2;
@@ -349,7 +349,7 @@ Verdict compare_sysreg(const Insn& insn, std::string_view llvm_ops) {
             const u32 enc = (k.op0 - 2) << 14 | k.op1 << 11 | k.crn << 7 | k.crm << 3 | k.op2;
             return enc == insn.sysreg ? Verdict::Matched : Verdict::OperandMismatch;
         }
-    return Verdict::Matched;
+    return insn.sysreg == ((insn.word >> 5) & 0x7fff) ? Verdict::Matched : Verdict::OperandMismatch;
 }
 
 // Mnemonic and operands agree, possibly through an alias. Returns the verdict.
@@ -377,6 +377,7 @@ Verdict compare_text(const Insn& insn, std::string_view llvm_text) {
     for (auto& t : tokens) t = canon(t, bare_hex);
     if (!alias_operands(insn, alias, tokens)) return Verdict::MnemonicMismatch;
     if (alias == Alias::SysAlias) {
+        if (insn.sysreg != ((insn.word >> 5) & 0x7fff)) return Verdict::OperandMismatch;
         // DC, IC, AT, TLBI name the (op1, CRn, CRm, op2) operation, which is not checked by name
         // (exemption, see above); LLVM shows Xt only when it is not XZR.
         const std::vector<std::string> theirs = split_top(llvm_ops);
@@ -407,7 +408,6 @@ void WordComparer::compare(u32 word, u64 pc, Outcome& out) {
     const a64::Insn insn = a64::decode(word);
     const bool llvm_ok = a57_.disassemble(word, pc, out.llvm);
     if (!llvm_ok) {
-        out.llvm.clear();
         const bool later_ok = later_.disassemble(word, pc, out.llvm);
         if (!insn.valid()) {
             out.verdict = later_ok ? Verdict::LaterIsaUndecoded : Verdict::BothReject;
@@ -429,6 +429,7 @@ void WordComparer::compare(u32 word, u64 pc, Outcome& out) {
     }
     out.verdict = compare_text(insn, out.llvm);
     if (out.verdict != Verdict::Matched) out.ours = a64::to_string(insn);
+    else out.ours.clear();
 }
 
 // ---------------------------------------------------------------------------------------

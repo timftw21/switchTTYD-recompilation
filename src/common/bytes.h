@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,7 @@ template <class... Args>
 
 template <class T>
 T load(const u8* p) {
+    static_assert(std::is_trivially_copyable_v<T>);
     T value;
     std::memcpy(&value, p, sizeof(T));
     return value;
@@ -71,6 +73,7 @@ std::string hex(std::span<const u8> bytes);
 std::optional<std::vector<u8>> parse_hex(std::string_view text);
 std::string_view c_string(std::span<const u8> bytes);  // text up to the first NUL
 std::string lower(std::string_view text);
+size_t utf8_scalar_size(std::string_view text);  // length of the first Unicode scalar in bytes, or 0 if invalid or empty
 std::string format_size(u64 bytes);                      // e.g. "5.08 GiB"
 
 }  // namespace ttyd

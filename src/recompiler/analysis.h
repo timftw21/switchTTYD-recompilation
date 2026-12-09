@@ -220,7 +220,7 @@ struct ProgramAnalysis {
         non_function_targets, unaccounted, non_fde_functions, other;
     std::vector<HintUse> hints_used;
     u64 unresolved_total() const { return unresolved_br.total; }
-    // Exit criterion: no unresolved BR, no reachable undecodable word, every .text word accounted for.
+    // Every .text word accounted for and no unresolved branch, undecodable or unpredictable instruction on a reachable path.
     bool ok() const;
 };
 

@@ -568,9 +568,9 @@ int command_boot(const InstallPaths& paths, const BootOptions& options, JsonWrit
 
     const MemoryUse use = memory_use();
     result.key("memory").begin_object().field("peak_private_bytes", use.peak_private_bytes).field("budget_bytes", kMemoryBudget);
-    result.field("within_budget", use.peak_private_bytes <= kMemoryBudget).end_object();
+    result.field("peak_working_set_bytes", use.peak_working_set).field("within_budget", use.within_budget(kMemoryBudget)).end_object();
     result.field("seconds", seconds());
-    const bool ok = use.peak_private_bytes <= kMemoryBudget && !roots.empty();
+    const bool ok = use.within_budget(kMemoryBudget) && !roots.empty();
     result.field("ok", ok);
     return ok ? 0 : 1;
 }

@@ -26,15 +26,17 @@ LinkedProgram load_linked_program(const InstallPaths& paths, const Hints& hints)
     // Load order: main, subsdk0, sdk (rtld is replaced by this loader). subsdk0 is never placed; its
     // exports turn main's movie:: imports into native bindings.
     std::vector<LinkInput> inputs;
-    for (const char* name : {"main", "subsdk0", "sdk"}) {
+    const std::pair<const char*, std::string_view> modules[] = {
+        {"main", supported::main_module_id}, {"subsdk0", supported::subsdk0_module_id}, {"sdk", supported::sdk_module_id}};
+    for (const auto& [name, expected_id] : modules) {
         const fs::path path = paths.local / "exefs" / name;
         if (!fs::exists(path)) fail("{} not found; run ttyd-tool extract first", display(path));
         LinkInput in;
         in.nso = load_nso(read_file(path), name);
+        if (in.nso.module_id_text() != expected_id)
+            fail("{} has module ID {}, the supported build has {}", name, in.nso.module_id_text(), expected_id);
         in.info = analyze_module(in.nso);
         in.translated = std::string_view(name) != "subsdk0";
-        if (in.nso.name == "main" && in.nso.module_id_text() != supported::main_module_id)
-            fail("main has module ID {}, the supported build has {}", in.nso.module_id_text(), supported::main_module_id);
         inputs.push_back(std::move(in));
     }
     return link_program(std::move(inputs), hints.native_exports());
@@ -53,6 +55,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
 
     std::println(stderr, "recompile: loading and linking main and sdk");
     const LinkedProgram program = load_linked_program(paths, hints);
+    if (!only_module.empty() && !program.find(only_module)) fail("unknown module '{}'", only_module);
     const fs::path out = paths.local / "recompiler";
     write_linked_images(program, out);
     JsonWriter layout;
@@ -85,7 +88,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
     write_analysis_files(analysis, out / "analysis");
     describe_analysis(analysis, hints, result);
     bool generated_ok = true;
-    if (generate) {
+    if (generate && analysis.ok()) {
         std::println(stderr, "recompile: generating C++ in {:.1f} s", seconds_since(start));
         GenerateOptions options;
         options.out_dir = paths.local / "generated";
@@ -96,7 +99,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         generated_ok = generate_program(analysis, hints, options, result);
         std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
     }
-    if (tests) {
+    if (tests && analysis.ok()) {
         std::println(stderr, "recompile: generating the CPU test sources in {:.1f} s", seconds_since(start));
         GenerateOptions options;
         options.out_dir = paths.local / "generated_tests";
@@ -106,11 +109,13 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
     }
     // Peak memory of the whole run, last in the result: it is the one part that differs between runs.
     const MemoryUse use = memory_use();
-    const bool within_budget = use.peak_private_bytes <= kMemoryBudget;
+    const bool within_budget = use.within_budget(kMemoryBudget);
     result.key("memory").begin_object();
     result.field("peak_private_bytes", use.peak_private_bytes).field("peak_working_set_bytes", use.peak_working_set);
     result.field("budget_bytes", kMemoryBudget).field("within_budget", within_budget).end_object();
-    return analysis.ok() && within_budget && generated_ok ? 0 : 1;
+    const bool ok = analysis.ok() && within_budget && generated_ok;
+    result.field("ok", ok);
+    return ok ? 0 : 1;
 }
 
 }  // namespace ttyd

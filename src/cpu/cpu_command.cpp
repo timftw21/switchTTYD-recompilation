@@ -1121,7 +1121,7 @@ int command_cpu(const InstallPaths& paths, const CpuOptions& options, JsonWriter
     }
 #endif
     const MemoryUse use = memory_use();
-    const bool within_budget = use.peak_private_bytes <= kMemoryBudget;
+    const bool within_budget = use.within_budget(kMemoryBudget);
     result.key("memory").begin_object().field("peak_private_bytes", use.peak_private_bytes).field("peak_working_set_bytes", use.peak_working_set);
     result.field("budget_bytes", kMemoryBudget).field("within_budget", within_budget).end_object();
     ok &= within_budget;

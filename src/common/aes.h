@@ -22,7 +22,7 @@ private:
     alignas(16) u8 decrypt_keys_[11][16];
 };
 
-// XTS with a 16-byte big-endian sector number as the tweak (NCA headers).
+// XTS with a 16-byte big-endian sector number as the tweak (NCA headers). Each sector contains one or more full blocks.
 void xts_decrypt_nintendo(const Aes128& data_key, const Aes128& tweak_key, u64 sector, std::span<u8> sector_data);
 
 }  // namespace ttyd

@@ -34,7 +34,7 @@ Program::Program(const ProgramAnalysis& a, std::set<u32> trap_words, const std::
         if (!a.modules[m].analyzed) continue;
         const LinkedModule& lm = *a.modules[m].module;
         for (const ElfSymbol& s : lm.info.symbols) {
-            if (!s.defined() || s.name.empty() || s.value >= lm.text_size() || s.bind == 0) continue;
+            if (!s.has_image_offset() || s.name.empty() || s.value >= lm.text_size() || s.bind == 0) continue;
             if (s.type == 1 || s.type == 3 || s.type == 4 || s.type == 6) continue;
             symbols_[m][s.value].push_back(s.name);  // the first name in table order labels the function; all of them are kept
         }
@@ -48,14 +48,12 @@ Program::Program(const ProgramAnalysis& a, std::set<u32> trap_words, const std::
                     found.insert(name);
                     native_[m].emplace(offset, name);
                 }
-    // A native that no translated module defines may stand in for an import (main's movie:: functions, which subsdk0 provides and is not
-    // translated): its binding then calls the native function.
+    // Each import slot for a registered symbol must call its native implementation.
     std::set<std::string> imports;
     for (const Binding& b : a.program->bindings) imports.insert(b.symbol);
     for (const std::string& name : native) {
-        if (found.contains(name)) continue;
-        if (!imports.contains(name)) fail("the native binding {} matches no function exported by main or sdk and no import of the program", name);
-        native_imports_.insert(name);
+        if (imports.contains(name)) native_imports_.insert(name);
+        else if (!found.contains(name)) fail("the native binding {} matches no function exported by main or sdk and no import of the program", name);
     }
 }
 
@@ -95,9 +93,10 @@ u32 Program::word(size_t module, u64 offset) const { return load<u32>(analysis.m
 
 Target Program::resolve(u64 address) const {
     Target t;
-    t.address = address;
     u64 at = address;
-    for (int depth = 0; depth < 4; ++depth) {
+    std::set<u64> visited_stubs;
+    for (;;) {
+        t.address = at;
         if (at == 0) {
             t.kind = Target::Kind::Null;
             return t;
@@ -108,12 +107,10 @@ Target Program::resolve(u64 address) const {
             t.text = b->symbol;
             return t;
         }
-        bool found = false;
         for (size_t m = 0; m < analysis.modules.size(); ++m) {
             if (!analysis.modules[m].analyzed) continue;
             const LinkedModule& lm = *analysis.modules[m].module;
             if (at < lm.base || at >= lm.base + lm.text_size()) continue;
-            found = true;
             const u64 off = at - lm.base;
             const Function* f = analysis.modules[m].function_starting(off);
             if (!f) {
@@ -123,22 +120,26 @@ Target Program::resolve(u64 address) const {
             }
             if (f->plt_stub) {
                 const PltStub* s = stub(m, off);
-                if (!s) break;
-                if (s->target_kind == PltStub::Target::Null) {
-                    t.kind = Target::Kind::Null;
-                    t.text = s->symbol;
-                    return t;
-                }
-                if (s->target_kind == PltStub::Target::Other) {
-                    t.kind = Target::Kind::NotAnEntry;
-                    t.text = std::format("PLT stub {} 0x{:08x} points at 0x{:x}, which is neither a function nor a binding", module_name(m), off, s->target);
+                if (!s || !visited_stubs.insert(at).second) {
+                    t.text = s ? "PLT stub cycle" : "missing PLT stub";
                     return t;
                 }
                 t.via_stub = true;
                 t.stub_slot = lm.base + s->got_slot;
                 t.stub_target = s->target;
+                if (s->target_kind == PltStub::Target::Null) {
+                    t.kind = Target::Kind::Null;
+                    t.address = 0;
+                    t.text = s->symbol;
+                    return t;
+                }
+                if (s->target_kind == PltStub::Target::Other) {
+                    t.kind = Target::Kind::NotAnEntry;
+                    t.address = s->target;
+                    t.text = std::format("PLT stub {} 0x{:08x} points at 0x{:x}, which is neither a function nor a binding", module_name(m), off, s->target);
+                    return t;
+                }
                 at = s->target;  // follow the stub to its function or binding
-                found = false;
                 goto next;
             }
             if (const std::string& native = native_function(m, off); !native.empty()) {
@@ -155,16 +156,11 @@ Target Program::resolve(u64 address) const {
             t.offset = off;
             return t;
         }
-        if (!found) {
-            t.kind = Target::Kind::NotAnEntry;
-            t.text = std::format("0x{:x} is outside translated code", at);
-            return t;
-        }
+        t.kind = Target::Kind::NotAnEntry;
+        t.text = std::format("0x{:x} is outside translated code", at);
+        return t;
     next:;
     }
-    t.kind = Target::Kind::NotAnEntry;
-    t.text = "PLT stub chain too deep";
-    return t;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -211,6 +207,9 @@ void FunctionEmitter::decode_blocks() {
         for (u64 off = b.start; off < b.end; off += 4) {
             Inst in;
             in.off = off;
+            if (!test_mode_)
+                for (u32 p = 0; p < kPatchPointCount; ++p)
+                    if (kPatchPoints[p].offset == off && program_.module_name(module_) == kPatchPoints[p].module) in.patch = static_cast<int>(p);
             const u32 word = program_.word(module_, off);
             in.insn = a64::decode(word);
             if (!in.insn.valid()) {
@@ -283,6 +282,8 @@ void FunctionEmitter::classify_flow() {
                     case Op::Br:
                         in.exit = true;
                         falls = false;
+                        if (const IndirectSite* s = program_.site(module_, in.off); s && s->cls == static_cast<u8>(BrClass::TailCall) && is_block_start(s->target - base_))
+                            internal_target(s->target - base_);
                         if (const IndirectSite* s = program_.site(module_, in.off); s && s->cls == static_cast<u8>(BrClass::JumpTable) && s->table >= 0) {
                             const JumpTable& jt = program_.analysis.modules[module_].jump_tables[static_cast<size_t>(s->table)];
                             for (const u64 t : jt.targets) {
@@ -375,6 +376,7 @@ void FunctionEmitter::compute_liveness() {
                     const bool conditional_branch = op == Op::BCond || op == Op::Cbz || op == Op::Cbnz || op == Op::Tbz || op == Op::Tbnz;
                     if (conditional_branch && !is_block_start(in.off + static_cast<u64>(in.insn.imm))) live |= exit_mask;
                 }
+                if (in.patch >= 0 || in.insn.unpredictable) live |= exit_mask;
             }
             if (live != blk.live_in) {
                 blk.live_in = live;
@@ -387,14 +389,13 @@ void FunctionEmitter::compute_liveness() {
 
 // `bl .+8` followed by a data word: the get-pc idiom (x30 points at the word, control continues after it).
 bool FunctionEmitter::is_getpc(const Inst& in) const {
-    return in.insn.op == Op::Bl && in.insn.imm == 8 && !a64::decode(program_.word(module_, in.off + 4)).valid() && is_block_start(in.off + 8);
+    return in.insn.op == Op::Bl && in.insn.imm == 8 && is_block_start(in.off + 8) && !a64::decode(program_.word(module_, in.off + 4)).valid();
 }
 
 // A patch point (cpu/patch_points.h) at this instruction: the registers go to the context, the native handler may read and change them, and they come back, as around a call.
 void FunctionEmitter::emit_patch_point(const Inst& in) {
-    if (test_mode_) return;
-    for (u32 i = 0; i < kPatchPointCount; ++i) {
-        if (kPatchPoints[i].offset != in.off || program_.module_name(module_) != kPatchPoints[i].module) continue;
+    if (in.patch >= 0) {
+        const u32 i = static_cast<u32>(in.patch);
         if (kPatchPoints[i].replace_function) {
             if (in.off != function_.start) fail("patch point {} must be at a function entry", kPatchPoints[i].name);
             line(std::format("G_SAVE; if (guest_try_patch_point(c, {}u)) return; G_LOAD;  // {}", i, kPatchPoints[i].name));
@@ -437,7 +438,7 @@ void FunctionEmitter::emit_block_end(size_t b) {
     if (b + 1 < blocks_.size() && blocks_[b + 1].start == blk.end) return;  // falls into the next block
     // Runs off the end of the known code: into the next function, or nowhere.
     const Target t = program_.resolve(abs(blk.end));
-    if (t.kind == Target::Kind::Function && function_.end == blk.end) {
+    if ((t.kind == Target::Kind::Function || t.kind == Target::Kind::Binding) && function_.end == blk.end) {
         emit_tail(last, abs(blk.end), "");
     } else {
         emit_stop(last, "FlowOffEnd", pc_lit(last), "0", "execution ran off the end of the known code");
@@ -483,11 +484,11 @@ void FunctionEmitter::emit_tail(const Inst& in, u64 target_abs, const std::strin
             if (t.kind == Target::Kind::Binding) ++stats_.binding_calls;
             break;
         case Target::Kind::Null:
-            line(std::format("{}{{ G_SAVE; guest_stop(c, StopReason::NullCall, {}, 0x{:x}ull, \"{}\"); }}", head, pc_lit(in), target_abs, t.text));
+            line(std::format("{}{{ G_SAVE; {}guest_stop(c, StopReason::NullCall, {}, 0, \"{}\"); }}", head, stub_marks(t), pc_lit(in), t.text));
             stats_.add_stop("NullCall", std::format("{} 0x{:08x}", program_.module_name(module_), in.off));
             break;
         case Target::Kind::NotAnEntry:
-            line(std::format("{}{{ G_SAVE; guest_stop(c, StopReason::NotAnEntry, {}, 0x{:x}ull, \"{}\"); }}", head, pc_lit(in), target_abs, t.text));
+            line(std::format("{}{{ G_SAVE; {}guest_stop(c, StopReason::NotAnEntry, {}, 0x{:x}ull, \"{}\"); }}", head, stub_marks(t), pc_lit(in), t.address, t.text));
             stats_.add_stop("NotAnEntry", std::format("{} 0x{:08x}", program_.module_name(module_), in.off));
             break;
     }
@@ -496,21 +497,23 @@ void FunctionEmitter::emit_tail(const Inst& in, u64 target_abs, const std::strin
 
 void FunctionEmitter::emit_call(const Inst& in, const Target& t) {
     const std::string ret = pc_lit(in, 4);
+    x_written_ |= 1u << 30;
     switch (t.kind) {
         case Target::Kind::Function:
         case Target::Kind::Binding:
             externs_.insert(t.name);
-            x_written_ |= 1u << 30;
             x_read_ |= 1u << 30;  // loaded on entry like every register that is written
             line(std::format("x30 = {}; G_SAVE; {}{}(c); G_LOAD;", ret, stub_marks(t), t.name));
             if (t.kind == Target::Kind::Function) ++stats_.direct_calls;
             else ++stats_.binding_calls;
             break;
         case Target::Kind::Null:
-            emit_stop(in, "NullCall", pc_lit(in), std::format("0x{:x}ull", t.address), t.text);
+            line(std::format("x30 = {}; G_SAVE; {}", ret, stub_marks(t)));
+            emit_stop(in, "NullCall", pc_lit(in), "0", t.text, false);
             break;
         case Target::Kind::NotAnEntry:
-            emit_stop(in, "NotAnEntry", pc_lit(in), std::format("0x{:x}ull", t.address), t.text);
+            line(std::format("x30 = {}; G_SAVE; {}", ret, stub_marks(t)));
+            emit_stop(in, "NotAnEntry", pc_lit(in), std::format("0x{:x}ull", t.address), t.text, false);
             break;
     }
 }
@@ -524,9 +527,9 @@ void FunctionEmitter::emit_jump_table(const Inst& in, const JumpTable& jt) {
             text += std::format("case 0x{:x}ull: goto {}; ", abs(t), lbl(t));
         } else {
             const Target tt = program_.resolve(abs(t));
-            if (tt.kind == Target::Kind::Function) {
+            if (tt.kind == Target::Kind::Function || tt.kind == Target::Kind::Binding) {
                 externs_.insert(tt.name);
-                text += std::format("case 0x{:x}ull: G_SAVE; [[clang::musttail]] return {}(c); ", abs(t), tt.name);
+                text += std::format("case 0x{:x}ull: G_SAVE; {}[[clang::musttail]] return {}(c); ", abs(t), stub_marks(tt), tt.name);
             }
         }
     }
@@ -545,16 +548,15 @@ void FunctionEmitter::emit_indirect(const Inst& in) {
         return;
     }
     if (s && (s->cls == static_cast<u8>(BrClass::TailCall) || s->cls == static_cast<u8>(BrClass::TailCallGot) || s->cls == static_cast<u8>(BrClass::PltStub)) && s->target != 0) {
-        rd_gpr64(i.rn);
-        emit_tail(in, s->target, "");
-        return;
+        const std::string matches = std::format("{} == 0x{:x}ull", rd_gpr64(i.rn), s->target);
+        if (s->cls == static_cast<u8>(BrClass::TailCall) && is_block_start(s->target - base_)) emit_goto(in, s->target - base_, matches);
+        else emit_tail(in, s->target, matches);
     }
     // A target loaded at run time: through the dispatch table, as a tail call that does not grow the host stack.
     const std::string target = rd_gpr64(i.rn);
-    if (i.rn.num == 30 && !test_mode_) {
-        // `br x30` is `ret x30` with the branch predictor not told it is a return: hand-written routines (a call stub that saves x30 below
-        // its stack pointer and restores it at the end, main 0x17c390) end this way. When x30 holds what it held at entry the branch is a
-        // return, and returns as `ret` does; any other value (a routine that changed its own return address) goes through the dispatch.
+    if (i.op == Op::Ret || i.rn.num == 30) {
+        // RET can name any register. A native return is correct only for the original link address.
+        // Hand-written routines can also return with BR X30.
         if (!keeps_entry_x30_) ++stats_.checked_return_functions[program_.module_name(module_)];
         keeps_entry_x30_ = true;
         ++stats_.checked_return_sites[program_.module_name(module_)];
@@ -617,12 +619,7 @@ void FunctionEmitter::emit_branch(const Inst& in) {
         }
         case Op::Br: emit_indirect(in); break;
         case Op::Ret:
-            if (i.rn.num != 30) {
-                emit_stop(in, "ReturnToOtherRegister", pc_lit(in), std::format("{}", i.rn.num), "RET through a register other than x30");
-            } else {
-                line("G_SAVE; return;");
-                ends_flow_ = true;
-            }
+            emit_indirect(in);
             break;
         default: break;
     }
@@ -777,9 +774,9 @@ FunctionOut emit_plt_stub(const Program& program, size_t module, const Function&
     const std::string name = program.fn_name(module, function.start);
     out.text += std::format("// {} 0x{:08x} PLT stub for {}\n", program.module_name(module), function.start, stub.symbol.empty() ? "?" : stub.symbol);
     out.text += std::format("void {}([[maybe_unused]] Context& c) {{\n", name);
-    out.text += std::format("    c.x[16] = 0x{:x}ull; c.x[17] = 0x{:x}ull;\n", base + stub.got_slot, stub.target);
     const u64 site = base + function.start + 12;
     const Target t = program.resolve(base + function.start);
+    out.text += std::format("    c.x[16] = 0x{:x}ull; c.x[17] = 0x{:x}ull;\n", t.stub_slot, t.stub_target);
     switch (t.kind) {
         case Target::Kind::Function:
         case Target::Kind::Binding:
@@ -792,7 +789,7 @@ FunctionOut emit_plt_stub(const Program& program, size_t module, const Function&
             stats.add_stop("NullCall", std::format("{} 0x{:08x}", program.module_name(module), function.start));
             break;
         case Target::Kind::NotAnEntry:
-            out.text += std::format("    guest_stop(c, StopReason::NotAnEntry, 0x{:x}ull, 0x{:x}ull, \"{}\");\n", site, stub.target, t.text);
+            out.text += std::format("    guest_stop(c, StopReason::NotAnEntry, 0x{:x}ull, 0x{:x}ull, \"{}\");\n", site, t.address, t.text);
             stats.add_stop("NotAnEntry", std::format("{} 0x{:08x}", program.module_name(module), function.start));
             break;
     }

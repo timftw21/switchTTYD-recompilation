@@ -29,6 +29,8 @@ using a64::Insn;
 using a64::Op;
 using a64::Reg;
 
+u64 remove_stale_sources(const fs::path& dir, const std::set<std::string>& produced, std::string_view header);
+
 // Counters over the whole generation run.
 struct Stats {
     u64 functions = 0;
@@ -43,8 +45,7 @@ struct Stats {
     u64 getpc_idioms = 0;
     u64 jump_table_switches = 0;
     u64 direct_calls = 0, binding_calls = 0, indirect_calls = 0, tail_calls = 0, indirect_tail_calls = 0;
-    // `br x30` with a target the analysis cannot name, emitted as a return when x30 is what it was at the function's entry (and as the
-    // dispatch otherwise): sites and the functions that keep the entry value, per module, and the first sites' addresses.
+    // RET and BR X30 sites that compare the target with the incoming link address.
     std::map<std::string, u64> checked_return_sites, checked_return_functions;
     std::vector<std::string> checked_return_examples;
     u64 flag_defs_total = 0, flag_defs_emitted = 0;  // flag-setting instructions, and how many computed any flag
@@ -57,7 +58,7 @@ struct Target {
     enum class Kind { Function, Binding, Null, NotAnEntry } kind = Kind::NotAnEntry;
     std::string name;  // function or binding stub to call
     std::string text;  // for Null: the import symbol; for NotAnEntry: a note
-    u64 address = 0;   // the guest address asked for
+    u64 address = 0;   // the final guest address after following PLT stubs
     // A call or branch that went through a PLT stub skips it, but the stub's `adrp x16, got; ldr x17, [x16, ...];
     // add x16, ...; br x17` leaves its marks in x16 (the GOT slot) and x17 (the target), and a callee may spill them.
     bool via_stub = false;
@@ -148,6 +149,7 @@ private:
         u8 flag_use = 0;  // flags this instruction reads
         u8 flag_def = 0;  // flags it defines (all four, or none)
         bool call = false;  // saves and reloads around a call
+        int patch = -1;     // handler invoked just before this instruction
         bool exit = false;  // saves and leaves (return, tail call, stop, indirect jump)
     };
     struct Blk {
@@ -212,6 +214,7 @@ private:
     std::string rd_gpr(const Reg& r);                           // read; u32 for W, u64 for X
     std::string rd_gpr64(const Reg& r);                         // read as u64 whatever the kind
     void wr_gpr(const Reg& r, const std::string& expr);         // write (u32 expr zero-extends for W)
+    void wr_effect(const Reg& r, const std::string& expr);      // evaluate even when the result goes to ZR
     std::string addr_of(const Inst& in, std::string& post);     // effective address; `post` is a statement to run after the access
     std::string vreg(u32 n, bool read, bool write);             // vector register local
     std::string rd_vec(const Reg& r);                           // whole register (m64 when the arrangement is 64-bit)

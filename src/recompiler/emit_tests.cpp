@@ -92,8 +92,8 @@ void scan_function(const emit::Program& program, Node& node, const std::unordere
     auto reject = [&](const char* why) {
         if (node.reason.empty()) node.reason = why;
     };
-    auto add_target = [&](u64 target_abs) {
-        if (target_abs >= base + f.start && target_abs < base + f.end && starts.contains(target_abs - base)) return;  // inside the function
+    auto add_target = [&](u64 target_abs, bool call = false) {
+        if (!call && starts.contains(target_abs - base)) return;
         const emit::Target t = program.resolve(target_abs);
         switch (t.kind) {
             case emit::Target::Kind::Function: node.callees.push_back(index_of.at(t.name)); break;
@@ -129,8 +129,8 @@ void scan_function(const emit::Program& program, Node& node, const std::unordere
                     break;
                 case Op::Blr: reject("indirect call"); break;
                 case Op::Bl:
-                    if (i.imm == 8 && !a64::decode(program.word(m, off + 4)).valid()) break;  // the get-pc idiom
-                    add_target(target);
+                    if (i.imm == 8 && starts.contains(off + 8) && !a64::decode(program.word(m, off + 4)).valid()) break;  // the get-pc idiom
+                    add_target(target, true);
                     break;
                 case Op::B: case Op::BCond: case Op::Cbz: case Op::Cbnz: case Op::Tbz: case Op::Tbnz: add_target(target); break;
                 case Op::Br: {
@@ -150,7 +150,7 @@ void scan_function(const emit::Program& program, Node& node, const std::unordere
         }
         // A block that ends at the end of the function and can fall through runs into the next function.
         const bool stops = last.op == Op::B || last.op == Op::Br || last.op == Op::Ret || !last.valid();
-        if (b.end == f.end && !stops) add_target(base + f.end);
+        if (!stops && !starts.contains(b.end) && b.term != Term::Jump) add_target(base + b.end);
     }
 }
 
@@ -336,14 +336,7 @@ bool generate_tests(const ProgramAnalysis& analysis, const Hints& hints, const G
         text += ")\n";
         put("sources.cmake", text);
     }
-    u64 removed = 0;
-    for (const auto& entry : fs::directory_iterator(options.out_dir)) {
-        const std::string name = entry.path().filename().string();
-        if (entry.is_regular_file() && name.ends_with(".cpp") && !produced.contains(name)) {
-            fs::remove(entry.path());
-            ++removed;
-        }
-    }
+    const u64 removed = emit::remove_stale_sources(options.out_dir, produced, kHeader);
 
     // ---- result ----------------------------------------------------------------------------------------------------------------------
     result.key("tests").begin_object();

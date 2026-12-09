@@ -706,11 +706,11 @@ G_INLINE V128 flane2(V128 a, V128 b, Fn f) {
     for (int i = 0; i < Lanes<F>; ++i) r[i] = f(x[i], y[i]);
     return fr<F>(r);
 }
-template <class F, class Fn>
+template <class F, int N = Lanes<F>, class Fn>
 G_INLINE V128 flane1(V128 a, Fn f) {
     const Vec<F> x = as<F>(a);
     Vec<F> r{};
-    for (int i = 0; i < Lanes<F>; ++i) r[i] = f(x[i]);
+    for (int i = 0; i < N; ++i) r[i] = f(x[i]);
     return fr<F>(r);
 }
 template <class F> G_INLINE V128 vfmax(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return fpmax(c, p, q); }); }
@@ -720,8 +720,8 @@ template <class F> G_INLINE V128 vfminnm(Context& c, V128 a, V128 b) { return fl
 template <class F> G_INLINE V128 vfmulx(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return fmulx(c, p, q); }); }
 template <class F> G_INLINE V128 vfrecps(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return frecps(c, p, q); }); }
 template <class F> G_INLINE V128 vfrsqrts(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return frsqrts(c, p, q); }); }
-template <class F> G_INLINE V128 vfrecpe(Context& c, V128 a) { return flane1<F>(a, [&](F p) { return frecpe(c, p); }); }
-template <class F> G_INLINE V128 vfrsqrte(Context& c, V128 a) { return flane1<F>(a, [&](F p) { return frsqrte(c, p); }); }
+template <class F, int N = Lanes<F>> G_INLINE V128 vfrecpe(Context& c, V128 a) { return flane1<F, N>(a, [&](F p) { return frecpe(c, p); }); }
+template <class F, int N = Lanes<F>> G_INLINE V128 vfrsqrte(Context& c, V128 a) { return flane1<F, N>(a, [&](F p) { return frsqrte(c, p); }); }
 template <int Mode, class F> G_INLINE V128 vfrint(Context& c, V128 a) { return flane1<F>(a, [&](F p) { return frint<Mode>(c, p); }); }
 template <class F> G_INLINE V128 vfcmeq(V128 a, V128 b) { return __builtin_bit_cast(V128, as<F>(a) == as<F>(b)); }
 template <class F> G_INLINE V128 vfcmge(V128 a, V128 b) { return __builtin_bit_cast(V128, as<F>(a) >= as<F>(b)); }

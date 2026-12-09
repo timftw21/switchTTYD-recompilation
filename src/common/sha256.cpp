@@ -1,6 +1,8 @@
 #include "common/sha256.h"
 
 #include <immintrin.h>
+#include <atomic>
+#include <limits>
 
 #include "common/cpu.h"
 
@@ -91,20 +93,26 @@ void compress_portable(u32 state[8], const u8* data, size_t blocks) {
 }
 
 using Compress = void (*)(u32*, const u8*, size_t);
-Compress g_compress = cpu_has_sha() ? compress_shani : compress_portable;
+std::atomic<Compress>& compressor() {
+    static std::atomic<Compress> selected{cpu_has_sha() ? compress_shani : compress_portable};
+    return selected;
+}
 
 }  // namespace
 
-bool sha256_uses_hardware() { return g_compress == compress_shani; }
+bool sha256_uses_hardware() { return compressor().load(std::memory_order_relaxed) == compress_shani; }
 
 void sha256_set_hardware(bool enabled) {
-    g_compress = (enabled && cpu_has_sha()) ? compress_shani : compress_portable;
+    compressor().store(enabled && cpu_has_sha() ? compress_shani : compress_portable, std::memory_order_relaxed);
 }
 
 Sha256::Sha256()
     : state_{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19} {}
 
 void Sha256::update(std::span<const u8> data) {
+    if (data.empty()) return;
+    if (data.size() > std::numeric_limits<u64>::max() / 8 - length_) fail("SHA-256 message exceeds its 64-bit bit length");
+    const Compress compress = compressor().load(std::memory_order_relaxed);
     length_ += data.size();
     if (buffered_) {
         const size_t take = std::min(data.size(), 64 - buffered_);
@@ -112,26 +120,29 @@ void Sha256::update(std::span<const u8> data) {
         buffered_ += take;
         data = data.subspan(take);
         if (buffered_ < 64) return;
-        g_compress(state_, buffer_, 1);
+        compress(state_, buffer_, 1);
         buffered_ = 0;
     }
     if (const size_t blocks = data.size() / 64) {
-        g_compress(state_, data.data(), blocks);
+        compress(state_, data.data(), blocks);
         data = data.subspan(blocks * 64);
     }
     std::memcpy(buffer_, data.data(), data.size());
     buffered_ = data.size();
 }
 
-Sha256::Digest Sha256::finish() {
-    const u64 bits = length_ * 8;
-    u8 pad[72] = {0x80};
-    const size_t pad_size = (buffered_ < 56 ? 56 : 120) - buffered_;
-    store_be64(pad + pad_size, bits);
-    update({pad, pad_size + 8});
+Sha256::Digest Sha256::finish() const {
+    u32 state[8];
+    std::memcpy(state, state_, sizeof state);
+    u8 tail[128]{};
+    std::memcpy(tail, buffer_, buffered_);
+    tail[buffered_] = 0x80;
+    const size_t size = buffered_ < 56 ? 64 : 128;
+    store_be64(tail + size - 8, length_ * 8);
+    compressor().load(std::memory_order_relaxed)(state, tail, size / 64);
     Digest digest;
     for (int i = 0; i < 8; ++i) {
-        const u32 word = std::byteswap(state_[i]);
+        const u32 word = std::byteswap(state[i]);
         std::memcpy(digest.data() + 4 * i, &word, 4);
     }
     return digest;

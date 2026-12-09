@@ -1,5 +1,6 @@
 #include "recompiler/census.h"
 
+#include <exception>
 #include <map>
 #include <thread>
 #include <tuple>
@@ -26,6 +27,9 @@ bool is_numbered_register(std::string_view tok) {
 }
 
 void split(std::string_view text, std::string_view& mnemonic, std::string_view& operands) {
+    text = text.substr(0, text.find("//"));
+    const size_t end = text.find_last_not_of(" \t\r\n");
+    if (end != std::string_view::npos) text = text.substr(0, end + 1);
     while (!text.empty() && (text.front() == '\t' || text.front() == ' ')) text.remove_prefix(1);
     const size_t gap = text.find_first_of("\t ");
     mnemonic = text.substr(0, gap);
@@ -115,8 +119,11 @@ std::string instruction_form(std::string_view disassembly) {
             ++i;
             while (i < ops.size() && ops[i] != ',' && ops[i] != ']' && ops[i] != '}' && ops[i] != ' ') ++i;
         } else if (c >= '0' && c <= '9') {
-            out += '#';
+            const size_t start = i;
             while (i < ops.size() && is_ident(ops[i])) ++i;
+            // The digits in v0.2s and v0.4s specify different operations.
+            if (start && ops[start - 1] == '.') out += ops.substr(start, i - start);
+            else out += '#';
         } else if (is_ident(c)) {
             const size_t start = i;
             while (i < ops.size() && is_ident(ops[i])) ++i;
@@ -141,11 +148,20 @@ void write_instruction_census(const std::vector<NsoModule>& modules, const fs::p
         later.push_back(std::make_unique<Disassembler>("generic", later_features));
     }
     std::vector<Counts> counts(modules.size());
+    std::vector<std::exception_ptr> errors(modules.size());
     {
         std::vector<std::jthread> workers;
-        for (size_t i = 0; i < modules.size(); ++i)
-            workers.emplace_back([&, i] { counts[i] = sweep(modules[i], *contexts[i], *later[i]); });
+        const size_t count = std::min<size_t>(3, modules.size());
+        for (size_t worker = 0; worker < count; ++worker)
+            workers.emplace_back([&, worker, count] {
+                for (size_t i = worker; i < modules.size(); i += count) {
+                    try { counts[i] = sweep(modules[i], *contexts[i], *later[i]); }
+                    catch (...) { errors[i] = std::current_exception(); return; }
+                }
+            });
     }
+    for (const auto& error : errors)
+        if (error) std::rethrow_exception(error);
 
     write_text(knowledge / "instruction_mnemonics.tsv", tsv_table(modules, counts, &Counts::mnemonics, "mnemonic"));
     write_text(knowledge / "instruction_forms.tsv", tsv_table(modules, counts, &Counts::forms, "form"));

@@ -137,11 +137,12 @@ struct Eval {
     }
     void write(const a64::Reg& r, int v) {
         if (!r.is_gpr() || r.is_zero()) return;
+        if (v == unknown) v = make({});
         reg[r.num] = r.wide() ? v : zx32(v);
     }
     void clobber(u32 mask_bits) {
         for (unsigned r = 0; r < 31; ++r)
-            if ((mask_bits >> r) & 1) reg[r] = unknown;
+            if ((mask_bits >> r) & 1) reg[r] = make({});
     }
 
     int address_of(const Insn& i) {
@@ -187,7 +188,6 @@ struct Eval {
                 } else if (i.form == a64::Form::Imm) {
                     result = add_imm(a, ~static_cast<u64>(i.imm) + 1, pc);
                 }
-                if (!i.rd.wide() && i.rd.is_gpr()) result = zx32(result);
                 if (i.setflags) {
                     flags_valid = i.op == Op::Sub && (plain || i.form == a64::Form::Extended);
                     flag_lhs = a;
@@ -233,7 +233,7 @@ struct Eval {
                     // UBFX: the field is msb-lsb+1 bits wide, so the result is below 2^width whatever the operand holds
                     const u64 width_mask = (u64{1} << (msb - lsb + 1)) - 1;
                     const Node& operand = node(read(i.rn));
-                    write(i.rd, operand.kind == Node::Const ? constant((operand.c >> lsb) & width_mask, pc) : mask(unknown, width_mask));
+                    write(i.rd, operand.kind == Node::Const ? constant((operand.c >> lsb) & width_mask, pc) : mask(make({}), width_mask));
                 } else {
                     write(i.rd, unknown);
                 }
@@ -261,15 +261,18 @@ struct Eval {
             case Op::Str: case Op::Stp:
                 if (i.addr == a64::AddrMode::PreIndex || i.addr == a64::AddrMode::PostIndex) write(i.rn, add_imm(read(i.rn), static_cast<u64>(i.imm)));
                 return;
-            case Op::Bl: case Op::Blr:
+            case Op::Bl: case Op::Blr: case Op::Svc:
                 clobber(0x7FFFFu | (1u << 30));
                 flags_valid = false;
                 return;
             case Op::B: case Op::BCond: case Op::Cbz: case Op::Cbnz: case Op::Tbz: case Op::Tbnz: case Op::Br:
                 return;
             default:
-                if (i.setflags || i.op == Op::Ccmp || i.op == Op::Ccmn || i.op == Op::Fcmp || i.op == Op::Fcmpe) flags_valid = false;
+                if (i.setflags || i.op == Op::Ccmp || i.op == Op::Ccmn || i.op == Op::Fcmp || i.op == Op::Fcmpe ||
+                    i.op == Op::Fccmp || i.op == Op::Fccmpe || (i.op == Op::Msr && i.sysreg == 0x5A10)) flags_valid = false;
                 clobber(gpr_writes(i));
+                if (i.rd.is_sp() || (i.rn.is_sp() && (i.addr == a64::AddrMode::PostIndex || i.addr == a64::AddrMode::PreIndex ||
+                                                      i.addr == a64::AddrMode::PostIndexReg))) reg[31] = make({});
                 return;
         }
     }
@@ -286,7 +289,7 @@ inline bool same(const std::vector<Node>& p, int a, int b) {
         case Node::Arg: return x.reg == y.reg && x.c == y.c;
         case Node::Zx32: return same(p, x.a, y.a);
         case Node::Mask: return x.c == y.c && same(p, x.a, y.a);
-        case Node::Load: return x.size == y.size && x.sign == y.sign && same(p, x.a, y.a);
+        case Node::Load: return false;  // two loads from the same address may read different values
         case Node::Add: return x.shift == y.shift && x.ext == y.ext && same(p, x.a, y.a) && same(p, x.b, y.b);
     }
     return false;

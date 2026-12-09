@@ -4,6 +4,8 @@
 // result to stdout (also saved in data/local/reports/<command>.json) and exits with:
 //   0 success, 1 a check failed or the input is unsupported, 2 usage error, 3 internal error.
 
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <print>
 
@@ -772,7 +774,16 @@ int main(int argc, char** argv) {
         else if (arg == "--inputs") run_options.inputs = display(value);
         else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";
         else if (arg == "--gpu-sync" && (display(value) == "submit" || display(value) == "command" || display(value) == "before-dispatch" || display(value) == "after-dispatch")) run_options.gpu_sync = display(value);
-        else if (arg == "--time-scale") run_options.time_scale_milli = static_cast<u32>(std::clamp(std::atof(display(value).c_str()), 0.1, 32.0) * 1000.0 + 0.5);
+        else if (arg == "--time-scale") {
+            const std::string text = display(value);
+            char* end;
+            const double scale = std::strtod(text.c_str(), &end);
+            if (end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(scale)) {
+                std::println(stderr, "--time-scale requires a finite number");
+                return 2;
+            }
+            run_options.time_scale_milli = static_cast<u32>(std::clamp(scale, 0.1, 32.0) * 1000.0 + 0.5);
+        }
         else if (arg == "--gpu-sync-from") run_options.gpu_sync_from = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
         else if (arg == "--trace-commands") {  // <from>[-<to>]: presents
             const std::string text = display(value);

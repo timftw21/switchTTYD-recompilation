@@ -637,13 +637,11 @@ bool ldst_register(Insn& i) {
     i.rn = gpr_sp(rn, true);
     i.addr = mode == 1 ? AddrMode::PostIndex : mode == 3 ? AddrMode::PreIndex : AddrMode::Unscaled;
     i.unprivileged = mode == 2;
-    if (rt == rn && rn != 31 && i.rt.is_gpr() && mode != 0) {
-        // Writeback onto the data register is CONSTRAINED UNPREDICTABLE (LDTR and STTR have no
-        // writeback, so the Arm ARM allows Rt == Rn there). LLVM refuses loads into W registers and
-        // LDR X, in all three forms; everything else it decodes, so those set `unpredictable`.
+    if (rt == rn && rn != 31 && i.rt.is_gpr() && (mode == 1 || mode == 3)) {
+        // Only pre/post-indexed instructions write back to the base.
         const bool refused = i.op == Op::Ldr && !(i.sign_extend && i.rt.wide());
         if (refused) return false;
-        i.unpredictable = mode != 2;
+        i.unpredictable = true;
     }
     return true;
 }
@@ -673,8 +671,7 @@ bool decode_bit_masks(u32 n, u32 imms, u32 immr, bool immediate, u32 datasize, u
     // len = HighestSetBit(immN:NOT(imms)); the element size is 2^len, and len must be at least 1.
     const u32 pattern = (n << 6) | (~imms & 0x3f);
     if (pattern < 2) return false;
-    const u32 len = 31 - static_cast<u32>(std::countl_zero(pattern));
-    const u32 esize = 1u << len;
+    const u32 esize = std::bit_floor(pattern);
     if (esize > datasize) return false;
     const u32 levels = esize - 1;
     if (immediate && (imms & levels) == levels) return false;

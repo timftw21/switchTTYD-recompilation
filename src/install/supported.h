@@ -17,5 +17,7 @@ inline constexpr std::string_view update_program_sha256 = "0b48cb4ec8db87d3761d1
 inline constexpr std::string_view display_version = "1.0.1";
 
 inline constexpr std::string_view main_module_id = "0effe4af1dec3a7966b934d4a7c3d2bf566a9c62";
+inline constexpr std::string_view subsdk0_module_id = "368f01d5cb42f06cd125dc739d036719700cb459";
+inline constexpr std::string_view sdk_module_id = "8618895246b420329b77746b960a66abcbede992";
 
 }  // namespace ttyd::supported
