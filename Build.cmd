@@ -21,7 +21,9 @@ if not exist "%VSWHERE%" (
     echo Visual Studio with C++ build tools is required: vswhere.exe was not found.
     exit /b 1
 )
-for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+rem Prefer an install with Visual Studio's CMake and Ninja (PaperMacheSetup.exe may put the Build Tools beside one without them); else any with the C++ tools.
+for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath`) do set "VSDIR=%%i"
+if not defined VSDIR for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
 if not defined VSDIR (
     echo Visual Studio C++ build tools were not found.
     exit /b 1

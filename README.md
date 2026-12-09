@@ -14,9 +14,9 @@
 
 Paper Mache is an unofficial native version of the Nintendo Switch game *Paper Mario: The Thousand-Year Door* for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. This fan project is independent of Nintendo and Intelligent Systems.
 
-**There are no game downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here. See [Legal](#legal).
+**There are no game downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here; the [Releases page](https://github.com/timftw21/switchTTYD-recompilation/releases) holds only Paper Mache Setup, which installs the build tools. See [Legal](#legal).
 
-**Early development, with no release yet.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
+**Early development.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
 ## AI disclosure
 

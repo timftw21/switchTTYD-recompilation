@@ -682,7 +682,8 @@ void start_install() {
     const Report report = g_app->report;
     HWND owner = g_app->hwnd;
     g_app->worker = std::thread([report, plan, owner] {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        // Single-threaded COM, as ShellExecuteEx (the administrator prompt) asks of its callers.
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         Events events;
         events.log = [](const std::wstring& line) { post_text(kLog, 0, line); };
         events.progress = [](const std::wstring& text, double fraction) {

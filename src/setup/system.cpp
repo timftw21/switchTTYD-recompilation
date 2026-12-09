@@ -140,6 +140,8 @@ bool directory_empty(const std::wstring& path) {
 }
 
 bool create_directories(const std::wstring& path) {
+    // An existing folder needs nothing; SHCreateDirectoryEx refuses a drive's root (C:\) with "access denied".
+    if (directory_exists(path)) return true;
     const int result = SHCreateDirectoryExW(nullptr, path.c_str(), nullptr);
     return result == ERROR_SUCCESS || result == ERROR_ALREADY_EXISTS || result == ERROR_FILE_EXISTS;
 }

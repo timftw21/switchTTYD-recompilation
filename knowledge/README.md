@@ -1314,12 +1314,16 @@ section stands).
 - **Visual Studio 2026.** The 18 stable channel's catalog has `Microsoft.VisualStudio.Workload.VCTools`, `Component.VC.Tools.x86.x64`, `Component.VC.CMake.Project`
   and Windows 11 SDKs 22621, 26100 and 28000; Setup adds the workload, the x64 tools, SDK 26100 and the CMake tools (`--passive --wait --norestart --nocache`). The CMake
   component brings CMake 4.3.1-msvc1 and Ninja, which vcvars64 puts on PATH, so no separate CMake or Ninja is needed. An existing 2026 install missing CMake or the SDK gets
-  them through the installer's `setup.exe modify`.
+  the Build Tools installed beside it rather than changed: the installer's `setup.exe modify` takes no `--wait` (only the bootstrapper does) and its docs do not say
+  whether it blocks. Build.cmd prefers an install with `Component.VC.CMake.Project`, then any with the C++ tools. Exit codes follow Microsoft's documented table.
 - **Vulkan SDK** installs silently with `--root C:\VulkanSDK\<version> --accept-licenses --default-answer --confirm-command install` (flags confirmed from its `--help`).
-- **Elevation.** One UAC prompt starts the same exe as `--worker <job>`. The job names only steps (`install <key> <file>`, `modify vs`); the helper re-hashes or
-  re-verifies each file through a handle that denies writes and deletes while the installer runs, and runs only the compiled-in command lines. Tested without
-  elevation: a tampered MSI (hash), an unsigned bootstrapper and a Git installer in its place (signer Johannes Schindelin) were all refused before anything ran.
-  A missing PATH entry or VULKAN_SDK alone is fixed in the user's environment, without a prompt.
+- **Elevation.** One UAC prompt starts the same exe as `--worker <job>`, from a single-threaded COM thread. The job names only steps (`install <key> <file>`); the
+  helper re-hashes or re-verifies each file through a handle that denies writes and deletes while the installer runs, and runs only the compiled-in command lines.
+  That handle (read access, read sharing) still lets an EXE start and Windows Installer open an MSI: both checked. Tested without elevation: a tampered MSI (hash),
+  an unsigned bootstrapper and a Git installer in its place (signer Johannes Schindelin) were all refused before anything ran. A missing PATH entry or VULKAN_SDK
+  alone is fixed in the user's environment, without a prompt.
+- **The default source folder sits under a drive's root** (`C:\switchTTYD-recompilation`), and SHCreateDirectoryEx answers "access denied" for `C:\` itself, so a
+  folder that exists is never created again. A clone directly under `D:\` was checked.
 - **Tested here:** detection (0.5 s, all ready on the reference machine), `--selftest` (21 checks), window screenshots, and getting the source through both the CLI and
   the window (clone, then the game and Keys folders). **Not tested:** the real installs, which would change this machine's toolchain; they need a clean Windows (a VM).
 

@@ -12,6 +12,8 @@
 // Exit codes: 0 ok, 1 check failed, 2 usage, 3 internal error.
 #include "setup/setup.h"
 
+#include <objbase.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -150,7 +152,9 @@ int install_command(int argc, wchar_t** argv) {
         print_line(L"Nothing was changed. Run again with --yes to install.");
         return 0;
     }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // for ShellExecuteEx, the administrator prompt
     const Outcome outcome = apply(report, plan, console_events());
+    CoUninitialize();
     return outcome.ok ? 0 : 1;
 }
 

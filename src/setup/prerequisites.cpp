@@ -195,13 +195,15 @@ static Check check_vs(const std::wstring& path) {
         const VsInstance& instance = current.front();
         const bool has_cmake = standalone_cmake || (file_exists(vs_cmake(instance)) && file_exists(vs_ninja(instance)));
         std::wstring missing = !has_cmake && sdk.empty() ? L"CMake and the Windows SDK" : !has_cmake ? L"CMake" : L"the Windows SDK";
+        // The Build Tools go in beside it, with everything: changing another edition's install from the command line has no documented way to wait for it
+        // to finish. Build.cmd picks the install that has CMake.
         check.state = State::Incomplete;
         check.found = short_vs_name(instance) + L", without " + missing;
-        check.action = L"Add " + std::wstring(!has_cmake && sdk.empty() ? L"CMake and the SDK" : !has_cmake ? L"CMake" : L"the Windows SDK");
-        check.detail += L" Setup adds " + missing + L" to " + instance.path + L".";
-        check.fix = Fix::ModifyVs;
-        check.download = 1ull << 30;
-        check.disk = 3ull << 30;
+        check.action = L"Install Build Tools (about " + format_bytes(pin.download_size) + L")";
+        check.detail += L" " + instance.path + L" lacks " + missing + L", so Setup installs the Build Tools beside it, with everything.";
+        check.fix = Fix::Install;
+        check.download = pin.download_size;
+        check.disk = pin.disk_size;
         return check;
     }
     check.state = all.empty() ? State::Missing : State::Outdated;
@@ -539,7 +541,7 @@ std::wstring default_source_dir() {
 namespace {
 
 struct Step {
-    std::wstring verb;  // install, modify, path, env
+    std::wstring verb;  // install
     std::wstring key;
     std::wstring file;  // the download, for install
 };
@@ -566,13 +568,19 @@ std::wstring install_command(const Pin& pin, const std::wstring& file) {
 }
 
 std::wstring exit_meaning(const std::wstring& key, DWORD code) {
+    // Visual Studio's documented exit codes (learn.microsoft.com, "Use command-line parameters to install Visual Studio"); its logs are in %TEMP%, dd_*.log.
     if (key == L"vs") {
         switch (code) {
-        case 1001: return L"the Visual Studio Installer is already running";
-        case 5004: case 1602: return L"it was cancelled";
-        case 5007: return L"it was blocked (the Visual Studio Installer log in %TEMP% says why)";
-        case 8006: return L"Visual Studio is running: close it and try again";
-        default: break;
+        case 740: return L"it needs administrator rights";
+        case 1001: return L"the Visual Studio Installer is already running: close it and try again";
+        case 1003: case 8006: return L"Visual Studio is running: close it and try again";
+        case 1602: case 5004: return L"it was cancelled";
+        case 1618: return L"another installation is in progress: wait for it and try again";
+        case 5003: return L"it could not download the Visual Studio Installer: check the internet connection";
+        case 5007: return L"this PC does not meet its requirements (its logs in %TEMP%, dd_*.log, say why)";
+        case 8010: return L"this version of Windows is not supported";
+        case static_cast<DWORD>(-1073720687): return L"it lost its internet connection: try again";
+        default: return L"its installer stopped with code " + std::to_wstring(static_cast<int>(code)) + L" (its logs are in %TEMP%, dd_*.log)";
         }
     } else if (key == L"llvm") {
         switch (code) {
@@ -660,7 +668,7 @@ bool run_steps(const std::vector<Step>& steps, StatusFile& status) {
                 fail(L"its installer did not start: " + result.error);
                 continue;
             }
-            if (result.exit_code == ERROR_SUCCESS_REBOOT_REQUIRED || (step.key == L"llvm" && result.exit_code == ERROR_SUCCESS_REBOOT_INITIATED)) {
+            if (result.exit_code == ERROR_SUCCESS_REBOOT_REQUIRED || result.exit_code == ERROR_SUCCESS_REBOOT_INITIATED) {
                 status.line(L"restart " + step.key);
             } else if (result.exit_code != 0) {
                 fail(exit_meaning(step.key, result.exit_code));
@@ -696,25 +704,6 @@ bool run_steps(const std::vector<Step>& steps, StatusFile& status) {
                 }
             }
             status.line(L"ok " + step.key);
-        } else if (step.verb == L"modify" && step.key == L"vs") {
-            status.line(L"begin vs Adding CMake and the Windows SDK to Visual Studio");
-            std::vector<VsInstance> current;
-            for (const VsInstance& instance : vs_instances())
-                if (compare_versions(parse_version(instance.version), kMinVs) >= 0) current.push_back(instance);
-            if (current.empty()) {
-                fail(L"Visual Studio 2026 was not found");
-                continue;
-            }
-            const std::wstring installer = join(program_files_x86(), L"Microsoft Visual Studio\\Installer\\setup.exe");
-            std::wstring line = quote(installer) + L" modify --installPath " + quote(current.front().path);
-            for (const wchar_t* component : kVsComponents) line += std::wstring(L" --add ") + component;
-            line += L" --passive --norestart";
-            const ProcessResult result = run(line, 0);
-            save_output(L"vs-modify", result.output);
-            if (!result.started) fail(L"the Visual Studio Installer did not start: " + result.error);
-            else if (result.exit_code == ERROR_SUCCESS_REBOOT_REQUIRED) status.line(L"restart vs"), status.line(L"ok vs");
-            else if (result.exit_code != 0) fail(exit_meaning(L"vs", result.exit_code) + L". Open the Visual Studio Installer and add \"C++ CMake tools for Windows\" and a Windows 11 SDK");
-            else status.line(L"ok vs");
         } else {
             fail(L"unknown step " + step.verb);
         }
@@ -1039,7 +1028,6 @@ Outcome apply(const Report& report, const Plan& plan, const Events& events) {
             steps.push_back({L"install", order, file});
             break;
         }
-        case Fix::ModifyVs: steps.push_back({L"modify", L"vs", L""}); break;
         case Fix::LlvmPath:
         case Fix::VulkanEnv: user_fixes.push_back(check->fix); break;
         case Fix::None: break;

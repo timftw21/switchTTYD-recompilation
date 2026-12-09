@@ -4,8 +4,8 @@
 1 ICON "ttyd.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -14,12 +14,12 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "Paper Mache Setup: installs the tools that build Paper Mache"
-            VALUE "FileVersion", "1.0.0"
+            VALUE "FileVersion", "0.1.0"
             VALUE "InternalName", "ttyd-setup"
             VALUE "LegalCopyright", "GPL-3.0-or-later. Contains no game code."
             VALUE "OriginalFilename", "PaperMacheSetup.exe"
             VALUE "ProductName", "Paper Mache"
-            VALUE "ProductVersion", "1.0.0"
+            VALUE "ProductVersion", "0.1.0"
         END
     END
     BLOCK "VarFileInfo"

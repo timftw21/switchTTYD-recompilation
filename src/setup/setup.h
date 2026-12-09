@@ -110,7 +110,6 @@ const char* state_name(State state);
 enum class Fix {
     None,
     Install,     // download and run the pinned installer
-    ModifyVs,    // add the missing components to an existing Visual Studio 2026
     LlvmPath,    // add an installed LLVM's bin folder to the machine PATH
     VulkanEnv,   // point VULKAN_SDK at an installed SDK
 };
