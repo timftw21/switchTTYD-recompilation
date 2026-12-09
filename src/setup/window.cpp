@@ -290,9 +290,10 @@ void paint(HDC target) {
     SelectObject(dc, g_app->caption);
     SetTextColor(dc, p.muted);
     SetTextCharacterExtra(dc, scale(1));
-    const wchar_t* captions[] = {L"NEEDED", L"FOUND ON THIS PC", L"WHAT SETUP DOES"};
+    // The status pills explain themselves, so their column has no caption.
+    const wchar_t* captions[] = {L"NEEDED", L"FOUND ON THIS PC"};
     int x = card.left + 1;
-    for (int column = 0; column < 3; ++column) {
+    for (int column = 0; column < 2; ++column) {
         RECT caption{x + scale(column == 0 ? 10 : 6), card.top, x + ListView_GetColumnWidth(g_app->list, column), card.top + g_app->caption_h};
         DrawTextW(dc, captions[column], -1, &caption, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         x += ListView_GetColumnWidth(g_app->list, column);
