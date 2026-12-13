@@ -205,16 +205,19 @@ uint64_t free_bytes(const std::wstring& path) {
 
 static const wchar_t* const kMachineEnvironment = L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
 
-static bool read_registry_string(HKEY root, const wchar_t* key, const wchar_t* name, std::wstring& value, DWORD* type, REGSAM view = 0) {
+static LSTATUS read_registry_string(HKEY root, const wchar_t* key, const wchar_t* name, std::wstring& value, DWORD* type, REGSAM view = 0) {
     DWORD size = 0, found_type = 0;
     const DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | (view == KEY_WOW64_32KEY ? RRF_SUBKEY_WOW6432KEY : 0);
-    if (RegGetValueW(root, key, name, flags, &found_type, nullptr, &size) != ERROR_SUCCESS) return false;
+    LSTATUS status = RegGetValueW(root, key, name, flags, &found_type, nullptr, &size);
+    if (status != ERROR_SUCCESS) return status;
     std::wstring buffer(size / sizeof(wchar_t) + 1, L'\0');
-    if (RegGetValueW(root, key, name, flags, &found_type, buffer.data(), &size) != ERROR_SUCCESS) return false;
+    size = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
+    status = RegGetValueW(root, key, name, flags, &found_type, buffer.data(), &size);
+    if (status != ERROR_SUCCESS) return status;
     buffer.resize(wcsnlen(buffer.c_str(), buffer.size()));
     value = buffer;
     if (type) *type = found_type;
-    return true;
+    return ERROR_SUCCESS;
 }
 
 std::wstring registry_string(HKEY root, const wchar_t* key, const wchar_t* name, bool wow64_32) {
@@ -234,8 +237,8 @@ static std::wstring expand(const std::wstring& text) {
 
 std::wstring fresh_env(const wchar_t* name) {
     std::wstring value;
-    if (read_registry_string(HKEY_CURRENT_USER, L"Environment", name, value, nullptr) && !value.empty()) return expand(value);
-    if (read_registry_string(HKEY_LOCAL_MACHINE, kMachineEnvironment, name, value, nullptr) && !value.empty()) return expand(value);
+    if (read_registry_string(HKEY_CURRENT_USER, L"Environment", name, value, nullptr) == ERROR_SUCCESS && !value.empty()) return expand(value);
+    if (read_registry_string(HKEY_LOCAL_MACHINE, kMachineEnvironment, name, value, nullptr) == ERROR_SUCCESS && !value.empty()) return expand(value);
     return {};
 }
 
@@ -299,7 +302,11 @@ bool add_to_path(const std::wstring& directory, bool machine, std::wstring& erro
     const wchar_t* key = machine ? kMachineEnvironment : L"Environment";
     std::wstring value;
     DWORD type = REG_EXPAND_SZ;
-    if (!read_registry_string(root, key, L"Path", value, &type)) value.clear(), type = REG_EXPAND_SZ;
+    const LSTATUS read = read_registry_string(root, key, L"Path", value, &type);
+    if (read != ERROR_SUCCESS && read != ERROR_FILE_NOT_FOUND) {
+        error = std::wstring(L"could not read ") + (machine ? L"the system PATH: " : L"your PATH: ") + windows_error(static_cast<DWORD>(read));
+        return false;
+    }
     if (path_list_contains(value, directory)) return true;
     const std::wstring updated = path_list_append(value, directory);
     if (updated.size() > 32000) {

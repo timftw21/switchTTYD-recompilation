@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 
 namespace setup {
 
@@ -235,9 +236,12 @@ static Check check_llvm(const std::wstring& path) {
         check.download = pin.download_size;
         check.disk = pin.disk_size;
     };
+    auto complete = [](const std::wstring& dir) {
+        return file_exists(join(dir, L"lld-link.exe")) && file_exists(join(dir, L"LLVM-C.dll"));
+    };
     if (!path_version.empty() && compare_versions(path_version, kMinLlvm) >= 0) {
         const std::wstring dir = parent_path(on_path);
-        if (!file_exists(join(dir, L"lld-link.exe")) || !file_exists(join(dir, L"LLVM-C.dll"))) {
+        if (!complete(dir)) {
             install(State::Incomplete, version_text(path_version) + L" in " + dir + L", without LLD or LLVM-C");
             return check;
         }
@@ -245,6 +249,10 @@ static Check check_llvm(const std::wstring& path) {
         return check;
     }
     if (!installed_version.empty() && compare_versions(installed_version, kMinLlvm) >= 0) {
+        if (!complete(llvm_bin())) {
+            install(State::Incomplete, version_text(installed_version) + L" in " + llvm_bin() + L", without LLD or LLVM-C");
+            return check;
+        }
         if (on_path.empty()) {
             check.state = State::Incomplete;
             check.found = version_text(installed_version) + L", not on PATH";
@@ -370,7 +378,7 @@ __attribute__((target("xsave"))) static unsigned long long xcr0() { return _xget
 
 static Check check_processor() {
     Check check{L"cpu", L"Processor"};
-    check.detail = L"The game is compiled for x86-64-v3: AVX2, FMA, BMI1/2, F16C, LZCNT and MOVBE (Intel Haswell, AMD Zen and later).";
+    check.detail = L"The game is compiled for x86-64-v3: AVX2, FMA, BMI1/2, F16C, LZCNT and MOVBE (Intel Haswell, AMD Zen and later). Installation also requires AES-NI.";
     int regs[4] = {};
     char brand[49] = {};
     __cpuid(regs, static_cast<int>(0x80000000));
@@ -395,6 +403,7 @@ static Check check_processor() {
     std::vector<const wchar_t*> missing;
     const bool osxsave = ecx1 & (1u << 27);
     const bool avx_state = osxsave && (xcr0() & 6) == 6;
+    if (!(ecx1 & (1u << 25))) missing.push_back(L"AES-NI");
     if (!(ecx1 & (1u << 28)) || !avx_state) missing.push_back(L"AVX");
     if (!(ebx7 & (1u << 5)) || !avx_state) missing.push_back(L"AVX2");
     if (!(ecx1 & (1u << 12))) missing.push_back(L"FMA");
@@ -422,12 +431,13 @@ static Check check_graphics() {
     check.detail = L"The game draws with Vulkan 1.3 and shader objects (VK_EXT_shader_object). A current driver from your graphics card's maker has both.";
     check.state = State::Problem;
     check.action = L"Update the graphics driver";
-    const HMODULE loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> loader(
+        LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), FreeLibrary);
     if (!loader) {
         check.found = L"No Vulkan driver";
         return check;
     }
-    const auto get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(reinterpret_cast<void*>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
+    const auto get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(reinterpret_cast<void*>(GetProcAddress(loader.get(), "vkGetInstanceProcAddr")));
     const auto create_instance = get_instance_proc ? reinterpret_cast<PFN_vkCreateInstance>(get_instance_proc(nullptr, "vkCreateInstance")) : nullptr;
     VkInstance instance = nullptr;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -444,18 +454,30 @@ static Check check_graphics() {
     const auto extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(get_instance_proc(instance, "vkEnumerateDeviceExtensionProperties"));
     const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get_instance_proc(instance, "vkDestroyInstance"));
     uint32_t count = 0;
-    enumerate_devices(instance, &count, nullptr);
-    std::vector<VkPhysicalDevice> devices(count);
-    enumerate_devices(instance, &count, devices.data());
+    const bool counted = enumerate_devices(instance, &count, nullptr) == VK_SUCCESS;
+    std::vector<VkPhysicalDevice> devices(counted ? count : 0);
+    if (!counted || (count && enumerate_devices(instance, &count, devices.data()) != VK_SUCCESS)) {
+        destroy(instance, nullptr);
+        check.found = L"Could not list Vulkan graphics cards";
+        return check;
+    }
+    devices.resize(count);
     int best_score = -1;
     std::wstring best, fallback;
     for (VkPhysicalDevice device : devices) {
         VkPhysicalDeviceProperties props{};
         properties(device, &props);
         uint32_t extension_count = 0;
-        extensions(device, nullptr, &extension_count, nullptr);
+        if (extensions(device, nullptr, &extension_count, nullptr) != VK_SUCCESS) {
+            fallback = L"Could not list Vulkan device extensions";
+            continue;
+        }
         std::vector<VkExtensionProperties> list(extension_count);
-        extensions(device, nullptr, &extension_count, list.data());
+        if (extension_count && extensions(device, nullptr, &extension_count, list.data()) != VK_SUCCESS) {
+            fallback = L"Could not list Vulkan device extensions";
+            continue;
+        }
+        list.resize(extension_count);
         const bool shader_object = std::any_of(list.begin(), list.end(), [](const VkExtensionProperties& e) { return strcmp(e.extensionName, "VK_EXT_shader_object") == 0; });
         const bool api13 = props.apiVersion >= VK_API_VERSION_1_3;
         const std::wstring text = wide(props.deviceName) + L" (Vulkan " + std::to_wstring(VK_API_VERSION_MAJOR(props.apiVersion)) + L"." +
@@ -715,15 +737,17 @@ bool run_steps(const std::vector<Step>& steps, StatusFile& status) {
 bool read_job(const std::wstring& path, std::wstring& status_path, std::vector<Step>& steps) {
     std::ifstream in(path, std::ios::binary);
     std::string line;
-    if (!std::getline(in, line) || line.rfind("paper-mache-setup 1", 0) != 0) return false;
+    if (!std::getline(in, line) || line != "paper-mache-setup 1") return false;
     while (std::getline(in, line)) {
+        if (in.eof()) return false;  // an incomplete last line
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const std::wstring text = wide(line);
         if (text.rfind(L"status ", 0) == 0) {
+            if (!status_path.empty() || text.size() == 7) return false;
             status_path = text.substr(7);
             continue;
         }
-        if (text.rfind(L"step ", 0) != 0) continue;
+        if (text.rfind(L"step ", 0) != 0) return false;
         Step step;
         const size_t verb_end = text.find(L' ', 5);
         if (verb_end == std::wstring::npos) return false;
@@ -731,9 +755,10 @@ bool read_job(const std::wstring& path, std::wstring& status_path, std::vector<S
         const size_t key_end = text.find(L' ', verb_end + 1);
         step.key = text.substr(verb_end + 1, key_end == std::wstring::npos ? std::wstring::npos : key_end - verb_end - 1);
         if (key_end != std::wstring::npos) step.file = text.substr(key_end + 1);
+        if (step.verb != L"install" || !find_pin(step.key) || step.file.empty()) return false;
         steps.push_back(step);
     }
-    return !status_path.empty();
+    return in.eof() && !in.bad() && !status_path.empty() && !steps.empty();
 }
 
 }  // namespace
@@ -855,7 +880,10 @@ void read_status(const std::wstring& path, uint64_t& offset, std::string& pendin
     if (file == INVALID_HANDLE_VALUE) return;
     LARGE_INTEGER at{};
     at.QuadPart = static_cast<LONGLONG>(offset);
-    SetFilePointerEx(file, at, nullptr, FILE_BEGIN);
+    if (!SetFilePointerEx(file, at, nullptr, FILE_BEGIN)) {
+        CloseHandle(file);
+        return;
+    }
     char buffer[4096];
     DWORD got = 0;
     while (ReadFile(file, buffer, sizeof buffer, &got, nullptr) && got) {
@@ -896,13 +924,18 @@ std::wstring write_job(const std::vector<Step>& steps, const std::wstring& statu
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out << "paper-mache-setup 1\n" << "status " << utf8(status_path) << "\n";
     for (const Step& step : steps) out << "step " << utf8(step.verb) << " " << utf8(step.key) << (step.file.empty() ? "" : " " + utf8(step.file)) << "\n";
+    out.close();
     return out ? path : L"";
 }
 
 bool run_elevated(const std::vector<Step>& steps, Logger& log, const Events& events, WorkerResult& result) {
     // Always a separate helper: when Setup already runs as administrator, "runas" starts it without a prompt.
     const std::wstring status_path = join(setup_folder(), L"job-status.txt");
-    DeleteFileW(status_path.c_str());
+    if (!DeleteFileW(status_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        log(L"Could not clear the previous installer status.");
+        result.ok = false;
+        return false;
+    }
     const std::wstring job = write_job(steps, status_path);
     if (job.empty()) {
         log(L"Could not write " + join(setup_folder(), L"job.txt") + L".");
@@ -931,16 +964,27 @@ bool run_elevated(const std::vector<Step>& steps, Logger& log, const Events& eve
     std::string pending;
     for (;;) {
         read_status(status_path, offset, pending, log, result);
-        if (WaitForSingleObject(info.hProcess, 250) == WAIT_OBJECT_0) break;
+        const DWORD wait = WaitForSingleObject(info.hProcess, 250);
+        if (wait == WAIT_OBJECT_0) break;
+        if (wait != WAIT_TIMEOUT) {
+            CloseHandle(info.hProcess);
+            log(L"Lost contact with the installer helper. Check installation status before trying again.");
+            result.ok = false;
+            return true;
+        }
     }
     read_status(status_path, offset, pending, log, result);
     DWORD code = 0;
-    GetExitCodeProcess(info.hProcess, &code);
+    if (!GetExitCodeProcess(info.hProcess, &code)) code = 1;
     CloseHandle(info.hProcess);
     if (code == 3) {
         log(L"The installer helper could not read its job.");
         result.ok = false;
     } else if (code != 0) {
+        result.ok = false;
+    } else if (result.done.size() != steps.size() ||
+               !std::equal(steps.begin(), steps.end(), result.done.begin(), [](const Step& step, const auto& key) { return step.key == key; })) {
+        log(L"The installer helper did not confirm all requested steps.");
         result.ok = false;
     }
     return true;
@@ -997,7 +1041,10 @@ bool get_source(const std::wstring& dir, Logger& log, const Events& events) {
         return false;
     }
     const std::wstring game = join(dir, kGameFolder);
-    create_directories(join(game, L"Keys"));
+    if (!create_directories(join(game, L"Keys"))) {
+        log(L"Could not create the Keys folder in " + game + L".");
+        return false;
+    }
     log(L"The source code is in " + dir + L".");
     return true;
 }

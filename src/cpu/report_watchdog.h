@@ -40,6 +40,7 @@ void prepare_signal_reporter();
 #endif
 
 // The tests (`ttyd-tool selftest`): children of this executable that stop in ways that break a report, and the parent that checks that each one still ends with a report.
+int run_report_test_child(const char* test, const char* mode, const fs::path& argument, const fs::path& stderr_file);
 [[noreturn]] void stop_test_child(std::string_view mode, const fs::path& directory);
 void stop_recovery_selftest(const fs::path& directory, const std::function<void(std::string_view, bool)>& check);
 

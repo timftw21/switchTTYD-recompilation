@@ -1,4 +1,4 @@
-// The PNG writer thread (vk_png.h) and the stb implementations.
+// The PNG writer thread, the stb_image reader and the shader pack's deflate encoder.
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STB_IMAGE_IMPLEMENTATION
@@ -20,6 +20,7 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <mutex>
@@ -44,14 +45,16 @@ bool g_busy = false;
 std::thread g_writer;
 bool g_started = false;
 
-std::mutex g_encoder_lock;  // stb_image_write's compression level is a global: one encode at a time sets and uses it
-
 bool write_file(const fs::path& path, u32 width, u32 height, const std::vector<u8>& rgb) {
-    std::error_code ignored;
-    fs::create_directories(path.parent_path(), ignored);
-    std::lock_guard encoder(g_encoder_lock);
-    stbi_write_png_compression_level = 8;
-    return stbi_write_png(display(path).c_str(), static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), static_cast<int>(width) * 3) != 0;
+    if (u64{width} * 3 >= UINT32_MAX || u64{width} * 3 * height != rgb.size()) return false;
+    try {
+        vk_png_write_rows(path, width, height, 3, 8, [&](u32 y, std::span<u8> row) {
+            std::memcpy(row.data(), rgb.data() + size_t{y} * row.size(), row.size());
+        });
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 void writer_loop() {

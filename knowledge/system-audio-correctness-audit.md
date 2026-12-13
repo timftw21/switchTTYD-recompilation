@@ -334,6 +334,6 @@ The floating-point parser accepts non-finite values. Subsequent range comparison
 
 ## Remaining reference questions
 
-The wait-count broadcast in `signal_to_address` subtracts two when waiters are present. Mesosphère 1.4.1 subtracts one on that branch. This comparison establishes a reference discrepancy. The retail kernel word transition has not been independently measured, so the discrepancy is outside the 39 findings. [Local address arbiter](../src/system/sync.cpp) · [Mesosphère 1.4.1 address arbiter](https://github.com/Atmosphere-NX/Atmosphere/blob/1.4.1/libraries/libmesosphere/source/kern_k_address_arbiter.cpp)
+The [SignalToAddress follow-up](source-correctness-audit.md#signaltoaddress-follow-up) corrected the type-2 broadcast decrement from two to one after tracing the reference implementations' history. This later correction is separate from the original 39 findings. A direct stock-console measurement remains unavailable.
 
 The project already documents same-thread Windows fibers, Linux fiber support still pending, and the guest player’s codec selection. The package and boot measurements above establish which paths were exercised. [Project requirements](../DESIGN.txt) · [Package and movie findings](README.md) · [Intentional native bindings](platform-bindings.tsv)

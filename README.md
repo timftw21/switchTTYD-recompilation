@@ -18,6 +18,18 @@ Paper Mache is an unofficial native version of the Nintendo Switch game *Paper M
 
 **Early development.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
+**[Download Paper Mache Setup 0.2.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.2.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
+
+## What's new in 0.2.0
+
+- Setup checks that each selected tool finished installing and leaves your Windows `PATH` alone if it cannot read the existing value.
+- Paper Mache retries failed settings saves. If the final save fails, it cancels the requested restart.
+- The renderer spreads work across two dimensions so large textures fit Vulkan's limits. Resizing the window also preserves display changes made during the resize.
+- Command-line options and diagnostic output now support Windows paths containing Japanese and other non-ASCII characters.
+- The diagnostic tools flag missing captures, image comparison files that could not be saved and Vulkan validation errors.
+
+The [correctness audit](knowledge/source-correctness-audit.md) lists the source changes, the checks that passed and the remaining limits. The game still requires update **1.0.1**.
+
 ## AI disclosure
 
 OpenAI Codex and Anthropic Claude have assisted with development and research. Changes are checked using native diagnostics, CPU checks against the Unicorn reference emulator, scripted gameplay, and frame and performance captures. Those checks establish specific results, rather than complete game compatibility.
@@ -118,7 +130,11 @@ Install.cmd does the following:
 
 The compile is the longest step. Your NSPs and keys are never modified. If something is wrong, Install.cmd stops and says what, for example a damaged file or a missing key. A later graphics driver update rebuilds the prepared shaders the next time the game starts.
 
-To update, close the game, pull the new source and run `.\Install.cmd` again. Paper Mache Setup can pull it for you: leave your source folder in its box and choose **Update**. Your saves and settings in the `data\user` folder are kept.
+### Updating an existing installation
+
+1. Close the game and back up `data\user`, which holds your saves and settings.
+2. Run [Paper Mache Setup](https://github.com/timftw21/switchTTYD-recompilation/releases/latest), select your existing source folder and choose **Update**. If you manage the source yourself, run `git pull --ff-only` in that folder.
+3. Run `.\Install.cmd` again to rebuild the game, then start it with `.\Play.cmd`. The rebuild keeps your saves and settings.
 
 ## Game settings
 

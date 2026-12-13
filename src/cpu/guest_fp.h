@@ -25,6 +25,10 @@ G_INLINE u64 fb(f64 x) { return __builtin_bit_cast(u64, x); }
 G_INLINE f32 fv(u32 x) { return __builtin_bit_cast(f32, x); }
 G_INLINE f64 fv(u64 x) { return __builtin_bit_cast(f64, x); }
 
+// Keep expressions passed to fv in u64, which is unsigned long on Linux.
+inline constexpr u64 kF64Sign = 0x8000000000000000ull;
+inline constexpr u64 kF64Exponent = 0x7FF0000000000000ull;
+
 // A scalar register write: lane 0 holds the value and the rest of the 128 bits are zero.
 G_INLINE V128 mk8(u8 x) { return V128{x, 0}; }
 G_INLINE V128 mk16(u16 x) { return V128{x, 0}; }
@@ -143,12 +147,12 @@ G_INLINE F fmuladd(Context& c, F op1, F op2, F addend) {
 template <class F>
 G_INLINE F fneg(F a) {
     if constexpr (sizeof(F) == 4) return fv(fb(a) ^ 0x80000000u);
-    else return fv(fb(a) ^ 0x8000000000000000ull);
+    else return fv(fb(a) ^ kF64Sign);
 }
 template <class F>
 G_INLINE F fabsv(F a) {
     if constexpr (sizeof(F) == 4) return fv(fb(a) & 0x7FFFFFFFu);
-    else return fv(fb(a) & 0x7FFFFFFFFFFFFFFFull);
+    else return fv(fb(a) & ~kF64Sign);
 }
 
 template <class F>
@@ -165,7 +169,7 @@ G_INLINE F flush_input(Context& c, F a) {
         if constexpr (sizeof(F) == 4) {
             if ((fb(a) & 0x7F800000u) == 0) return fv(fb(a) & 0x80000000u);
         } else {
-            if ((fb(a) & 0x7FF0000000000000ull) == 0) return fv(fb(a) & 0x8000000000000000ull);
+            if ((fb(a) & kF64Exponent) == 0) return fv(fb(a) & kF64Sign);
         }
     }
     return a;
@@ -272,7 +276,7 @@ G_INLINE F pow2(int n) {
 G_INLINE f64 scale_pow2(f64 x, u32 n) {
     const u64 bits = fb(x);
     const u32 exponent = static_cast<u32>(bits >> 52) & 0x7FF;
-    if (exponent != 0 && exponent + n >= 0x7FF) return fv((bits & 0x8000000000000000ull) | 0x7FF0000000000000ull);
+    if (exponent != 0 && exponent + n >= 0x7FF) return fv((bits & kF64Sign) | kF64Exponent);
     return x * pow2<f64>(static_cast<int>(n));
 }
 

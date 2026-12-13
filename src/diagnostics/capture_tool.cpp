@@ -24,7 +24,7 @@ fs::path newest_bundle(const fs::path& root, const std::string& prefix, const ch
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(root, ec)) {
         if (!entry.is_directory()) continue;
-        const std::string name = entry.path().filename().string();
+        const std::string name = display(entry.path().filename());
         if (!name.starts_with(prefix) || !fs::is_regular_file(entry.path() / file)) continue;
         const auto t = fs::last_write_time(entry.path() / file, ec);
         if (best.empty() || t > best_time) {
@@ -35,10 +35,24 @@ fs::path newest_bundle(const fs::path& root, const std::string& prefix, const ch
     return best;
 }
 
+bool whole(double n) { return n >= 0 && n < 0x1p64 && n == std::floor(n); }
+
 bool load_json(const fs::path& path, JsonValue& out, std::string& error) {
     try {
         const std::vector<u8> bytes = read_file(path);
-        return json_parse(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), out, error);
+        if (!json_parse(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), out, error)) return false;
+        if (path.filename() == "perf.json") {
+            const double frames = out.number_or("frames", 0);
+            if (out.string_or("format") != "ttyd perf capture 1" || !whole(frames) || frames == 0 || !whole(out.number_or("first_present", -1))) {
+                error = "invalid performance capture";
+                return false;
+            }
+        } else if (out.string_or("format") != "ttyd frame capture 1" || !whole(out.number_or("present", -1)) ||
+                   !out.find("commands") || !out.find("commands")->is_array() || !out.find("images") || !out.find("images")->is_array()) {
+            error = "invalid frame capture";
+            return false;
+        }
+        return true;
     } catch (const std::exception& e) {
         error = e.what();
         return false;
@@ -91,7 +105,7 @@ struct Image {
     std::string name;
     u64 texture = 0;
     u32 level = 0, width = 0, height = 0, bpt = 0, vk_format = 0;
-    std::string raw_png, owner_png;
+    fs::path raw_png, owner_png;
     u32 first_writer = 0;
     bool presented = false;
     // loaded on demand
@@ -103,12 +117,20 @@ bool load_image(Image& img) {
     if (img.loaded || img.load_failed) return img.loaded;
     u32 w = 0, h = 0, ch = 0;
     std::vector<u8> owner, raw;
-    if (img.owner_png.empty() || !vk_png_read_channels(img.owner_png, w, h, ch, owner) || ch != 2 || w != img.width) {
+    if (img.owner_png.empty() || !vk_png_read_channels(img.owner_png, w, h, ch, owner) || ch != 2 || w != img.width || h != img.height) {
         img.load_failed = true;
         return false;
     }
+    if (!img.raw_png.empty()) {
+        texel::Desc desc;
+        if (!vk_png_read_channels(img.raw_png, w, h, ch, raw) || h != img.height || u64{w} * ch != u64{img.width} * img.bpt ||
+            (texel::describe(static_cast<VkFormat>(img.vk_format), desc) && desc.bytes != img.bpt)) {
+            img.load_failed = true;
+            return false;
+        }
+    }
     img.owner = std::move(owner);
-    if (!img.raw_png.empty() && vk_png_read_channels(img.raw_png, w, h, ch, raw) && u64{w} * ch == u64{img.width} * img.bpt) img.raw = std::move(raw);
+    img.raw = std::move(raw);
     img.loaded = true;
     return true;
 }
@@ -140,10 +162,10 @@ std::string command_line(const JsonValue& c) {
     if (const JsonValue* state = member(c, "state")) {
         if (const JsonValue* stages = member(*state, "stages"); stages && stages->is_array())
             for (const JsonValue& s : stages->array) text += std::format(" {}={}", stage_tag(s.string_or("stage")), s.string_or("hash").substr(0, 12));
-        if (state->find("count")) text += std::format(" count {}", static_cast<u64>(state->number_or("count", 0)));
+        if (state->find("count")) text += std::format(" count {:.0f}", state->number_or("count", 0));
     }
     if (c.find("gpu_us")) text += std::format(", {:.1f} us", c.number_or("gpu_us", 0));
-    text += std::format(", {} texels changed", static_cast<u64>(c.number_or("texels_changed", 0)));
+    text += std::format(", {:.0f} texels changed", c.number_or("texels_changed", 0));
     return text;
 }
 
@@ -157,7 +179,7 @@ int frame_pixel(const JsonValue& cap, std::map<std::string, Image>& images, cons
         return 1;
     }
     const double pw = pic->number_or("width", presented->width), ph = pic->number_or("height", presented->height);
-    if (px < 0 || py < 0 || px >= pw || py >= ph) {
+    if (!whole(pw) || !whole(ph) || pw > UINT32_MAX || ph > UINT32_MAX || px < 0 || py < 0 || px >= pw || py >= ph) {
         result.field("ok", false).field("error", std::format("the pixel {},{} is outside the {}x{} picture", px, py, pw, ph));
         return 1;
     }
@@ -171,8 +193,8 @@ int frame_pixel(const JsonValue& cap, std::map<std::string, Image>& images, cons
         if (it == images.end() || !seen.insert(key).second) break;
         Image& img = it->second;
         if (!load_image(img)) {
-            end = std::format("{}: its owner map could not be read", img.name);
-            break;
+            result.end_array().field("ok", false).field("error", img.name + ": missing or inconsistent owner map or texel data");
+            return 1;
         }
         const u32 x = std::min<u32>(static_cast<u32>(u * img.width), img.width - 1), y = std::min<u32>(static_cast<u32>(v * img.height), img.height - 1);
         const u64 at = u64{y} * img.width + x;
@@ -266,8 +288,19 @@ int command_frame(const InstallPaths& paths, const CaptureToolOptions& options, 
         return 1;
     }
     std::vector<const JsonValue*> commands;
-    if (const JsonValue* list = member(cap, "commands"); list && list->is_array())
-        for (const JsonValue& c : list->array) commands.push_back(&c);
+    for (const JsonValue& c : cap.find("commands")->array) {
+        if (c.number_or("index", 0) != static_cast<double>(commands.size() + 1)) {
+            result.field("ok", false).field("error", "invalid command index");
+            return 1;
+        }
+        if (const auto* samples = member(c, "samples_textures"))
+            for (const auto& sample : samples->array)
+                if (!sample.is_number() || !whole(sample.number)) {
+                    result.field("ok", false).field("error", "invalid sampled texture ID");
+                    return 1;
+                }
+        commands.push_back(&c);
+    }
     std::map<std::string, Image> images;
     if (const JsonValue* list = member(cap, "images"); list && list->is_array())
         for (const JsonValue& e : list->array) {
@@ -275,22 +308,33 @@ int command_frame(const InstallPaths& paths, const CaptureToolOptions& options, 
             Image img;
             img.json = &e;
             img.name = e.string_or("name");
-            img.texture = static_cast<u64>(e.number_or("texture", 0));
-            img.level = static_cast<u32>(e.number_or("level", 0));
-            img.width = static_cast<u32>(e.number_or("width", 0));
-            img.height = static_cast<u32>(e.number_or("height", 0)) * static_cast<u32>(std::max(1.0, e.number_or("slices", 1)));
-            img.bpt = static_cast<u32>(e.number_or("bytes_per_texel", 0));
-            img.vk_format = static_cast<u32>(e.number_or("vk_format", 0));
+            auto field = [&](const char* name, u32& dest, u32 fallback = 0) {
+                const double value = e.find(name) ? e.number_or(name, -1) : fallback;
+                if (!whole(value) || value > UINT32_MAX) return false;
+                dest = static_cast<u32>(value);
+                return true;
+            };
+            u32 slices = 0;
+            const double texture = e.number_or("texture", -1);
+            if (img.name.empty() || images.contains(img.name) || !whole(texture) || !field("level", img.level) || !field("width", img.width) ||
+                !field("height", img.height) || !field("slices", slices, 1) || !field("bytes_per_texel", img.bpt) || !field("vk_format", img.vk_format) ||
+                !img.width || !img.height || !slices || img.height > UINT32_MAX / slices || img.vk_format > INT32_MAX ||
+                !whole(e.number_or("texels_changed", 0))) {
+                result.field("ok", false).field("error", "invalid capture image metadata");
+                return 1;
+            }
+            img.texture = static_cast<u64>(texture);
+            img.height *= slices;
             // the bundle records paths from the game's working directory; the file in the bundle's images folder wins, wherever the reader runs
-            auto in_bundle = [&dir](std::string recorded) -> std::string {
-                if (recorded.empty()) return recorded;
+            auto in_bundle = [&dir](const std::string& recorded) -> fs::path {
+                if (recorded.empty()) return {};
                 const size_t slash = recorded.find_last_of("/\\");
-                const fs::path local = dir / "images" / (slash == std::string::npos ? recorded : recorded.substr(slash + 1));
+                const fs::path local = dir / "images" / utf8_path(slash == std::string::npos ? recorded : recorded.substr(slash + 1));
                 std::error_code ec;
-                return fs::exists(local, ec) ? local.string() : recorded;
+                return fs::exists(local, ec) ? local : utf8_path(recorded);
             };
             img.raw_png = in_bundle(e.string_or("raw_png"));
-            img.owner_png = e.string_or("owner_png").empty() ? std::string() : in_bundle(e.string_or("owner_raw_png"));
+            img.owner_png = in_bundle(e.string_or("owner_raw_png"));
             img.presented = e.bool_or("presented", false);
             images[img.name] = std::move(img);
         }
@@ -322,7 +366,7 @@ int command_frame(const InstallPaths& paths, const CaptureToolOptions& options, 
         result.key("problem_counts").begin_object();
         for (const auto& [k, n] : by_kind) result.field(k, n);
         result.end_object().key("problems").begin_array();
-        for (size_t i = 0; i < problems->array.size() && i < 30; ++i) result.value(std::format("[{}] {}", static_cast<int>(problems->array[i].number_or("severity", 3)), problems->array[i].string_or("text")));
+        for (size_t i = 0; i < problems->array.size() && i < 30; ++i) result.value(std::format("[{:.0f}] {}", problems->array[i].number_or("severity", 3), problems->array[i].string_or("text")));
         result.end_array();
     }
     if (const JsonValue* probe = member(cap, "probe")) {

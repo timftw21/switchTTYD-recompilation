@@ -874,21 +874,22 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         const fs::path root = fs::temp_directory_path() / "ttyd-settings-selftest";
         fs::remove_all(root, ec);
         const fs::path file = root / "user" / "settings.json";
+        const fs::path temporary = fs::path(file) += ".tmp";
         Settings s = defaults;
         s.audio.volume = 0.5f;
         s.display.fullscreen = true;
         Settings loaded;
         notes.clear();
         check("settings: a missing file is the defaults, with no note", settings_load(file, kAll, loaded, notes) && loaded == defaults && notes.empty());
-        check("settings: a save makes the folder, writes the file and leaves no temporary file", settings_save(file, s) && fs::is_regular_file(file) && !fs::exists(fs::path(file.string() + ".tmp")));
+        check("settings: a save makes the folder, writes the file and leaves no temporary file", settings_save(file, s) && fs::is_regular_file(file) && !fs::exists(temporary));
         notes.clear();
         check("settings: the saved file loads back as it was", settings_load(file, kAll, loaded, notes) && loaded == s && notes.empty());
         // a stop in the middle of a save leaves a half-written temporary file: the settings are still the old ones, and the next save replaces the leftover
-        put_text(fs::path(file.string() + ".tmp"), "{\"audio\":{\"volume\":0.1");
+        put_text(temporary, "{\"audio\":{\"volume\":0.1");
         notes.clear();
         check("settings: a stale half-written temporary file does not touch the settings", settings_load(file, kAll, loaded, notes) && loaded == s && notes.empty());
         s.audio.volume = 0.75f;
-        check("settings: the next save replaces the leftover and the new settings load", settings_save(file, s) && !fs::exists(fs::path(file.string() + ".tmp")) && settings_load(file, kAll, loaded, notes) && loaded == s);
+        check("settings: the next save replaces the leftover and the new settings load", settings_save(file, s) && !fs::exists(temporary) && settings_load(file, kAll, loaded, notes) && loaded == s);
         // a file that is not JSON: the defaults and a note, and the file stays as it was until something is saved
         put_text(file, "garbage");
         notes.clear();

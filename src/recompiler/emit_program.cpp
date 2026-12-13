@@ -61,7 +61,7 @@ u64 emit::remove_stale_sources(const fs::path& dir, const std::set<std::string>&
     std::string prefix(marker.size(), '\0');
     u64 removed = 0;
     for (const auto& entry : fs::directory_iterator(dir)) {
-        if (entry.path().extension() != ".cpp" || produced.contains(entry.path().filename().string()) ||
+        if (entry.path().extension() != ".cpp" || produced.contains(display(entry.path().filename())) ||
             entry.is_symlink() || !entry.is_regular_file()) continue;
         std::ifstream file(entry.path(), std::ios::binary);
         if (!file.read(prefix.data(), static_cast<std::streamsize>(prefix.size())) || prefix != marker) continue;

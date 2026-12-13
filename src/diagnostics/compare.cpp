@@ -100,7 +100,7 @@ Img gaussian_blur(const Img& src, double sigma) {
     const int radius = std::max(1, static_cast<int>(std::ceil(3 * sigma)));
     std::vector<float> kernel(2 * radius + 1);
     float total = 0;
-    for (int i = -radius; i <= radius; ++i) total += kernel[i + radius] = std::exp(static_cast<float>(-(i * i) / (2 * sigma * sigma)));
+    for (int i = -radius; i <= radius; ++i) total += kernel[i + radius] = std::exp(static_cast<float>(-static_cast<double>(i) * i / (2 * sigma * sigma)));
     for (float& k : kernel) k /= total;
     Img mid = make_image(src.width, src.height), out = make_image(src.width, src.height);
     for (u32 y = 0; y < src.height; ++y)
@@ -205,7 +205,13 @@ CompareResult compare_images(const CompareImage& reference_in, const CompareImag
     res.height = h;
 
     // what is ignored: masks, then the border band
-    const u32 band = options.max_shift + static_cast<u32>(std::ceil(3 * options.blur)) + 1;
+    const double margin = options.max_shift + std::ceil(3 * options.blur) + 1;
+    if (2 * margin >= std::min(w, h)) {
+        res.masked_share = 1;
+        res.notes.push_back("the border band covers the entire image");
+        return res;
+    }
+    const u32 band = static_cast<u32>(margin);
     std::vector<u8> ignore(size_t{w} * h, 0);
     for (u32 y = 0; y < h; ++y)
         for (u32 x = 0; x < w; ++x) {
@@ -390,20 +396,43 @@ std::string sanitize(const std::string& id) {
 
 // An entry's tolerance overrides and masks into options.
 bool apply_entry(const JsonValue& entry, CompareOptions& options, std::string& error) {
-    if (const JsonValue* t = entry.find("tolerance"); t && t->is_object()) {
+    if (const auto* p = entry.find("present"); p && (!p->is_number() || p->number < 1 || p->number > UINT32_MAX || p->number != std::floor(p->number))) {
+        error = "present must be a positive frame number";
+        return false;
+    }
+    if (const JsonValue* t = entry.find("tolerance")) {
+        if (!t->is_object()) {
+            error = "tolerance must be an object";
+            return false;
+        }
+        for (const char* key : {"mean_error", "bad_pixel_share", "psnr_min", "threshold", "blur", "max_shift"}) {
+            if (const auto* v = t->find(key); v && (!v->is_number() || !std::isfinite(v->number) || v->number < 0)) {
+                error = std::format("tolerance.{} must be a nonnegative number", key);
+                return false;
+            }
+        }
         options.tolerance_mean = t->number_or("mean_error", options.tolerance_mean);
         options.tolerance_bad = t->number_or("bad_pixel_share", options.tolerance_bad);
         options.tolerance_psnr = t->number_or("psnr_min", options.tolerance_psnr);
         options.threshold = t->number_or("threshold", options.threshold);
         options.blur = t->number_or("blur", options.blur);
-        options.max_shift = static_cast<u32>(std::max(0.0, t->number_or("max_shift", options.max_shift)));
+        const double shift = t->number_or("max_shift", options.max_shift);
+        if (shift > 8 || shift != std::floor(shift) || options.tolerance_bad > 1) {
+            error = "max_shift must be an integer from 0 to 8 and bad_pixel_share a fraction from 0 to 1";
+            return false;
+        }
+        options.max_shift = static_cast<u32>(shift);
         options.range = t->string_or("range", options.range);
-        if (options.range != "auto" && options.range != "full" && options.range != "limited") {
+        if ((t->find("range") && !t->find("range")->is_string()) || (options.range != "auto" && options.range != "full" && options.range != "limited")) {
             error = "tolerance.range is auto, full or limited";
             return false;
         }
     }
-    if (const JsonValue* m = entry.find("masks"); m && m->is_array()) {
+    if (const JsonValue* m = entry.find("masks")) {
+        if (!m->is_array()) {
+            error = "masks must be an array of rectangles";
+            return false;
+        }
         for (const JsonValue& rect : m->array) {
             if (!rect.is_array() || rect.array.size() != 4) {
                 error = "a mask is [x0, y0, x1, y1] as fractions of the frame";
@@ -416,6 +445,10 @@ bool apply_entry(const JsonValue& entry, CompareOptions& options, std::string& e
                     return false;
                 }
                 a[i] = rect.array[i].number;
+            }
+            if (a[0] > a[2] || a[1] > a[3]) {
+                error = "mask coordinates are reversed";
+                return false;
             }
             options.mask_rects.push_back(a);
         }
@@ -499,11 +532,16 @@ int run_catalogue(const InstallPaths& paths, const CompareCommand& command, Json
             continue;
         }
         const CompareResult r = compare_images(ref, cand, options, true);
+        const fs::path heat = paths.local / "reports" / "compare" / (sanitize(id) + ".png");
+        if (!r.heat_rgb.empty() && !vk_png_write(heat, r.width, r.height, r.heat_rgb)) {
+            ++invalid;
+            result.field("status", "invalid").field("error", "could not write " + display(heat)).end_object();
+            continue;
+        }
         ++compared;
         (r.pass ? passed : failed) += 1;
-        const fs::path heat = paths.local / "reports" / "compare" / (sanitize(id) + ".png");
-        if (!r.heat_rgb.empty()) vk_png_write(heat, r.width, r.height, r.heat_rgb);
-        result.field("status", r.pass ? "pass" : "fail").field("candidate", display(candidate_path)).field("heat_map", display(heat));
+        result.field("status", r.pass ? "pass" : "fail").field("candidate", display(candidate_path));
+        if (!r.heat_rgb.empty()) result.field("heat_map", display(heat));
         write_result(result, r, options);
         result.end_object();
     }
@@ -543,11 +581,15 @@ int command_compare(const InstallPaths& paths, const CompareCommand& command, Js
     }
     const CompareResult r = compare_images(reference, candidate, options, true);
     fs::path heat = command.heatmap;
-    if (heat.empty()) heat = paths.local / "reports" / "compare" / (sanitize(command.candidate.stem().string()) + ".png");
-    std::error_code ignored;
-    fs::create_directories(heat.parent_path(), ignored);
-    if (!r.heat_rgb.empty()) vk_png_write(heat, r.width, r.height, r.heat_rgb);
-    result.field("reference", display(command.reference)).field("candidate", display(command.candidate)).field("heat_map", display(heat));
+    if (heat.empty()) heat = paths.local / "reports" / "compare" / (sanitize(display(command.candidate.stem())) + ".png");
+    result.field("reference", display(command.reference)).field("candidate", display(command.candidate));
+    if (!r.heat_rgb.empty()) {
+        if (!vk_png_write(heat, r.width, r.height, r.heat_rgb)) {
+            result.field("ok", false).field("error", "could not write " + display(heat));
+            return 1;
+        }
+        result.field("heat_map", display(heat));
+    }
     write_result(result, r, options);
     result.field("ok", r.pass);
     return r.pass ? 0 : 1;

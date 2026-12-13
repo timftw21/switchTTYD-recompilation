@@ -1,4 +1,5 @@
 #include "common/file.h"
+#include <cstdlib>
 #include <limits>
 
 #ifdef _WIN32
@@ -50,6 +51,15 @@ fs::path utf8_path(std::string_view text) {
         at += length;
     }
     return fs::path(std::u8string(text.begin(), text.end()));
+}
+
+fs::path environment_path(const char* name) {
+#ifdef _WIN32
+    const wchar_t* value = _wgetenv(utf8_path(name).c_str());
+#else
+    const char* value = std::getenv(name);
+#endif
+    return value ? fs::path(value) : fs::path{};
 }
 
 static void check_file_path(const fs::path& path) {

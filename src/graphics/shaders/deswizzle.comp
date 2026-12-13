@@ -36,7 +36,7 @@ layout(push_constant) uniform Parameters {
 void main() {
     const uint slice_words = p.pitch_words * p.height;
     const uint layer_words = slice_words * p.depth;
-    const uint index = gl_GlobalInvocationID.x;
+    const uint index = gl_GlobalInvocationID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     const uint layer = gl_GlobalInvocationID.y;
     if (index >= layer_words) return;
     const uint z = index / slice_words;

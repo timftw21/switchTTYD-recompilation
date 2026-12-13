@@ -555,7 +555,7 @@ void parse_block() {
 }
 
 void main() {
-    uint block_index = gl_WorkGroupID.x;
+    uint block_index = gl_WorkGroupID.x + gl_WorkGroupID.z * p.blocks_across;
     uint layer = gl_WorkGroupID.y;
     if (gl_LocalInvocationIndex == 0u) {
         g_block = p.blocks.data[layer * p.layer_blocks + block_index];
@@ -563,7 +563,7 @@ void main() {
     }
     memoryBarrierShared();
     barrier();
-    uint bx = block_index % p.blocks_across, by = block_index / p.blocks_across;
+    uint bx = gl_WorkGroupID.x, by = gl_WorkGroupID.z;
     uint texels = p.block_width * p.block_height;
     uint ds = (1024u + p.block_width / 2u) / (p.block_width - 1u), dt = (1024u + p.block_height / 2u) / (p.block_height - 1u);
     bool small_block = texels < 31u;

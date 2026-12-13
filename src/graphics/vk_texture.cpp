@@ -638,11 +638,16 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         push.gobs_tall = g.gobs_tall;
         push.gobs_deep = g.gobs_deep;
         push.source_layer_words = static_cast<u32>(img.layout.layer_stride / 4);
-        push.destination_layer_words = g.pitch_words * g.height_blocks * g.depth;
+        const u64 layer_words = u64{g.pitch_words} * g.height_blocks * g.depth;
+        if (!layer_words || layer_words > UINT32_MAX / img.layout.layers) texture_stop(t, "texture exceeds the deswizzle shader's address range");
+        push.destination_layer_words = static_cast<u32>(layer_words);
         vkCmdPushConstants(cb, g_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
         const u32 per_layer = push.destination_layer_words;
-        vkCmdDispatch(cb, (per_layer + 63) / 64, img.layout.layers, 1);
+        // A power-of-two row below Vulkan's guaranteed 65535 keeps the last padded index within 32 bits.
+        const u32 groups = 1 + (per_layer - 1) / 64;
+        const u32 columns = std::min(groups, 32768u);
+        vkCmdDispatch(cb, columns, img.layout.layers, (groups + columns - 1) / columns);
         VkBufferImageCopy2 region{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
         region.bufferOffset = g.staging_offset;
         region.bufferRowLength = g.pitch_words * 4 / bytes * block_width;
@@ -684,7 +689,7 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
             vkCmdPushConstants(cb, g_astc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
             vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
             const u32 slices = img.layout.layers * g.depth;
-            vkCmdDispatch(cb, push.layer_blocks, slices, 1);
+            vkCmdDispatch(cb, push.blocks_across, slices, push.blocks_down);
             blocks_decoded += u64{push.layer_blocks} * slices;
             VkBufferImageCopy2 region{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
             region.bufferOffset = texel_offsets[level];

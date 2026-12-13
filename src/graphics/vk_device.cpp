@@ -85,7 +85,6 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBit
     VkValidationRecord record;
     record.id = id;
     record.severity = error ? "error" : warning ? "warning" : "info";
-    record.count = 1;
     record.first_present = record.last_present = vk_diag_present_now();
     record.first_command = vk_diag_commands_noted();
     record.first_command_text = vk_diag_describe_command(record.first_command);
@@ -105,6 +104,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBit
         std::vector<std::string>& list = error ? g_validation.first_errors : g_validation.first_warnings;
         if (list.size() < kFirstErrors) list.push_back(std::format("[{}] {}", id, record.first_message));
     }
+    record.count = g_validation.ids.at(key);  // include repeats received while formatting the first message
     g_record_index[key] = g_validation.records.size();
     if (g_validation.records.size() <= 16) {  // the first message of each id also goes to the crash forensics file at once: a process that dies of the fault the layer was looking for keeps what it found
         std::string line = std::format("VALIDATION [{}] {} present {} after command #{}: {}\n", record.severity, record.id, record.first_present, record.first_command, record.first_message.substr(0, 400));
@@ -238,18 +238,23 @@ constexpr const char* kDeviceExtensions[] = {
     VK_KHR_MAINTENANCE_5_EXTENSION_NAME,      VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,            VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME,
 };
 
+std::set<std::string> device_extensions(VkPhysicalDevice physical) {
+    u32 count = 0;
+    vk_check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr), "vkEnumerateDeviceExtensionProperties");
+    std::vector<VkExtensionProperties> available(count);
+    if (count) vk_check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, available.data()), "vkEnumerateDeviceExtensionProperties");
+    std::set<std::string> names;
+    for (u32 i = 0; i < count; ++i) names.insert(available[i].extensionName);
+    return names;
+}
+
 // Checks one physical device against everything required, naming what is missing.
 Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     Requirements r;
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(physical, &properties);
     r.need(properties.apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3 on the device");
-    u32 count = 0;
-    vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr);
-    std::vector<VkExtensionProperties> available(count);
-    vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, available.data());
-    std::set<std::string> names;
-    for (const VkExtensionProperties& e : available) names.insert(e.extensionName);
+    const auto names = device_extensions(physical);
     for (const char* name : kDeviceExtensions) r.need(names.contains(name), name);
     vkGetPhysicalDeviceFeatures2(physical, &f.core);
     const VkPhysicalDeviceFeatures& c = f.core.features;
@@ -373,15 +378,14 @@ void vk_init(const NvnOptions& options) {
     if (vk_ready()) return;
     VkContext& v = g_context;
     v.validation = options.vk_validation;
-    if (v.validation && !std::getenv("VK_ADD_LAYER_PATH")) {
+    const fs::path sdk = v.validation ? environment_path("VULKAN_SDK") : fs::path{};
+    if (!sdk.empty() && environment_path("VK_ADD_LAYER_PATH").empty()) {
         // The SDK registers its layers with the loader; the path is the fallback when it does not (before the loader starts).
-        if (const char* sdk = std::getenv("VULKAN_SDK")) {
 #ifdef _WIN32
-            _putenv_s("VK_ADD_LAYER_PATH", (std::string(sdk) + "\\Bin").c_str());
+        _wputenv_s(L"VK_ADD_LAYER_PATH", (sdk / "Bin").c_str());
 #else
-            setenv("VK_ADD_LAYER_PATH", (std::string(sdk) + "/lib").c_str(), 1);
+        setenv("VK_ADD_LAYER_PATH", (sdk / "lib").c_str(), 1);
 #endif
-        }
     }
     if (volkInitialize() != VK_SUCCESS) fail("Vulkan: the Vulkan loader (vulkan-1.dll) was not found; install a GPU driver with Vulkan 1.3 support");
     if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
@@ -390,18 +394,18 @@ void vk_init(const NvnOptions& options) {
     std::vector<const char*> layers, instance_extensions;
     if (v.validation) {
         u32 count = 0;
-        vkEnumerateInstanceLayerProperties(&count, nullptr);
+        vk_check(vkEnumerateInstanceLayerProperties(&count, nullptr), "vkEnumerateInstanceLayerProperties");
         std::vector<VkLayerProperties> available(count);
-        vkEnumerateInstanceLayerProperties(&count, available.data());
+        vk_check(vkEnumerateInstanceLayerProperties(&count, available.data()), "vkEnumerateInstanceLayerProperties");
         const bool found = std::any_of(available.begin(), available.end(), [](const VkLayerProperties& l) { return std::strcmp(l.layerName, kValidationLayer) == 0; });
-        if (!found) fail("Vulkan: --vk-validation needs {} (the Vulkan SDK ships it; VULKAN_SDK is {})", kValidationLayer, std::getenv("VULKAN_SDK") ? std::getenv("VULKAN_SDK") : "not set");
+        if (!found) fail("Vulkan: --vk-validation needs {} (the Vulkan SDK ships it; VULKAN_SDK is {})", kValidationLayer, sdk.empty() ? "not set" : display(sdk));
         layers.push_back(kValidationLayer);
         instance_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         // The layer's settings go in through VK_EXT_layer_settings, which the layer itself provides: the instance extensions of the layer, not of the loader, say whether it is there.
         u32 layer_extension_count = 0;
-        vkEnumerateInstanceExtensionProperties(kValidationLayer, &layer_extension_count, nullptr);
+        vk_check(vkEnumerateInstanceExtensionProperties(kValidationLayer, &layer_extension_count, nullptr), "vkEnumerateInstanceExtensionProperties");
         std::vector<VkExtensionProperties> layer_extensions(layer_extension_count);
-        vkEnumerateInstanceExtensionProperties(kValidationLayer, &layer_extension_count, layer_extensions.data());
+        vk_check(vkEnumerateInstanceExtensionProperties(kValidationLayer, &layer_extension_count, layer_extensions.data()), "vkEnumerateInstanceExtensionProperties");
         const bool has_settings = std::any_of(layer_extensions.begin(), layer_extensions.end(), [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME) == 0; });
         if (!has_settings) fail("Vulkan: {} does not offer {}: the validation modes (--vk-validation core|sync|gpu-av) cannot be set; update the Vulkan SDK (1.3.272 or newer)", kValidationLayer, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
         instance_extensions.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
@@ -436,10 +440,11 @@ void vk_init(const NvnOptions& options) {
 
     // The discrete GPU that has everything; failing that, the first discrete one's list of what is missing (or any device's).
     u32 device_count = 0;
-    vkEnumeratePhysicalDevices(v.instance, &device_count, nullptr);
+    vk_check(vkEnumeratePhysicalDevices(v.instance, &device_count, nullptr), "vkEnumeratePhysicalDevices");
     std::vector<VkPhysicalDevice> devices(device_count);
-    vkEnumeratePhysicalDevices(v.instance, &device_count, devices.data());
-    if (devices.empty()) fail("Vulkan: no Vulkan device was found");
+    if (!device_count) fail("Vulkan: no Vulkan device was found");
+    vk_check(vkEnumeratePhysicalDevices(v.instance, &device_count, devices.data()), "vkEnumeratePhysicalDevices");
+    devices.resize(device_count);
     auto chain = std::make_unique<FeatureChain>();
     std::vector<std::pair<std::string, Requirements>> reports;
     VkPhysicalDevice chosen = VK_NULL_HANDLE;
@@ -488,21 +493,22 @@ void vk_init(const NvnOptions& options) {
     g_driver_text = driver_text(v.properties);
     g_api_version = v.properties.apiVersion;
 
-    // One queue family with graphics, compute and transfer; its first queue.
+    // Both graphics and compute imply transfer support, even without the transfer bit.
     u32 family_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(chosen, &family_count, nullptr);
     std::vector<VkQueueFamilyProperties> families(family_count);
     vkGetPhysicalDeviceQueueFamilyProperties(chosen, &family_count, families.data());
     bool family_found = false;
     for (u32 i = 0; i < family_count && !family_found; ++i) {
-        const VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+        const VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
         if ((families[i].queueFlags & need) == need) {
             v.queue_family = i;
             family_found = true;
         }
     }
-    if (!family_found) fail("Vulkan: {} has no queue family with graphics, compute and transfer", g_device_name);
-    bool memory_budget = false;
+    if (!family_found) fail("Vulkan: {} has no queue family with graphics and compute", g_device_name);
+    const auto names = device_extensions(chosen);
+    const bool memory_budget = names.contains(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     const float priorities[2] = {1.0f, 1.0f};
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = v.queue_family;
@@ -532,12 +538,6 @@ void vk_init(const NvnOptions& options) {
     VkPhysicalDeviceDiagnosticsConfigFeaturesNV diag_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV};
     VkDeviceDiagnosticsConfigCreateInfoNV diag_config{VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV};
     {
-        u32 count = 0;
-        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> available(count);
-        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, available.data());
-        std::set<std::string> names;
-        for (const VkExtensionProperties& e : available) names.insert(e.extensionName);
         const bool has_uniform = names.contains(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
         if (has_uniform) {
             VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -587,12 +587,6 @@ void vk_init(const NvnOptions& options) {
     std::vector<const char*> extensions(std::begin(kDeviceExtensions), std::end(kDeviceExtensions));
     {
         // VK_EXT_memory_budget, when the driver has it: the heap usage VMA then reports is the process's own, which is what the run's VRAM budget measures.
-        u32 count = 0;
-        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> available(count);
-        vkEnumerateDeviceExtensionProperties(chosen, nullptr, &count, available.data());
-        for (const VkExtensionProperties& e : available)
-            if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) memory_budget = true;
         if (memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
         if (v.checkpoints) extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
@@ -600,8 +594,7 @@ void vk_init(const NvnOptions& options) {
         if (v.device_fault) extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         if (v.nv_diagnostics) extensions.push_back(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
         if (options.present) {
-            const bool swapchain = std::any_of(available.begin(), available.end(), [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0; });
-            if (!swapchain) fail("Vulkan: {} has no {}: the window cannot be presented to", g_device_name, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+            if (!names.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) fail("Vulkan: {} has no {}: the window cannot be presented to", g_device_name, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
             extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
             v.present_enabled = true;
         }

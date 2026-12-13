@@ -111,6 +111,15 @@ Events console_events() {
     return events;
 }
 
+bool select_keys(const std::wstring& list, std::vector<std::wstring>& keys) {
+    if (!keys.empty()) return false;
+    keys = split_keys(list);
+    if (keys.size() != 1 + static_cast<size_t>(std::count(list.begin(), list.end(), L','))) return false;
+    for (const auto& key : keys)
+        if (!find_pin(key) || std::count(keys.begin(), keys.end(), key) != 1) return false;
+    return true;
+}
+
 int install_command(int argc, wchar_t** argv) {
     std::vector<std::wstring> only;
     std::wstring source;
@@ -118,8 +127,9 @@ int install_command(int argc, wchar_t** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::wstring_view arg = argv[i];
         if (arg == L"--yes") yes = true;
-        else if (arg == L"--only" && i + 1 < argc) only = split_keys(argv[++i]);
-        else if (arg == L"--source" && i + 1 < argc) source = argv[++i];
+        else if (arg == L"--only" && i + 1 < argc) {
+            if (!select_keys(argv[++i], only)) return usage();
+        } else if (arg == L"--source" && i + 1 < argc) source = argv[++i];
         else return usage();
     }
     const Report report = detect(source.empty() ? default_source_dir() : source);
@@ -163,8 +173,8 @@ int download_only_command(int argc, wchar_t** argv) {
     const std::wstring dir = argv[2];
     std::vector<std::wstring> keys;
     for (int i = 3; i < argc; ++i) {
-        if (std::wstring_view(argv[i]) == L"--only" && i + 1 < argc) keys = split_keys(argv[++i]);
-        else return usage();
+        if (std::wstring_view(argv[i]) != L"--only" || i + 1 == argc) return usage();
+        if (!select_keys(argv[++i], keys)) return usage();
     }
     if (keys.empty())
         for (const Pin& pin : pins()) keys.push_back(pin.key);

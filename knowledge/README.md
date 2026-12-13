@@ -9,6 +9,11 @@ with its evidence: `hints/recompiler_hints.tsv` (facts the recompiler cannot
 derive, such as trap words and data inside `.text`) and
 `platform-bindings.tsv` (native bindings that do nothing on purpose).
 
+The [December 13 source correctness audit](source-correctness-audit.md) covers all
+311 files under `src`, the fixes, package and runtime checks, and remaining uncertainties.
+The [SignalToAddress follow-up](source-correctness-audit.md#signaltoaddress-follow-up)
+documents the type-2 broadcast correction and the game's actual signal counts.
+
 The [common utility correctness audit](common-correctness-audit.md) covers all 17 files in `src/common`, with package verification and native checks on Windows and Linux.
 
 The [recompiler correctness audit](recompiler-correctness-audit.md) covers all 42

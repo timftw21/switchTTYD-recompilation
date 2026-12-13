@@ -130,6 +130,7 @@ int command_shader_check_flow(const InstallPaths& paths, const ShaderOptions& op
     // the record of flow tests that passed (a salted run, which measures cold work, neither reads nor writes it; nor does `--full` with `--only`, which would replace it by a few stages)
     const bool records_on = options.salt == 0 && !(options.full && !options.only.empty());
     const fs::path directory = paths.local / "shaders";
+    const fs::path dump = environment_path("TTYD_FLOW_DUMP");
     ShaderRecord flow_record(directory / "flow.tsv", std::format("translator {}; {}; {}", kShaderTranslatorVersion, kShaderSetLayoutTag, vk_driver_key()), options.full || !records_on);
     RecordCounts tests;  // the tests of the run: from the record, sampled again, done now
     CompileQueue compiler([&](ShaderKind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error) { return gpu.compile(spirv, shader, error); }, options.threads, 8);
@@ -214,13 +215,11 @@ int command_shader_check_flow(const InstallPaths& paths, const ShaderOptions& op
                 return;
             }
         }
-        if (const char* dump = std::getenv("TTYD_FLOW_DUMP")) {  // a debugging aid: the two modules of the stage written to a folder (local, temporary)
+        if (!dump.empty()) {  // a debugging aid: the two modules of the stage written to a folder (local, temporary)
             for (const auto& [name, module] : {std::pair<const char*, const TranslateResult*>{"structured", &test.a}, {"dispatcher", &test.b}}) {
                 if (module->spirv.empty()) continue;
-                if (FILE* f = std::fopen((std::string(dump) + "/" + blob.hash.substr(0, 12) + "-" + name + ".spv").c_str(), "wb")) {
-                    std::fwrite(module->spirv.data(), 4, module->spirv.size(), f);
-                    std::fclose(f);
-                }
+                const std::span<const u32> words(module->spirv);
+                write_file(dump / (blob.hash.substr(0, 12) + "-" + name + ".spv"), {reinterpret_cast<const u8*>(words.data()), words.size_bytes()});
             }
         }
         test.ticket_a = compiler.submit(ShaderKind::Compute, test.a.spirv);
@@ -448,7 +447,7 @@ int command_shader_check_flow(const InstallPaths& paths, const ShaderOptions& op
     }
     while (!pending.empty()) finish();
     if (records_on) flow_record.save();
-    const bool ok = t.mismatches == 0 && t.declined == 0 && t.refused == 0 && malformed == 0 && t.invalid == 0 && shape_conflicts == 0 && t.lanes_timed_out_in_one_form_only == 0;
+    const bool ok = tests.total != 0 && not_translated == 0 && t.mismatches == 0 && t.declined == 0 && t.refused == 0 && malformed == 0 && t.invalid == 0 && shape_conflicts == 0 && t.lanes_timed_out_in_one_form_only == 0;
     const double total_seconds = std::chrono::duration<double>(Clock::now() - started).count();
     result.field("mode", "check_flow").field("ok", ok).field("which", options.every_stage ? "every stage" : "one stage per control-flow shape");
     result.key("stages").begin_object().field("distinct", distinct).field("not_translated", not_translated).field("single_block", single_block).field("malformed", malformed);

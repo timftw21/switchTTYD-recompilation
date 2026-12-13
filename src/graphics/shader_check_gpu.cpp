@@ -239,10 +239,10 @@ void CheckGpu::release(VkShaderEXT shader) { vkDestroyShaderEXT(vk().device, sha
 bool CheckGpu::dispatch(VkShaderEXT shader, u32 groups, std::string& error) {
     (void)error;
     VkDevice d = vk().device;
-    vkResetCommandBuffer(command_buffer_, 0);
+    vk_check(vkResetCommandBuffer(command_buffer_, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(command_buffer_, &begin);
+    vk_check(vkBeginCommandBuffer(command_buffer_, &begin), "vkBeginCommandBuffer");
     const VkShaderStageFlagBits stage = VK_SHADER_STAGE_COMPUTE_BIT;
     vkCmdBindShadersEXT(command_buffer_, 1, &stage, &shader);
     vkCmdBindDescriptorSets(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &global_set_, 0, nullptr);
@@ -260,20 +260,20 @@ bool CheckGpu::dispatch(VkShaderEXT shader, u32 groups, std::string& error) {
     dependency.memoryBarrierCount = 1;
     dependency.pMemoryBarriers = &barrier;
     vkCmdPipelineBarrier2(command_buffer_, &dependency);
-    vkEndCommandBuffer(command_buffer_);
-    for (const Buffer* b : {&test_}) vmaFlushAllocation(vk().vma, b->allocation, 0, VK_WHOLE_SIZE);
+    vk_check(vkEndCommandBuffer(command_buffer_), "vkEndCommandBuffer");
+    vk_check(vmaFlushAllocation(vk().vma, test_.allocation, 0, VK_WHOLE_SIZE), "vmaFlushAllocation");
     for (const Buffer& b : banks_)
-        if (b.buffer) vmaFlushAllocation(vk().vma, b.allocation, 0, VK_WHOLE_SIZE);
+        if (b.buffer) vk_check(vmaFlushAllocation(vk().vma, b.allocation, 0, VK_WHOLE_SIZE), "vmaFlushAllocation");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &command_buffer_;
-    vkResetFences(d, 1, &fence_);
+    vk_check(vkResetFences(d, 1, &fence_), "vkResetFences");
     {
         std::lock_guard lock(vk().queue_lock);
         vk_check(vkQueueSubmit(vk().queue, 1, &submit, fence_), "vkQueueSubmit");
     }
-    vk_check(vkWaitForFences(d, 1, &fence_, VK_TRUE, ~u64{0}), "vkWaitForFences");
-    vmaInvalidateAllocation(vk().vma, test_.allocation, 0, VK_WHOLE_SIZE);
+    vk_check(vkWaitForFences(d, 1, &fence_, VK_TRUE, 30'000'000'000ull), "vkWaitForFences");
+    vk_check(vmaInvalidateAllocation(vk().vma, test_.allocation, 0, VK_WHOLE_SIZE), "vmaInvalidateAllocation");
     return true;
 }
 

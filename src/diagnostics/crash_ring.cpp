@@ -24,7 +24,7 @@
 #include <unistd.h>
 #endif
 
-#include "diagnostics/crash_ring.h"
+#include "cpu/report_watchdog.h"
 #include "graphics/vk_diag.h"
 
 namespace ttyd {
@@ -394,19 +394,9 @@ bool crash_ring_read(const fs::path& file, JsonWriter& json) {
 void crash_ring_selftest(const fs::path& directory, const std::function<void(std::string_view, bool)>& check) {
     std::error_code ec;
     fs::create_directories(directory, ec);
-#ifdef _WIN32
-    wchar_t exe_text[MAX_PATH * 2];
-    const fs::path exe = GetModuleFileNameW(nullptr, exe_text, MAX_PATH * 2) ? fs::path(exe_text) : fs::path();
-#else
-    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
-#endif
     auto run_child = [&](const char* mode, const fs::path& file, const fs::path& stderr_file) {
-#ifdef _WIN32
-        const std::string command = std::format("\"\"{}\" crash-test --child {} \"{}\" 2> \"{}\"\"", display(exe), mode, display(file), display(stderr_file));
-#else
-        const std::string command = std::format("\"{}\" crash-test --child {} \"{}\" 2> \"{}\"", display(exe), mode, display(file), display(stderr_file));
-#endif
-        return std::system(command.c_str());
+        fs::remove(file, ec);
+        return run_report_test_child("crash-test", mode, file, stderr_file);
     };
     auto contains = [](const CrashFile& f, std::string_view text) {
         return std::any_of(f.area_lines.begin(), f.area_lines.end(), [&](const std::string& line) { return line.find(text) != std::string::npos; });

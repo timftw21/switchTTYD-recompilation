@@ -129,7 +129,13 @@ void leave_own_console(const fs::path&) {}
 
 }  // namespace
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t** args) {
+    std::vector<std::string> argv;
+    for (int i = 0; i < argc; ++i) argv.push_back(display(args[i]));
+#else
 int main(int argc, char** argv) {
+#endif
     const fs::path root = install_root();
     InstallPaths paths{root / "Paper Mario The Thousand Year Door", {}, root / "data/local", root / "knowledge"};
     const fs::path reports = paths.local / "reports";

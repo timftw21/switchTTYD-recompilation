@@ -196,6 +196,14 @@ std::string hung_detail(const Note& n, u32 most = 16) {
     return text;
 }
 
+std::FILE* open_diagnostic(const fs::path& path) {
+#ifdef _WIN32
+    return _wfopen(path.c_str(), L"wb");
+#else
+    return std::fopen(path.c_str(), "wb");
+#endif
+}
+
 // gpu-hang.txt: the hung command and every uniform and storage buffer its stages read, word by word, as the guest's memory holds them now, and whether that memory is the GPU's
 // own (a CPU-visible pool: imported, the GPU reads these very bytes) or a device-local pool's (the GPU has its own copy). The words the game may have written since the command was
 // recorded are the only difference from what the GPU read. Then what every entry of the global texture and image arrays holds, and whether its texture is still alive: a handle
@@ -203,7 +211,7 @@ std::string hung_detail(const Note& n, u32 most = 16) {
 void write_hang_file(const Note& n, const std::string& when) {
     if (g_reports_dir.empty()) return;
     const fs::path path = g_reports_dir / "gpu-hang.txt";
-    std::FILE* f = std::fopen(display(path).c_str(), "wb");
+    std::FILE* f = open_diagnostic(path);
     if (!f) return;
     const VkDiagCommand& c = n.command;
     std::fprintf(f, "Written %s.\nThe command the GPU did not finish (GPU breadcrumbs): %s\n", when.c_str(), describe(n).c_str());
@@ -214,16 +222,18 @@ void write_hang_file(const Note& n, const std::string& when) {
         const bool shared = bytes && nvn_gpu_to_host(b.address, bytes);
         std::fprintf(f, "\n%s %s%u at 0x%llx, 0x%llx bytes%s (%s):\n", s == 0 ? (dispatch ? "compute" : "vertex") : "pixel", what, b.index, static_cast<unsigned long long>(b.address), static_cast<unsigned long long>(b.size),
                      b.size > limit ? std::format(", the first 0x{:x} shown", limit).c_str() : "", shared ? "a CPU-visible pool: the GPU reads these bytes" : "a device-local pool: the GPU reads its own copy");
-        const u32* words = bytes ? static_cast<const u32*>(nvn_gpu_memory(b.address, bytes)) : nullptr;
-        if (!words) {
+        const u8* data = bytes ? static_cast<const u8*>(nvn_gpu_memory(b.address, bytes)) : nullptr;
+        if (!data) {
             std::fprintf(f, "  (not in a live pool)\n");
             return;
         }
         for (u32 w = 0; w < bytes / 4; ++w) {
             if (w % 8 == 0) std::fprintf(f, "  %04x:", w * 4);
+            u32 word;
             float v;
-            std::memcpy(&v, &words[w], 4);
-            std::fprintf(f, " %08x(%g)", words[w], static_cast<double>(v));
+            std::memcpy(&word, data + 4 * w, 4);
+            std::memcpy(&v, &word, 4);
+            std::fprintf(f, " %08x(%g)", word, static_cast<double>(v));
             if (w % 8 == 7 || w + 1 == bytes / 4) std::fprintf(f, "\n");
         }
     };
@@ -545,7 +555,11 @@ void vk_diag_gpu_sync_start(const NvnOptions& options) {
     g_trace.step_to = options.trace_step_to;
     g_trace.stage = options.trace_stage;
     if (!options.crash_file.empty()) g_reports_dir = options.crash_file.parent_path();
-    if (g_trace.from || g_trace.step_from) g_trace.file = std::fopen(display(options.crash_file.parent_path() / "command-trace.txt").c_str(), "wb");
+    if (g_trace.from || g_trace.step_from) {
+        const fs::path path = options.crash_file.parent_path() / "command-trace.txt";
+        g_trace.file = open_diagnostic(path);
+        if (!g_trace.file) fail("cannot create {}", display(path));
+    }
 }
 
 bool vk_diag_trace_on() {
@@ -589,9 +603,11 @@ void vk_diag_trace(u64 seq) {
         }
     }
     for (u32 i = 0; i < c.storage_count; ++i) text += std::format("    storage buffer {} first words: {}\n", c.storage[i].index, words_hex(c.storage[i].address, c.storage[i].size));
-    std::lock_guard lock(g_trace.lock);
-    std::fputs(text.c_str(), g_trace.file);
-    std::fflush(g_trace.file);
+    {
+        std::lock_guard lock(g_trace.lock);
+        if (std::fputs(text.c_str(), g_trace.file) >= 0 && std::fflush(g_trace.file) == 0) return;
+    }
+    vk_stop("command trace", "could not write command-trace.txt");
 }
 bool vk_diag_gpu_sync_on() { return g_sync.mode != NvnOptions::GpuSync::Off && g_present.load(std::memory_order_relaxed) >= g_sync.from; }
 bool vk_diag_gpu_sync_commands() { return g_sync.mode == NvnOptions::GpuSync::Command && g_present.load(std::memory_order_relaxed) >= g_sync.from; }

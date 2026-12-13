@@ -950,7 +950,7 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
     for (const auto& [name, t] : by_program)
         if (name.find("lanes not held together") != std::string::npos) shown_differences += t.mismatches;
     total_mismatches -= shown_differences;
-    const bool ok = total_mismatches == 0 && total_declined == 0 && total_refused == 0;
+    const bool ok = total_cases != 0 && total_mismatches == 0 && total_declined == 0 && total_refused == 0;
     result.field("mode", "check_mem").field("ok", ok);
     result.field("programs", by_program.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_declined).field("modules_the_driver_refused", total_refused);
     result.field("cases_that_differ_in_the_form_that_does_not_hold_the_lanes_together", shown_differences);

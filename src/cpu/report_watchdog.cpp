@@ -281,15 +281,55 @@ void hook_slow(const std::string&) { std::this_thread::sleep_for(std::chrono::mi
     std::_Exit(91);  // the stop did not end the process
 }
 
+// Run the same executable directly. Paths must survive Unicode and shell metacharacters.
+int run_report_test_child(const char* test, const char* mode, const fs::path& argument, const fs::path& stderr_file) {
+#ifdef _WIN32
+    std::wstring exe(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!length || length == exe.size()) return -1;
+    exe.resize(length);
+    std::wstring command = std::format(L"\"{}\" {} --child {} \"{}\"", exe, utf8_path(test).native(), utf8_path(mode).native(), argument.native());
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    const HANDLE err = CreateFileW(stderr_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (err == INVALID_HANDLE_VALUE) return -1;
+    STARTUPINFOW start{};
+    start.cb = sizeof start;
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    start.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    start.hStdError = err;
+    PROCESS_INFORMATION process{};
+    const BOOL launched = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &process);
+    CloseHandle(err);
+    if (!launched) return -1;
+    CloseHandle(process.hThread);
+    DWORD code = 0;
+    const bool exited = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hProcess);
+    return exited ? static_cast<int>(code) : -1;
+#else
+    const pid_t child = fork();
+    if (child == 0) {
+        const int fd = open(stderr_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || dup2(fd, STDERR_FILENO) < 0) _exit(127);
+        if (fd != STDERR_FILENO) close(fd);
+        execl("/proc/self/exe", "ttyd-tool", test, "--child", mode, argument.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    if (child < 0) return -1;
+    int status;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited != child) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+#endif
+}
+
 void stop_recovery_selftest(const fs::path& directory, const std::function<void(std::string_view, bool)>& check) {
     std::error_code ec;
     fs::create_directories(directory, ec);
-#ifdef _WIN32
-    wchar_t exe_text[MAX_PATH * 2];
-    const fs::path exe = GetModuleFileNameW(nullptr, exe_text, MAX_PATH * 2) ? fs::path(exe_text) : fs::path();
-#else
-    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
-#endif
     struct Result {
         int code = -1;
         std::string error_text, file_text;
@@ -300,26 +340,7 @@ void stop_recovery_selftest(const fs::path& directory, const std::function<void(
         fs::remove(json, ec);
         const auto started = std::chrono::steady_clock::now();
         Result r;
-#ifdef _WIN32
-        const std::wstring command = std::format(L"\"\"{}\" stop-test --child {} \"{}\" 2> \"{}\"\"", exe.native(), utf8_path(mode).native(), directory.native(), err.native());
-        r.code = _wsystem(command.c_str());
-#else
-        const pid_t child = fork();
-        if (child == 0) {
-            const int fd = open(err.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-            if (fd < 0 || dup2(fd, STDERR_FILENO) < 0) _exit(127);
-            if (fd != STDERR_FILENO) close(fd);
-            execl(exe.c_str(), exe.c_str(), "stop-test", "--child", mode, directory.c_str(), static_cast<char*>(nullptr));
-            _exit(127);
-        }
-        if (child > 0) {
-            int status;
-            pid_t waited;
-            do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-            if (waited == child && WIFEXITED(status)) r.code = WEXITSTATUS(status);
-            else if (waited == child && WIFSIGNALED(status)) r.code = 128 + WTERMSIG(status);
-        }
-#endif
+        r.code = run_report_test_child("stop-test", mode, directory, err);
         r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         auto slurp = [&](const fs::path& p) {
             try {

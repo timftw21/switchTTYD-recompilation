@@ -972,7 +972,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         u32 w = 0, h = 0;
         std::vector<u8> back;
         const bool read = vk_png_read(direct, w, h, back);
-        check("a PNG written with stb_image_write reads back with stb_image as the same 64x48 pixels", written && read && w == 64 && h == 48 && back == rgb);
+        check("a PNG written with miniz reads back with stb_image as the same 64x48 pixels", written && read && w == 64 && h == 48 && back == rgb);
         vk_png_start(directory / "frames");
         vk_png_submit(42, 21, 1, 64, 48, rgb);
         vk_png_flush();

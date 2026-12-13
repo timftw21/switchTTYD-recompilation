@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <map>
@@ -25,23 +26,8 @@
 
 namespace ttyd {
 
-namespace {
-
-constexpr u32 kPreambleBytes = 0x30, kSphBytes = kMxSphBytes, kGraphicsCodeStart = kPreambleBytes + kSphBytes;
-constexpr u32 kGraphicsMagic = 0x12345678, kComputeMagic = 0x12345679;
-constexpr u32 kComputeSlot = 5;
-constexpr u32 kControlBytes = 0x120;
-constexpr size_t kUnknownExampleCap = 5, kProblemCap = 24;
-
-// ---- reading the shader files --------------------------------------------------------------------------------------------------
-
-struct ShaderFileRef {
-    std::string path;
-    std::vector<std::pair<u64, u64>> regions;  // BNSH (offset, size) in the unpacked file, in file order
-};
-
 // knowledge/shader_files.tsv: path, offset, size, ... one row per BNSH, sorted by path then offset.
-std::vector<ShaderFileRef> read_file_list(const fs::path& tsv) {
+std::vector<ShaderFileRef> read_shader_file_list(const fs::path& tsv) {
     if (!fs::exists(tsv)) fail("{} does not exist; run ttyd-tool census first", display(tsv));
     const std::vector<u8> bytes = read_file(tsv);
     const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -60,14 +46,27 @@ std::vector<ShaderFileRef> read_file_list(const fs::path& tsv) {
             field = line.substr(from, tab == std::string_view::npos ? std::string_view::npos : tab - from);
             from = tab == std::string_view::npos ? line.size() : tab + 1;
         }
-        if (column[0].empty()) continue;
+        if (line.empty()) continue;
+        if (column[0].empty()) fail("missing path in shader file list");
+        auto read_number = [](std::string_view field) {
+            const bool hex = field.starts_with("0x") || field.starts_with("0X");
+            if (hex) field.remove_prefix(2);
+            u64 value;
+            const auto end = field.data() + field.size();
+            const auto r = std::from_chars(field.data(), end, value, hex ? 16 : 10);
+            if (r.ec != std::errc{} || r.ptr != end) fail("invalid region in shader file list");
+            return value;
+        };
+        const u64 offset = read_number(column[1]), size = read_number(column[2]);
+        if (size == 0 || size > UINT64_MAX - offset) fail("invalid shader file region");
         if (files.empty() || files.back().path != column[0]) files.push_back({std::string(column[0]), {}});
-        files.back().regions.emplace_back(std::strtoull(std::string(column[1]).c_str(), nullptr, 0), std::strtoull(std::string(column[2]).c_str(), nullptr, 0));
+        files.back().regions.emplace_back(offset, size);
     }
+    if (files.empty()) fail("empty shader file list");
     return files;
 }
 
-std::vector<u8> unpack_file(const fs::path& path) {
+std::vector<u8> unpack_shader_file(const fs::path& path) {
     std::vector<u8> packed = read_file(path);
     if (packed.size() < 4 || load<u32>(packed.data()) != 0xFD2FB528) return packed;
     const unsigned long long size = ZSTD_findDecompressedSize(packed.data(), packed.size());
@@ -77,6 +76,14 @@ std::vector<u8> unpack_file(const fs::path& path) {
     if (ZSTD_isError(got) || got != size) fail("{}: zstd error", display(path));
     return out;
 }
+
+namespace {
+
+constexpr u32 kPreambleBytes = 0x30, kSphBytes = kMxSphBytes, kGraphicsCodeStart = kPreambleBytes + kSphBytes;
+constexpr u32 kGraphicsMagic = 0x12345678, kComputeMagic = 0x12345679;
+constexpr u32 kComputeSlot = 5;
+constexpr u32 kControlBytes = 0x120;
+constexpr size_t kUnknownExampleCap = 5, kProblemCap = 24;
 
 std::string hash_hex(const u8* data, u64 size) { return hex(Sha256::of({data, size})); }
 
@@ -100,10 +107,10 @@ struct StageVisit {
 template <class Visit>
 ScanTotals scan_stages(const InstallPaths& paths, Visit&& visit) {
     ScanTotals totals;
-    const std::vector<ShaderFileRef> files = read_file_list(paths.knowledge / "shader_files.tsv");
+    const std::vector<ShaderFileRef> files = read_shader_file_list(paths.knowledge / "shader_files.tsv");
     const fs::path romfs = paths.local / "romfs";
     for (const ShaderFileRef& ref : files) {
-        const std::vector<u8> data = unpack_file(romfs / utf8_path(ref.path));
+        const std::vector<u8> data = unpack_shader_file(romfs / utf8_path(ref.path));
         ++totals.files;
         totals.unpacked_bytes += data.size();
         for (const auto& [offset, size] : ref.regions) {
@@ -651,7 +658,7 @@ void write_summary(const Census& census, JsonWriter& json) {
 }
 
 bool census_ok(const Census& c) {
-    return c.totals.bnsh_with_problems == 0 && c.fail_size + c.fail_alignment + c.fail_preamble + c.fail_sph + c.fail_sched + c.fail_targets + c.fail_exit + c.fail_unknown + c.fail_padding + c.fail_c1_range == 0 &&
+    return !c.stages.empty() && c.totals.bnsh_with_problems == 0 && c.fail_size + c.fail_alignment + c.fail_preamble + c.fail_sph + c.fail_sched + c.fail_targets + c.fail_exit + c.fail_unknown + c.fail_padding + c.fail_c1_range == 0 &&
            c.unknown.empty() && c.sph_shader_type_mismatch == 0;
 }
 
@@ -659,11 +666,11 @@ bool census_ok(const Census& c) {
 
 std::vector<std::string> shader_file_sampling_pixel_stages(const fs::path& shader_files, const fs::path& romfs, std::string_view file) {
     std::vector<std::string> hashes;
-    for (const ShaderFileRef& ref : read_file_list(shader_files)) {
+    for (const ShaderFileRef& ref : read_shader_file_list(shader_files)) {
         if (ref.path != file) continue;
-        const std::vector<u8> data = unpack_file(romfs / utf8_path(ref.path));
+        const std::vector<u8> data = unpack_shader_file(romfs / utf8_path(ref.path));
         for (const auto& [offset, size] : ref.regions) {
-            if (offset > data.size() || data.size() - offset < size) continue;
+            if (offset > data.size() || data.size() - offset < size) fail("shader region outside its file");
             const BnshInfo info = bnsh_parse(data.data() + offset, size);
             for (const BnshStage& stage : info.stages) {
                 if (stage.slot != 4) continue;
@@ -685,7 +692,7 @@ std::vector<std::string> shader_file_sampling_pixel_stages(const fs::path& shade
 
 void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit) {
     std::set<std::string> seen;
-    scan_stages(paths, [&](const StageVisit& v) {
+    const auto totals = scan_stages(paths, [&](const StageVisit& v) {
         const u8* blob = v.bnsh + v.stage.code_offset;
         const std::string hash = hash_hex(blob, v.stage.code_size);
         if (!seen.insert(hash).second) return true;
@@ -705,6 +712,8 @@ void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(c
         visit(b);
         return true;
     });
+    if (totals.bnsh_with_problems) fail("invalid shader input: {}", totals.problems.front());
+    if (seen.empty()) fail("no shader stages found");
 }
 
 bool shader_blob_to_stage(const ShaderBlob& b, ShaderStage& out, std::string& problem) {

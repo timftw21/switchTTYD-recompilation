@@ -149,7 +149,12 @@ private:
     std::mutex mail_lock_;
     std::condition_variable mail_cv_;
     std::optional<PresentedFrame> mail_;
-    std::vector<SDL_Event> events_;
+    struct QueuedEvent {
+        SDL_Event event;
+        std::string text;
+    };
+    std::vector<QueuedEvent> events_;
+    int pixel_width_ = 0, pixel_height_ = 0;  // sampled on the SDL thread under mail_lock_
     bool redraw_ = true;  // something changed that wants a pass without a new frame
 
     // the frame on screen, the textures waiting to be released (display thread only)

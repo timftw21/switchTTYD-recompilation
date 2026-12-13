@@ -22,6 +22,14 @@
 
 namespace ttyd {
 
+struct ShaderFileRef {
+    std::string path;
+    std::vector<std::pair<u64, u64>> regions;  // BNSH (offset, size) in the unpacked file
+};
+
+std::vector<ShaderFileRef> read_shader_file_list(const fs::path& tsv);
+std::vector<u8> unpack_shader_file(const fs::path& path);
+
 struct ShaderOptions {
     bool prepare = false;    // prepare the native device shader pack from installed SPIR-V
     bool census = false;     // shader --census

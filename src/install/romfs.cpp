@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <print>
+#include <unordered_set>
 
 namespace ttyd {
 
@@ -28,6 +29,7 @@ RomFsTree read_romfs_tree(const Storage& romfs) {
     const std::vector<u8> dirs = romfs.read_vector(load<u64>(header, 0x18), load<u64>(header, 0x20));
     const std::vector<u8> files = romfs.read_vector(load<u64>(header, 0x38), load<u64>(header, 0x40));
     const u64 data_offset = load<u64>(header, 0x48);
+    if (data_offset > romfs.size()) fail("RomFS data offset is out of range");
 
     RomFsTree tree;
     tree.tables = {load<u64>(header, 0x10), load<u64>(header, 0x20), load<u64>(header, 0x30), load<u64>(header, 0x40)};
@@ -36,34 +38,35 @@ RomFsTree read_romfs_tree(const Storage& romfs) {
         std::string path;
     };
     std::vector<Pending> stack{{0, ""}};
-    u64 visited = 0;
-    const u64 limit = dirs.size() + files.size();
+    std::unordered_set<u32> seen_dirs{0}, seen_files;
     while (!stack.empty()) {
         Pending p = std::move(stack.back());
         stack.pop_back();
         if (!p.path.empty()) tree.directories.push_back(p.path);
         RomFsChildren& children = tree.children[p.path];
         for (u32 f = load<u32>(dirs, u64{p.dir} + 0xC); f != kNone; f = load<u32>(files, u64{f} + 4)) {
-            if (++visited > limit) fail("RomFS file table has a cycle");
+            if (!seen_files.insert(f).second) fail("RomFS file table repeats an entry");
             const u32 name_size = load<u32>(files, u64{f} + 0x1C);
-            const std::string_view name = c_string(slice(files, u64{f} + 0x20, name_size));
+            const auto bytes = slice(files, u64{f} + 0x20, name_size);
+            const std::string_view name(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             check_name(name);
             children.files.emplace_back(name);
-            tree.files.push_back({join(p.path, name), data_offset + load<u64>(files, u64{f} + 8), load<u64>(files, u64{f} + 0x10)});
+            const u64 offset = load<u64>(files, u64{f} + 8), size = load<u64>(files, u64{f} + 0x10);
+            if (offset > romfs.size() - data_offset || size > romfs.size() - data_offset - offset)
+                fail("RomFS file {} extends past the RomFS", join(p.path, name));
+            tree.files.push_back({join(p.path, name), data_offset + offset, size});
         }
         for (u32 d = load<u32>(dirs, u64{p.dir} + 8); d != kNone; d = load<u32>(dirs, u64{d} + 4)) {
-            if (++visited > limit) fail("RomFS directory table has a cycle");
+            if (!seen_dirs.insert(d).second) fail("RomFS directory table repeats an entry");
             const u32 name_size = load<u32>(dirs, u64{d} + 0x14);
-            const std::string_view name = c_string(slice(dirs, u64{d} + 0x18, name_size));
+            const auto bytes = slice(dirs, u64{d} + 0x18, name_size);
+            const std::string_view name(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             check_name(name);
             children.directories.emplace_back(name);
             stack.push_back({d, join(p.path, name)});
         }
     }
     std::sort(tree.directories.begin(), tree.directories.end());
-    for (const auto& file : tree.files)
-        if (file.offset > romfs.size() || romfs.size() - file.offset < file.size)
-            fail("RomFS file {} extends past the RomFS", file.path);
     return tree;
 }
 
@@ -72,7 +75,7 @@ std::vector<ExtractedFile> extract_romfs(const Storage& section, const Ivfc& ivf
     const IvfcLevel& level = ivfc.levels[5];
     const u64 block = u64{1} << level.block_order;
     const u64 total = level.size;
-    if ((total + block - 1) / block * 32 > block_hashes.size()) fail("{}: RomFS has more blocks than hashes", label);
+    if (total / block + (total % block != 0) > block_hashes.size() / 32) fail("{}: RomFS has more blocks than hashes", label);
 
     for (const auto& dir : tree.directories) fs::create_directories(out_dir / utf8_path(dir));
 

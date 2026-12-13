@@ -119,8 +119,9 @@ std::string mx_table_check();
 inline constexpr u32 kMxRZ = 255;  // the register whose reads are 0 and whose writes are discarded
 inline constexpr u32 kMxPT = 7;    // the predicate that is always true
 
-constexpr u64 mx_bits(u64 word, unsigned lo, unsigned count) { return (word >> lo) & ((u64{1} << count) - 1); }
+constexpr u64 mx_bits(u64 word, unsigned lo, unsigned count) { return count == 64 ? word : (word >> lo) & ((u64{1} << count) - 1); }
 constexpr s64 mx_sbits(u64 word, unsigned lo, unsigned count) {
+    if (count == 64) return static_cast<s64>(word);
     const u64 v = mx_bits(word, lo, count);
     return static_cast<s64>(v ^ (u64{1} << (count - 1))) - static_cast<s64>(u64{1} << (count - 1));
 }

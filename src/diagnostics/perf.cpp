@@ -739,6 +739,7 @@ void analyse(std::unique_ptr<Capture> owned) {
         const double tpm = cap.ticks_per_ms;
         const u32 nthreads = std::min<u32>(cap.threads_at_end, kMaxThreads);
         const u32 nframes = static_cast<u32>(cap.frames.size());
+        if (!nframes) fail("performance capture ended before a frame was recorded");
         const double window_ms = std::chrono::duration<double, std::milli>(cap.t1 - cap.t0).count();
 
         // threads: names
@@ -1461,12 +1462,13 @@ void perf_finish(double seconds) {
     while (g_state.load() == State::Analysing && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
-void perf_report(JsonWriter& json) {
+bool perf_report(JsonWriter& json) {
     std::lock_guard lock(g_lock);
-    if (g_bundles.empty()) return;
+    if (g_bundles.empty()) return false;
     json.key("perf_captures").begin_array();
     for (const std::string& b : g_bundles) json.value(b);
     json.end_array();
+    return true;
 }
 
 }  // namespace ttyd

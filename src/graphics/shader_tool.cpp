@@ -1,6 +1,7 @@
 // ttyd-tool shader --survey and --translate (shader_census.h): the translator run over the game's distinct stages.
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -36,11 +37,22 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
     std::vector<std::pair<unsigned, unsigned>> ranges;
     if (const size_t at = options.only.find('@'); at != std::string::npos) {
         name_filter = options.only.substr(0, at);
+        if (at + 1 == options.only.size() || options.only.ends_with(',')) fail("expected a range of shader bits");
+        auto bit = [](std::string_view text) {
+            unsigned value;
+            const auto end = text.data() + text.size();
+            const auto r = std::from_chars(text.data(), end, value);
+            if (r.ec != std::errc{} || r.ptr != end || value >= 64) fail("shader bit index must be from 0 to 63");
+            return value;
+        };
         for (size_t from = at + 1; from < options.only.size();) {
             const size_t comma = std::min(options.only.find(',', from), options.only.size());
             const std::string range = options.only.substr(from, comma - from);
             const size_t dash = range.find('-');
-            if (dash != std::string::npos) ranges.emplace_back(static_cast<unsigned>(std::stoul(range.substr(0, dash))), static_cast<unsigned>(std::stoul(range.substr(dash + 1))));
+            if (dash == std::string::npos) fail("expected low-high for the shader bit range");
+            const unsigned lo = bit(range.substr(0, dash)), hi = bit(range.substr(dash + 1));
+            if (hi < lo) fail("shader bit range is reversed");
+            ranges.emplace_back(lo, hi);
             from = comma + 1;
         }
     }
@@ -67,10 +79,10 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         }
         ShaderStage stage;
         std::string problem;
-        if (!shader_blob_to_stage(blob, stage, problem)) return;
+        if (!shader_blob_to_stage(blob, stage, problem)) fail("invalid shader stage: {}", problem);
         if (name_filter == "compute" && blob.slot == 5 && blob.bnsh && blob.record.size() >= 256) {  // --only compute: the reflection struct behind a compute record (workgroup size, shared memory)
             const u64 p = load<u64>(blob.record.data() + 0x68);
-            if (p < 0x100 || p + 0x100 > blob.bnsh_size) {
+            if (p < 0x100 || p > blob.bnsh_size || blob.bnsh_size - p < 0x100) {
                 ++compute_sizes["reflection pointer outside the file"];
             } else {
                 const u32 sx = load<u32>(blob.bnsh + p + 0x40), sy = load<u32>(blob.bnsh + p + 0x44), sz = load<u32>(blob.bnsh + p + 0x48);
@@ -119,13 +131,15 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
                     for (u32 w = 0; w < 16; ++w) variation_line += std::format(" {:x}", load<u32>(blob.bnsh + variations + u64{blob.variation} * 0x40 + 4 * w));
                     reflect_dump.push_back(variation_line);
                     const u64 p = load<u64>(blob.record.data() + 0x68);
-                    std::string pline = "  reflection struct words 32 to 63:";
-                    for (u32 w = 32; w < 64; ++w) pline += std::format(" {:x}", load<u32>(blob.bnsh + p + 4 * w));
-                    reflect_dump.push_back(pline);
+                    if (p >= 0x100 && p <= blob.bnsh_size && blob.bnsh_size - p >= 0x100) {
+                        std::string pline = "  reflection struct words 32 to 63:";
+                        for (u32 w = 32; w < 64; ++w) pline += std::format(" {:x}", load<u32>(blob.bnsh + p + 4 * w));
+                        reflect_dump.push_back(pline);
+                    }
                 }
                 for (u32 s = 0; s < 32; ++s) {
                     const u64 target = load<u64>(blob.record.data() + 8 * s);
-                    if (target < 0x100 || target + 0x80 > blob.bnsh_size || target == blob.record_offset) continue;
+                    if (target < 0x100 || target > blob.bnsh_size || blob.bnsh_size - target < 0x80 || target == blob.record_offset) continue;
                     std::string line = std::format("  u64 slot {} (word {}) -> 0x{:x}:", s, 2 * s, target);
                     for (u32 w = 0; w < 24; ++w) line += std::format(" {:x}", load<u32>(blob.bnsh + target + 4 * w));
                     reflect_dump.push_back(line);
@@ -172,7 +186,7 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
                 tess_dump.push_back(program_line);
                 for (u32 s = 0; s < 32; ++s) {
                     const u64 target = load<u64>(blob.record.data() + 8 * s);
-                    if (target < 0x100 || target + 0x80 > blob.bnsh_size || target == blob.record_offset) continue;
+                    if (target < 0x100 || target > blob.bnsh_size || blob.bnsh_size - target < 0x80 || target == blob.record_offset) continue;
                     std::string target_line = std::format("  u64 slot {} (word {}) -> 0x{:x}:", s, 2 * s, target);
                     for (u32 w = 0; w < 24; ++w) target_line += std::format(" {:x}", load<u32>(blob.bnsh + target + 4 * w));
                     tess_dump.push_back(target_line);
@@ -478,6 +492,8 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
         result.end_array();
         return 0;
     }
+    if (std::none_of(uses.begin(), uses.end(), [&](const auto& item) { return wanted_form(item.first); }))
+        fail("no shader instruction form matched the filter");
     result.key("forms").begin_array();
     for (const auto& [name, u] : uses) {
         if (!wanted_form(name)) continue;
@@ -594,7 +610,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         std::string module_hash{};
         bool bindless = false;
         bool vertex_animation = false;
-        ParticleShaderInputs particle;
+        ParticleShaderInputs particle{};
         bool shadow_block = false;
     };
     std::vector<Row> rows;
@@ -695,7 +711,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             row.head = std::format("{:016x}", fnv);
             if (blob.slot == 5 && blob.bnsh && blob.record.size() >= 0x70) {
                 const u64 p = load<u64>(blob.record.data() + 0x68);
-                if (p >= 0x100 && p + 0x50 <= blob.bnsh_size)
+                if (p >= 0x100 && p <= blob.bnsh_size && blob.bnsh_size - p >= 0x50)
                     row.group = std::format("{}x{}x{}", load<u32>(blob.bnsh + p + 0x40), load<u32>(blob.bnsh + p + 0x44), load<u32>(blob.bnsh + p + 0x48));
             }
         }
@@ -930,13 +946,14 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                              bank_text(r.iface.c2_offsets, r.iface.c2_indirect), r.module_hash, options.hang_guard ? std::format("{}-guard-{}", kShaderTranslatorVersion, options.hang_guard) : kShaderTranslatorVersion,
                              uniform_reads);
     }
-    if (options.only.empty() && options.salt == 0) {
+    const bool ok = stages != 0 && translated == stages && validator_available && invalid == 0 && malformed == 0 && blocked == 0 &&
+                    integer_variants_invalid == 0 && creation.failed == 0 && flush_failed_plain == 0 && (!options.flush_compare || flush_stages == stages);
+    if (ok && options.only.empty() && options.salt == 0) {
         std::vector<u8> bytes(index.begin(), index.end());
         (write_if_changed(directory / "index.tsv", bytes) ? files_changed : files_unchanged) += 1;
         for (const auto& entry : fs::directory_iterator(directory, ignored)) {
             if (entry.path().extension() != ".spv") continue;
-            if (!kept.contains(entry.path().filename().string())) {
-                fs::remove(entry.path(), ignored);
+            if (!kept.contains(display(entry.path().filename())) && fs::remove(entry.path(), ignored)) {
                 ++files_removed;
             }
         }
@@ -945,7 +962,6 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     std::vector<std::pair<std::string, Queue>> ranked(queue.begin(), queue.end());
     std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second.stages != b.second.stages ? a.second.stages > b.second.stages : a.first < b.first; });
     const double total_seconds = std::chrono::duration<double>(Clock::now() - started).count();
-    const bool ok = validator_available && invalid == 0 && malformed == 0 && blocked == 0 && integer_variants_invalid == 0;
     result.field("mode", "translate").field("ok", ok);
     result.key("stages").begin_object().field("distinct", stages).field("translated_and_valid", translated).field("blocked_by_unsupported_instructions", blocked).field("malformed", malformed);
     result.field("invalid_spirv", invalid).field("spirv_validator_available", validator_available);
@@ -1001,10 +1017,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     }
     result.key("validation").begin_object().field("modules", validation.total).field("from_record", validation.from_record).field("sampled_again", validation.sampled).field("validated_now", validation.done);
     result.field("seconds", validate_seconds).field("spirv_tools", spirv_tools_version()).field("record", records_on ? (options.full ? "ignored (--full)" : "used") : "not used (salted run, or --full with --only)").end_object();
-    bool create_ok = true;
     if (creator) {
         // the modules without the flush tracking (--flush-compare) are made by the same creator: they are not counted here
-        create_ok = creation.failed == 0;
         const u64 accepted = creation.total - creation.failed;  // recorded, sampled again and new
         result.key("create").begin_object().field("shader_objects_created", accepted).field("failed", creation.failed).field("from_record", creation.from_record).field("sampled_again", creation.sampled);
         result.field("compiled_now", creation.done).field("driver_compile_seconds", creator->seconds() - flush_seconds_plain).field("threads", compiler->threads()).field("salt", options.salt);
@@ -1017,7 +1031,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     }
     result.key("memory").begin_object().field("peak_private_bytes", memory_use().peak_private_bytes).field("peak_working_set_bytes", memory_use().peak_working_set).end_object();
     std::println(stderr, "shader validation: {} modules, {} from the record, {} sampled again, {} validated now, {:.1f} s", validation.total, validation.from_record, validation.sampled, validation.done, validate_seconds);
-    return ok && create_ok ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
 }  // namespace ttyd

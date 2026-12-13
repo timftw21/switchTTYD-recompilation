@@ -1644,7 +1644,10 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     const u32 pass_index = frame_rate_pass_index();
     vk_queue_after(q, value, [readback, w, h, frame, step, pass_index, flip]() mutable {
         const u8* pixels = static_cast<const u8*>(readback.mapped);
-        vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);
+        if (vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE) != VK_SUCCESS) {
+            vk_destroy_buffer(readback);
+            return;  // the run reports the missing readback
+        }
         std::vector<u8> rgb(static_cast<size_t>(w) * h * 3);
         for (size_t y = 0; y < h; ++y)
             for (size_t x = 0; x < w; ++x) {

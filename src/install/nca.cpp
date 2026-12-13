@@ -211,22 +211,23 @@ StoragePtr verify_pfs0_region(const StoragePtr& section, const NcaSection& s) {
     const u64 table_offset = load<u64>(h + 0x28), table_size = load<u64>(h + 0x30);
     const u64 data_offset = load<u64>(h + 0x38), data_size = load<u64>(h + 0x40);
 
+    const StoragePtr data = sub_storage(section, data_offset, data_size);
     const std::vector<u8> table = section->read_vector(table_offset, table_size);
     const auto master = Sha256::of(table);
     if (!std::equal(master.begin(), master.end(), h)) fail("section {}: hash table does not match its master hash", s.index);
-    const u64 blocks = (data_size + block_size - 1) / block_size;
-    if (blocks * 32 > table.size()) fail("section {}: hash table is too small", s.index);
+    const u64 blocks = data_size / block_size + (data_size % block_size != 0);
+    if (blocks > table.size() / 32) fail("section {}: hash table is too small", s.index);
 
     std::vector<u8> buffer;
     for (u64 b = 0; b < blocks; ++b) {
         const u64 at = b * block_size;
         buffer.resize(std::min<u64>(block_size, data_size - at));
-        section->read(data_offset + at, buffer);
+        data->read(at, buffer);
         const auto digest = Sha256::of(buffer);
         if (!std::equal(digest.begin(), digest.end(), table.begin() + b * 32))
             fail("section {}: data block {} fails its SHA-256 check", s.index, b);
     }
-    return sub_storage(section, data_offset, data_size);
+    return data;
 }
 
 Ivfc parse_ivfc(const NcaSection& s) {
@@ -234,8 +235,10 @@ Ivfc parse_ivfc(const NcaSection& s) {
     const auto h = std::span<const u8>(s.fs_header).subspan(8);
     if (c_string(h.first(4)) != "IVFC") fail("section {}: missing IVFC header", s.index);
     Ivfc ivfc;
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 6; ++i) {
         ivfc.levels[i] = {load<u64>(h, 0x10 + i * 0x18), load<u64>(h, 0x18 + i * 0x18), load<u32>(h, 0x20 + i * 0x18)};
+        if (ivfc.levels[i].block_order >= 32) fail("section {}: invalid IVFC block order", s.index);
+    }
     const u32 master_size = load<u32>(h, 8);
     if (master_size == 0 || master_size > 0x20 || load<u32>(h, 12) != 7) fail("section {}: unexpected IVFC layout", s.index);
     const auto master = slice(h, 0xC0, master_size);
@@ -249,7 +252,7 @@ namespace {
 void verify_blocks(std::span<const u8> data, u32 block_order, std::span<const u8> hashes, int level) {
     const u64 block = u64{1} << block_order;
     const u64 count = (data.size() + block - 1) / block;
-    if (count * 32 > hashes.size()) fail("IVFC level {} has more blocks than hashes", level);
+    if (count > hashes.size() / 32) fail("IVFC level {} has more blocks than hashes", level);
     std::vector<u8> padded;
     for (u64 b = 0; b < count; ++b) {
         auto part = data.subspan(b * block, std::min<u64>(block, data.size() - b * block));

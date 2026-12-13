@@ -13,19 +13,16 @@
 
 #include <algorithm>
 #include <cstring>
-#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 
-#define ZSTD_STATIC_LINKING_ONLY  // zstd is linked statically, as in the census (src/install/assets.cpp)
-#include <zstd.h>
-
 #include "graphics/capture.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_programs.h"
+#include "graphics/shader_census.h"
 #include "graphics/vk_shaders.h"
 
 namespace ttyd {
@@ -78,17 +75,6 @@ NvnShaderStage describe_stage(Context& c, u64 code_address, u64 control) {
         }
     }
     return stage;
-}
-
-// Decompresses one RomFS shader file (a zstd frame) the way step 1's census did.
-std::vector<u8> unpack_shader_file(const fs::path& path) {
-    const std::vector<u8> packed = read_file(path);
-    const unsigned long long size = ZSTD_findDecompressedSize(packed.data(), packed.size());
-    if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN) fail("{}: not a zstd frame with a known size", display(path));
-    std::vector<u8> out(size);
-    const size_t got = ZSTD_decompress(out.data(), out.size(), packed.data(), packed.size());
-    if (ZSTD_isError(got) || got != size) fail("{}: zstd error", display(path));
-    return out;
 }
 
 constexpr u32 kControlMagic = 0x98761234;
@@ -190,25 +176,7 @@ void nvn_shader_matches_report(JsonWriter& json) {
     const NvnOptions& options = nvn_options();
     if (!seen.empty() && fs::exists(options.shader_files)) {
         try {
-            const std::vector<u8> table = read_file(options.shader_files);
-            const std::string_view text(reinterpret_cast<const char*>(table.data()), table.size());
-            std::map<std::string, std::vector<std::pair<u64, u64>>> regions;  // path -> (offset, size) of each BNSH
-            size_t line_start = text.find('\n') + 1;
-            while (line_start < text.size()) {
-                size_t end = text.find('\n', line_start);
-                if (end == std::string_view::npos) end = text.size();
-                const std::string_view line = text.substr(line_start, end - line_start);
-                line_start = end + 1;
-                std::string_view column[3];
-                size_t from = 0;
-                for (std::string_view& field : column) {
-                    const size_t tab = line.find('\t', from);
-                    field = line.substr(from, tab == std::string_view::npos ? std::string_view::npos : tab - from);
-                    from = tab == std::string_view::npos ? line.size() : tab + 1;
-                }
-                if (column[0].empty()) continue;
-                regions[std::string(column[0])].emplace_back(std::strtoull(std::string(column[1]).c_str(), nullptr, 0), std::strtoull(std::string(column[2]).c_str(), nullptr, 0));
-            }
+            const auto regions = read_shader_file_list(options.shader_files);
             // The shaders by the hash of their first 32 code bytes; several can share one (the program header is alike).
             std::unordered_map<u64, std::vector<u32>> by_prefix;
             for (u32 i = 0; i < seen.size(); ++i) by_prefix[fnv1a(seen[i].identity, kPrefixBytes)].push_back(i);
@@ -217,7 +185,7 @@ void nvn_shader_matches_report(JsonWriter& json) {
                 ++files_read;
                 for (const auto& [offset, size] : list) {
                     ++bnsh_regions;
-                    if (offset + size > data.size()) continue;
+                    if (offset > data.size() || size > data.size() - offset) fail("shader region outside its file");
                     const u8* begin = data.data() + offset;
                     const std::unordered_map<u64, BnshRecord> records = find_records(begin, size, records_conflicting);
                     records_seen += records.size();

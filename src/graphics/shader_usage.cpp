@@ -211,7 +211,7 @@ int command_shader_usage(const InstallPaths& paths, const std::string& only, Jso
     std::set<std::string> prefixes;
     bool from_survey = false;
     if (!only.empty() && only[0] == '@') {
-        const std::vector<u8> bytes = read_file(only.substr(1));
+        const std::vector<u8> bytes = read_file(utf8_path(only.substr(1)));
         std::string error;
         if (!json_parse(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()), survey, error)) fail("{}: {}", only.substr(1), error);
         from_survey = true;
@@ -219,6 +219,7 @@ int command_shader_usage(const InstallPaths& paths, const std::string& only, Jso
         for (size_t at = 0; at < only.size();) {
             size_t end = only.find(',', at);
             if (end == std::string::npos) end = only.size();
+            if (end == at || end + 1 == only.size()) fail("empty shader hash prefix");
             prefixes.insert(only.substr(at, end - at));
             at = end + 1;
         }
@@ -250,6 +251,10 @@ int command_shader_usage(const InstallPaths& paths, const std::string& only, Jso
     report.end_array();
     u64 missing = 0;
     for (const std::string& h : wanted) missing += !usages.contains(h);
+    for (const auto& prefix : prefixes) {
+        const auto it = usages.lower_bound(prefix);
+        if (it == usages.end() || !it->first.starts_with(prefix)) ++missing;
+    }
     report.field("stages_not_found", missing);
     // the join: for each window, each texture by the kinds of reads the commands that bound it make (weighted by how often each command ran)
     if (from_survey) {
@@ -339,8 +344,9 @@ int command_shader_usage(const InstallPaths& paths, const std::string& only, Jso
     report.end_object();
     const fs::path out = paths.local / "runs" / "latest" / "shader-usage.json";
     write_text(out, report.text());
-    result.field("mode", "usage").field("ok", true).field("stages", static_cast<u64>(usages.size())).field("stages_not_found", missing).field("file", display(out));
-    return 0;
+    const bool ok = missing == 0 && !usages.empty();
+    result.field("mode", "usage").field("ok", ok).field("stages", static_cast<u64>(usages.size())).field("stages_not_found", missing).field("file", display(out));
+    return ok ? 0 : 1;
 }
 
 }  // namespace ttyd

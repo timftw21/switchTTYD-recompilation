@@ -39,8 +39,11 @@
 #include "graphics/frame_rate.h"
 #include "graphics/nvn.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_device.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_framecap.h"
+#include "graphics/vk_png.h"
+#include "graphics/vk_resources.h"
 #include "graphics/vk_survey.h"
 #include "system/bindings.h"
 #include "system/input.h"
@@ -320,6 +323,27 @@ struct Ending {
     std::string text;
 };
 
+std::string screenshot_error(const RunOptions& options) {
+    if (options.screenshots.empty() && !options.screenshot_every && options.screenshot_steps.empty()) return {};
+    const auto shots = vk_png_shots();
+    for (const auto& shot : shots)
+        if (!shot.ok) return std::format("could not save screenshot for present {}", shot.frame);
+    if (shots.size() != vk_counter(kVcScreenshots)) return "screenshot readback or writing did not finish";
+    for (const u32 frame : options.screenshots)
+        if (!std::ranges::binary_search(shots, frame, {}, &VkShot::frame)) return std::format("missing screenshot for present {}", frame);
+    if (options.screenshot_every) {
+        const auto count = std::ranges::count_if(shots, [&](const VkShot& s) { return s.frame % options.screenshot_every == 0; });
+        if (static_cast<u64>(count) != nvn_present_count() / options.screenshot_every) return "missing periodic screenshot";
+    }
+    for (const auto& [from, to] : options.screenshot_steps) {
+        u64 next = from;
+        for (const auto& shot : shots)
+            if (shot.step == next) ++next;
+        if (next <= to) return std::format("missing screenshot for game step {}", next);
+    }
+    return {};
+}
+
 [[noreturn]] void finish(const Ending& ending) {
     static std::atomic_flag reporting;
     if (reporting.test_and_set(std::memory_order_acq_rel))
@@ -395,7 +419,7 @@ struct Ending {
 
     report_watchdog_phase("the performance capture (an open window is ended and analysed)");
     perf_finish(10);
-    perf_report(json);
+    const bool perf_saved = perf_report(json);
     report_watchdog_phase("the platform and graphics sections (the graphics layer waits for the GPU)");
     platform_report(json);
     if (g_run.options.selftest.empty() || g_run.options.selftest == "graphics" || g_run.options.selftest == "vulkan") nvn_report(json);
@@ -403,6 +427,21 @@ struct Ending {
         end.expected = false;
         end.reason = "capture_missing";
         end.message = std::format("no completed capture for present {}", g_run.options.frame_capture);
+    } else if (end.expected && g_run.options.perf_capture && !perf_saved) {
+        end.expected = false;
+        end.reason = "capture_missing";
+        end.message = "no performance capture was saved";
+    } else if (end.expected && g_run.options.vk_validation && vk_validation_counts().errors != 0) {
+        end.expected = false;
+        end.reason = "validation_errors";
+        end.message = "Vulkan validation reported errors";
+    }
+    if (end.expected) {
+        if (const auto problem = screenshot_error(g_run.options); !problem.empty()) {
+            end.expected = false;
+            end.reason = "capture_missing";
+            end.message = problem;
+        }
     }
     json.field("ok", end.expected);
     json.key("end").begin_object().field("reason", end.reason).field("message", end.message).field("expected", end.expected).end_object();
@@ -523,14 +562,19 @@ void run_guest_probe(const RunOptions::GuestProbe& probe, const fs::path& file) 
     }
     try {
         fs::create_directories(file.parent_path());
-        FILE* f = std::fopen(file.string().c_str(), "ab");
-        if (f) {
-            std::fwrite(out.data(), 1, out.size(), f);
-            std::fclose(f);
-        }
-    } catch (...) {
+#ifdef _WIN32
+        FILE* f = _wfopen(file.c_str(), L"ab");
+#else
+        FILE* f = std::fopen(file.c_str(), "ab");
+#endif
+        if (!f) fail("could not open the output file");
+        const size_t written = std::fwrite(out.data(), 1, out.size(), f);
+        if (std::fclose(f) != 0 || written != out.size()) fail("could not write the complete probe");
+    } catch (const std::exception& e) {
+        std::println(stderr, "run: guest probe at present {} failed for {}: {}", probe.present, display(file), e.what());
+        return;
     }
-    std::println(stderr, "run: guest probe at present {}: written to {}", probe.present, file.string());
+    std::println(stderr, "run: guest probe at present {}: written to {}", probe.present, display(file));
 }
 
 }  // namespace
@@ -646,7 +690,6 @@ void on_stop(const std::string&) {
     Ending end;
     end.reason = stop_reason_name(info.reason);
     end.message = stop_reason_text(info.reason);
-    end.expected = info.reason == StopReason::IpcReached || info.reason == StopReason::UnimplementedBinding;
     end.context = stop_current_context();
     end.address = info.address;
     end.arg = info.arg;

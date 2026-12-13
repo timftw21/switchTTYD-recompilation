@@ -9,9 +9,9 @@
 // The wait list records arrival order. Handoff selects by current effective priority and then by arrival.
 // The list holds at most one entry per guest thread, so it needs no allocation.
 
-#include <algorithm>
 #include <array>
 #include <chrono>
+#include <utility>
 
 #include "common/time_scale.h"
 #include "cpu/stop.h"
@@ -201,7 +201,7 @@ u32 wait_for_address(u64 address, u32 type, s32 value, s64 timeout) {
     s32 user_value = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     if (type == static_cast<u32>(ArbitrationType::DecrementAndWaitIfLessThan)) {
         // Atomically: if the word is below the value, decrement it; the value read decides whether to wait.
-        while (user_value < value && !compare32(address, user_value, user_value - 1)) {}
+        while (user_value < value && !compare32(address, user_value, static_cast<s32>(user_value - 1u))) {}
     }
     const bool wait = type == static_cast<u32>(ArbitrationType::WaitIfEqual) ? user_value == value : user_value < value;
     if (!wait) return result::kInvalidState;
@@ -225,24 +225,22 @@ u32 signal_to_address(u64 address, u32 type, s32 value, s32 count) {
     if (address & 3) return result::kInvalidAddress;
     if (type > 2) return result::kInvalidEnumValue;
     std::lock_guard lock(kernel_lock());
+    const u32 bits = static_cast<u32>(value);  // word arithmetic wraps at 32 bits
     if (type == static_cast<u32>(SignalType::SignalAndIncrementIfEqual)) {
-        s32 expected = value;
-        if (!compare32(address, expected, value + 1)) return result::kInvalidState;
+        u32 expected = bits;
+        if (!compare32(address, expected, bits + 1)) return result::kInvalidState;
     } else if (type == static_cast<u32>(SignalType::SignalAndModifyByWaitingCountIfEqual)) {
         u32 more = 0;
         const bool any = first_waiter(WaitKind::Address, address, &more) != nullptr;
-        s32 new_value;
-        if (count <= 0) {
-            new_value = any ? value - 2 : value + 1;
-        } else if (any) {
-            // `more` waiters follow the first; the kernel counts them up to `count`.
-            const s32 counted = static_cast<s32>(std::min<u32>(more, static_cast<u32>(count) + 1));
-            new_value = counted < count ? value - 1 : value;
-        } else {
-            new_value = value + 1;
+        // A nonpositive count wakes everyone. A positive count covers the first waiter and up to count - 1 more.
+        const bool wakes_all = count <= 0 || more < static_cast<u32>(count);
+        const u32 new_value = !any ? bits + 1 : wakes_all ? bits - 1 : bits;
+        u32 expected = bits;
+        if (new_value == bits) {
+            if (load32(address) != bits) return result::kInvalidState;
+        } else if (!compare32(address, expected, new_value)) {
+            return result::kInvalidState;
         }
-        s32 expected = value;
-        if (!compare32(address, expected, new_value)) return result::kInvalidState;
     }
     wake_address_waiters(address, count);
     ++g_progress;

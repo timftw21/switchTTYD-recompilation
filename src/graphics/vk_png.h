@@ -2,7 +2,7 @@
 // Screenshots: PNG files written on a thread of their own (DESIGN.txt section 8, step 4 M2), and stb_image to read them back.
 //
 // The game thread and the completion thread never encode: they hand over the pixels (RGB, what the display would scan out of a swap image with its
-// alpha left out) and go on. The writer thread encodes with stb_image_write into data/local/runs/<run>/frames/frame-NNNNNN.png. vk_png_flush waits
+// alpha left out) and go on. The writer thread encodes with miniz into data/local/runs/<run>/frames/frame-NNNNNN.png. vk_png_flush waits
 // for the queue to empty (before the run report is written, which lists the files).
 
 #include <functional>

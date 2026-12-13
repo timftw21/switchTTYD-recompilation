@@ -64,16 +64,19 @@ void scan_elf(std::span<const u8> d, FileFacts& f) {
     const u64 shoff = load<u64>(d, 0x28);
     const u16 entsize = load<u16>(d, 0x3A), count = load<u16>(d, 0x3C);
     if (entsize < 0x40) fail("{}: bad ELF section header size", f.path);
+    const auto headers = slice(d, shoff, u64{count} * entsize);
     for (u16 i = 0; i < count; ++i) {
-        const u64 h = shoff + u64{i} * entsize;
-        const u32 type = load<u32>(d, h + 4);
-        const u64 flags = load<u64>(d, h + 8), offset = load<u64>(d, h + 0x18), size = load<u64>(d, h + 0x20);
-        if ((flags & 4) && type != 8) f.elf_code_bytes += size;  // SHF_EXECINSTR, not NOBITS
+        const auto header = headers.subspan(u64{i} * entsize, entsize);
+        const u32 type = load<u32>(header, 4);
+        if (type == 0 || type == 8) continue;  // NULL and NOBITS have no file data
+        const u64 flags = load<u64>(header, 8), offset = load<u64>(header, 0x18), size = load<u64>(header, 0x20);
+        const auto section = slice(d, offset, size);
+        if (flags & 4) f.elf_code_bytes += size;  // SHF_EXECINSTR
         if (type == 2) {                                           // SHT_SYMTAB
             for (u64 s = 24; s + 24 <= size; s += 24)
-                if (load<u32>(d, offset + s) != 0 && load<u16>(d, offset + s + 6) == 0) ++f.elf_undefined_symbols;
+                if (load<u32>(section, s) != 0 && load<u16>(section, s + 6) == 0) ++f.elf_undefined_symbols;
         } else if (type == 4) {  // SHT_RELA
-            for (u64 r = 0; r + 24 <= size; r += 24) f.elf_relocations[load<u32>(d, offset + r + 8)]++;
+            for (u64 r = 0; r + 24 <= size; r += 24) f.elf_relocations[load<u32>(section, r + 8)]++;
         }
     }
 }
@@ -93,19 +96,19 @@ std::vector<u8> unpack_zstd(std::span<const u8> in, const std::string& path, boo
         return out;
     }
     // Content size absent: stream.
-    ZSTD_DStream* stream = ZSTD_createDStream();
+    std::unique_ptr<ZSTD_DStream, decltype(&ZSTD_freeDStream)> stream(ZSTD_createDStream(), ZSTD_freeDStream);
+    if (!stream) fail("{}: cannot allocate zstd stream", path);
     ZSTD_inBuffer input{in.data(), in.size(), 0};
     std::vector<u8> chunk(ZSTD_DStreamOutSize());
-    while (input.pos < input.size) {
+    for (;;) {
         ZSTD_outBuffer output{chunk.data(), chunk.size(), 0};
-        const size_t r = ZSTD_decompressStream(stream, &output, &input);
-        if (ZSTD_isError(r)) {
-            ZSTD_freeDStream(stream);
-            fail("{}: zstd error: {}", path, ZSTD_getErrorName(r));
-        }
+        const size_t r = ZSTD_decompressStream(stream.get(), &output, &input);
+        if (ZSTD_isError(r)) fail("{}: zstd error: {}", path, ZSTD_getErrorName(r));
         out.insert(out.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(output.pos));
+        if (input.pos != input.size) continue;
+        if (r == 0) break;
+        if (output.pos < output.size) fail("{}: truncated zstd frame", path);
     }
-    ZSTD_freeDStream(stream);
     return out;
 }
 
@@ -115,20 +118,21 @@ std::vector<u8> unpack_zstd(std::span<const u8> in, const std::string& path, boo
 // check out is counted as bad and skipped.
 void parse_bntx(std::span<const u8> data, u64 at, FileFacts& facts) {
     const bool standalone = facts.extension.starts_with("bntx");
-    if (at + 0x30 > data.size() || load<u32>(data, at + 0x20) != 0x2020584E) {  // "NX  "
+    data = data.subspan(at);
+    if (data.size() < 0x30 || load<u32>(data, 0x20) != 0x2020584E) {
         ++facts.bntx_bad;
         return;
     }
-    const u32 count = load<u32>(data, at + 0x24);
-    const u64 array = at + load<u64>(data, at + 0x28);
-    if (count > 4096 || array + u64{count} * 8 > data.size()) {
+    const u32 count = load<u32>(data, 0x24);
+    const u64 array = load<u64>(data, 0x28);
+    if (count > 4096 || array > data.size() || u64{count} * 8 > data.size() - array) {
         ++facts.bntx_bad;
         return;
     }
     std::set<u32> formats_here;
     for (u32 i = 0; i < count; ++i) {
-        const u64 brti = at + load<u64>(data, array + u64{i} * 8);
-        if (brti + 0x38 > data.size() || load<u32>(data, brti) != 0x49545242) {  // "BRTI"
+        const u64 brti = load<u64>(data, array + u64{i} * 8);
+        if (brti > data.size() || data.size() - brti < 0x38 || load<u32>(data, brti) != 0x49545242) {  // "BRTI"
             ++facts.bntx_bad;
             continue;
         }
@@ -252,7 +256,8 @@ void write_asset_census(const fs::path& romfs, const fs::path& knowledge, JsonWr
     for (const auto& e : fs::recursive_directory_iterator(romfs)) {
         if (!e.is_regular_file()) continue;
         FileFacts f;
-        f.path = display(fs::relative(e.path(), romfs).generic_string());
+        f.path = display(fs::relative(e.path(), romfs));
+        std::replace(f.path.begin(), f.path.end(), '\\', '/');
         f.extension = extension_of(display(e.path().filename()));
         const size_t slash = f.path.find('/');
         f.directory = slash == std::string::npos ? "(root)" : f.path.substr(0, slash);
@@ -264,7 +269,7 @@ void write_asset_census(const fs::path& romfs, const fs::path& knowledge, JsonWr
     std::atomic<size_t> next{0}, done{0};
     std::mutex error_lock;
     std::string error;
-    const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 6u);
+    const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 3u);
     {
         std::vector<std::jthread> pool;
         for (unsigned w = 0; w < workers; ++w)

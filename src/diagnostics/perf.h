@@ -120,7 +120,7 @@ std::string perf_status();
 bool perf_busy();             // recording or analysing
 // The run is ending: ends a recording window (written as far as it got) and waits up to `seconds` for the analysis to finish.
 void perf_finish(double seconds);
-void perf_report(JsonWriter& json);  // the run report's "perf_capture" object: the bundles written
+bool perf_report(JsonWriter& json);  // the run report's "perf_capture" object: the bundles written
 
 // The guest thread name the SDK keeps (nn::os ThreadType), or "" (system/boot.cpp reads it the same way for the hang report).
 std::string perf_guest_thread_name(u64 guest_thread_id);

@@ -2,12 +2,6 @@
 
 namespace ttyd {
 
-std::vector<u8> Storage::read_vector(u64 offset, u64 size) const {
-    std::vector<u8> bytes(size);
-    read(offset, bytes);
-    return bytes;
-}
-
 namespace {
 
 void check_range(u64 offset, u64 length, u64 size, const char* what) {
@@ -86,6 +80,10 @@ public:
           entries_(std::move(entries)), end_(end) {
         if (entries_.empty() || entries_.front().offset != 0) fail("AES-CTR-EX table does not start at offset 0");
         if (end_ > raw_->size()) fail("AES-CTR-EX table extends past its section");
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const u64 next = i + 1 < entries_.size() ? entries_[i + 1].offset : end_;
+            if (entries_[i].offset >= next) fail("AES-CTR-EX offsets are out of order");
+        }
     }
     u64 size() const override { return end_; }
     void read(u64 offset, std::span<u8> out) const override {
@@ -122,8 +120,13 @@ public:
     IndirectStorage(std::vector<IndirectEntry> entries, u64 size, std::array<StoragePtr, 2> storages)
         : entries_(std::move(entries)), size_(size), storages_(std::move(storages)) {
         if (entries_.empty() || entries_.front().virtual_offset != 0) fail("patch relocation table does not start at 0");
-        for (const auto& e : entries_)
-            if (e.storage_index > 1) fail("patch relocation uses unknown storage {}", e.storage_index);
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (e.storage_index >= storages_.size()) fail("patch relocation uses unknown storage {}", e.storage_index);
+            const u64 next = i + 1 < entries_.size() ? entries_[i + 1].virtual_offset : size_;
+            if (e.virtual_offset >= next) fail("patch relocation offsets are out of order");
+            check_range(e.physical_offset, next - e.virtual_offset, storages_[e.storage_index]->size(), "patch relocation");
+        }
     }
     u64 size() const override { return size_; }
     void read(u64 offset, std::span<u8> out) const override {
@@ -148,6 +151,13 @@ private:
 };
 
 }  // namespace
+
+std::vector<u8> Storage::read_vector(u64 offset, u64 length) const {
+    check_range(offset, length, size(), "storage");
+    std::vector<u8> bytes(length);
+    read(offset, bytes);
+    return bytes;
+}
 
 StoragePtr file_storage(std::shared_ptr<const InputFile> file, u64 offset, u64 size) {
     return std::make_shared<FileStorage>(std::move(file), offset, size);

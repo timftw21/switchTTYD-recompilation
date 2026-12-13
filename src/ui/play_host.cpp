@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -433,7 +434,7 @@ bool PlayHostImpl::set_script(const fs::path& path, std::string& error) {
         line.erase(0, first);
         char* rest = nullptr;
         const double seconds = std::strtod(line.c_str(), &rest);
-        if (rest == line.c_str() || seconds < 0) {
+        if (rest == line.c_str() || !std::isfinite(seconds) || seconds < 0 || (*rest && *rest != ' ' && *rest != '\t')) {
             error = std::format("line {}: the line starts with the time in seconds", line_number);
             return false;
         }
@@ -463,6 +464,11 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
     }
     if (words.empty()) return "empty";
     const std::string& verb = words[0];
+    auto parse = [](std::string_view token, auto& value) {
+        const auto end = token.data() + token.size();
+        const auto r = std::from_chars(token.data(), end, value);
+        return r.ec == std::errc{} && r.ptr == end && std::isfinite(value);
+    };
     auto flag = [&](const std::string& word, bool& out) {
         if (word == "true" || word == "on") out = true;
         else if (word == "false" || word == "off") out = false;
@@ -480,7 +486,9 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
             return words[1] == "open" ? "the settings window is open" : "the settings window is closed";
         }
         if (words[1] == "page" && words.size() >= 3) {
-            ui_->open_page(std::atoi(words[2].c_str()));
+            int page;
+            if (!parse(words[2], page) || page < 0 || page >= SettingsUi::kPageCount) return "invalid settings page";
+            ui_->open_page(page);
             return "page " + words[2];
         }
         if (words[1] == "restart") {
@@ -501,16 +509,21 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
         return "the game restarts";
     }
     if (verb == "debug" && words.size() >= 2) {
-        if (words[1] == "perf") return request_perf_capture(words.size() >= 3 ? static_cast<u32>(std::atoi(words[2].c_str())) : 150, "script");
+        if (words[1] == "perf") {
+            u32 frames = 150;
+            if (words.size() >= 3 && (!parse(words[2], frames) || !frames || frames > 3600)) return "invalid capture length";
+            return request_perf_capture(frames, "script");
+        }
         if (words[1] == "frame") {
             bool deep = false;
             double u = -1, v = -1;
             for (size_t i = 2; i < words.size(); ++i) {
                 if (words[i] == "deep") deep = true;
                 else if (const size_t comma = words[i].find(','); comma != std::string::npos) {
-                    u = std::atof(words[i].substr(0, comma).c_str());
-                    v = std::atof(words[i].substr(comma + 1).c_str());
-                }
+                    const std::string_view item = words[i];
+                    if (!parse(item.substr(0, comma), u) || !parse(item.substr(comma + 1), v) || u < 0 || v < 0 || u > 1 || v > 1)
+                        return "invalid frame probe";
+                } else return "unknown frame capture option";
             }
             script_probe_[0] = u;
             script_probe_[1] = v;
@@ -549,7 +562,6 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
         const std::string& field = words[1];
         const std::string& value = words[2];
         bool ok = true;
-        std::string problem;
         ui_->script_edit([&](Settings& s) {
             bool b = false;
             if (field == "display.fullscreen" && flag(value, b)) s.display.fullscreen = b;
@@ -558,15 +570,21 @@ std::string PlayHostImpl::run_script_step(const std::string& text) {
             else if (field == "audio.mute_on_focus_loss" && flag(value, b)) s.audio.mute_on_focus_loss = b;
             else if (field == "display.scaling" && (value == "fit" || value == "integer" || value == "stretch")) s.display.scaling = value;
             else if (field == "display.filter" && (value == "linear" || value == "nearest")) s.display.filter = value;
-            else if (field == "audio.volume") s.audio.volume = std::clamp(static_cast<float>(std::atof(value.c_str())), 0.0f, 1.0f);
-            else if (field == "enhancements.original" && flag(value, b)) s.enhancements.original = b;
+            else if (field == "audio.volume") {
+                float volume;
+                if (!parse(value, volume) || volume < 0 || volume > 1) ok = false;
+                else s.audio.volume = volume;
+            } else if (field == "enhancements.original" && flag(value, b)) s.enhancements.original = b;
             else if (field == "enhancements.anti_aliasing" && [&] { AntiAliasing mode; return anti_aliasing_parse(value, mode); }()) s.enhancements.anti_aliasing = value;
             else if (field == "display.window") {
                 const size_t x = value.find('x');
-                if (x == std::string::npos) ok = false;
+                u32 width, height;
+                const std::string_view size = value;
+                if (x == std::string::npos || !parse(size.substr(0, x), width) || !parse(size.substr(x + 1), height) || !width || !height ||
+                    width > INT32_MAX || height > INT32_MAX) ok = false;
                 else {
-                    s.display.window_width = static_cast<u32>(std::atoi(value.substr(0, x).c_str()));
-                    s.display.window_height = static_cast<u32>(std::atoi(value.substr(x + 1).c_str()));
+                    s.display.window_width = width;
+                    s.display.window_height = height;
                 }
             } else {
                 ok = false;
@@ -633,7 +651,14 @@ bool PlayHostImpl::pump() {
     ++pumps_;
     bool keep_running = true;
     poll_events(keep_running);
-    if (!keep_running) return false;
+    if (!keep_running) {
+        Settings changed;
+        if (ui_ && ui_->take_changes(changed)) {
+            settings_ = changed;
+            dirty_ = true;
+        }
+        return false;
+    }
     update_controller();
     update_rumble();
     open_audio_for_game();
@@ -650,8 +675,9 @@ bool PlayHostImpl::pump() {
         if (hide ? SDL_HideCursor() : SDL_ShowCursor()) cursor_hidden_ = hide;
     }
     if (dirty_ && now - last_save_ >= std::chrono::milliseconds(500)) {
-        if (!settings_save(settings_path_, settings_)) std::println(stderr, "play: the settings could not be saved to {}", display(settings_path_));
-        dirty_ = false;
+        dirty_ = !settings_save(settings_path_, settings_);
+        if (dirty_ && !save_failed_) std::println(stderr, "play: the settings could not be saved to {}", display(settings_path_));
+        save_failed_ = dirty_;
         last_save_ = now;
     }
     if (now - last_toasts_ >= std::chrono::milliseconds(100)) {
@@ -685,9 +711,12 @@ void PlayHostImpl::stopping(JsonWriter& report) {
     } else {
         report.field("audio_note", audio_note_.empty() ? std::string("no output was opened") : audio_note_);
     }
-    bool saved = true;
-    if (dirty_) saved = settings_save(settings_path_, settings_);
-    report.field("settings_file", display(settings_path_)).field("settings_saved_at_stop", dirty_ ? saved : true);
+    const bool saved = !dirty_ || settings_save(settings_path_, settings_);
+    if (!saved) {
+        restart_.store(false, std::memory_order_release);
+        std::println(stderr, "play: failed to save settings to {} at shutdown", display(settings_path_));
+    }
+    report.field("settings_file", display(settings_path_)).field("settings_saved_at_stop", saved);
     report.field("pumps", pumps_).field("window_events", events_).field("gamepads", static_cast<u64>(pad_count));
     report.field("restarts_before_this_run", restarts_before()).field("restarting", restart_.load());
     if (!script_.empty()) {

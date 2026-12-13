@@ -868,6 +868,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         std::string example;
     };
     std::map<std::string, Tally> by_family;
+    const auto wanted = [&](std::string_view family) { return options.only.empty() || family.contains(options.only); };
     u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0;
     auto run_module = [&](const std::vector<u64>& words, Tally& tally, std::vector<u32>& spirv_out, std::string& note) -> bool {
         ShaderStage stage;
@@ -897,7 +898,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     for (const auto& make : makers) {
         for (u32 module = 0; module < kModules; ++module) {
             Program program = make(rng);
-            if (!options.only.empty() && program.family.find(options.only) == std::string::npos) continue;
+        if (!wanted(program.family)) continue;
             Tally& tally = by_family[program.family];
             ++tally.modules;
             std::vector<u32> spirv;
@@ -948,7 +949,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     }
 
     // SUST: every invocation writes four floats of its own to the texel (index mod 16, index / 16) of the storage image; the image is read back and compared.
-    {
+    if (wanted("SUST")) {
         Tally& tally = by_family["SUST"];
         for (const u32 w : {6u, 7u, 10u}) gpu.set_push_word(w, 0);
         for (u32 module = 0; module < kModules / 4; ++module) {
@@ -1029,7 +1030,9 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         CheckGpu::Buffer scaled_readback = gpu.make_buffer(64 * 64 * 16);
         for (u32 module = 0; module < 12; ++module) {
             const ScaledRun s = pick_scaled_run(rng);
-            Tally& tally = by_family["SUST" + run_name(s)];
+            const std::string family = "SUST" + run_name(s);
+            if (!wanted(family)) continue;
+            Tally& tally = by_family[family];
             ++tally.modules;
             const u64 word = enc(MxOp::SUST) | 8 | (u64{4} << 8) | (u64{0xF} << 20) | (u64{3} << 33) | (u64{12} << 39) | (u64{7} << 16);
             std::vector<u32> spirv;
@@ -1112,7 +1115,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     for (Image& i : images) destroy_image(i);
     for (Image& i : integer_images) destroy_image(i);
     for (VkSampler s : samplers) vkDestroySampler(vk().device, s, nullptr);
-    const bool ok = total_mismatches == 0 && total_declined == 0 && total_refused == 0;
+    const bool ok = total_cases != 0 && total_mismatches == 0 && total_declined == 0 && total_refused == 0;
     result.field("mode", "check_tex").field("ok", ok);
     result.field("families", by_family.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_declined).field("modules_the_driver_refused", total_refused);
     result.field("seconds", std::chrono::duration<double>(Clock::now() - started).count());

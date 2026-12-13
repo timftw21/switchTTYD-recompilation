@@ -139,6 +139,7 @@ private:
     std::string run_script_step(const std::string& text);
 
     bool dirty_ = false;
+    bool save_failed_ = false;
     std::chrono::steady_clock::time_point last_save_{}, last_diagnostics_{};
     u64 pumps_ = 0, events_ = 0;
     bool stopped_ = false;

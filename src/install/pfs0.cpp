@@ -19,10 +19,13 @@ std::vector<Pfs0Entry> read_pfs0(const Storage& partition) {
         const u64 size = load<u64>(table, at + 8);
         const u32 name_offset = load<u32>(table, at + 16);
         if (name_offset >= strings.size()) fail("PFS0 name offset is out of range");
-        Pfs0Entry entry{std::string(c_string(strings.subspan(name_offset))), table_size + offset, size};
-        if (entry.offset > partition.size() || partition.size() - entry.offset < size)
-            fail("PFS0 entry {} extends past its partition", entry.name);
-        entries.push_back(std::move(entry));
+        const auto name = c_string(strings.subspan(name_offset));
+        if (name.size() == strings.size() - name_offset || name.empty() || name == "." || name == ".." ||
+            name.find_first_of("/\\:") != std::string_view::npos)
+            fail("invalid PFS0 name at index {}", i);
+        const u64 available = partition.size() - table_size;
+        if (offset > available || size > available - offset) fail("PFS0 entry {} extends past its partition", name);
+        entries.push_back({std::string(name), table_size + offset, size});
     }
     return entries;
 }

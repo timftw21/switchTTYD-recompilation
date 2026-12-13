@@ -1106,7 +1106,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
     u64 total_cases = 0, total_mismatches = 0, total_unsupported = 0, total_driver = 0, total_flush_only = 0;
     Rng rng(0x5EEDF00D);
     for (const Spec& spec : specs) {
-        const std::string form_name = std::format("{}.{}", spec.eval_name, mx_form_name(spec.form)) + (spec.eval_name == std::string_view("MUFU") ? "" : "");
+        const std::string form_name = std::format("{}.{}", spec.eval_name, mx_form_name(spec.form));
         std::string display_name = form_name;
         if (spec.op == MxOp::MUFU) display_name = std::format("MUFU.fn{}", static_cast<u32>(spec.modifiers(rng) >> 20 & 15));
         if (spec.op == MxOp::FFMA) display_name += spec.form_code == 4 ? "(cr)" : spec.form_code == 3 ? "(rc)" : "";
@@ -1275,7 +1275,8 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
         total_mismatches += declined_accepted;
     }
 
-    result.field("mode", "check_alu").field("ok", total_mismatches == 0 && total_driver == 0);
+    const bool ok = total_cases != 0 && total_mismatches == 0 && total_driver == 0 && total_unsupported == 0;
+    result.field("mode", "check_alu").field("ok", ok);
     result.field("declined_forms_checked", declined_checked).field("declined_forms_accepted_wrongly", declined_accepted);
     result.field("forms_tested", by_form.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_unsupported).field("modules_the_driver_refused", total_driver);
     result.field("cases_matching_only_the_device_flush_behaviour", total_flush_only);
@@ -1295,7 +1296,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
     result.end_array();
     std::println(stderr, "shader check-alu: {} forms, {} cases, {} mismatches ({} matched only the device's flush behaviour), {} modules declined by the translator, {} refused by the driver", by_form.size(), total_cases,
                  total_mismatches, total_flush_only, total_unsupported, total_driver);
-    return total_mismatches == 0 && total_driver == 0 ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
 }  // namespace ttyd

@@ -1977,7 +1977,7 @@ u64 check_barriers(CheckGpu& gpu, const ShaderOptions& options, JsonWriter& resu
     result.end_array();
     result.field("barrier_modules", modules).field("barrier_invocations_compared", cases);
     gpu.destroy(buffer);
-    return failures;
+    return failures + (modules == 0);
 }
 
 }  // namespace
@@ -2013,6 +2013,7 @@ u64 shader_check_enc(CheckGpu& gpu, const ShaderOptions& options, JsonWriter& re
             total_declined += t.declined;
             total_refused += t.refused;
         }
+        if (families_run == 0) ++failures;
         result.field("families", families_run).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_declined).field("modules_the_driver_refused", total_refused);
         result.key("forms").begin_array();
         for (const auto& [name, t] : by_family) {

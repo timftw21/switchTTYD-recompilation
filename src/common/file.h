@@ -13,6 +13,7 @@ namespace fs = std::filesystem;
 
 std::string display(const fs::path& path);  // UTF-8 text for messages and JSON
 fs::path utf8_path(std::string_view text);  // path from UTF-8 text
+fs::path environment_path(const char* name);  // native path, empty if unset
 
 // Read-only file with thread-safe positional reads.
 class InputFile {

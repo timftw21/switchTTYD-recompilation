@@ -97,9 +97,13 @@ void set_status(const std::wstring& text, Tone tone = Tone::Neutral) {
     InvalidateRect(g_app->status, nullptr, TRUE);
 }
 
+template <class T>
+void post_owned(UINT message, WPARAM wparam, std::unique_ptr<T> payload) {
+    if (PostMessageW(g_app->hwnd, message, wparam, reinterpret_cast<LPARAM>(payload.get()))) payload.release();
+}
+
 void post_text(UINT message, WPARAM wparam, const std::wstring& text) {
-    // If the window is gone the post fails and the text is dropped.
-    PostMessageW(g_app->hwnd, message, wparam, reinterpret_cast<LPARAM>(new std::wstring(text)));
+    post_owned(message, wparam, std::make_unique<std::wstring>(text));
 }
 
 void append_log(const std::wstring& line) {
@@ -658,7 +662,7 @@ void start_detection() {
                 if (check.fix != Fix::None) keys.push_back(check.key);
             if (std::find(pretend.begin(), pretend.end(), L"disk") == pretend.end()) update_disk_check(*report, dir, keys);
         }
-        PostMessageW(g_app->hwnd, kDetected, 0, reinterpret_cast<LPARAM>(report.release()));
+        post_owned(kDetected, 0, std::move(report));
         CoUninitialize();
     });
 }
@@ -692,7 +696,7 @@ void start_install() {
         events.cancel = &g_app->cancel;
         events.owner = owner;
         auto outcome = std::make_unique<Outcome>(apply(report, plan, events));
-        PostMessageW(g_app->hwnd, kFinished, 0, reinterpret_cast<LPARAM>(outcome.release()));
+        post_owned(kFinished, 0, std::move(outcome));
         CoUninitialize();
     });
 }
@@ -1144,6 +1148,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_CLOSE: request_close(); return 0;
     case WM_DESTROY:
         join_worker();
+        // A worker may have posted its final messages while the window was closing.
+        for (MSG msg; PeekMessageW(&msg, hwnd, kDetected, kFinished, PM_REMOVE);) {
+            if (msg.message == kDetected) delete reinterpret_cast<Report*>(msg.lParam);
+            else if (msg.message == kFinished) delete reinterpret_cast<Outcome*>(msg.lParam);
+            else delete reinterpret_cast<std::wstring*>(msg.lParam);
+        }
         PostQuitMessage(g_app->exit_code);
         return 0;
     default: break;

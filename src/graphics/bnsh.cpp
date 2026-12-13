@@ -44,7 +44,7 @@ BnshInfo bnsh_parse(const u8* bnsh, u64 size) {
             problem(std::format("variation {} has no program", v));
             continue;
         }
-        if (!have(program, 0x38)) {
+        if (!have(program, 0x80)) {  // reflection reads through the pointer at +0x78
             problem(std::format("variation {}: the program (0x{:x}) is outside the file", v, program));
             continue;
         }
@@ -52,7 +52,7 @@ BnshInfo bnsh_parse(const u8* bnsh, u64 size) {
         for (u32 slot = 0; slot < kBnshStageSlots; ++slot) {
             const u64 stage = load<u64>(bnsh + program + 8 + 8 * slot);
             if (stage == 0) continue;
-            if (!have(stage, 0x20)) {
+            if (!have(stage, 0x100)) {  // shader_blobs_for_each copies the entire record
                 problem(std::format("variation {} {}: the stage record (0x{:x}) is outside the file", v, bnsh_slot_name(slot), stage));
                 continue;
             }

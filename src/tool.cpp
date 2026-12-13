@@ -4,10 +4,14 @@
 // result to stdout (also saved in data/local/reports/<command>.json) and exits with:
 //   0 success, 1 a check failed or the input is unsupported, 2 usage error, 3 internal error.
 
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <print>
+#include <stdexcept>
+#include <type_traits>
 
 #include "audio/audio_ring.h"
 #include "common/aes.h"
@@ -183,8 +187,8 @@ commands:
                                 off: no summaries and no per-command counting (what ttyd does in play: the presents are only counted)
                --counters zero  diagnostic: reports of counters that count rendering write 0 (the samples-passed counter is otherwise
                                 answered by occlusion queries) and those of the other counters, which stop the run by default, too
-               --seconds <n>    wall-time limit (default: 30). Exit 0 when the run ends at an IPC call, an unbound binding or a clean
-                                ExitProcess; 1 at any other end (a trap, a missing svc, a hang, the time limit, memory above 4 GiB)
+               --seconds <n>    wall-time limit (default: 30). Exit 0 for the requested frames, a clean exit or a passed self-test.
+                                Unbound calls, traps, timeouts, failed captures and validation errors fail the run.
   frame      read a frame capture (default: the newest in data/local/debug): its summary and problems; --pixel <x>,<y> traces a pixel of the
                picture to the commands that made it (owner in each image, the chain through the images they sampled); --command <n> prints one command whole;
                --bundle <dir> another capture
@@ -437,9 +441,38 @@ int command_decode_check(const InstallPaths& paths, JsonWriter& result) {
     return ok ? 0 : 1;
 }
 
+struct InvalidValue : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
+template <class T>
+T number(std::string_view option, std::string_view text, T low = std::numeric_limits<T>::lowest(), T high = std::numeric_limits<T>::max(), int base = 10) {
+    T value{};
+    if (base == 16 && (text.starts_with("0x") || text.starts_with("0X"))) text.remove_prefix(2);
+    if (text.empty()) throw InvalidValue{std::string(option)};
+    const char* end = text.data() + text.size();
+    std::from_chars_result parsed;
+    if constexpr (std::is_integral_v<T>) parsed = std::from_chars(text.data(), end, value, base);
+    else parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !(value >= low && value <= high)) throw InvalidValue{std::string(option)};
+    return value;
+}
+
+std::pair<u32, u32> step_range(std::string_view option, std::string_view text) {
+    const size_t dash = text.find('-');
+    const u32 from = number<u32>(option, text.substr(0, dash), 1);
+    return {from, dash == std::string_view::npos ? from : number<u32>(option, text.substr(dash + 1), from)};
+}
+
 }  // namespace
 
-int main(int argc, char** argv) {
+#ifdef _WIN32
+int wmain(int argc, wchar_t** args) try {
+    std::vector<std::string> argv;
+    for (int i = 0; i < argc; ++i) argv.push_back(display(args[i]));
+#else
+int main(int argc, char** argv) try {
+#endif
     if (argc < 2 || std::string_view(argv[1]) == "help" || std::string_view(argv[1]) == "--help") {
         std::print("{}", kUsage);
         return argc < 2 ? 2 : 0;
@@ -596,6 +629,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         const fs::path value = utf8_path(argv[++i]);
+        const std::string_view input = argv[i];
         if (arg == "--game") paths.game = value;
         else if (arg == "--keys") paths.keys = value;
         else if (arg == "--local") paths.local = value;
@@ -604,30 +638,29 @@ int main(int argc, char** argv) {
         else if (arg == "--file") crash_file = value;
         else if (arg == "--child") crash_child_mode = display(value);
         else if (arg == "--module") only_module = display(value);
-        else if (arg == "--window") window = std::max(1, std::atoi(display(value).c_str()));
+        else if (arg == "--window") window = number<int>(arg, input, 1);
         else if (arg == "--only") cpu_options.only = shader_options.only = display(value);
         else if (arg == "--shader") inspect_shader = display(value);
-        else if (arg == "--salt") shader_options.salt = static_cast<u32>(std::strtoul(display(value).c_str(), nullptr, 0));
-        else if (arg == "--threads") shader_options.threads = static_cast<u32>(std::clamp<long>(std::atol(display(value).c_str()), 1, 3));
-        else if (arg == "--cases") cpu_options.cases = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
-        else if (arg == "--seconds") run_options.seconds = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+        else if (arg == "--salt") shader_options.salt = number<u32>(arg, input, 0, UINT32_MAX, input.starts_with("0x") || input.starts_with("0X") ? 16 : 10);
+        else if (arg == "--threads") shader_options.threads = number<u32>(arg, input, 1, 3);
+        else if (arg == "--cases") cpu_options.cases = number<u32>(arg, input, 1);
+        else if (arg == "--seconds") run_options.seconds = number<u32>(arg, input, 1);
         else if (arg == "--selftest") run_options.selftest = display(value);
         else if (arg == "--language") run_options.language = display(value);
         else if (arg == "--clock") run_options.clock = display(value);
         else if (arg == "--save") run_options.save = display(value);
-        else if (arg == "--frames") run_options.frames = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
-        else if (arg == "--present-interval") run_options.present_interval = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 4));
-        else if (arg == "--flip-queue") run_options.flip_queue = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 4));
-        else if (arg == "--fake-display") run_options.fake_display_ms = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 0, 1000));
+        else if (arg == "--frames") run_options.frames = number<u32>(arg, input, 1);
+        else if (arg == "--present-interval") run_options.present_interval = number<u32>(arg, input, 1, 4);
+        else if (arg == "--flip-queue") run_options.flip_queue = number<u32>(arg, input, 1, 4);
+        else if (arg == "--fake-display") run_options.fake_display_ms = number<u32>(arg, input, 0, 1000);
         else if (arg == "--frame-rate") {
             const std::string text = display(value);
-            char* end = nullptr;
-            const long hz = std::strtol(text.c_str(), &end, 10);
-            if (text.empty() || *end != '\0' || !frame_rate_valid(static_cast<u32>(std::clamp(hz, 0l, 100000l)))) {
+            const u32 hz = number<u32>(arg, input);
+            if (!frame_rate_valid(hz)) {
                 std::print(stderr, "--frame-rate takes a whole number of Hz from {} to {} (30 is the game as it is; got {})\n{}", kFrameRateBase, kFrameRateMax, text, kUsage);
                 return 2;
             }
-            run_options.frame_rate = static_cast<u32>(hz);
+            run_options.frame_rate = hz;
         }
         else if (arg == "--interpolation" && (display(value) == "on" || display(value) == "off")) run_options.frame_interpolation = display(value) == "on";
         else if (arg == "--skippable-opening" && (display(value) == "on" || display(value) == "off")) run_options.skippable_opening = display(value) == "on";
@@ -639,16 +672,15 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--aspect-ratio-at") {  // <present>:<ratio>[,<present>:<ratio>...]
             const std::string text = display(value);
-            bool ok = !text.empty();
+            bool ok = !text.empty() && !text.ends_with(',');
             for (size_t from = 0; ok && from < text.size();) {
                 const size_t comma = std::min(text.find(',', from), text.size());
                 const std::string item = text.substr(from, comma - from);
                 const size_t colon = item.find(':');
-                char* end_present = nullptr;
-                const long present = colon == std::string::npos ? -1 : std::strtol(item.c_str(), &end_present, 10);
+                const u32 present = number<u32>(arg, std::string_view(item).substr(0, colon), 1);
                 AspectRatio ratio = AspectRatio::Ratio16x9;
-                if (colon == std::string::npos || colon == 0 || end_present != item.c_str() + colon || present < 1 || !aspect_ratio_parse(std::string_view(item).substr(colon + 1), ratio)) ok = false;
-                else run_options.aspect_ratio_at.emplace_back(static_cast<u32>(present), ratio);
+                if (colon == std::string::npos || !aspect_ratio_parse(std::string_view(item).substr(colon + 1), ratio)) ok = false;
+                else run_options.aspect_ratio_at.emplace_back(present, ratio);
                 from = comma + 1;
             }
             if (!ok) {
@@ -664,10 +696,10 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--resolution-scale") {
             const std::string text = display(value);
-            char* end = nullptr;
-            const long n = std::strtol(text.c_str(), &end, 10);
-            const auto& preset = render_resolution(static_cast<u32>(n));
-            if (n != static_cast<long>(preset.setting) || (*end && !(preset.fixed_height() && std::string_view(end) == "p"))) {
+            const bool pixels = input.ends_with('p');
+            const u32 n = number<u32>(arg, pixels ? input.substr(0, input.size() - 1) : input);
+            const auto& preset = render_resolution(n);
+            if (n != preset.setting || (pixels && !preset.fixed_height())) {
                 std::print(stderr, "--resolution-scale takes 1, 2, 3, 4, 1080p or 1440p (got {})\n{}", text, kUsage);
                 return 2;
             }
@@ -682,32 +714,26 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--anisotropic-filtering") {
             const std::string text = display(value);
-            char* end = nullptr;
-            const long n = std::strtol(text.c_str(), &end, 10);
+            const u32 n = number<u32>(arg, input);
             const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();
-            if (text.empty() || *end != '\0' || n < 0 || std::find(levels.begin(), levels.end(), static_cast<u32>(n)) == levels.end()) {
+            if (std::find(levels.begin(), levels.end(), n) == levels.end()) {
                 std::print(stderr, "--anisotropic-filtering takes 0 (the game's own), 2, 4, 8 or 16 (got {})\n{}", text, kUsage);
                 return 2;
             }
-            run_options.anisotropic_filtering = static_cast<u32>(n);
+            run_options.anisotropic_filtering = n;
         }
         else if (arg == "--anisotropic-filtering-at") {  // <present>:<level>[,<present>:<level>...]
             const std::string text = display(value);
             const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();
-            bool ok = !text.empty();
+            bool ok = !text.empty() && !text.ends_with(',');
             for (size_t from = 0; ok && from < text.size();) {
                 const size_t comma = std::min(text.find(',', from), text.size());
                 const std::string item = text.substr(from, comma - from);
                 const size_t colon = item.find(':');
-                char* end_present = nullptr;
-                char* end_level = nullptr;
-                const long present = colon == std::string::npos ? -1 : std::strtol(item.c_str(), &end_present, 10);
-                const long level = colon == std::string::npos ? -1 : std::strtol(item.c_str() + colon + 1, &end_level, 10);
-                if (colon == std::string::npos || colon == 0 || end_present != item.c_str() + colon || *end_level != '\0' || item.size() == colon + 1 || present < 1 || level < 0 ||
-                    std::find(levels.begin(), levels.end(), static_cast<u32>(level)) == levels.end())
-                    ok = false;
-                else
-                    run_options.anisotropic_filtering_at.emplace_back(static_cast<u32>(present), static_cast<u32>(level));
+                const u32 present = number<u32>(arg, std::string_view(item).substr(0, colon), 1);
+                const u32 level = number<u32>(arg, std::string_view(item).substr(colon + 1));
+                if (colon == std::string::npos || std::find(levels.begin(), levels.end(), level) == levels.end()) ok = false;
+                else run_options.anisotropic_filtering_at.emplace_back(present, level);
                 from = comma + 1;
             }
             if (!ok) {
@@ -717,16 +743,15 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--operation-mode-at") {  // <present>:handheld|docked[,<present>:...]
             const std::string text = display(value);
-            bool ok = !text.empty();
+            bool ok = !text.empty() && !text.ends_with(',');
             for (size_t from = 0; ok && from < text.size();) {
                 const size_t comma = std::min(text.find(',', from), text.size());
                 const std::string item = text.substr(from, comma - from);
                 const size_t colon = item.find(':');
-                char* end_present = nullptr;
-                const long present = colon == std::string::npos ? -1 : std::strtol(item.c_str(), &end_present, 10);
+                const u32 present = number<u32>(arg, std::string_view(item).substr(0, colon), 1);
                 const std::string mode = colon == std::string::npos ? "" : item.substr(colon + 1);
-                if (colon == std::string::npos || colon == 0 || end_present != item.c_str() + colon || present < 1 || (mode != "handheld" && mode != "docked")) ok = false;
-                else run_options.operation_mode_at.emplace_back(static_cast<u32>(present), mode == "docked");
+                if (colon == std::string::npos || (mode != "handheld" && mode != "docked")) ok = false;
+                else run_options.operation_mode_at.emplace_back(present, mode == "docked");
                 from = comma + 1;
             }
             if (!ok) {
@@ -741,7 +766,7 @@ int main(int argc, char** argv) {
             const size_t first = text.find(':');
             bool ok = first != std::string::npos && first > 0;
             if (ok) {
-                probe.present = static_cast<u32>(std::max(1l, std::atol(text.c_str())));
+                probe.present = number<u32>(arg, input.substr(0, first), 1);
                 const size_t second = text.find(':', first + 1);
                 const std::string middle = text.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1);
                 const std::string last = second == std::string::npos ? "" : text.substr(second + 1);
@@ -751,22 +776,22 @@ int main(int argc, char** argv) {
                         const std::string token = middle.substr(from, comma - from);
                         RunOptions::GuestProbe::Word word;
                         if (token == "*") word.kind = 2;
-                        else if (token.starts_with("0x")) word.bits = static_cast<u32>(std::strtoull(token.c_str(), nullptr, 16));
+                        else if (token.starts_with("0x")) word.bits = number<u32>(arg, token, 0, UINT32_MAX, 16);
                         else if (token.find_first_of(".eE") != std::string::npos) {
-                            const float f = std::strtof(token.c_str(), nullptr);
+                            const float f = number<float>(arg, token);
                             std::memcpy(&word.bits, &f, 4);
                             word.kind = 1;
-                        } else if (!token.empty()) word.bits = static_cast<u32>(std::strtol(token.c_str(), nullptr, 10));
+                        } else if (!token.empty()) word.bits = static_cast<u32>(number<s64>(arg, token, INT32_MIN, UINT32_MAX));
                         else ok = false;
                         probe.pattern.push_back(word);
                         from = comma + 1;
                     }
-                    ok = ok && !probe.pattern.empty();
-                    if (!last.empty()) probe.context = static_cast<u32>(std::clamp(std::atoi(last.c_str()), 0, 512));
+                    ok = ok && !probe.pattern.empty() && !middle.ends_with(',');
+                    if (second != std::string::npos) probe.context = number<u32>(arg, last, 0, 512);
                 } else {
-                    probe.address = std::strtoull(middle.c_str(), nullptr, 16);
-                    probe.bytes = static_cast<u64>(std::clamp(std::atol(last.c_str()), 4l, 65536l));
-                    ok = probe.address != 0 && !last.empty();
+                    probe.address = number<u64>(arg, middle, 1, UINT64_MAX, 16);
+                    probe.bytes = number<u64>(arg, last, 4, 65536);
+                    ok = probe.address <= UINT64_MAX - probe.bytes;
                 }
             }
             if (!ok) {
@@ -785,30 +810,22 @@ int main(int argc, char** argv) {
         else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";
         else if (arg == "--gpu-sync" && (display(value) == "submit" || display(value) == "command" || display(value) == "before-dispatch" || display(value) == "after-dispatch")) run_options.gpu_sync = display(value);
         else if (arg == "--time-scale") {
-            const std::string text = display(value);
-            char* end;
-            const double scale = std::strtod(text.c_str(), &end);
-            if (end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(scale)) {
-                std::println(stderr, "--time-scale requires a finite number");
-                return 2;
-            }
+            const double scale = number<double>(arg, input);
             run_options.time_scale_milli = static_cast<u32>(std::clamp(scale, 0.1, 32.0) * 1000.0 + 0.5);
         }
-        else if (arg == "--gpu-sync-from") run_options.gpu_sync_from = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
+        else if (arg == "--gpu-sync-from") run_options.gpu_sync_from = number<u32>(arg, input);
         else if (arg == "--trace-commands") {  // <from>[-<to>]: presents
-            const std::string text = display(value);
-            const size_t dash = text.find('-');
-            run_options.trace_from = static_cast<u32>(std::max(1l, std::atol(text.c_str())));
-            run_options.trace_to = dash == std::string::npos ? run_options.trace_from : static_cast<u32>(std::max<long>(run_options.trace_from, std::atol(text.c_str() + dash + 1)));
+            const auto [from, to] = step_range(arg, input);
+            run_options.trace_from = from;
+            run_options.trace_to = to;
         }
         else if (arg == "--trace-steps" || arg == "--screenshot-steps") {  // <from>[-<to>] (--screenshot-steps: a comma list of them): game steps (the enhancement's update passes; presents at 30 Hz)
             const std::string list = display(value);
+            if (list.empty() || list.ends_with(',') || (arg == "--trace-steps" && list.contains(','))) throw InvalidValue{std::string(arg)};
             for (size_t at = 0; at < list.size();) {
                 size_t end = list.find(',', at);
                 if (end == std::string::npos) end = list.size();
-                const std::string text = list.substr(at, end - at);
-                const size_t dash = text.find('-');
-                const u32 from = static_cast<u32>(std::max(1l, std::atol(text.c_str()))), to = dash == std::string::npos ? from : static_cast<u32>(std::max<long>(from, std::atol(text.c_str() + dash + 1)));
+                const auto [from, to] = step_range(arg, input.substr(at, end - at));
                 if (arg == "--trace-steps") {
                     run_options.trace_step_from = from;
                     run_options.trace_step_to = to;
@@ -819,20 +836,16 @@ int main(int argc, char** argv) {
             }
         }
         else if (arg == "--trace-stage") run_options.trace_stage = display(value);
-        else if (arg == "--gpu-sync-timeout") run_options.gpu_sync_timeout_ms = static_cast<u32>(std::clamp(std::atol(display(value).c_str()), 1l, 1500l));
-        else if (arg == "--shader-guard") run_options.shader_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
-        else if (arg == "--hang-guard") shader_options.hang_guard = static_cast<u32>(std::max(0l, std::atol(display(value).c_str())));
+        else if (arg == "--gpu-sync-timeout") run_options.gpu_sync_timeout_ms = number<u32>(arg, input, 1, 1500);
+        else if (arg == "--shader-guard") run_options.shader_guard = number<u32>(arg, input);
+        else if (arg == "--hang-guard") shader_options.hang_guard = number<u32>(arg, input);
         else if (arg == "--screenshots") {  // 1,60,246: a comma list of present numbers
             const std::string list = display(value);
+            if (list.empty() || list.ends_with(',')) throw InvalidValue{std::string(arg)};
             for (size_t at = 0; at < list.size();) {
                 size_t end = list.find(',', at);
                 if (end == std::string::npos) end = list.size();
-                const long number = std::atol(list.substr(at, end - at).c_str());
-                if (number < 1) {
-                    std::print(stderr, "--screenshots takes present numbers from 1, separated by commas (got {})\n{}", list, kUsage);
-                    return 2;
-                }
-                run_options.screenshots.push_back(static_cast<u32>(number));
+                run_options.screenshots.push_back(number<u32>(arg, input.substr(at, end - at), 1));
                 at = end + 1;
             }
         } else if (arg == "--dump-pixel") {  // x,y
@@ -842,20 +855,20 @@ int main(int argc, char** argv) {
                 std::print(stderr, "--dump-pixel takes x,y\n{}", kUsage);
                 return 2;
             }
-            run_options.dump_pixel_x = static_cast<u32>(std::atoi(text.substr(0, comma).c_str()));
-            run_options.dump_pixel_y = static_cast<u32>(std::atoi(text.substr(comma + 1).c_str()));
+            run_options.dump_pixel_x = number<u32>(arg, input.substr(0, comma));
+            run_options.dump_pixel_y = number<u32>(arg, input.substr(comma + 1));
         } else if (arg == "--probe" && command == "movie") {  // movie --probe <path inside the RomFS>, for example movie/opening.webm
             movie_path = value;
         } else if (arg == "--probe") {  // <stage hash prefix>:<address in hex>:<register>
             const std::string text = display(value);
             const size_t a = text.find(':'), b = a == std::string::npos ? a : text.find(':', a + 1);
-            if (b == std::string::npos) {
+            if (b == std::string::npos || a == 0) {
                 std::print(stderr, "--probe takes <stage hash prefix>:<address in hex>:<register>\n{}", kUsage);
                 return 2;
             }
             run_options.probe_stage = text.substr(0, a);
-            run_options.probe_address = static_cast<u32>(std::strtoul(text.substr(a + 1, b - a - 1).c_str(), nullptr, 16));
-            run_options.probe_register = static_cast<u32>(std::strtoul(text.substr(b + 1).c_str(), nullptr, 10));
+            run_options.probe_address = number<u32>(arg, input.substr(a + 1, b - a - 1), 0, INT32_MAX, 16);
+            run_options.probe_register = number<u32>(arg, input.substr(b + 1), 0, 255);
         } else if (arg == "--frame-probe" || arg == "--pixel") {  // u,v (fractions of the picture) or x,y (pixels)
             const std::string text = display(value);
             const size_t comma = text.find(',');
@@ -864,51 +877,49 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (arg == "--pixel") {
-                capture_tool.pixel_x = std::atoi(text.substr(0, comma).c_str());
-                capture_tool.pixel_y = std::atoi(text.substr(comma + 1).c_str());
+                capture_tool.pixel_x = number<s32>(arg, input.substr(0, comma), 0);
+                capture_tool.pixel_y = number<s32>(arg, input.substr(comma + 1), 0);
             } else {
-                run_options.frame_probe_u = std::atof(text.substr(0, comma).c_str());
-                run_options.frame_probe_v = std::atof(text.substr(comma + 1).c_str());
+                run_options.frame_probe_u = number<double>(arg, input.substr(0, comma), 0, 1);
+                run_options.frame_probe_v = number<double>(arg, input.substr(comma + 1), 0, 1);
             }
         } else if (arg == "--perf-capture") {  // <present>[:<frames>]
-            const std::string text = display(value);
-            run_options.perf_capture = static_cast<u32>(std::max(1, std::atoi(text.c_str())));
-            if (const size_t colon = text.find(':'); colon != std::string::npos) run_options.perf_capture_frames = static_cast<u32>(std::clamp(std::atoi(text.c_str() + colon + 1), 1, 3600));
-        } else if (arg == "--frame-capture") run_options.frame_capture = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
+            const size_t colon = input.find(':');
+            run_options.perf_capture = number<u32>(arg, input.substr(0, colon), 1);
+            if (colon != std::string::npos) run_options.perf_capture_frames = number<u32>(arg, input.substr(colon + 1), 1, 3600);
+        } else if (arg == "--frame-capture") run_options.frame_capture = number<u32>(arg, input, 1);
         else if (arg == "--bundle") capture_tool.bundle = value;
         else if (arg == "--baseline") capture_tool.baseline = value;
-        else if (arg == "--command") capture_tool.command = std::atoi(display(value).c_str());
+        else if (arg == "--command") capture_tool.command = number<s32>(arg, input, 0);
         else if (arg == "--texture-survey") {  // <from>[-<to>][,<from>[-<to>]]...: windows of presents
             const std::string list = display(value);
+            if (list.empty() || list.ends_with(',')) throw InvalidValue{std::string(arg)};
             for (size_t at = 0; at < list.size();) {
                 size_t end = list.find(',', at);
                 if (end == std::string::npos) end = list.size();
-                const std::string item = list.substr(at, end - at);
-                const size_t dash = item.find('-');
-                const u32 from = static_cast<u32>(std::max(1l, std::atol(item.c_str())));
-                const u32 to = dash == std::string::npos ? from : static_cast<u32>(std::max<long>(from, std::atol(item.c_str() + dash + 1)));
+                const auto [from, to] = step_range(arg, input.substr(at, end - at));
                 run_options.texture_survey.push_back({from, to});
                 at = end + 1;
             }
         }
-        else if (arg == "--dump-targets") run_options.dump_targets = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
-        else if (arg == "--screenshot-every") run_options.screenshot_every = static_cast<u32>(std::max(1, std::atoi(display(value).c_str())));
-        else if (arg == "--shard-kib") generate_settings.shard_window = static_cast<u64>(std::max(1, std::atoi(display(value).c_str()))) * 1024;
-        else if (arg == "--annotate") generate_settings.annotate = display(value) != "0";
+        else if (arg == "--dump-targets") run_options.dump_targets = number<u32>(arg, input, 1);
+        else if (arg == "--screenshot-every") run_options.screenshot_every = number<u32>(arg, input, 1);
+        else if (arg == "--shard-kib") generate_settings.shard_window = number<u64>(arg, input, 1, UINT64_MAX / 1024) * 1024;
+        else if (arg == "--annotate") generate_settings.annotate = number<u32>(arg, input, 0, 1) != 0;
         else if (arg == "--reference") compare_command.reference = value;
         else if (arg == "--candidate") compare_command.candidate = value;
         else if (arg == "--mask") compare_command.mask_file = value;
         else if (arg == "--heatmap") compare_command.heatmap = value;
         else if (arg == "--runs") compare_command.runs = value;
-        else if (arg == "--blur") compare_command.options.blur = std::max(0.0, std::atof(display(value).c_str()));
-        else if (arg == "--downscale") compare_command.options.downscale = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 1, 16));
+        else if (arg == "--blur") compare_command.options.blur = number<double>(arg, input, 0);
+        else if (arg == "--downscale") compare_command.options.downscale = number<u32>(arg, input, 1, 16);
         else if (arg == "--range" && (display(value) == "auto" || display(value) == "full" || display(value) == "limited")) compare_command.options.range = display(value);
         else if (arg == "--candidate-range" && (display(value) == "full" || display(value) == "limited")) compare_command.options.candidate_range = display(value);
-        else if (arg == "--max-shift") compare_command.options.max_shift = static_cast<u32>(std::clamp(std::atoi(display(value).c_str()), 0, 8));
-        else if (arg == "--threshold") compare_command.options.threshold = std::atof(display(value).c_str());
-        else if (arg == "--tolerance-mean") compare_command.options.tolerance_mean = std::atof(display(value).c_str());
-        else if (arg == "--tolerance-bad") compare_command.options.tolerance_bad = std::atof(display(value).c_str());
-        else if (arg == "--tolerance-psnr") compare_command.options.tolerance_psnr = std::atof(display(value).c_str());
+        else if (arg == "--max-shift") compare_command.options.max_shift = number<u32>(arg, input, 0, 8);
+        else if (arg == "--threshold") compare_command.options.threshold = number<double>(arg, input, 0);
+        else if (arg == "--tolerance-mean") compare_command.options.tolerance_mean = number<double>(arg, input, 0);
+        else if (arg == "--tolerance-bad") compare_command.options.tolerance_bad = number<double>(arg, input, 0, 1);
+        else if (arg == "--tolerance-psnr") compare_command.options.tolerance_psnr = number<double>(arg, input, 0);
         else if (arg == "--rect") {  // x0,y0,x1,y1: fractions of the frame
             std::array<double, 4> rect{};
             const std::string text = display(value);
@@ -917,11 +928,10 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < 4 && ok; ++k) {
                 const size_t end = text.find(',', at);
                 if ((end == std::string::npos) != (k == 3)) ok = false;
-                rect[k] = std::atof(text.substr(at, end == std::string::npos ? std::string::npos : end - at).c_str());
+                rect[k] = number<double>(arg, input.substr(at, end - at), 0, 1);
                 at = end == std::string::npos ? text.size() : end + 1;
-                ok = ok && rect[k] >= 0 && rect[k] <= 1;
             }
-            if (!ok) {
+            if (!ok || rect[0] > rect[2] || rect[1] > rect[3]) {
                 std::print(stderr, "--rect takes x0,y0,x1,y1 as fractions from 0 to 1 (got {})\n{}", text, kUsage);
                 return 2;
             }
@@ -956,10 +966,13 @@ int main(int argc, char** argv) {
         std::print(stderr, "movie needs --probe <path inside the RomFS>, for example movie/opening.webm\n");
         return 2;
     }
-    if (command == "shader" && !shader_options.prepare && !shader_options.census && !shader_options.translate && !shader_options.check_alu && !shader_options.check_flow && !shader_options.check_mem && !shader_options.check_tex && !shader_options.check_enc &&
-        !shader_options.survey && !shader_options.usage) {
-        std::print(stderr, "shader needs a mode: --census, --prepare, --translate, --check-alu, --check-flow, --check-mem, --check-tex, --check-enc or --survey\n{}", kUsage);
-        return 2;
+    if (command == "shader") {
+        const auto& s = shader_options;
+        const int modes = (s.prepare || s.translate) + s.census + s.check_alu + s.check_flow + s.check_mem + s.check_tex + s.check_enc + s.survey + s.usage;
+        if (modes != 1) {
+            std::print(stderr, "Choose one shader mode. --prepare and --translate may be combined.\n{}", kUsage);
+            return 2;
+        }
     }
     if (command == "compare" && !compare_command.selftest && !compare_command.catalogue && (compare_command.reference.empty() || compare_command.candidate.empty())) {
         std::print(stderr, "compare needs --reference and --candidate, --catalogue or --selftest\n{}", kUsage);
@@ -1030,4 +1043,7 @@ int main(int argc, char** argv) {
         // The report on stdout is authoritative; a missing copy is not an error.
     }
     return code;
+} catch (const InvalidValue& error) {
+    std::println(stderr, "Invalid value for {}", error.what());
+    return 2;
 }

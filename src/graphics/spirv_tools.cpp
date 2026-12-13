@@ -2,8 +2,9 @@
 
 #include "graphics/spirv_tools.h"
 
-#include <cstdlib>
 #include <mutex>
+
+#include "common/file.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -58,20 +59,20 @@ void* symbol(void* handle, const char* name) {
 
 void load() {
     g_library.tried = true;
-    const char* sdk = std::getenv("VULKAN_SDK");
-    if (!sdk) {
+    const fs::path sdk = environment_path("VULKAN_SDK");
+    if (sdk.empty()) {
         g_library.why = "VULKAN_SDK is not set: SPIRV-Tools-shared is loaded from the Vulkan SDK";
         return;
     }
 #ifdef _WIN32
-    const std::string path = std::string(sdk) + "\\Bin\\SPIRV-Tools-shared.dll";
-    void* handle = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const fs::path path = sdk / "Bin" / "SPIRV-Tools-shared.dll";
+    void* handle = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 #else
-    const std::string path = std::string(sdk) + "/lib/libSPIRV-Tools-shared.so";
+    const fs::path path = sdk / "lib" / "libSPIRV-Tools-shared.so";
     void* handle = dlopen(path.c_str(), RTLD_NOW);
 #endif
     if (!handle) {
-        g_library.why = "cannot load " + path;
+        g_library.why = "cannot load " + display(path);
         return;
     }
     auto create = reinterpret_cast<ContextCreate>(symbol(handle, "spvContextCreate"));
@@ -82,14 +83,17 @@ void load() {
     if (auto version = reinterpret_cast<const char* (*)()>(symbol(handle, "spvSoftwareVersionDetailsString"))) g_library.version = version();
     else if (auto plain = reinterpret_cast<const char* (*)()>(symbol(handle, "spvSoftwareVersionString"))) g_library.version = plain();
     if (!create || !options_create || !set_scalar || !g_library.validate || !g_library.diagnostic_destroy) {
-        g_library.why = path + " does not export the validator functions";
+        g_library.why = display(path) + " does not export the validator functions";
         return;
     }
     g_library.context = create(kVulkan13);
     g_library.options = options_create();
+    if (!g_library.context || !g_library.options) {
+        g_library.why = !g_library.context ? "spvContextCreate failed" : "spvValidatorOptionsCreate failed";
+        return;
+    }
     set_scalar(g_library.options, true);
-    g_library.ok = g_library.context && g_library.options;
-    if (!g_library.ok) g_library.why = "spvContextCreate failed";
+    g_library.ok = true;
 }
 
 }  // namespace

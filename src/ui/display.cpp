@@ -78,7 +78,9 @@ void barrier(VkCommandBuffer cb, const VkImageMemoryBarrier2& b) {
 
 }  // namespace
 
-Display::Display(SDL_Window* window) : window_(window) {}
+Display::Display(SDL_Window* window) : window_(window) {
+    SDL_GetWindowSizeInPixels(window_, &pixel_width_, &pixel_height_);
+}
 
 Display::~Display() {
     if (!stop()) return;  // the thread did not end in time and is still using these objects: they are left to the process's end
@@ -123,7 +125,7 @@ bool Display::create(const DisplayConfig& config, std::string& error) {
         return false;
     }
     VkBool32 supported = VK_FALSE;
-    vkGetPhysicalDeviceSurfaceSupportKHR(v.physical, v.queue_family, surface_, &supported);
+    vk_check(vkGetPhysicalDeviceSurfaceSupportKHR(v.physical, v.queue_family, surface_, &supported), "vkGetPhysicalDeviceSurfaceSupportKHR");
     if (!supported) {
         error = "the game's queue family cannot present to the window's surface";
         return false;
@@ -193,6 +195,7 @@ bool Display::create(const DisplayConfig& config, std::string& error) {
 }
 
 bool Display::create_swapchain(std::string& error) {
+    swapchain_stale_ = false;  // a change during creation must request another rebuild
     VkContext& v = vk();
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v.physical, surface_, &caps) != VK_SUCCESS) {
@@ -203,17 +206,16 @@ bool Display::create_swapchain(std::string& error) {
         error = "the surface's images cannot be both written by a compute shader and drawn into (a blit-based path is the fallback this build does not have)";
         return false;
     }
-    int pixel_w = 0, pixel_h = 0;
-    SDL_GetWindowSizeInPixels(window_, &pixel_w, &pixel_h);
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
-        extent.width = std::clamp<u32>(static_cast<u32>(std::max(pixel_w, 0)), caps.minImageExtent.width, caps.maxImageExtent.width);
-        extent.height = std::clamp<u32>(static_cast<u32>(std::max(pixel_h, 0)), caps.minImageExtent.height, caps.maxImageExtent.height);
+        std::lock_guard lock(mail_lock_);
+        extent.width = std::clamp<u32>(static_cast<u32>(std::max(pixel_width_, 0)), caps.minImageExtent.width, caps.maxImageExtent.width);
+        extent.height = std::clamp<u32>(static_cast<u32>(std::max(pixel_height_, 0)), caps.minImageExtent.height, caps.maxImageExtent.height);
     }
     u32 format_count = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(v.physical, surface_, &format_count, nullptr);
+    vk_check(vkGetPhysicalDeviceSurfaceFormatsKHR(v.physical, surface_, &format_count, nullptr), "vkGetPhysicalDeviceSurfaceFormatsKHR");
     std::vector<VkSurfaceFormatKHR> formats(format_count);
-    vkGetPhysicalDeviceSurfaceFormatsKHR(v.physical, surface_, &format_count, formats.data());
+    vk_check(vkGetPhysicalDeviceSurfaceFormatsKHR(v.physical, surface_, &format_count, formats.data()), "vkGetPhysicalDeviceSurfaceFormatsKHR");
     VkSurfaceFormatKHR chosen{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     for (const VkFormat want : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {  // UNORM: the game's bytes are already encoded, the overlay draws in plain 8-bit values
         for (const VkSurfaceFormatKHR& f : formats) {
@@ -236,9 +238,9 @@ bool Display::create_swapchain(std::string& error) {
         return true;
     }
     u32 mode_count = 0;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(v.physical, surface_, &mode_count, nullptr);
+    vk_check(vkGetPhysicalDeviceSurfacePresentModesKHR(v.physical, surface_, &mode_count, nullptr), "vkGetPhysicalDeviceSurfacePresentModesKHR");
     std::vector<VkPresentModeKHR> modes(mode_count);
-    vkGetPhysicalDeviceSurfacePresentModesKHR(v.physical, surface_, &mode_count, modes.data());
+    vk_check(vkGetPhysicalDeviceSurfacePresentModesKHR(v.physical, surface_, &mode_count, modes.data()), "vkGetPhysicalDeviceSurfacePresentModesKHR");
     auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
     DisplayConfig config;
     {
@@ -259,7 +261,13 @@ bool Display::create_swapchain(std::string& error) {
     info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
-    info.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    for (const auto mode : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+                            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
+        if (caps.supportedCompositeAlpha & mode) {
+            info.compositeAlpha = mode;
+            break;
+        }
+    }
     info.presentMode = present_mode_;
     info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
@@ -272,7 +280,7 @@ bool Display::create_swapchain(std::string& error) {
         // the old one is retired: the display's queue is idle before its images and semaphores go
         std::unique_lock<std::mutex> lock;
         lock_queue_if_shared(lock);
-        vkQueueWaitIdle(v.present_queue);
+        vk_check(vkQueueWaitIdle(v.present_queue), "vkQueueWaitIdle");
     }
     VkSwapchainKHR old = swapchain_;
     for (VkImageView view : image_views_) vkDestroyImageView(v.device, view, nullptr);
@@ -284,9 +292,9 @@ bool Display::create_swapchain(std::string& error) {
     swap_format_ = chosen.format;
     extent_ = extent;
     u32 image_count = 0;
-    vkGetSwapchainImagesKHR(v.device, swapchain_, &image_count, nullptr);
+    vk_check(vkGetSwapchainImagesKHR(v.device, swapchain_, &image_count, nullptr), "vkGetSwapchainImagesKHR");
     images_.resize(image_count);
-    vkGetSwapchainImagesKHR(v.device, swapchain_, &image_count, images_.data());
+    vk_check(vkGetSwapchainImagesKHR(v.device, swapchain_, &image_count, images_.data()), "vkGetSwapchainImagesKHR");
     for (VkImage image : images_) {
         VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         view_info.image = image;
@@ -301,7 +309,6 @@ bool Display::create_swapchain(std::string& error) {
         vk_check(vkCreateSemaphore(v.device, &binary, nullptr, &done), "vkCreateSemaphore (render done)");
         render_done_.push_back(done);
     }
-    swapchain_stale_ = false;
     {
         std::lock_guard lock(stats_lock_);
         ++stats_.swapchains_created;
@@ -339,11 +346,15 @@ void Display::set_config(const DisplayConfig& config) {
 void Display::push_event(const SDL_Event& event) {
     {
         std::lock_guard lock(mail_lock_);
-        events_.push_back(event);
+        // SDL releases text input on the next poll, before the display thread may see it.
+        events_.push_back({event, event.type == SDL_EVENT_TEXT_INPUT && event.text.text ? event.text.text : ""});
         if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type == SDL_EVENT_WINDOW_EXPOSED || event.type == SDL_EVENT_WINDOW_RESTORED ||
             event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
             redraw_ = true;
-            if (event.type != SDL_EVENT_WINDOW_EXPOSED) swapchain_stale_ = true;
+            if (event.type != SDL_EVENT_WINDOW_EXPOSED) {
+                SDL_GetWindowSizeInPixels(window_, &pixel_width_, &pixel_height_);
+                swapchain_stale_ = true;
+            }
         }
     }
     mail_cv_.notify_one();
@@ -467,7 +478,7 @@ void Display::run() {
     bool overlay_was_active = false;
     while (!stop_.load()) {
         std::optional<PresentedFrame> fresh;
-        std::vector<SDL_Event> events;
+        std::vector<QueuedEvent> events;
         bool redraw = false;
         {
             std::unique_lock lock(mail_lock_);
@@ -487,7 +498,10 @@ void Display::run() {
             redraw = std::exchange(redraw_, false);
         }
         if (stop_.load()) break;
-        for (const SDL_Event& e : events) ImGui_ImplSDL3_ProcessEvent(&e);
+        for (QueuedEvent& e : events) {
+            if (e.event.type == SDL_EVENT_TEXT_INPUT) e.event.text.text = e.text.c_str();
+            ImGui_ImplSDL3_ProcessEvent(&e.event);
+        }
         if (fresh) adopt(*fresh);
         process_releases();
         // An input event alone draws nothing: the overlay's ImGui has seen it, and the next pass shows what it changed. (Every event used to be a pass of its own: a moving stick or

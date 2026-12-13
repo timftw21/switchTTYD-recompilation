@@ -132,7 +132,7 @@ std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget) {
     }
     sha.update({reinterpret_cast<const u8*>(&kSharedWords), sizeof kSharedWords});
     for (const auto& [key, row] : s.controls) feed(row->module_hash);
-    feed(s.directory.filename().string());
+    feed(display(s.directory.filename()));
     sha.update({reinterpret_cast<const u8*>(&budget), 4});
     if (!vk().robust_images) feed("robust-images-off");
     if (vk().nv_diagnostics) feed("nv-diagnostics-on");
@@ -469,7 +469,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         }
         if (!options.shader_dir.empty() && vk().validation_mode != "gpu-av") {
             // Only materialize the last session's working set; keeping every VkShaderEXT would exhaust the host budget.
-            std::ifstream recent(s.pack.string() + ".used");
+            std::ifstream recent(fs::path(s.pack).concat(".used"));
             std::set<std::string> used;
             std::string line;
             for (u32 i = 0; i < 512 && std::getline(recent, line); ++i)
