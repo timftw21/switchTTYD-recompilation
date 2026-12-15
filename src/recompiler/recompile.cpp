@@ -49,6 +49,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         fail("unknown stage '{}': use link, analysis, generate, tests or all", stage);
     const bool generate = stage == "generate" || stage == "all";
     const bool tests = stage == "tests";
+    if (!generate && !settings.mods.empty()) fail("--mod requires --stage all or generate");
     if ((generate || tests) && !only_module.empty()) fail("{} needs both modules: leave --module out", stage);
     const auto start = std::chrono::steady_clock::now();
     const Hints hints = load_hints(hints_path(paths));
@@ -92,6 +93,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         std::println(stderr, "recompile: generating C++ in {:.1f} s", seconds_since(start));
         GenerateOptions options;
         options.out_dir = paths.local / "generated";
+        options.mods = settings.mods;
         options.shard_window = settings.shard_window;
         options.annotate = settings.annotate;
         options.native = native_binding_symbols();

@@ -1497,6 +1497,28 @@ Draws 21 and 27 show the pink cans. Draws 249 and 254 cast their shadows into a 
 
 Message rendering builds four 72-byte vertices per emitted glyph. The resets at `0x297768` and `0x297860` expose the preceding glyph counts for the two text layers. The renderer samples their positions and the opacity of newly revealed glyphs after quad construction at `0x276274`. The effect decay at `0x275610` and tick increment at `0x275638` advance on game updates. These changes were checked offline. The jump, paper moves, pipe traversal and the two captured scenes still need a visual check in motion.
 
+### Great Tree and Boggly Woods motion (2026-12-14)
+
+The Punies share a sprite array. At `0x942074` the writer has already sorted visible sprites into opaque and translucent lists for the animation batch. It packs the lists consecutively into c12. Each 64-byte record starts with a 3×4 transform. The array address and the original index identify the same sprite across changes of batch or slot. Only the transform needs interpolation.
+
+The airborne flowers use the particle interface described above. The clock at byte 32 advances by the **previous** step length. The displacement stream uses the **current** step length at byte 40. When those lengths differ, position and clock need separate offsets for the same fraction of a step. In a 120 Hz replay, 534 intermediate flower draws crossed a change in step length. All sampled the same fraction for both values.
+
+The vertex shader for draws 322–327 at present 10334 also uses the displacement to orient each petal. Rewinding position and time alone left the turn concentrated in the first frame of a step. The renderer now keeps the previous displacement and velocity streams on the GPU. The fourth word of `sysLocalVecAttr` gives the birth tick that identifies a continuing particle. Direct reads of `sysLocalDiffAttr` blend the two directions. Position reconstruction still uses the full current displacement.
+
+To measure the turn, a temporary vertex probe recorded the four projected corners. For each complete four-frame step at 120 Hz, the check removed center motion and summed the distance traveled by the four corners. For visible particles whose normalized direction changed by over 0.05, the median share of that distance traveled in the first frame fell from 75.3% (267 turns) to 25.1% (155 turns) on the same route. Even movement would give 25%.
+
+The foliage task at `0x37969c` scrolls and damps a pair of alternating 256×256 displacement textures, adds contacts and ages them. Extra presentations must reuse the current texture and its exact texel origin in c14. The texture barrier and binding still run on every pass. At 120 Hz all 8,952 foliage draws on extra passes used the update's texture, and those passes made no writes to the pair.
+
+### Hammer shake, pipe wipes and battle controls (2026-12-15)
+
+In present 45923, commands 412 and 413 write depth under the puddle surfaces drawn by 595 and 594. The depth pass uses the effect camera in c8 and the surfaces use c5. A hammer strike changed both views but left the position vector at c8 byte 272 unshaken. Checking the position as part of the matrix match made the two passes sample different moments. The renderer now matches the matrices independently and shares the eye only when its three components match. A 60 Hz replay with two hammer strikes had no clip translation disagreements above 0.00002 across 149 paired samples, including 50 moving samples.
+
+The pipe rotation atlas stores `(q.xyz / q.w, q.w)`. Across 400 sampled texels near frame 30, the squared lengths after decoding were within 0.0011 of one. The shader unpacks the two rotations, blends along the short arc and packs the result for the original vertex calculation. Exact frames keep their original texels.
+
+Battle commands and Bingo use an orthographic canvas. A movement of 53.125 canvas units can be one normal reel step. The pose jump check now uses the orthographic scale for planar motion. Two alternating tiles in the 400-unit clip window recycle over a period of 800. Wrapping the sampled position at the hidden edge kept the centers 400 units apart throughout 1,792 samples of backgrounds and icons at 60, 120 and 240 Hz in an isolated replay. In a headless battle, all 18 sampled intermediate menu steps with moves over eight units advanced their moving parts together.
+
+The audience disappearance also occurs without frame interpolation. In a 30 Hz replay of the encounter in `win_00`, the game submitted 29 audience draws before the zoom, one at present 4224 and none from 4225 through 4277. Fifteen returned at present 4278. In a 60 Hz battle close-up the same vertex program (`06afe152`) went from 29 draws to zero and returned to 29. The missing draws are upstream of Vulkan pose sampling. This comparison does not establish whether the Switch omits the same draws.
+
 ## Aspect ratio (2026-12-05)
 
 - **What the enhancement is** (`src/system/aspect_ratio.{h,cpp}`, setting `enhancements.aspect_ratio`: 16:9 the default, 21:9; 16:9 while Original is on; `run --aspect-ratio`, `--aspect-ratio-at <present>:<ratio>`;
@@ -1520,7 +1542,12 @@ Message rendering builds four 72-byte vertices per emitted glyph. The resets at 
   scissor's int width and height, the viewport's float width was stored by the game just before; the handler writes the wide width to w9 and to that float. `_scene_width` 0x33159c
   (before `scvtf s0, w8` in the width getter): the width of 3840, 1920 or 1280 becomes the wide one of its 16:9 height. `_lens` 0x23c488 (the instruction after `ldr s2, [x19, #32]` in the
   perspective lens builder 0x23c304): when s2 is exactly 16/9 (0x3fe38e39) it becomes 64/27; the lens object keeps 16/9, so offscreen cameras (0x335ea4 copies fov and aspect from it) and a
-  later switch back follow; the culling frustum (tail call 0x1f2d9c) is built from the same register. `_ortho_first` 0x23bfcc, `_ortho_second` 0x23c064, `_ortho_frustum` 0x23c15c: the
+  later switch back follow. The initial culling frustum (tail call 0x1f2d9c) uses that same register.
+  **Camera movement.** Four view updates (0x23d100, 0x23da6c, 0x23e80c and 0x23f490) rebuild the perspective frustum from the original aspect at lens + 32.
+  `_view_frustum` at their common destination 0x1f2d0c applies the lens rule to s1. The battle camera calls 0x23da6c at 0x453ee0 after setting its projection at 0x452dcc.
+  In a 21:9 headless battle with the camera zoomed to z = 51.2, switching this correction on restored ten distinct indexed meshes with vertices inside the picture,
+  including four entirely within the left extension (x between -0.944 and -0.767 in normalized device coordinates). The game's audience visibility rules are unchanged.
+  `_ortho_first` 0x23bfcc, `_ortho_second` 0x23c064, `_ortho_frustum` 0x23c15c: the
   orthographic builder 0x23bf84 reads left, right, bottom and top **three** times (projection, matrix products, culling extents handed to 0x1f33f4); when they are exactly -960, 960, -540,
   540 the two UI cameras' left and right become -1280 and 1280 in each read (registers; bottom and top from memory in the first two), so the 1920x1080 canvas keeps its scale and sits
   centred. The lens objects' memory is never written.
@@ -1675,13 +1702,16 @@ Message rendering builds four 72-byte vertices per emitted glyph. The resets at 
     registry: the cinema manager (0x3e35c0, which `CinemaIn` and `CinemaOut` flag) starts them by name through the fade manager's start (0x22e814, type 2), the model is the 2368-byte object at
     fade + 168 (the same class as a UI's root model) and its placement is 0x231e7c (when the fade starts, and each tick of slot 2, 0x230ed4), which sets the model's "SetTranslateVec3" property
     (+1720) and leaves the node matrix ("SetMtx43", +1704, which a `ui::UI` rewrites each frame) as the model was made. `aspect_ratio_fade_model` (0x2321d0, the function's end; x19 the fade,
-    name char* at +88) makes the node matrix's x axis 4/3 as long for the names `cinema_*` and `OFF_d_maku*`, and the dirty flag is set as every property write does: the bars (flat black,
+    name char* at +88) makes the node matrix's x axis 4/3 as long for the names `cinema_*`, `OFF_d_maku*` and `OFF_dokan_*`, and the dirty flag is set as every property write does: the bars (flat black,
     +-960 plates) cover the wide canvas as they were, the curtain's pieces and folds are 4/3 as wide (its 17 strips a side reach -968, the valance's 9 pieces +-864: nothing outside the 16:9
     canvas to place beyond, so a stretch is the only way; folds and tassels look right side by side with 16:9). A switch back to 16:9 puts the ones still alive back to 1.
     The iris (the `[fade + 132]` path of 0x231164 and 0x231e7c: Mario's position through the projection at 0x2312dc and 0x231f5c, which are in the converter table now, then clamped to 100..1820 at
     0x2313c0, 0x2313c8, 0x2320f4 and 0x2320fc, which become -220 and 2140): **not reached** (the new points hit 0 times in the runs made; the fades the prologue of a new game and the pinned save's scene change meet at 21:9 are `OFF_d_maku_center_*` and `cinema_out_2d`); the plate and a circle's shape were not touched (a circle
     must stay one), so whether the iris plate covers the wide picture is unknown. Not touched either, unseen: `btl_start_*`, `OFF_f_*`, `Trans_Vertical`, `gameover_*`, `telescope_*`, `flash_*`,
-    `OFF_map_*`, `OFF_dokan_*`. The report's `fade_names_seen` lists the fades a run met at 21:9.
+    `OFF_map_*`. The report's `fade_names_seen` lists the fades a run met at 21:9.
+    **Pipe transitions.** All four directions in and out use `Capt_DokanMove`. In capture 73186 the scene target was already wide, but both the backing plate and the animated sheet
+    still covered the original canvas. Widening their shared root keeps the texture coordinates intact. A headless `OFF_dokan_up_out` run at 21:9 confirmed both draws had x scale 4/3
+    and y scale 1 on all 88 sampled frames.
   - **HUD edges.** `aspect_ratio_ui_node` (0x2eb770) adds +-320 to the x of the translation row of the single-sided models, by registry name: `Info_Place_Sub` (the map-name banner) +320,
     `Info_System_Key` +320, `Info_NewMail` +320, `Info_Timer` +320, `Info_Status_Key` -320, `Info_Puni` -320, and `Info_Place` (the Telop) by its posIndex (at +508 of the owner, which is the UI's address less 112 and has the vtable 0xef3480): 1 is -320, any other +320; the status bar (`Info_Status`), the menus and windows and the battle HUD stay centred. A root shift moves the locator children of
     the model with it (their matrices come from the model's). **The D-pad hint in the field is not `Info_Status_Key` as a root:** it is the model bound to the status bar's locator `Lct_Key`
@@ -1693,8 +1723,8 @@ Message rendering builds four 72-byte vertices per emitted glyph. The resets at 
     Journal, so it is not an "enter the pipe" press here) and Right for 300 (Mario stops at the iron gate). The battle display, the 40 converters' placement and the stage's sides stay unseen.
   - **Verified (M4).** The no-input boot at presents 60, 100 and 243 at 16:9 is byte for byte the baseline (every `values_changed` 0), `ttyd-tool selftest` 246 of 246, `run --headless --selftest platform`
     exit 0, the live-switch command above 5 changes, 47 lenses, 235 rebuilds, 0 dropped, validation 0 and 0, peak private 5.06 GB.
-- **Unsure.** (M4: the iris plate and the battle transitions at 21:9, the Journal's sub-pages' slide, the Telop and the other one-sided HUD that no frame showed, and whether the 4/3 curtain is the way you would want it.) The consumers of the culling frustum were not enumerated (the frustum comes from the same lens, and the 3D shows no popping at the sides in the field, the opening scene and the
-  prologue town). Shadow maps have their own lenses and are unchanged. Whether anything reads the 16:9 wanted width of +12432 between a switch and the next apply was not checked beyond the 30 readers M1
+- **Unsure.** (M4: the iris plate and the battle transitions at 21:9, the Journal's sub-pages' slide, the Telop and the other one-sided HUD that no frame showed, and whether the 4/3 curtain is the way you would want it.) The full set of culling consumers was not enumerated.
+  Shadow maps have their own lenses. Whether anything reads the 16:9 wanted width of +12432 between a switch and the next apply was not checked beyond the 30 readers M1
   listed (the pictures after a switch are complete). The classification of the call sites is by reading each one's use of the result (a table of 40 sites out of 68): a converter missed would sit at
   0.75 of its place, one wrongly scaled at 1.33 (only the balloons and the message windows were seen). Models that are written once (a node matrix is rebuilt only when `ui::UI::Update` runs for
   a visible model) keep the ratio they were made at until their next update: `Fade` was seen being updated each time it is shown.

@@ -32,7 +32,8 @@ void arena_protect(u64 address, u64 size, ArenaAccess access);
 
 // Commits every module of `tables` at its fixed address, copies its linked image from `image_dir`
 // (after checking its size and SHA-256), leaves .bss zeroed and makes .text and .rodata read-only.
-void arena_map_images(const GuestTables& tables, const fs::path& image_dir);
+struct ModPackage;
+void arena_map_images(const GuestTables& tables, const fs::path& image_dir, const ModPackage* mods = nullptr);
 
 // A bump allocator over the arena after the bindings range, for stacks, TLS and test memory. Returns
 // the committed, zeroed range's address.

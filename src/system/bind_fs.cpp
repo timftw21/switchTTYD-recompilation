@@ -191,6 +191,8 @@ struct Rom {
     bool loaded = false;
     fs::path root;
     std::unordered_map<std::string, u64> files;  // path below the root -> size
+    std::unordered_map<std::string, fs::path> overrides;
+    size_t added = 0, mod_opens = 0;
     std::map<std::string, RomDir> dirs;          // "" is the root
     u64 cache_size = 0;                          // nn::fs::QueryMountRomCacheSize
 } g_rom;
@@ -254,6 +256,26 @@ void load_rom(const PlatformConfig& config) {
         std::sort(list.begin(), list.end(), [](const Child& a, const Child& b) { return a.order < b.order; });
         RomDir& node = g_rom.dirs.at(path);
         for (const Child& child : list) (child.directory ? node.dirs : node.files).push_back(child.name);
+    }
+    // Keep the original sibling order for existing entries. New entries follow in package-relative path order.
+    for (const auto& [path, source] : config.mods.files) {
+        std::string parent;
+        size_t start_name = 0;
+        for (;;) {
+            const auto slash = path.find('/', start_name);
+            if (slash == std::string::npos) break;
+            const auto dir = path.substr(0, slash);
+            if (g_rom.files.contains(dir)) fail("Mod directory conflicts with RomFS file {}", dir);
+            if (g_rom.dirs.try_emplace(dir).second) g_rom.dirs.at(parent).dirs.push_back(path.substr(start_name, slash - start_name));
+            parent = dir;
+            start_name = slash + 1;
+        }
+        if (g_rom.dirs.contains(path)) fail("Mod file conflicts with RomFS directory {}", path);
+        if (g_rom.files.insert_or_assign(path, fs::file_size(source)).second) {
+            g_rom.dirs.at(parent).files.push_back(path.substr(start_name));
+            ++g_rom.added;
+        }
+        g_rom.overrides.emplace(path, source);
     }
     const std::vector<u8> target = read_file(config.supported_target);
     const std::string_view json(reinterpret_cast<const char*>(target.data()), target.size());
@@ -529,6 +551,10 @@ void fs_report(JsonWriter& json) {
     std::lock_guard lock(g_fs.lock);
     json.key("fs").begin_object();
     json.field("romfs_files", g_rom.files.size()).field("romfs_directories", g_rom.dirs.size()).field("mount_rom_cache_size", g_rom.cache_size);
+    const auto& mods = platform_config().mods;
+    json.field("mod_files", g_rom.overrides.size()).field("mod_added", g_rom.added).field("mod_opens", g_rom.mod_opens);
+    json.field("mod_ips", mods.ips).field("mod_cheats", mods.cheats).field("mod_writes", mods.writes.size());
+    json.field("mod_executable", mods.initialize != nullptr);
     json.key("mounts").begin_array();
     for (const auto& [name, mount] : g_fs.mounts) json.value(name + (mount->kind == Kind::Rom ? " (RomFS)" : " (save data)"));
     json.end_array();
@@ -770,7 +796,9 @@ TTYD_NATIVE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
         if (path.mount->kind == Kind::Rom) {
             if (mode & kOpenWrite) return set_result(c, kWriteNotPermitted);
             try {
-                file->rom = std::make_unique<InputFile>(g_rom.root / utf8_path(path.rel));
+                const auto mod = g_rom.overrides.find(path.rel);
+                file->rom = std::make_unique<InputFile>(mod == g_rom.overrides.end() ? g_rom.root / utf8_path(path.rel) : mod->second);
+                if (mod != g_rom.overrides.end()) ++g_rom.mod_opens;
             } catch (const std::exception&) {
                 return set_result(c, kPathNotFound);
             }

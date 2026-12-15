@@ -196,21 +196,36 @@ u32 blend_vertex_animation(Tx& t, const Request& r, u32 current, bool rotation) 
     Request prior = r;
     prior.coords[1] = t.fadd(t.bits_to_f(t.input_component(0x104)), t.bits_to_f(t.render_param(kVatPhasePush)));
     const u32 previous = emit_typed(t, prior);
-    u32 endpoint = previous;
+    u32 start_pose = current, endpoint = previous;
     if (rotation) {
+        // The rotation atlas stores (q.xyz / q.w, q.w). The first three
+        // channels can be much larger than one near a half-turn.
+        const auto decode = [&](u32 packed) {
+            const u32 w = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {packed, 3});
+            const u32 scaled = t.m.op(spv::Op::OpVectorTimesScalar, t.t_v4f32, {packed, w});
+            return t.m.op(spv::Op::OpCompositeInsert, t.t_v4f32, {w, scaled, 3});
+        };
+        start_pose = decode(current);
+        endpoint = decode(previous);
         // q and -q describe the same rotation. Keep the short arc between them.
-        const u32 dot = t.m.op(spv::Op::OpDot, t.t_f32, {current, previous});
+        const u32 dot = t.m.op(spv::Op::OpDot, t.t_f32, {start_pose, endpoint});
         const u32 opposite = t.m.op(spv::Op::OpFOrdLessThan, t.t_bool, {dot, t.f_zero});
-        endpoint = t.m.op(spv::Op::OpSelect, t.t_v4f32, {opposite, t.m.op(spv::Op::OpFNegate, t.t_v4f32, {previous}), previous});
+        endpoint = t.m.op(spv::Op::OpSelect, t.t_v4f32, {opposite, t.m.op(spv::Op::OpFNegate, t.t_v4f32, {endpoint}), endpoint});
     }
     const u32 weight = t.bits_to_f(weight_bits);
-    const u32 delta = t.m.op(spv::Op::OpFSub, t.t_v4f32, {endpoint, current});
-    u32 blended = t.m.op(spv::Op::OpFAdd, t.t_v4f32, {current, t.m.op(spv::Op::OpVectorTimesScalar, t.t_v4f32, {delta, weight})});
+    const u32 delta = t.m.op(spv::Op::OpFSub, t.t_v4f32, {endpoint, start_pose});
+    u32 blended = t.m.op(spv::Op::OpFAdd, t.t_v4f32, {start_pose, t.m.op(spv::Op::OpVectorTimesScalar, t.t_v4f32, {delta, weight})});
     if (rotation) {
+        // Normalization cancels in xyz/w. Only w needs the inverse length.
+        // An exact half-turn has no finite encoding in this representation.
+        const u32 w = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {blended, 3});
+        const u32 valid = t.m.op(spv::Op::OpFOrdNotEqual, t.t_bool, {w, t.f_zero});
         const u32 length2 = t.m.op(spv::Op::OpDot, t.t_f32, {blended, blended});
-        const u32 positive = t.m.op(spv::Op::OpFOrdGreaterThan, t.t_bool, {length2, t.f_zero});
-        const u32 divisor = t.m.op(spv::Op::OpSelect, t.t_f32, {positive, length2, t.f_one});
-        blended = t.m.op(spv::Op::OpVectorTimesScalar, t.t_v4f32, {blended, t.ext(GLSLstd450InverseSqrt, t.t_f32, {divisor})});
+        const u32 inverse = t.m.op(spv::Op::OpFDiv, t.t_f32, {t.f_one, t.selb_f(valid, w, t.f_one)});
+        const u32 unit_w = t.fmul(w, t.ext(GLSLstd450InverseSqrt, t.t_f32, {t.selb_f(valid, length2, t.f_one)}));
+        const u32 ratio = t.m.op(spv::Op::OpVectorTimesScalar, t.t_v4f32, {blended, inverse});
+        const u32 packed = t.m.op(spv::Op::OpCompositeInsert, t.t_v4f32, {unit_w, ratio, 3});
+        blended = t.m.op(spv::Op::OpSelect, t.t_v4f32, {valid, packed, current});
     }
     const u32 at_previous = t.m.op(spv::Op::OpFOrdEqual, t.t_bool, {weight, t.f_one});
     blended = t.m.op(spv::Op::OpSelect, t.t_v4f32, {at_previous, previous, blended});

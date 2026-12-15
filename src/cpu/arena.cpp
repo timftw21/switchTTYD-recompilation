@@ -1,4 +1,5 @@
 #include "cpu/arena.h"
+#include "system/mods.h"
 
 #include <atomic>
 #include <bit>
@@ -206,7 +207,7 @@ void arena_protect(u64 address, u64 size, ArenaAccess access) {
     if (!protect_demand(begin, end, access)) protect_host(begin, end, access);
 }
 
-void arena_map_images(const GuestTables& tables, const fs::path& image_dir) {
+void arena_map_images(const GuestTables& tables, const fs::path& image_dir, const ModPackage* mods) {
     arena_reserve();
     for (size_t i = 0; i < tables.module_count; ++i) {
         const GuestModuleInfo& m = tables.modules[i];
@@ -220,6 +221,12 @@ void arena_map_images(const GuestTables& tables, const fs::path& image_dir) {
         const u64 memory_size = m.data_offset + m.data_size + m.bss_size;
         arena_commit(m.base, memory_size);
         std::memcpy(reinterpret_cast<void*>(m.base), image.data(), image.size());  // .bss stays zero
+        // Only the private guest copy changes. Executable edits already have matching native bodies.
+        if (mods && std::string_view(m.name) == "main") {
+            mods->validate(m.text_size, image.size());
+            for (const auto& [offset, bytes] : mods->writes)
+                std::memcpy(reinterpret_cast<void*>(m.base + offset), bytes.data(), bytes.size());
+        }
         arena_protect(m.base, m.rodata_offset + m.rodata_size, ArenaAccess::ReadOnly);
     }
     if (g_carve_next == 0) g_carve_next = layout::align_up(tables.bindings_end, layout::kModuleAlignment);

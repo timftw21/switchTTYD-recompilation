@@ -153,11 +153,32 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; speech balloons and message windows follow the characters, the menu dimming covers the whole picture, and movies keep their 16:9 picture between black bars. The map name, the button hints and the other one-sided HUD keep to their screen edge (the status bar and the menus stay centred), the cutscene bars and the curtain wipes cover the whole picture (the curtain is stretched 4/3), and scroll lists and the pause menu's pages are right. Not seen at 21:9 yet: the iris fade and the battle transitions, and the battle display (placed by the same conversion), which has not been seen in a battle.
   - **Text speed:** fast, faster or instant.
   - **Faster loading** uses native decompression, overlaps graphics uploads with room setup, and shortens the hold after a room is ready. Enable it and restart to apply.
+- **Mods** lets you add folders, enable packages and choose their [load order](#mods).
 - **Advanced:** an on-screen statistics overlay, diagnostics and restoring every default.
 
 **Restart game** stays beside the title on every settings tab. It changes to **Restart to apply** when a setting needs a restart. Selecting it shows which changes are pending and asks for confirmation.
 
 One behaviour differs from the Switch version and has no setting: the opening movie that plays after a new file on a fresh save shows the game's own skip prompt at the bottom right and ends when you press **+** (Enter, M or Start), where the Switch version offers no way to skip it.
+
+## Mods
+
+Use extracted **Switch 1.0.1** mods from authors you trust. Back up `data\user\save` before playing. Mods use the same save files as the original game.
+
+1. Unpack each mod in its own folder. Keep the package structure intact.
+2. Open **F1 → Mods → Add mod folder** and select the package. For NG+, select the outer folder containing `v1.0.1` so the game finds the files, cheats and patches together.
+3. Choose the mod, switch **Enabled** on and select **Restart to apply**. The **Original** switch controls enhancements separately.
+
+If a mod needs new native code, the restart confirmation tells you. The game closes and a progress window shows the current step and elapsed time. Closing that window leaves the build running. The game reopens automatically when the build finishes, which can take a few minutes. File-only mods and code patches already in the build use a normal restart. If compilation fails, check `data\local\reports\mod-build.log` and disable the affected mod or retry from Settings.
+
+Mods load from the folders you chose. If two packages supply the same RomFS file, the one later in **Load order** wins. **Remove from list** leaves the folder on disk. To recover from a bad mod, launch `build\release\ttyd.exe --no-mods` and remove the package in Settings.
+
+The loader supports new and replacement files under `romfs`, main-module IPS and IPS32 patches named for the supported build ID, and static main-memory writes from the matching cheat text file. The loader follows the package's Ryujinx `enabled.txt` when present. Otherwise, it enables the package's cheats together. Overlapping writes or competing versions of the same function cannot be combined. Runtime cheat programs and replacement shader programs are unsupported.
+
+For exlaunch mods, select the extracted folder containing `0100ECD018EBE000` or its `exefs` folder. During recompilation the tool follows the module's startup code to find inline, replacement and trampoline hooks on the main game module. It translates the callbacks and their dependencies ahead of time. Keep a separate backup of your save.
+
+One executable module (`subsdk0` through `subsdk9`) can be built at a time. Compatibility depends on the exlaunch and compiler versions. The tool needs to resolve the hook sites and callbacks statically. Installers that choose hooks at runtime, patch instructions directly or require unavailable Switch services are unsupported. Check `data\local\reports\mod-build.log` for discovery results and errors.
+
+Code is translated ahead of time. The original game files remain unchanged. [Build Mods.cmd](Build%20Mods.cmd) is optional and prepares all listed packages, including disabled ones. For a headless run, use `ttyd-tool run --headless --mod <folder>` or `--mod-settings <settings.json>`. To prepare variants manually, run `ttyd-tool recompile --stage all --mod <folder>` once with a separate `--mod` for each package, then rebuild.
 
 ## Controls
 

@@ -40,13 +40,20 @@ u64 vk_interp_ticks();
 // A draw begins with its key, source binding identities within this pass and the ticks spent computing them.
 void vk_interp_draw_begin(u64 key, u64 geometry, u64 sources, u64 key_ticks);
 
+struct ParticleRewind {
+    float position = 0;
+    float clock = 0;
+    float previous_weight = 0;
+    u64 previous_address = 0;
+    u32 previous_count = 0;
+};
 struct VertexAnimationBlend {
     float previous_phase = 0;
     float previous_weight = 0;
-    float particle_rewind = 0;
+    ParticleRewind particle;
 };
 VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits);
-float vk_interp_particle_rewind(u64 stream_key, u32 clock_bits, float tick_size);
+ParticleRewind vk_interp_particle_rewind(u64 stream_key, u32 clock_bits, u32 step_bits);
 
 // The command buffer's ring the blended copies go into (SlotData's): `used` advances; `generation` changes whenever the slot is opened again.
 struct InterpRing {
@@ -86,6 +93,7 @@ struct InterpProducer {
     bool batch_palette = false;
     bool stencil_volume = false;
     bool depth_view = false;
+    float clip_center_y = 0, clip_height = 0;  // vertical scissor in clip space, when narrower than the viewport
 };
 InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, InterpProducer producer);
 // What the draw begun last binds for a bank instead of the guest's memory (the words in the ring), or null: for --trace-commands.

@@ -343,6 +343,20 @@ struct PaletteAnchor {
     u64 copied_generation = 0, copied_offset = 0;
 };
 
+// The particle compute pass overwrites the streams in place. Keep the last
+// two steps on the GPU so every presentation of a step sees the same pair.
+struct ParticleHistory {
+    struct Stream {
+        u64 key, offset, bytes;
+        VkBufferRange velocities, deltas;
+    };
+    static constexpr u64 kStepBytes = 1u << 20;
+    VkOwnedBuffer storage;
+    u64 step = 0, used = 0;
+    std::vector<Stream> previous, current;
+    size_t copied = 0;
+};
+
 struct QueueDraw {
     SlotData slot[kCommandRing];
     DynamicShadow shadow;
@@ -352,6 +366,7 @@ struct QueueDraw {
     u64 palette_step = ~u64{0};
     std::vector<PaletteAnchor> palette_anchors;
     std::vector<u32> palette_words;
+    ParticleHistory particles;
 };
 
 // An entry of the global arrays remembers the last command buffer that used it (its queue and timeline value): the entry is rewritten only after that one has finished (settle_entry).
@@ -1656,6 +1671,45 @@ u64 palette_reserve(const StageBinding& stage, const Globals& g) {
     return (bytes + g.min_uniform_alignment - 1) & ~(g.min_uniform_alignment - 1);
 }
 
+void particle_history(VkQueueData& q, const DrawState& d, const VertexFormats& formats, const ParticleShaderInputs& inputs,
+                      u64 key, ParticleRewind& sample) {
+    const auto packed = [&](u32 location) {
+        const auto& attr = d.attrib[location];
+        const auto& stream = d.stream[attr.stream];
+        return formats.format[location] == VK_FORMAT_R32G32B32A32_SFLOAT && !attr.offset && stream.stride == 16 &&
+               stream.divisor == 1 && d.vertex_buffer[attr.stream].bound;
+    };
+    if (inputs.velocity >= 32 || !packed(inputs.velocity) || !packed(inputs.delta)) return;
+    const auto& velocity = d.vertex_buffer[d.attrib[inputs.velocity].stream];
+    const auto& delta = d.vertex_buffer[d.attrib[inputs.delta].stream];
+    const u64 bytes = std::min(velocity.size, delta.size) & ~u64{15};
+    if (!bytes || bytes > ParticleHistory::kStepBytes / 2) return;
+    ParticleHistory& h = queue_draw(q).particles;
+    const u64 step = frame_rate_step_number();
+    if (h.step != step) {
+        h.previous.swap(h.current);
+        h.current.clear();
+        if (step != h.step + 1) h.previous.clear();
+        h.step = step;
+        h.used = h.copied = 0;
+    }
+    if (sample.previous_weight > 0) {
+        const auto it = std::ranges::find(h.previous, key, &ParticleHistory::Stream::key);
+        if (it != h.previous.end()) {
+            sample.previous_address = h.storage.address + it->offset;
+            sample.previous_count = static_cast<u32>(it->bytes / 16);
+        }
+    }
+    if (frame_rate_pass_index() || h.used + 2 * bytes > ParticleHistory::kStepBytes ||
+        std::ranges::find(h.current, key, &ParticleHistory::Stream::key) != h.current.end()) return;
+    // Copy at the end of this rendering scope. The draw's vertex bindings
+    // already retain both pools through this submission.
+    const u64 offset = (step & 1) * ParticleHistory::kStepBytes + h.used;
+    h.current.push_back({key, offset, bytes, vk_resolve(velocity.address, bytes, "particle velocities"),
+                         vk_resolve(delta.address, bytes, "particle directions")});
+    h.used += 2 * bytes;
+}
+
 // `groups`: a dispatch's group counts (x, y, z), which a compute stage reads from c0[0x200], [0x204] and [0x208]: the grid size (the pattern in the game's code is `group y * c0[0x200] +
 // group x`, the linear index of a workgroup; it is the only meaning of the word that fits every read, and the runtime does not give any other word of c0 a value).
 VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nvn_stage, const ShaderRow& row, const StageMasks& masks, const u32* groups = nullptr, const VertexFormats* vertex = nullptr, u64* palette_address = nullptr, u64 view_key = 0, VertexAnimationBlend* animation = nullptr) {
@@ -1883,6 +1937,10 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                 }
                 producer.stencil_volume = bank == 10 && range_size == 96 && (d.depth_stencil[0] & 4) && q.record->colors.empty();
                 producer.depth_view = !groups && bank == kInterpCameraBank && q.record->colors.empty();
+                if (nvn_stage == 0 && bank == kInterpCameraBank && d.scissor[0][3] > 0 && d.scissor[0][3] < d.viewport[0][3]) {
+                    producer.clip_height = 2.f * d.scissor[0][3] / d.viewport[0][3];
+                    producer.clip_center_y = (2.f * (d.scissor[0][1] - d.viewport[0][1]) + d.scissor[0][3]) / d.viewport[0][3] - 1.f;
+                }
                 const u32* source = anchor ? anchor_words : reinterpret_cast<const u32*>(range.pool->pool->memory + range.offset);
                 if (animation && bank == row.particle.bank && range_size >= (kParticleStepWord + 1) * sizeof(u32)) {
                     const auto& attr = d.attrib[row.particle.position];
@@ -1892,8 +1950,8 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                             InterpHash stream;
                             stream.add(pool->id);
                             stream.add(positions.address + attr.offset);
-                            animation->particle_rewind = vk_interp_particle_rewind(stream.value, source[kParticleTimeWord],
-                                                                                  std::bit_cast<float>(source[kParticleStepWord]));
+                            animation->particle = vk_interp_particle_rewind(stream.value, source[kParticleTimeWord], source[kParticleStepWord]);
+                            if (vertex) particle_history(q, d, *vertex, row.particle, stream.value, animation->particle);
                         }
                     }
                 }
@@ -2627,7 +2685,12 @@ void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, 
     push[10] = sub_offset;
     push[kVatPhasePush] = std::bit_cast<u32>(animation.previous_phase);
     push[kVatWeightPush] = std::bit_cast<u32>(animation.previous_weight);
-    push[kParticleRewindPush] = std::bit_cast<u32>(animation.particle_rewind);
+    push[kParticlePositionRewindPush] = std::bit_cast<u32>(animation.particle.position);
+    push[kParticleClockRewindPush] = std::bit_cast<u32>(animation.particle.clock);
+    push[kParticleWeightPush] = std::bit_cast<u32>(animation.particle.previous_weight);
+    push[kParticleHistoryPush] = static_cast<u32>(animation.particle.previous_address);
+    push[kParticleHistoryPush + 1] = static_cast<u32>(animation.particle.previous_address >> 32);
+    push[kParticleCountPush] = animation.particle.previous_count;
     const u64 guard = vk_diag_guard_address();  // the shader guard's flag buffer (a diagnostic: 0 when off)
     push[8] = static_cast<u32>(guard);
     push[9] = static_cast<u32>(guard >> 32);
@@ -3435,6 +3498,28 @@ void vk_draw_slot_reset(VkQueueData& q, u32 slot) {
     s.bound_in = VK_NULL_HANDLE;
 }
 
+void vk_draw_queue_create(VkQueueData& q) {
+    if (!vk_interp_on()) return;
+    ParticleHistory& h = queue_draw(q).particles;
+    h.storage = vk_create_buffer(2 * ParticleHistory::kStepBytes, VkBufferKind::DeviceScratch);
+    h.previous.reserve(64);
+    h.current.reserve(64);
+}
+
+void vk_draw_save_particles(VkQueueData& q) {
+    if (!q.draw_data) return;
+    ParticleHistory& h = queue_draw(q).particles;
+    if (h.copied == h.current.size()) return;
+    for (; h.copied < h.current.size(); ++h.copied) {
+        const auto& s = h.current[h.copied];
+        const VkBufferCopy velocities{s.velocities.offset, s.offset, s.bytes};
+        const VkBufferCopy deltas{s.deltas.offset, s.offset + s.bytes, s.bytes};
+        vkCmdCopyBuffer(q.cb, s.velocities.buffer, h.storage.buffer, 1, &velocities);
+        vkCmdCopyBuffer(q.cb, s.deltas.buffer, h.storage.buffer, 1, &deltas);
+    }
+    vk_barrier_all(q.cb);
+}
+
 void vk_draw_queue_destroy(VkQueueData& q) {
     if (!q.draw_data) return;
     QueueDraw* qd = static_cast<QueueDraw*>(q.draw_data);
@@ -3443,6 +3528,7 @@ void vk_draw_queue_destroy(VkQueueData& q) {
         if (s.pool) vkDestroyDescriptorPool(v.device, s.pool, nullptr);
         if (s.ring) vmaDestroyBuffer(v.vma, s.ring, s.ring_allocation);
     }
+    vk_destroy_buffer(qd->particles.storage);
     delete qd;
     q.draw_data = nullptr;
 }

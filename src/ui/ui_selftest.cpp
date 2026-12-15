@@ -98,6 +98,7 @@ int ui_selftest(JsonWriter& result) {
     std::vector<SettingsNote> notes;
     notes.push_back({"display.scaling", "a note the Advanced page lists"});
     Settings settings = settings_defaults(kAllLanguages);
+    settings.mods = {{"Mods/Art", true, "3 files", true}, {"Mods/Text", false, "2 files", true}};
     SettingsUi ui(settings, kAllLanguages, {"Speakers (selftest)", "Headphones (selftest)"}, notes);
     ui.set_slide_seconds(0);  // the checks below click at fixed places: the window is in place at once (the slide has its own check at the end)
 
@@ -137,7 +138,7 @@ int ui_selftest(JsonWriter& result) {
         every_page &= vertices > 0;
         drawn += std::format("{}{}", page ? "," : "", vertices);
     }
-    check("the open window draws on each of its seven pages", every_page, "vertices per page: " + drawn);
+    check("the open window draws on every page", every_page, "vertices per page: " + drawn);
     {  // the keyboard and the gamepad start on the page's first setting, and Down moves to the next one inside the list
         ImGuiContext& g = *ImGui::GetCurrentContext();
         ui.open_page(1);

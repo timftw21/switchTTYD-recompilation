@@ -186,6 +186,7 @@ constexpr PageInfo kPages[SettingsUi::kPageCount] = {
      "direction you press takes its place (Escape cancels)."},
     {"Enhancements", "Enhancements", IM_COL32(243, 154, 61, 255),
      "Changes to the game's own code. They are off by default, and every one of them stays off while Original is on."},
+    {"Mods", "Mods", IM_COL32(53, 168, 164, 255), "Manage extracted Switch mods. Changes take effect after a restart."},
     {"", "Advanced", IM_COL32(165, 139, 211, 255), "Diagnostics, the settings file's notes, and restoring every default."},
 };
 
@@ -203,6 +204,8 @@ int resolution_choice(u32 setting, bool docked) { return resolution_choices(dock
 SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes)
     : working_(initial), started_(initial), started_frame_rate_(enhancement_frame_rate(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     for (const std::string& code : languages_) language_labels_.push_back(language_label(code));
+    const auto pending = std::ranges::find_if(initial.mods, [](const auto& mod) { return mod.enabled && mod.needs_build; });
+    if (pending != initial.mods.end()) selected_mod_ = static_cast<int>(pending - initial.mods.begin());
     device_labels_.push_back("Default device");
     device_labels_.insert(device_labels_.end(), devices_.begin(), devices_.end());
     for (const u32 rate : enhancement_frame_rates())
@@ -263,7 +266,18 @@ bool SettingsUi::take_folder_request(std::string& start) {
 }
 
 void SettingsUi::deliver_folder(const std::string& folder) {
-    std::lock_guard lock(lock_);
+    std::unique_lock lock(lock_);
+    if (folder_row_ == 3 && !folder.empty()) {
+        lock.unlock();  // no file I/O while the display thread needs this lock
+        ModEntry mod{.folder = folder, .description = {}};
+        try {
+            mod.inspect();
+        } catch (const std::exception& e) {
+            mod.description = e.what();
+        }
+        lock.lock();
+        picked_mod_ = std::move(mod);
+    }
     folder_answer_ = folder;
     folder_answered_ = true;
 }
@@ -404,7 +418,7 @@ bool SettingsUi::list_popup(const char* id, ImVec2 at, float width, int& index, 
     return changed;
 }
 
-bool SettingsUi::row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options) {
+bool SettingsUi::row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options, bool setting) {
     const float s = s_;
     const int count = static_cast<int>(options.size());
     ImGui::PushID(id);
@@ -450,7 +464,7 @@ bool SettingsUi::row_choice(const char* id, const char* label, const char* help,
     }
     end_row(r);
     ImGui::PopID();
-    if (changed) mark_changed();
+    if (changed && setting) mark_changed();
     return changed;
 }
 
@@ -531,7 +545,19 @@ std::string SettingsUi::folder_setting(const std::string& chosen, bool keys) con
 
 void SettingsUi::take_folder_answer() {
     if (!std::exchange(folder_answered_, false)) return;
-    if (folder_row_ != 0 && !folder_answer_.empty()) {
+    if (folder_row_ == 3 && !folder_answer_.empty()) {
+        auto& mods = working_.mods;
+        auto it = std::ranges::find(mods, folder_answer_, &ModEntry::folder);
+        selected_mod_ = static_cast<int>(it - mods.begin());
+        if (it == mods.end()) {
+            mods.push_back(std::move(picked_mod_));
+            mark_changed();
+        } else {
+            picked_mod_.enabled = it->enabled && picked_mod_.ready;
+            if (it->enabled != picked_mod_.enabled) mark_changed();
+            *it = std::move(picked_mod_);
+        }
+    } else if (folder_row_ != 0 && !folder_answer_.empty()) {
         const bool keys = folder_row_ == 2;
         std::string& value = keys ? working_.game.keys_dir : working_.game.game_dir;
         const std::string saved = folder_setting(folder_answer_, keys);
@@ -689,8 +715,9 @@ void SettingsUi::restart_question(bool ask) {
     if (std::exchange(ask_restart_, false) || ask) ImGui::OpenPopup(kQuestion);
     if (!ImGui::IsPopupOpen(kQuestion)) return;
     const std::string pending = restart_pending();
-    const std::string message = !pending.empty() ? std::format("Restart to apply changes to {}? Progress since your last save will be lost.", pending)
-                                                 : "Restart the game? Progress since your last save will be lost.";
+    const std::string message = mods_need_build(working_.mods) ? "The game will close, compile mods and reopen. This can take a few minutes. Unsaved progress will be lost."
+                                : !pending.empty() ? std::format("Restart to apply changes to {}? Progress since your last save will be lost.", pending)
+                                                  : "Restart the game? Progress since your last save will be lost.";
     if (confirm_popup(kQuestion, message.c_str(), "Restart", "Keep playing")) restart_requested_.store(true, std::memory_order_release);
 }
 
@@ -699,6 +726,16 @@ std::string SettingsUi::restart_pending() const {
     const Settings& w = working_;
     if (w.game.game_dir != started_.game.game_dir) what.push_back("the game files");
     if (w.game.keys_dir != started_.game.keys_dir) what.push_back("the keys");
+    if (mods_need_build(w.mods)) what.push_back("mods");
+    else if (w.mods != started_.mods) {
+        auto active = [](const Settings& settings) {
+            std::vector<std::string> folders;
+            for (const auto& mod : settings.mods)
+                if (mod.enabled) folders.push_back(mod.folder);
+            return folders;
+        };
+        if (active(w) != active(started_)) what.push_back("mods");
+    }
     if (w.platform.docked != started_.platform.docked) what.push_back("the play mode");
     if (w.platform.language != started_.platform.language) what.push_back("the language");
     if (w.audio.device != started_.audio.device) what.push_back("the audio output");
@@ -1014,6 +1051,47 @@ void SettingsUi::page_enhancements() {
     row_restore("enhancements");
 }
 
+void SettingsUi::page_mods() {
+    auto& mods = working_.mods;
+    if (row_button("add", folder_row_ == 3 ? "Choosing a folder..." : "Add mod folder",
+                   "Choose one extracted Switch mod package. Keep its files in place. Only enable mods you trust and back up your save first.") && !folder_row_) {
+        folder_row_ = 3;
+        folder_asked_ = true;
+        folder_start_ = display(install_root_);
+    }
+    if (mods.empty()) {
+        row_section("No mods added");
+        row_lines({"Choose a 1.0.1 mod folder containing romfs, exefs, exefs_patches or cheats.",
+                   "Add one package at a time. Turn it on here and restart to play."}, "");
+        return;
+    }
+    const int count = static_cast<int>(mods.size());
+    selected_mod_ = std::clamp(selected_mod_, 0, count - 1);
+    std::vector<std::string> names, positions;
+    for (int i = 0; i < count; ++i) {
+        const auto& item = mods[static_cast<size_t>(i)];
+        names.push_back(std::format("{}. {}  {}", i + 1, item.enabled ? "ON" : "Off", display(utf8_path(item.folder).filename())));
+        positions.push_back(std::format("{} of {}{}", i + 1, count, i == 0 ? "  (lowest)" : i == count - 1 ? "  (highest)" : ""));
+    }
+    row_choice("package", "Mod", "Choose a package to manage. Adding or removing a folder leaves its files in place.", selected_mod_, names, false);
+    auto& mod = mods[static_cast<size_t>(selected_mod_)];
+    row_lines({mod.description, mod.folder}, "");
+    if (mod.ready || mod.enabled)
+        row_toggle("enabled", "Enabled", mod.needs_build ? "Enable this mod and choose Restart to apply. The game will compile it automatically before reopening."
+                                                         : "Applies when the game restarts. Changes can affect your save. The Original switch only controls enhancements.", mod.enabled);
+    int position = selected_mod_;
+    if (count > 1 && row_choice("order", "Load order", "Later mods win when two packages replace the same file. Code patches must affect different functions.", position, positions)) {
+        auto moved = std::move(mod);
+        mods.erase(mods.begin() + selected_mod_);
+        mods.insert(mods.begin() + position, std::move(moved));
+        selected_mod_ = position;
+    }
+    if (row_button("remove", "Remove from list", "Forget this mod. Its folder and files stay on disk.")) {
+        mods.erase(mods.begin() + selected_mod_);
+        mark_changed();
+    }
+}
+
 void SettingsUi::page_advanced() {
     AdvancedSettings& a = working_.advanced;
     row_toggle("overlay", "Statistics", "Frame times, queue and audio statistics over the picture, in its top left corner.", a.show_overlay);
@@ -1053,7 +1131,7 @@ void SettingsUi::draw_chrome(ImDrawList* dl) {
     const float s = s_, ox = origin().x, oy = origin().y;
     auto at = [&](float x, float y) { return ImVec2(ox + x * s, oy + y * s); };
 
-    // the tabs: six with a name, and the gear; clicking one opens its page (they are not in the keyboard and gamepad order: the shoulder buttons are)
+    // Named tabs and the gear. Shoulder buttons change the page without moving focus to a tab.
     // A tab is as wide as its name and an equal share of what is left over, so a long name (Enhancements) keeps the size of the others.
     ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
     constexpr int kNamed = kPageCount - 1;
@@ -1240,6 +1318,7 @@ void SettingsUi::draw_window(bool interactive) {
             case 3: page_audio(); break;
             case 4: page_controls(); break;
             case 5: page_enhancements(); break;
+            case kModsPage: page_mods(); break;
             default: page_advanced(); break;
             }
             ImGui::Dummy(ImVec2(1.0f, 4 * s));  // room for the last button's shadow when the list scrolls to its end

@@ -251,6 +251,7 @@ void end_rendering(VkQueueData& q) {
     }
     vkCmdEndRendering(q.cb);
     barrier_all(q.cb);
+    vk_draw_save_particles(q);
     r.rendering = false;
     if (vk_dump_recording()) {  // run --dump-targets: what the scope drew
         for (const Target& t : r.colors)
@@ -1117,6 +1118,7 @@ void vk_queue_create(NvnQueue& nq) {
     vk_check(vkAllocateCommandBuffers(v.device, &allocate, cbs), "vkAllocateCommandBuffers");
     for (u32 i = 0; i < kCommandRing; ++i) q->ring[i].cb = cbs[i];
     q->record = new RecordState();
+    vk_draw_queue_create(*q);
     q->occlusion = new VkOcclusion();
     VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     queries.queryType = VK_QUERY_TYPE_OCCLUSION;

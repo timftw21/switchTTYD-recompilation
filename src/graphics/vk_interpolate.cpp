@@ -367,6 +367,8 @@ struct State {
     DrawTable draws;
     // the draw begun last
     u64 draw_key = 0, geometry_key = 0;
+    float planar_snap = kSnapThreshold;
+    float clip_center_y = 0, clip_height = 0;
     const u32* shown[kStageCount][kBankCount] = {};
     std::vector<u32> scratch;
     std::vector<CameraSource> graphics_cameras;
@@ -996,8 +998,7 @@ bool camera_ring_matches(const u32* ring, const u32* camera) {
         for (u32 j = 0; j < 3; ++j)
             if (!near_camera_value(as_float(ring[kRingInverseRotation + row + j]), as_float(camera[kViewWords + row + j]))) return false;
         if (as_float(ring[kRingInverseRotation + row + 3]) != 0.0f ||
-            !near_camera_value(as_float(ring[kRingCameraAxis + i]), as_float(camera[8 + i])) ||
-            !near_camera_value(as_float(ring[kRingCameraPosition + i]), as_float(camera[kViewWords + row + 3]))) return false;
+            !near_camera_value(as_float(ring[kRingCameraAxis + i]), as_float(camera[8 + i]))) return false;
     }
     return true;
 }
@@ -1022,6 +1023,13 @@ const CameraRingSource& camera_ring_source(State& s, u64 address, const u32* wor
             continue;
         }
         if (!current && !previous) continue;
+        // The effect camera can carry the unshaken position even when its
+        // matrices include the hammer shake. Only share the eye if the
+        // whole vector belongs to the matched view.
+        const auto& matched = current ? camera.raw : camera.previous;
+        bool shares_eye = true;
+        for (u32 i = 0; i < 3; ++i)
+            shares_eye &= near_camera_value(as_float(words[kRingCameraPosition + i]), as_float(matched[kViewWords + 4 * i + 3]));
         auto sample = source.raw;
         // A current ring at its native endpoint already has the game's exact
         // representation, including any rounding from its own matrix writes.
@@ -1033,7 +1041,7 @@ const CameraRingSource& camera_ring_source(State& s, u64 address, const u32* wor
                 const u32 row = i * 4;
                 std::copy_n(camera.sampled.begin() + kViewWords + row, 3, sample.begin() + kRingInverseRotation + row);
                 sample[kRingCameraAxis + i] = camera.sampled[8 + i];
-                sample[kRingCameraPosition + i] = camera.sampled[kViewWords + row + 3];
+                if (shares_eye) sample[kRingCameraPosition + i] = camera.sampled[kViewWords + row + 3];
             }
         }
         if (source.matched && source.sampled != sample) {
@@ -1091,6 +1099,8 @@ void vk_interp_draw_begin(u64 key, u64 geometry, u64 sources, u64 key_ticks) {
     }
     s.draw_key = key;
     s.geometry_key = geometry;
+    s.planar_snap = kSnapThreshold;
+    s.clip_height = 0;
     if (draw.ambiguous) ++c.draws_ambiguous;
     else if (draw.previous_pass != ~u64{0} && draw.previous_pass + 1 == pass) ++c.draws_matched;
     std::memset(s.shown, 0, sizeof s.shown);
@@ -1101,7 +1111,7 @@ void vk_interp_draw_begin(u64 key, u64 geometry, u64 sources, u64 key_ticks) {
 
 namespace {
 
-bool continuous_affine(const u32* previous, const u32* current, const u32* earlier) {
+bool continuous_affine(const u32* previous, const u32* current, const u32* earlier, float planar_snap) {
     for (u32 i = 0; i < 12; ++i)
         if (!std::isfinite(as_float(previous[i])) || !std::isfinite(as_float(current[i]))) return false;
     for (u32 axis = 0; axis < 3; ++axis) {
@@ -1116,7 +1126,7 @@ bool continuous_affine(const u32* previous, const u32* current, const u32* earli
         if (std::min(before, after) < 1e-12f && std::max(before, after) > 1e-8f) return false;
         const u32 translation = 4 * axis + 3;
         const float delta = as_float(current[translation]) - as_float(previous[translation]);
-        if (std::abs(delta) > kSnapThreshold) {
+        if (std::abs(delta) > (axis < 2 ? planar_snap : kSnapThreshold)) {
             const float prior_delta = earlier ? as_float(previous[translation]) - as_float(earlier[translation]) : 0.f;
             if (delta * prior_delta <= 0 || std::abs(delta) > kTrendRatio * std::abs(prior_delta)) return false;
         }
@@ -1152,7 +1162,7 @@ Entry& pose_endpoints(State& s, u64 key, const u32* raw, u32 count, u32 stride, 
             e.wild.resize(count / stride);
             for (u32 i = 0; i < count; i += stride)
                 e.wild[i / stride] = std::memcmp(prior + i, raw + i, stride * sizeof(u32)) &&
-                                     !continuous_affine(prior + i, raw + i, adjacent ? e.from() + i : nullptr);
+                                     !continuous_affine(prior + i, raw + i, adjacent ? e.from() + i : nullptr, s.planar_snap);
         }
         std::copy_n(prior, count, e.from());
         std::copy_n(raw, count, e.cur());
@@ -1177,8 +1187,22 @@ void sample_records(State& s, u64 key, const u32* raw, u32 count, u32 stride, co
         const u32* current = e.cur() + start;
         const u32* previous = e.from() + start;
         std::copy_n(current, stride, out + start);
-        if (s.fraction >= 1 || !std::memcmp(previous, current, stride * sizeof(u32)) ||
-            (affine && e.wild[start / stride])) continue;
+        if (s.fraction >= 1 || !std::memcmp(previous, current, stride * sizeof(u32))) continue;
+        if (affine && e.wild[start / stride]) {
+            // Two alternating tiles scroll through a one-tile-high scissor.
+            // A vertical jump between opposite outer margins recycles a tile.
+            // Follow the short path and switch sides only when fully clipped.
+            const float h = s.clip_height;
+            if (count == 12 && h > 0.f && std::equal(previous, previous + 7, current) &&
+                std::equal(previous + 8, previous + 12, current + 8)) {
+                const float a = as_float(previous[7]) - s.clip_center_y, b = as_float(current[7]) - s.clip_center_y;
+                if (std::max(std::abs(a), std::abs(b)) <= h + 0.01f && std::abs(b - a) > 1.5f * h) {
+                    const float y = std::lerp(a + std::copysign(2.f * h, b), b, s.fraction);
+                    out[7] = as_bits(s.clip_center_y + std::remainder(y, 2.f * h));
+                }
+            }
+            continue;
+        }
         for (u32 j = 0; j < stride; ++j) {
             if (!(lanes & (1u << j)) || previous[j] == current[j]) continue;
             const float a = as_float(previous[j]), b = as_float(current[j]);
@@ -1197,6 +1221,14 @@ void sample_producer(State& s, const InterpProducer& producer, u32 bank, u64 key
     } else if (bank == 8) {
         const u32 stride = producer.batch_palette ? 16 : 12;
         sample_records(s, key, raw, n, stride, producer.previous_palette, 0xffff, true, s.scratch.data());
+    } else if (bank == 12 && n == kSpriteBankWords) {
+        // A sprite can move between animation batches and between the two
+        // visibility lists. The source index is shared by all those draws.
+        for (size_t slot = 0; slot < producer.instances.size(); ++slot) {
+            const u64 item = mix(key, producer.instances[slot]);
+            const size_t start = kSpriteInstanceWords * slot;
+            sample_records(s, item, raw + start, 12, 12, nullptr, 0xfff, true, s.scratch.data() + start);
+        }
     } else {
         // The source ordinals are recorded before the producer advances the
         // compacted output slot. Each page of the matrix bank uses this order.
@@ -1233,19 +1265,24 @@ VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits) 
     const float distance = std::abs(frame - previous);
     if (distance != 1.f && distance != count - 1.f) return {};
     const float phase = previous * (1.f / count);
-    return {phase - std::floor(phase), 1.f - s.fraction};
+    return {phase - std::floor(phase), 1.f - s.fraction, {}};
 }
 
-float vk_interp_particle_rewind(u64 stream_key, u32 clock_bits, float tick_size) {
+ParticleRewind vk_interp_particle_rewind(u64 stream_key, u32 clock_bits, u32 step_bits) {
     State& s = state();
-    Entry& e = pose_endpoints(s, mix(stream_key, 0x7061727469636c65ull), &clock_bits, 1, 1, nullptr, false);
+    const u32 raw[] = {clock_bits, step_bits};
+    Entry& e = pose_endpoints(s, mix(stream_key, 0x7061727469636c65ull), raw, 2, 2, nullptr, false);
+    if (e.ambiguous || !std::equal(std::begin(raw), std::end(raw), e.cur()) || s.fraction >= 1.f) return {};
     const float clock = as_float(clock_bits), previous = as_float(e.from()[0]);
+    const float step = as_float(step_bits), previous_step = as_float(e.from()[1]);
     const float elapsed = clock - previous;
-    // A paused emitter keeps its last displacement. Only rewind time the
-    // emitter actually advanced, and never reach past the recorded update.
-    if (e.ambiguous || e.cur()[0] != clock_bits || !(elapsed > 0 && tick_size > 0) || (elapsed > tick_size && previous + tick_size != clock) ||
-        !std::isfinite(elapsed) || !std::isfinite(tick_size)) return 0;
-    return std::min(elapsed, tick_size) * (1.f - s.fraction);
+    // The clock names the start of the compute step. It advances by the
+    // preceding duration, but the displacement just written was divided by
+    // the current duration. They differ when the update interval changes.
+    if (!(elapsed > 0 && step > 0 && previous_step > 0) || !std::isfinite(elapsed) || !std::isfinite(step) ||
+        previous + previous_step != clock) return {};
+    const float weight = 1.f - s.fraction;
+    return {step * weight, elapsed * weight, weight};
 }
 
 InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, InterpProducer producer) {
@@ -1269,13 +1306,30 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layou
         return finish();
     }
     const bool compute = nvn_stage == kComputeStage;
+    // The interaction map writer at main 0x3795cc stores its integer texel
+    // origin followed by the two world-to-texture scales. The origin moves
+    // with the texture copy. Blending it shifts the field under the plants.
+    if (bank == 14 && bytes == 28 && host[2] == as_bits(1.f / 128.f) && host[3] == as_bits(-1.f / 512.f)) return finish();
     if (producer.depth_view && bytes == kInterpCameraBytes && projection_only_view(host)) return finish();
     if (shadow_coordinates(s, bank, bytes, host, producer.stencil_volume)) return finish();
     const bool typed = model_owner && ((bank == 10 && producer.shape && n >= 12) ||
                        (bank == 8 && n % (producer.batch_palette ? 16 : 12) == 0) ||
+                       (bank == 12 && n == kSpriteBankWords && !producer.instances.empty() && producer.instances.size() <= kSpriteInstanceCapacity) ||
                        ((bank == 12 || bank == 13) && !producer.instances.empty() && producer.instances.size() <= 512 &&
                         n == (bank == 12 ? 2u : 1u) * 512 * 12));
     const CameraSource* camera = bank == kInterpCameraBank && bytes == kInterpCameraBytes ? camera_source(s, gpu_address, host, compute) : nullptr;
+    // The vertex camera is bound before the pose banks. In an orthographic
+    // canvas the translations can be in pixels. Allow a quarter of the short
+    // side in one step, while retaining the jump check for reel wraps.
+    if (nvn_stage == 0 && camera && !producer.depth_view && orthographic_clip(host)) {
+        const float scale = std::max(std::abs(as_float(host[kLens])), std::abs(as_float(host[kLens + 5])));
+        if (scale > 0.f) s.planar_snap = std::max(kSnapThreshold, 0.5f / scale);
+        const u32* y = host + kViewProjection + 4;
+        if (producer.clip_height && as_float(y[0]) == 0.f && as_float(y[2]) == 0.f && as_float(y[1]) != 0.f) {
+            s.clip_center_y = (producer.clip_center_y - as_float(y[3])) / as_float(y[1]);
+            s.clip_height = producer.clip_height / std::abs(as_float(y[1]));
+        }
+    }
     if (compute) {
         if (!camera) return finish();
         ++c.shared_compute_cameras;

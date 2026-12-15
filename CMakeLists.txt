@@ -150,6 +150,7 @@ add_library(ttyd_core STATIC
     src/recompiler/link.cpp
     src/recompiler/lz4.cpp
     src/recompiler/nso.cpp
+    src/recompiler/exlaunch.cpp
     src/recompiler/plt.cpp
     src/graphics/astc_reference.cpp
     src/graphics/bnsh.cpp
@@ -238,6 +239,8 @@ add_library(ttyd_core STATIC
     src/system/save_tree.cpp
     src/system/selftest.cpp
     src/system/settings.cpp
+    src/system/mods.cpp
+    src/system/exlaunch.cpp
     src/system/text_speed.cpp
     src/system/faster_loading.cpp
     src/system/sync.cpp
@@ -295,6 +298,12 @@ if(WIN32)
     set_source_files_properties(src/ui/display.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")  # Vulkan's C structs, as in the files of src/graphics
     target_link_libraries(ttyd PRIVATE ttyd_core imgui zstd_decompress "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib")  # zstd: the game's font (src/ui/game_font.cpp)
     target_include_directories(ttyd PRIVATE "${TTYD_SHADER_DIR}")  # display_blit.comp.spv.inc
+    # Keep the restart helper in the executable. Quote its text for the single Windows PowerShell -Command argument.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/mod_build.ps1")
+    file(READ src/ui/mod_build.ps1 MOD_BUILD_SCRIPT)
+    string(REPLACE "\"" "\\\"" MOD_BUILD_SCRIPT "${MOD_BUILD_SCRIPT}")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/mod_build.inc" CONTENT [=[LR"ps(@MOD_BUILD_SCRIPT@)ps"]=] @ONLY)
+    set_property(SOURCE src/ui/play_host.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
     add_dependencies(ttyd ttyd_shaders)
     target_compile_options(ttyd PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
     target_link_options(ttyd PRIVATE /HIGHENTROPYVA:NO ${TTYD_HOST_DEBUG_LINK})

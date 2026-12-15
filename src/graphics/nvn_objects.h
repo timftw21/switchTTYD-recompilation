@@ -67,6 +67,10 @@ struct ShapePose {
     std::array<u32, 12> previous{}, current{};
 };
 
+// The sprite instance bank stores a 3x4 transform, opacity and padding per slot.
+inline constexpr u32 kSpriteInstanceWords = 16, kSpriteInstanceCapacity = 1024;
+inline constexpr u32 kSpriteBankWords = kSpriteInstanceWords * kSpriteInstanceCapacity;
+
 struct NvnBuffer : NvnHeader {
     NvnBuffer() : NvnHeader(NvnKind::Buffer) {}
     NvnPool* pool = nullptr;
@@ -80,6 +84,7 @@ struct NvnBuffer : NvnHeader {
     u64 palette_bytes = 0, palette_step = 0;
     std::vector<u32> previous_palette;
     std::vector<u32> visible_instances;  // source ordinals in this compacted batch
+    u64 sprite_owner = 0;  // source array shared by the sprite's animation batches
 };
 
 // ---- textures and samplers ---------------------------------------------------------------------------------------------------------

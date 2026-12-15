@@ -43,10 +43,52 @@ u32 restarts_before() {
     return text ? static_cast<u32>(std::strtoul(text, nullptr, 10)) : 0;
 }
 
+#ifdef _WIN32
+// The linker needs both executables closed. Let Windows PowerShell wait out this process and run the same build as
+// a manual install. All player paths and launch arguments travel as data, never as part of the shell program.
+bool prepare_mod_build(const fs::path& root, const fs::path& settings, std::wstring& executable, std::wstring& command, std::string& error) {
+    const fs::path self(executable);
+    std::error_code ec;
+    const fs::path file = fs::absolute(settings, ec);
+    if (ec || !fs::equivalent(root, self.parent_path().parent_path().parent_path(), ec) || !fs::is_regular_file(root / "Build Mods.cmd", ec)) {
+        error = "Cannot locate the settings file or Build Mods.cmd";
+        return false;
+    }
+    // argv[0] has special quoting rules on Windows. Preserve the tail verbatim for ProcessStartInfo.
+    const wchar_t* args = GetCommandLineW();
+    bool quoted = false;
+    while (*args && (quoted || (*args != L' ' && *args != L'\t'))) {
+        if (*args == L'"') quoted = !quoted;
+        ++args;
+    }
+    const auto config = self.parent_path().filename();
+    if (!SetEnvironmentVariableW(L"TTYD_MOD_PARENT", std::to_wstring(GetCurrentProcessId()).c_str()) ||
+        !SetEnvironmentVariableW(L"TTYD_MOD_ROOT", root.c_str()) || !SetEnvironmentVariableW(L"TTYD_MOD_CONFIG", config.c_str()) ||
+        !SetEnvironmentVariableW(L"TTYD_MOD_SETTINGS", file.c_str()) || !SetEnvironmentVariableW(L"TTYD_MOD_EXE", self.c_str()) ||
+        !SetEnvironmentVariableW(L"TTYD_MOD_ARGS", args)) {
+        error = std::format("Cannot prepare the mod build (error {})", GetLastError());
+        return false;
+    }
+    // WPF runs on PowerShell's STA thread, with only the build progress window visible.
+    constexpr auto script = L"powershell.exe -NoProfile -NonInteractive -STA -WindowStyle Hidden -Command \""
+#include "mod_build.inc"
+                            L"\"";
+    wchar_t system[MAX_PATH];
+    const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH) {
+        error = "Cannot locate the Windows system folder";
+        return false;
+    }
+    executable = (fs::path(system) / L"WindowsPowerShell\\v1.0\\powershell.exe").native();
+    command = script;
+    return true;
+}
+#endif
+
 // Starts ttyd again for Restart game: the same executable, command line and working folder (relative paths such as data/user/settings.json mean the same), with TTYD_RESTARTS one
 // higher and TTYD_ARENA_ATTEMPT cleared (the arena's own restarts, cpu/arena.h, count from 0 again). Windows: a new process that this one does not wait for; Linux: execv replaces this
 // process, so it returns only when that failed. False with the reason.
-bool start_again(std::string& error) {
+bool start_again(std::string& error, const fs::path& root, const fs::path& settings, bool rebuild) {
     const std::string restarts = std::to_string(restarts_before() + 1);
 #ifdef _WIN32
     SetEnvironmentVariableA("TTYD_RESTARTS", restarts.c_str());
@@ -58,10 +100,11 @@ bool start_again(std::string& error) {
         return false;
     }
     std::wstring command = GetCommandLineW();
+    if (rebuild && !prepare_mod_build(root, settings, self, command, error)) return false;
     STARTUPINFOW startup{};
     startup.cb = sizeof startup;
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+    if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, rebuild ? CREATE_NO_WINDOW : 0, nullptr, nullptr, &startup, &process)) {
         error = std::format("CreateProcess failed (error {})", GetLastError());
         return false;
     }
@@ -222,6 +265,10 @@ void PlayHostImpl::graphics_ready() {
     if (!display_->create({settings_.display.scaling, settings_.display.filter, settings_.display.vsync}, error)) fail("the window's picture: {}", error);
     ui_ = std::make_unique<SettingsUi>(settings_, supported_languages_, AudioOutput::playback_devices(), notes_);
     ui_->set_install_root(install_root_);
+    if (mods_need_build(settings_.mods)) {
+        ui_->open_page(SettingsUi::kModsPage);
+        ui_->set_open(true);
+    }
     {
         std::lock_guard lock(folder_link_->lock);
         folder_link_->ui = ui_.get();
@@ -669,7 +716,18 @@ bool PlayHostImpl::pump() {
     Settings changed;
     if (ui_ && ui_->take_changes(changed)) apply_settings(changed);
     if (ui_ && ui_->take_restart()) restart_.store(true, std::memory_order_release);
-    if (restart_.load(std::memory_order_acquire)) return false;  // the run ends as a closed window does (stopping saves the settings), then exiting starts ttyd again
+    if (restart_.load(std::memory_order_acquire)) {
+        // A patch can be replaced on disk while the game is open. Check the current files before handing off the restart.
+        for (auto& mod : settings_.mods) {
+            if (!mod.enabled) continue;
+            try {
+                mod.inspect();
+            } catch (const std::exception& e) {
+                std::println(stderr, "play: cannot reload {}: {}", mod.folder, e.what());
+            }
+        }
+        return false;  // stopping saves the settings, then exiting starts the game again
+    }
     const auto now = std::chrono::steady_clock::now();
     if (const bool hide = now - last_mouse_ >= kCursorIdle; hide != cursor_hidden_) {  // on this thread, which owns the window: on Windows a cursor change made on another thread does not show
         if (hide ? SDL_HideCursor() : SDL_ShowCursor()) cursor_hidden_ = hide;
@@ -731,7 +789,16 @@ void PlayHostImpl::exiting() {
     std::println(stderr, "play: restarting: starting ttyd again (restart {})", restarts_before() + 1);
     std::fflush(stderr);
     std::string error;
-    if (!start_again(error)) std::println(stderr, "play: the game could not be started again: {}", error);
+    const bool rebuild = mods_need_build(settings_.mods);
+    if (!start_again(error, install_root_, settings_path_, rebuild)) {
+        std::println(stderr, "play: restart failed: {}", error);
+#ifdef _WIN32
+        if (rebuild) {
+            SetEnvironmentVariableW(L"TTYD_MOD_BUILD_FAILED", L"1");
+            if (!start_again(error, install_root_, settings_path_, false)) std::println(stderr, "play: relaunch failed: {}", error);
+        }
+#endif
+    }
     std::fflush(stderr);
 }
 

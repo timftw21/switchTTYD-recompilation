@@ -19,6 +19,7 @@
 namespace ttyd {
 
 struct GenerateOptions {
+    std::vector<fs::path> mods;
     fs::path out_dir;
     u64 shard_window = 0x8000;  // bytes of module text per shard (by function start address)
     bool annotate = false;      // add the address and disassembly of every instruction as a comment (debugging)

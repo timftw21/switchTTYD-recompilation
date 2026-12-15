@@ -64,7 +64,7 @@ public:
     void stopping(JsonWriter& report) override;
     bool restarting() const override { return restart_.load(std::memory_order_acquire); }
     // Restart game: the settings window's Restart game (or the script's `restart`) ends the run as closing the window does, the settings saved, and here, once the run report is written,
-    // ttyd starts again with its command line and working folder (Windows: a new process, then this one ends; Linux: execv). A failure is written to stderr: the game then just closes.
+    // ttyd starts again with its command line and working folder. On Windows a pending code mod runs the build between the two processes.
     void exiting() override;
 
 private:

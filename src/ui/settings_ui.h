@@ -7,7 +7,7 @@
 //
 // It looks like the game's pause menus (settings_theme.h, in the game's own font when the game files have it: game_font.h): a coloured tab per page over a patterned paper panel in
 // that colour, the page's settings as capsule buttons with grey value boxes beside them, an arrow at the picked one, a white help box saying what it does, and button hints.
-// Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements (the Original switch, the frame rate, the text speed) and Advanced (the
+// Pages: Game files, Display, Console (docked or handheld, language), Audio, Controls (rebinding), Enhancements, Mods and Advanced (the
 // gear tab: diagnostics, the file's notes, the live statistics and Restore all defaults). The restart button beside the page title shows when changes need a restart.
 //
 // Navigation: the mouse; the arrow keys or the D-pad move between settings, Left and Right change the picked one, Enter or A chooses (opens a list, opens the folder dialog, starts a rebinding);
@@ -57,7 +57,8 @@ public:
     void set_slide_seconds(float seconds) { slide_seconds_ = seconds; }
     // Selects a page on the next frame (0 Game files, 1 Display, 2 Console, 3 Audio, 4 Controls, 5 Enhancements, 6 Advanced): the headless UI self-test visits each of them.
     void open_page(int page) { open_page_ = page; }
-    static constexpr int kPageCount = 7;
+    static constexpr int kPageCount = 8;
+    static constexpr int kModsPage = 6;
     // True while a rebinding waits for a key or pad input: the host's event loop then hands the next one to deliver_capture instead of to the game.
     bool capturing() const { return capture_active_.load(std::memory_order_relaxed); }
     void deliver_capture(const std::string& source);  // "key:W", "pad:south", "axis:leftx-"; an empty string cancels
@@ -103,13 +104,14 @@ private:
     void page_audio();
     void page_controls();
     void page_enhancements();
+    void page_mods();
     void page_advanced();
     // the rows of a page, top to bottom
     RowRects row_rects() const;
     void end_row(const RowRects& r);
     bool focus_here();  // the first row after the window opens or the page changes takes the focus
     bool pick(const char* help, ImVec2 cursor_tip, bool small_cursor = false);  // small: an item beside another (a binding's key, its remove button)
-    bool row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options);
+    bool row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options, bool setting = true);
     bool row_toggle(const char* id, const char* label, const char* help, bool& value);
     void row_folder(const char* id, const char* label, const char* help, bool keys);
     std::string folder_path(bool keys) const;                               // the folder ttyd reads for the setting, as a full path for the screen
@@ -153,11 +155,13 @@ private:
     float slide_ = 0, slide_seconds_ = 0.5f, slide_y_ = 0;
     bool slide_moving_ = false;  // the last frame moved it: a slide that starts from rest does not count the time since the frame before
     bool controls_gamepad_ = false;  // the Controls page shows the gamepad's bindings (Keyboard and Gamepad at its top choose)
-    // the folder being chosen: 0 none, 1 Game files, 2 Keys; asked until the host takes the request, then waiting for its answer
+    // the folder being chosen: 0 none, 1 Game files, 2 Keys, 3 Mod
     fs::path install_root_;
     int folder_row_ = 0;
     bool folder_asked_ = false, folder_answered_ = false;
     std::string folder_start_, folder_answer_;
+    ModEntry picked_mod_;
+    int selected_mod_ = 0;
     // the rebinding in progress
     std::atomic<bool> capture_active_{false};
     bool capture_gamepad_ = false;

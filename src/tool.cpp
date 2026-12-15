@@ -147,6 +147,9 @@ commands:
                --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)
                --clock <time>   freeze the wall clock at an ISO time (2026-01-02T03:04:05Z or with an offset such as +09:00)
                --random         host cryptographic random for the console's CSRNG (default: a fixed seed, so runs repeat)
+               --mod <dir>      load an extracted mod (repeatable). Also accepted by recompile --stage all to compile code patches.
+               --mod-settings <file>  load enabled packages from settings.json (recompile builds all listed packages)
+               --enabled-only   with recompile --mod-settings, skip disabled packages
                --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
                --frame-rate <hz>  the frame-rate enhancement (never in accuracy runs): a whole number of Hz from 30 to 360, 30 (the default) being the game as it shipped. The game
@@ -483,6 +486,8 @@ int main(int argc, char** argv) try {
     std::string only_module;
     int window = 16;
     GenerateSettings generate_settings;
+    fs::path mod_settings;
+    bool enabled_only = false;
     CpuOptions cpu_options;
     RunOptions run_options;
     bool render_twice = false;  // --render-twice, folded into --frame-rate 60 --interpolation off after the options are read
@@ -499,6 +504,10 @@ int main(int argc, char** argv) try {
         const std::string_view arg = argv[i];
         if (!arg.starts_with("--")) {
             positional.emplace_back(arg);
+            continue;
+        }
+        if (command == "recompile" && arg == "--enabled-only") {
+            enabled_only = true;
             continue;
         }
         if (arg == "--headless") {
@@ -648,6 +657,12 @@ int main(int argc, char** argv) try {
         else if (arg == "--selftest") run_options.selftest = display(value);
         else if (arg == "--language") run_options.language = display(value);
         else if (arg == "--clock") run_options.clock = display(value);
+        else if (arg == "--mod-settings") mod_settings = value;
+        else if (arg == "--mod") {
+            if (command == "recompile") generate_settings.mods.emplace_back(value);
+            else if (command == "run") run_options.mods.push_back(display(value));
+            else fail("--mod is for run or recompile");
+        }
         else if (arg == "--save") run_options.save = display(value);
         else if (arg == "--frames") run_options.frames = number<u32>(arg, input, 1);
         else if (arg == "--present-interval") run_options.present_interval = number<u32>(arg, input, 1, 4);
@@ -1000,6 +1015,18 @@ int main(int argc, char** argv) try {
     result.begin_object().field("command", command);
     int code = 0;
     try {
+        if (!mod_settings.empty()) {
+            if (command != "run" && command != "recompile") fail("--mod-settings is for run or recompile");
+            Settings settings;
+            std::vector<SettingsNote> notes;
+            if (!fs::is_regular_file(mod_settings) || !settings_load(mod_settings, 0, settings, notes))
+                fail("Could not load mod list from {}", display(mod_settings));
+            for (const auto& mod : settings.mods) {
+                if (command == "recompile") {
+                    if (mod.enabled || !enabled_only) generate_settings.mods.push_back(utf8_path(mod.folder));
+                } else if (mod.enabled) run_options.mods.push_back(mod.folder);
+            }
+        }
         if (command == "selftest") code = command_selftest(result);
         else if (command == "verify") code = command_verify(paths, result);
         else if (command == "extract") code = command_extract(paths, result);

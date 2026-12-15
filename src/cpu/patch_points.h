@@ -1,8 +1,7 @@
 #pragma once
-// Patch points (for enhancements): native code that runs just before a chosen guest instruction, with the guest's registers in the Context, where it may read and change them. The
-// recompiler emits `G_SAVE; guest_patch_point(c, <index>); G_LOAD;` before the instruction at each address listed below (`recompile --stage all`: only the shards that hold the
-// addresses change), and fails when a listed address is not an instruction of an analysed function. A point with no handler returns at once and changes nothing, so the game runs as
-// it shipped until an enhancement sets one; an enhancement's handler changes nothing while its setting is the game's own.
+// Patch points run just before a chosen guest instruction. Ordinary handlers can read and change registers through Context.
+// Branch predicates see only host state and can skip to a fixed block within the same function. Without a handler execution
+// continues at the original instruction. `recompile --stage all` changes only the affected shards and rejects unknown sites.
 //
 // Not included by cpu/guest.h (the precompiled header of every shard): changing this file does not rebuild the guest code by itself.
 
@@ -18,6 +17,7 @@ struct PatchPoint {
     u64 offset;          // the instruction's offset in the module
     const char* name;    // what patch_point_index finds it by
     bool replace_function = false;  // at a function entry: return if the native handler ran
+    u64 branch_target = 0;         // optional forward edge to another block in this function
 };
 
 // The list (a point's index is its place in it). Each entry names its user and what the registers hold there.
@@ -152,12 +152,24 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0x54e08c, "load_field_fade_wait"},
     {"main", 0x54e15c, "load_field_hold"},
     {"main", 0x54e248, "load_field_ready"},
+    // Opaque and translucent source lists before the sprite batch writer
+    // packs both into one array of 64-byte instance records.
+    {"main", 0x942074, "sprite_instance_lists"},
+    // Extra renders reuse the displacement texture. Keep the barrier, texture
+    // binding and optional debug draw between the simulation and its cleanup.
+    {"main", 0x3796d4, "foliage_update", false, 0x379c70},
+    {"main", 0x379da4, "foliage_age_contacts", false, 0x379e90},
+    // Camera pose updates rebuild the perspective frustum from the lens's stored aspect in s1.
+    {"main", 0x1f2d0c, "aspect_ratio_view_frustum"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 
 using PatchHandler = void (*)(Context& c);
 // Sets (or clears, with null) the handler of point `index`; any thread, at any time (an atomic store).
 void patch_point_set(u32 index, PatchHandler handler);
+// Conditional branches only test host state. Both destinations are compiled.
+using PatchCondition = bool (*)();
+void patch_branch_set(u32 index, PatchCondition condition);
 // The index of the named point, at compile time: a name the list does not have does not compile.
 consteval u32 patch_point_index(std::string_view name) {
     for (u32 i = 0; i < kPatchPointCount; ++i)

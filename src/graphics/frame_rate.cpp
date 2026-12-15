@@ -291,12 +291,16 @@ void movie_unpaced_next_picture(Context& c) {
 
 void movie_unpaced_empty_queue(Context& c) { c.x[8] = 1; }
 
+const NvnBuffer* ring_buffer(u64 ring, u32 slot) {
+    const u64 storage = ld<u64>(ring + 0x18 + 0x48 * slot);
+    return storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
+}
+
 void capture_render_item(Context& c) {
     // Follow the same ring selection and NVN buffer as the address getter at
     // 0x3a3f8c. Visible-list slots move when a preceding decal is culled.
     const u64 ring = c.x[22] + 0x1090;
-    const u64 storage = ld<u64>(ring + 0x18 + 0x48 * ld<u32>(ring));
-    const auto* buffer = storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
+    const auto* buffer = ring_buffer(ring, ld<u32>(ring));
     g_decal_owner = buffer ? buffer->decal_owner.load(std::memory_order_relaxed) : 0;
 }
 
@@ -305,6 +309,24 @@ void capture_visible_instance(Context& c) {
     const u32 slot = ld<u32>(c.x[19] + 0x628);
     if (slot == g_instance_buffer->visible_instances.size() && slot < 512)
         g_instance_buffer->visible_instances.push_back(static_cast<u32>((c.x[26] - 0x50) / 0xb0));
+}
+
+void capture_sprite_instances(Context& c) {
+    auto* buffer = g_instance_buffer;
+    g_instance_buffer = nullptr;
+    if (!buffer || c.x[24] != buffer->pool->memory + buffer->offset) return;
+    // The writer appends the two lists in this order. x26 and x21 point
+    // just past the last source index in each list, including empty lists.
+    const u64 opaque = ld<u64>(c.sp + 0x28), translucent = ld<u64>(c.sp + 0x20);
+    const u64 opaque_bytes = c.x[26] - opaque, translucent_bytes = c.x[21] - translucent;
+    if (opaque_bytes % sizeof(u32) || translucent_bytes % sizeof(u32)) return;
+    const u64 count = opaque_bytes / sizeof(u32) + translucent_bytes / sizeof(u32);
+    if (!count || count > kSpriteInstanceCapacity) return;
+    auto& ids = buffer->visible_instances;
+    ids.reserve(count);
+    for (u64 p = opaque; p < c.x[26]; p += sizeof(u32)) ids.push_back(ld<u32>(p));
+    for (u64 p = translucent; p < c.x[21]; p += sizeof(u32)) ids.push_back(ld<u32>(p));
+    buffer->sprite_owner = ld<u64>(c.x[28] + 0xa18);
 }
 
 }  // namespace
@@ -329,7 +351,13 @@ void frame_rate_install(double hz, bool interpolate, bool paced) {
     g_palette_main = hz > kFrameRateBase ? base : 0;
     patch_point_set(patch_point_index("render_item_uniform"), g_uniform_main ? &capture_render_item : nullptr);
     patch_point_set(patch_point_index("visible_instance_written"), g_uniform_main ? &capture_visible_instance : nullptr);
+    patch_point_set(patch_point_index("sprite_instance_lists"), g_uniform_main ? &capture_sprite_instances : nullptr);
     if (hz <= kFrameRateBase) return;
+    // The foliage render task scrolls a persistent texture, damps it, adds
+    // the queued contacts and ages them. Only a game update advances it.
+    const auto repeat = [] { return g_render_only.load(std::memory_order_relaxed); };
+    patch_branch_set(patch_point_index("foliage_update"), repeat);
+    patch_branch_set(patch_point_index("foliage_age_contacts"), repeat);
     patch_point_set(patch_point_index("movie_check_reuse"), paced ? &movie_reuse_picture : &movie_note_render);
     patch_point_set(patch_point_index("movie_draw_current"), paced ? &movie_reuse_picture : nullptr);
     if (!paced) {
@@ -379,9 +407,11 @@ void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer) {
         }
         return;
     }
-    if (g_uniform_main && c.x[30] - g_uniform_main == 0x389588) {
+    const u64 caller = c.x[30] - g_uniform_main;
+    if (g_uniform_main && (caller == 0x941e14 || caller == 0x389588)) {
         buffer.visible_instances.clear();
-        buffer.visible_instances.reserve(512);
+        if (caller == 0x389588) buffer.visible_instances.reserve(512);
+        buffer.sprite_owner = 0;
         g_instance_buffer = &buffer;
         return;
     }
@@ -431,23 +461,33 @@ bool frame_rate_shape_binding(const Context& c, u64& owner, ShapePose& pose) {
 
 std::span<const u32> frame_rate_instance_binding(const Context& c, u64& owner) {
     if (!g_uniform_main) return {};
+    const u64 caller = c.x[30] - g_uniform_main;
     u64 batch;
-    switch (c.x[30] - g_uniform_main) {
+    switch (caller) {
+        case 0x943138: case 0x9437a8: case 0x943b50: {
+            if (c.x[2] != 9 || c.x[4] != kSpriteBankWords * sizeof(u32)) return {};
+            batch = caller == 0x9437a8 ? c.x[21] : c.x[23];
+            const u64 ring = ld<u64>(batch + 8);
+            if (!ring) return {};
+            const u32 slot = ld<u32>(ring);
+            if (slot > 1) return {};
+            const auto* buffer = ring_buffer(ring, slot);
+            if (!buffer || !buffer->sprite_owner || buffer->pool->gpu_base + buffer->offset != c.x[3] ||
+                buffer->visible_instances.size() != ld<u32>(batch + 0x48)) return {};
+            owner = buffer->sprite_owner;
+            return buffer->visible_instances;
+        }
         case 0x389c8c: case 0x389ca4: case 0x389ce4: case 0x389cfc: batch = c.x[20]; break;
         case 0x389de8: case 0x389e00: case 0x389e40: case 0x389e58: batch = c.x[22]; break;
         default: return {};
     }
-    const auto buffer_at = [&](u32 ring, u32 slot) {
-        const u64 storage = ld<u64>(batch + ring + 0x18 + 0x48 * slot);
-        return storage ? nvn_object_at<NvnBuffer>(storage) : nullptr;
-    };
     const u32 matrix_slot = ld<u32>(batch + 0x640), parameter_slot = ld<u32>(batch + 0x6e0);
     if (matrix_slot > 1 || parameter_slot > 1) return {};
-    const auto* matrices = buffer_at(0x640, matrix_slot);
-    const auto* bound = c.x[2] == 9 ? matrices : buffer_at(0x6e0, parameter_slot);
+    const auto* matrices = ring_buffer(batch + 0x640, matrix_slot);
+    const auto* bound = c.x[2] == 9 ? matrices : ring_buffer(batch + 0x6e0, parameter_slot);
     if (!matrices || !bound || bound->pool->gpu_base + bound->offset != c.x[3] ||
         matrices->visible_instances.size() != ld<u32>(batch + 0x628)) return {};
-    const auto* first = buffer_at(0x640, 0);
+    const auto* first = ring_buffer(batch + 0x640, 0);
     if (!first) return {};
     owner = first->id;
     return matrices->visible_instances;

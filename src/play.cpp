@@ -19,6 +19,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <print>
 #include <string>
 #include <string_view>
@@ -36,6 +37,7 @@
 #include "system/boot.h"
 #include "system/platform_config.h"
 #include "system/settings.h"
+#include "cpu/dispatch.h"
 #include "ui/audio_game_test.h"
 #include "ui/audio_selftest.h"
 #include "ui/play_host.h"
@@ -45,7 +47,7 @@ using namespace ttyd;
 
 namespace {
 
-constexpr const char* kUsage = R"(usage: ttyd [--settings <file>] [--game <dir>] [--keys <dir>]
+constexpr const char* kUsage = R"(usage: ttyd [--settings <file>] [--game <dir>] [--keys <dir>] [--no-mods]
        ttyd --selftest-audio [--wav <file>]
        ttyd --selftest-audio-game
        ttyd --selftest-ui
@@ -140,13 +142,14 @@ int main(int argc, char** argv) {
     InstallPaths paths{root / "Paper Mario The Thousand Year Door", {}, root / "data/local", root / "knowledge"};
     const fs::path reports = paths.local / "reports";
     leave_own_console(reports);
-    bool selftest_audio = false, selftest_audio_game = false, selftest_ui = false;
+    bool selftest_audio = false, selftest_audio_game = false, selftest_ui = false, no_mods = false;
     fs::path wav, settings_path = root / "data/user/settings.json", game_override, keys_override, script_path;  // --script: a test aid, not in the usage (play_host.h)
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--selftest-audio") selftest_audio = true;
         else if (arg == "--selftest-audio-game") selftest_audio_game = true;
         else if (arg == "--selftest-ui") selftest_ui = true;
+        else if (arg == "--no-mods") no_mods = true;
         else if (arg == "--help" || arg == "-h") {
             std::print("{}", kUsage);
             return 0;
@@ -195,6 +198,25 @@ int main(int argc, char** argv) {
         Settings settings;
         std::vector<SettingsNote> notes;
         settings_load(settings_path, control.supported_languages, settings, notes);
+#ifdef TTYD_HAVE_GUEST
+        tables_install(&guest_tables());  // the Mods page checks the build's module bounds before the game starts
+#endif
+        const bool build_failed = std::getenv("TTYD_MOD_BUILD_FAILED") != nullptr;
+#ifdef _WIN32
+        SetEnvironmentVariableW(L"TTYD_MOD_BUILD_FAILED", nullptr);
+#endif
+        for (auto& mod : settings.mods) {
+            if (no_mods) mod.enabled = false;
+            try {
+                mod.inspect(mod.enabled ? &platform_config().mods : nullptr);
+                if (mod.enabled && mod.needs_build && build_failed)
+                    mod.description = "Build failed. This mod is inactive. Disable it or retry. See data/local/reports/mod-build.log.";
+            } catch (const std::exception& e) {
+                if (mod.enabled) notes.push_back({"mods", mod.folder + " disabled. " + e.what()});
+                mod.description = e.what();
+                mod.enabled = false;
+            }
+        }
         for (const SettingsNote& n : notes) std::println(stderr, "settings: {}: {}", n.field, n.message);
         settings_apply(settings, paths, options);
         paths.game = root / paths.game;

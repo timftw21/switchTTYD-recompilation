@@ -29,6 +29,9 @@ void vk_draw_state_invalidate(VkQueueData& q);
 // True when the open command buffer has no room for the per-stage descriptor sets and driver banks of one more draw or dispatch (2,048 sets, 8 MiB of banks per command
 // buffer): the caller submits it first, and the command goes into a new one.
 bool vk_draw_slot_full(VkQueueData& q);
+void vk_draw_queue_create(VkQueueData& q);
+// Snapshot the particle streams read by this rendering scope before a later update overwrites them.
+void vk_draw_save_particles(VkQueueData& q);
 void vk_draw_queue_destroy(VkQueueData& q);
 // run --check-recording (a diagnostic): the shortcuts of the recording (the driver banks' bytes kept by what they were made from, the dynamic state a draw skips because the command buffer holds it,
 // the texture and sampler resolutions kept by the entry's sequence number, the bindless walk's kept pointers, the texture views decoded without the driver's getters) are each checked against the

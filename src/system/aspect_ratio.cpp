@@ -35,11 +35,12 @@ std::atomic<u64> g_live_changes{0};
 bool wide() { return g_applied.load(std::memory_order_relaxed) == static_cast<u32>(AspectRatio::Ratio21x9); }
 
 // The patch points of this file (cpu/patch_points.h has their addresses and what each instruction does).
-enum Point : u32 { kDockedSize, kHandheldSize, kModeSize, kOutputSize, kWindowCrop, kOutputViewport, kSceneWidth, kLens, kOrthoFirst, kOrthoSecond, kOrthoFrustum, kLensMade, kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed, kApply,
+enum Point : u32 { kDockedSize, kHandheldSize, kModeSize, kOutputSize, kWindowCrop, kOutputViewport, kSceneWidth, kLens, kViewFrustum, kOrthoFirst, kOrthoSecond, kOrthoFrustum, kLensMade, kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed, kApply,
              kNdcView, kNdcClipA, kNdcClipB, kBalloonLimit, kDamageLimit, kJudgementLimit, kMessageVisibleLeft, kMessageVisibleRight, kMessageLimit, kMessageLimitLeft, kMessageLimitRight, kUiNode, kUiLocator, kOutputClear, kScissorNodes, kFadeModel, kIrisLeftStart, kIrisRightStart, kIrisLeftPlace, kIrisRightPlace, kPointCount };
 constexpr u32 kIndex[kPointCount] = {
     patch_point_index("aspect_ratio_docked_size"),   patch_point_index("aspect_ratio_handheld_size"), patch_point_index("aspect_ratio_mode_size"), patch_point_index("aspect_ratio_output_size"), patch_point_index("aspect_ratio_window_crop"), patch_point_index("aspect_ratio_output_viewport"), patch_point_index("aspect_ratio_scene_width"),
-    patch_point_index("aspect_ratio_lens"),          patch_point_index("aspect_ratio_ortho_first"),   patch_point_index("aspect_ratio_ortho_second"), patch_point_index("aspect_ratio_ortho_frustum"),
+    patch_point_index("aspect_ratio_lens"),          patch_point_index("aspect_ratio_view_frustum"),
+    patch_point_index("aspect_ratio_ortho_first"),   patch_point_index("aspect_ratio_ortho_second"), patch_point_index("aspect_ratio_ortho_frustum"),
     patch_point_index("aspect_ratio_lens_made"),
     patch_point_index("aspect_ratio_camera_destroyed"), patch_point_index("aspect_ratio_camera_deleted"), patch_point_index("aspect_ratio_main_camera_destroyed"), patch_point_index("aspect_ratio_camera_manager_destroyed"),
     patch_point_index("aspect_ratio_apply"),
@@ -104,13 +105,15 @@ void scene_width(Context& c) {
 constexpr u32 kAspect16x9 = 0x3fe38e39;  // 16/9 as a float, which the perspective lens objects of the game's cameras hold at +32 (the 3D camera's, among others)
 constexpr float kAspect21x9 = 64.0f / 27.0f;
 
-// At main 0x23c488, after `ldr s2, [x19, #32]` in the perspective lens builder (0x23c304): s2 is the aspect it forms the projection and the culling frustum from. The vertical field of view
-// is the lens's own, so a wider aspect shows more to the sides. The lens object's memory is not written (it keeps 16/9, so a switch back is a rebuild of the same lens).
-void lens(Context& c) {
-    if (!wide() || static_cast<u32>(c.v[2][0]) != kAspect16x9) return;
-    set_float(c.v[2], kAspect21x9);
-    g_changed[kLens].fetch_add(1, std::memory_order_relaxed);
+// The perspective builder (0x23c488) uses s2 for both the projection and its initial frustum. Camera pose updates then rebuild just the frustum at 0x1f2d0c,
+// reloading the original aspect from lens + 32 into s1. Use the same aspect in both paths and keep the stored lens intact for a switch back to 16:9.
+void widen_aspect(Context& c, Point point, unsigned reg) {
+    if (!wide() || static_cast<u32>(c.v[reg][0]) != kAspect16x9) return;
+    set_float(c.v[reg], kAspect21x9);
+    g_changed[point].fetch_add(1, std::memory_order_relaxed);
 }
+void lens(Context& c) { widen_aspect(c, kLens, 2); }
+void view_frustum(Context& c) { widen_aspect(c, kViewFrustum, 1); }
 
 // The orthographic lens builder (0x23bf84) reads a lens's left, right, bottom and top (lens+8 to +20) three times: for the projection (0x23bfc0 to 0x23bfd8), for the matrix products
 // (0x23c05c to 0x23c070) and for the culling extents it hands to 0x1f33f4 (0x23c14c to 0x23c158). The two UI cameras have -960, 960, -540 and 540, the 1920x1080 canvas; at 21:9 their left
@@ -492,7 +495,8 @@ void scissor_nodes(Context& c) {
 // 2368-byte object like a UI's root model, the pointer at +168) places it by three properties of the model's, the translation (+1720, "SetTranslateVec3": 0x231e7c sets it every tick),
 // the rotation (+1712) and the node matrix (+1704, "SetMtx43", which a ui::UI writes every frame and nothing writes for a fade: the model's own default). The bars and the curtain are drawn
 // for the 16:9 canvas, +-960 wide, from the centre: at 21:9 the world shows beside them. Both are flat, so the node matrix's x axis is made 4/3 as long (the same as the menu dim) and
-// they cover the wide canvas: the bars, which are black, are as they were; the curtain's pieces are 4/3 as wide. The fade that follows Mario (the iris: a circle must stay one) is not scaled.
+// they cover the wide canvas. Capt_DokanMove also spans the original canvas. Its backing quad and animated sheet must share the expansion so the captured picture fills the viewport
+// throughout the fold. The fade that follows Mario (the iris: a circle must stay one) is not scaled.
 std::atomic<bool> g_fade_widened{false};  // a fade model's matrix was widened (a switch back to 16:9 puts the ones still alive back)
 // The names of the fades that ran at 21:9 (the report's fade_names_seen: which of the game's fades a run met, the iris among them), kept without allocating on the game thread.
 constexpr u32 kFadeNamesKept = 24, kFadeNameLength = 32;
@@ -509,7 +513,7 @@ void note_fade(const char* name) {
 bool fade_covers_screen(const char* name) {
     if (!name) return false;
     const std::string_view text(name);
-    return text.starts_with("cinema_") || text.starts_with("OFF_d_maku");
+    return text.starts_with("cinema_") || text.starts_with("OFF_d_maku") || text.starts_with("OFF_dokan_");
 }
 // At main 0x2321d0, in 0x231e7c (FadeSubModel's placement, run when the fade starts and on each tick): x19 the fade, the end of the function, whichever way the translation was set.
 void fade_model(Context& c) {
@@ -581,6 +585,7 @@ void aspect_ratio_install(AspectRatio initial) {
     patch_point_set(kIndex[kOutputViewport], &output_viewport);
     patch_point_set(kIndex[kSceneWidth], &scene_width);
     patch_point_set(kIndex[kLens], &lens);
+    patch_point_set(kIndex[kViewFrustum], &view_frustum);
     patch_point_set(kIndex[kOrthoFirst], &ortho_first);
     patch_point_set(kIndex[kOrthoSecond], &ortho_second);
     patch_point_set(kIndex[kOrthoFrustum], &ortho_frustum);

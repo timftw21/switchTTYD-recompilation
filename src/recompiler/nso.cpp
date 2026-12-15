@@ -384,13 +384,22 @@ ModuleInfo analyze_module(const NsoModule& m) {
     }
     auto tag = [&](s64 t) -> u64 { const auto it = tags.find(t); return it == tags.end() ? 0 : it->second; };
 
-    // Symbols: the NSO header gives the exact .dynsym extent.
+    // Homebrew linkers can leave both NSO extents empty. The SysV hash chain count is
+    // the number of dynamic symbols, including STN_UNDEF.
     const u64 symtab = tag(DT_SYMTAB), strtab = tag(DT_STRTAB), strsz = tag(DT_STRSZ);
-    const u64 symbol_count = m.dynsym_size / 24;
-    if (symtab != m.rodata.memory_offset + u64{m.dynsym_offset}) fail("{}: DT_SYMTAB disagrees with the NSO header", m.name);
-    if (m.dynsym_size % 24 || u64{m.dynsym_offset} + m.dynsym_size > m.rodata.size ||
-        u64{m.dynstr_offset} + m.dynstr_size > m.rodata.size ||
-        strtab != m.rodata.memory_offset + u64{m.dynstr_offset} || strsz > m.dynstr_size)
+    const bool elf_only = !m.dynsym_size && !m.dynstr_size;
+    u64 symbol_count = m.dynsym_size / 24;
+    if (elf_only) {
+        if (const auto hash = tag(DT_HASH)) symbol_count = r.u32_at(hash + 4);
+        else if (strtab > symtab && (strtab - symtab) % 24 == 0) symbol_count = (strtab - symtab) / 24;
+        else fail("{}: no dynamic symbol extent", m.name);
+    } else if (symtab != m.rodata.memory_offset + u64{m.dynsym_offset} ||
+               strtab != m.rodata.memory_offset + u64{m.dynstr_offset} || strsz > m.dynstr_size ||
+               u64{m.dynstr_offset} + m.dynstr_size > m.rodata.size) {
+        fail("{}: dynamic tables disagree with the NSO header", m.name);
+    }
+    const auto inside = [&](u64 at, u64 size) { return at >= m.rodata.memory_offset && size <= m.rodata.size && at - m.rodata.memory_offset <= m.rodata.size - size; };
+    if (m.dynsym_size % 24 || !inside(symtab, symbol_count * 24) || !inside(strtab, strsz))
         fail("{}: invalid dynamic symbol or string table extent", m.name);
     const auto strings = slice(m.image, strtab, strsz);
     if (!strings.empty() && (strings.front() || strings.back())) fail("{}: unterminated dynamic string table", m.name);

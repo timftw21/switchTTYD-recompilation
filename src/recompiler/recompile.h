@@ -16,6 +16,7 @@
 namespace ttyd {
 
 struct GenerateSettings {
+    std::vector<fs::path> mods;
     u64 shard_window = 0x8000;  // bytes of module text per generated shard
     bool annotate = false;      // comment every instruction with its address and disassembly
 };

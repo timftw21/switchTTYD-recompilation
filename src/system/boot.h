@@ -40,6 +40,7 @@ struct PlayHost {
 };
 
 struct RunOptions {
+    std::vector<std::string> mods;  // extracted packages, lowest priority first
     bool headless = false;
     PlayHost* host = nullptr;  // ttyd: play with a window (headless is then false; seconds 0 means no time limit)
     u32 seconds = 30;

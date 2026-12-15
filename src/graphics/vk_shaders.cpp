@@ -372,8 +372,8 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         row->vertex_animation = f[c_flags].find("vertex_animation") != std::string_view::npos;
         if (const size_t at = f[c_flags].find("particle="); at != std::string_view::npos) {
             auto& p = row->particle;
-            if (std::sscanf(std::string(f[c_flags].substr(at + 9)).c_str(), "%u:%u:%u", &p.position, &p.delta, &p.bank) != 3 ||
-                p.position >= 32 || p.delta >= 32 || p.bank < 3 || p.bank >= 18) {
+            if (std::sscanf(std::string(f[c_flags].substr(at + 9)).c_str(), "%u:%u:%u:%u", &p.position, &p.delta, &p.bank, &p.velocity) != 4 ||
+                p.position >= 32 || p.delta >= 32 || p.bank < 3 || p.bank >= 18 || p.velocity > 32) {
                 why = std::format("invalid particle inputs for shader {}; run {}", f[c_hash], translate);
                 return false;
             }

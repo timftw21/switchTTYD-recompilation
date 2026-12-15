@@ -732,8 +732,12 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             const int pos = reflected_binding(blob, 0, "sysLocalPosAttr");
             const int delta = reflected_binding(blob, 0, "sysLocalDiffAttr");
             const int block = reflected_binding(blob, 3, "sysEmitterDynamicUniformBlock");
-            if (pos >= 0 && pos < 32 && delta >= 0 && delta < 32 && block >= 0 && block < 15)
-                topt.particle = row.particle = {static_cast<u32>(pos), static_cast<u32>(delta), static_cast<u32>(block + 3)};
+            if (pos >= 0 && pos < 32 && delta >= 0 && delta < 32 && block >= 0 && block < 15) {
+                const int velocity = reflected_binding(blob, 0, "sysLocalVecAttr");
+                row.particle = {static_cast<u32>(pos), static_cast<u32>(delta), static_cast<u32>(block + 3)};
+                if (velocity >= 0 && velocity < 32) row.particle.velocity = static_cast<u32>(velocity);
+                topt.particle = row.particle;
+            }
         }
         row.shadow_block = reflected_binding(blob, 3, "Shadow") == 1;
         topt.consumer_locations = consumer_locations;
@@ -888,7 +892,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         if (r.iface.depth_compare_slots) flags = std::format("depth_compare={:x}", r.iface.depth_compare_slots);
         flag(r.bindless, "bindless");
         flag(r.vertex_animation, "vertex_animation");
-        if (r.particle.bank) flags += std::format("{}particle={}:{}:{}", flags.empty() ? "" : ",", r.particle.position, r.particle.delta, r.particle.bank);
+        if (r.particle.bank) flags += std::format("{}particle={}:{}:{}:{}", flags.empty() ? "" : ",", r.particle.position, r.particle.delta, r.particle.bank, r.particle.velocity);
         flag(r.iface.writes_depth, "writes_depth");
         flag(r.iface.writes_sample_mask, "writes_sample_mask");
         flag(r.iface.kills, "kills");

@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <print>
 
 #include "common/sha256.h"
 #include "recompiler/emit_internal.h"
 #include "cpu/patch_points.h"
 #include "system/bindings.h"
+#include "recompiler/exlaunch.h"
+#include "system/mods.h"
 
 namespace ttyd {
 
@@ -52,6 +55,154 @@ struct Entry {
     std::string name;
 };
 
+// Analyse each code mod against the clean image. Only functions that contain a write get a second native body.
+// The public entry point is shared by direct calls and the dispatch table, so neither caller needs special handling.
+struct Variants {
+    std::map<u64, std::vector<std::pair<std::string, emit::FunctionOut>>> bodies;
+    std::string globals, registrations;
+    std::string module;
+    std::vector<Entry> dispatch;
+};
+
+// Link the reachable callbacks to the game, keeping installation entirely offline.
+std::vector<ExlaunchHook> compile_exlaunch(const ModPackage& mod, const emit::Program& game, Variants& variants) {
+    if (!variants.module.empty()) fail("Only one exlaunch executable can be compiled at a time");
+    const auto& linked = *game.analysis.program;
+    LinkedModule module;
+    module.base = layout::align_up(linked.layout.bindings_end, layout::kModuleAlignment);
+    const u64 image_size = u64{load<u32>(mod.executable, 0x34)} + load<u32>(mod.executable, 0x38) + load<u32>(mod.executable, 0x3c);
+    if (image_size > (256u << 20)) fail("ExeFS module image exceeds 256 MiB");
+    module.nso = load_nso(mod.executable, "exlaunch");
+    auto plan = discover_exlaunch(module, linked);
+    // Only generated numeric names may enter the C++ source, even in comments.
+    module.info.symbols.clear();
+    ProgramAnalysis analysis;
+    analysis.program = &linked;
+    auto& ma = analysis.modules.emplace_back();
+    ma.analyzed = true;
+    ma.module = &module;
+    ma.functions = std::move(plan.functions);
+    emit::Program program(analysis, {});
+    const auto& sdk = *linked.find("sdk");
+    for (const auto& [at, symbol] : plan.bindings) {
+        auto& target = program.redirects[module.base + at];
+        if (symbol.starts_with("exl_")) {
+            target.kind = emit::Target::Kind::Binding;
+            target.name = emit::Program::native_name(symbol);
+        } else {
+            const auto it = std::ranges::find_if(sdk.info.symbols, [&](const ElfSymbol& s) { return s.defined() && s.name == symbol; });
+            if (it == sdk.info.symbols.end()) fail("Missing SDK function {} for exlaunch", symbol);
+            target = game.resolve(sdk.base + it->value);
+            if (target.kind != emit::Target::Kind::Function && target.kind != emit::Target::Kind::Binding)
+                fail("Cannot bind {} for exlaunch", symbol);
+        }
+    }
+    emit::Stats stats;
+    std::string text;
+    std::set<std::string> externs;
+    for (const auto& f : ma.functions) {
+        const auto body = emit::FunctionEmitter(program, 0, f, stats).run();
+        externs.insert(body.externs.begin(), body.externs.end());
+        text += body.text;
+        variants.dispatch.push_back({module.base + f.start, program.fn_name(0, f.start)});
+    }
+    if (!stats.unsupported.empty()) fail("Unsupported exlaunch instruction: {}", stats.unsupported_examples.front());
+    for (const auto& [reason, sites] : stats.stop_examples)
+        if (reason != "NoReturnReturned" && reason != "Svc") fail("{} in exlaunch at {}", reason, sites.front());
+    auto& source = variants.module;
+    source = kHeader;
+    for (const auto& name : externs) source += std::format("void {}(Context& c);\n", name);
+    source += text;
+    source += "void exlaunch_initialize([[maybe_unused]] Context& c) {\n    static constexpr u64 slots[][2] = {\n";
+    for (const auto& [off, value] : plan.writes)
+        source += std::format("        {{0x{:x}ull, 0x{:x}ull}},\n", module.base + off, value);
+    source += "    };\n    for (const auto& slot : slots) *reinterpret_cast<u64*>(slot[0]) = slot[1];\n";
+    for (u64 off : plan.constructors) source += std::format("    {}(c);\n", program.fn_name(0, off));
+    source += "}\n";
+    std::println(stderr, "exlaunch: {} hooks, {} constructors, {} functions", plan.hooks.size(), plan.constructors.size(), ma.functions.size());
+    for (const auto& hook : plan.hooks)
+        std::println(stderr, "exlaunch: {} main+0x{:x} -> module+0x{:x}",
+                     hook.kind == HookKind::Inline ? "inline" : hook.kind == HookKind::Trampoline ? "trampoline" : "replace", hook.site, hook.callback);
+    return std::move(plan.hooks);
+}
+
+Variants compile_mods(const ProgramAnalysis& base, const Hints& hints, const GenerateOptions& options, const std::set<u32>& traps) {
+    Variants variants;
+    std::set<std::string> seen;
+    for (const auto& folder : options.mods) {
+        const ModPackage mod = read_mod(folder);
+        const auto& original = *base.program->find("main");
+        mod.validate(original.text_size(), original.image_size());
+        const auto id = mod.code_id(original.text_size());
+        if (id.empty() || !seen.insert(id).second) continue;
+        const auto m = static_cast<size_t>(&original - base.program->modules.data());
+        LinkedProgram copy;
+        ProgramAnalysis modified;
+        std::set<u64> changed;
+        if (!mod.writes.empty() && mod.writes.begin()->first < original.text_size()) copy = *base.program;
+        for (const auto& [offset, bytes] : mod.writes) {
+            if (offset >= original.text_size()) continue;
+            const auto* f = base.modules[m].function_at(offset);
+            if (!f || offset + bytes.size() > f->end)
+                fail("Code patch at main + 0x{:x} must fit in one translated function", offset);
+            changed.insert(f->start);
+            std::copy(bytes.begin(), bytes.end(), copy.modules[m].nso.image.begin() + offset);
+        }
+        if (!changed.empty()) modified = analyze_program(copy, hints, {});
+        const auto& patched = changed.empty() ? base : modified;
+        if (!patched.ok()) fail("Patched program failed analysis for {} ({} unresolved branches)", display(folder), patched.unresolved_total());
+        emit::Program program(patched, traps, options.native);
+        std::map<u64, std::vector<ExlaunchHook>> hooks;
+        if (!mod.executable.empty()) {
+            for (const auto& hook : compile_exlaunch(mod, program, variants)) {
+                const auto* f = patched.modules[m].function_at(hook.site);
+                if (!f || (hook.kind != HookKind::Inline && f->start != hook.site))
+                    fail("Invalid exlaunch hook at main + 0x{:x}", hook.site);
+                auto& list = hooks[f->start];
+                if ((list.empty() && !changed.insert(f->start).second) || std::ranges::any_of(list, [&](const auto& other) {
+                        return other.site == hook.site || other.kind != HookKind::Inline || hook.kind != HookKind::Inline;
+                    }))
+                    fail("Invalid or conflicting exlaunch hook at main + 0x{:x}", hook.site);
+                list.push_back(hook);
+            }
+        }
+        emit::Stats stats;
+        const std::string flag = "mod_" + id;
+        variants.globals += "bool " + flag + " = false;\n";
+        variants.registrations += "        static const u64 functions_" + id + "[] = {";
+        for (u64 start : changed) {
+            const auto& list = patched.modules[m].functions;
+            auto f = std::ranges::lower_bound(list, start, {}, &Function::start);
+            if (f == list.end() || f->start != start || f->plt_stub || !program.native_function(m, start).empty())
+                fail("Mod needs an unavailable function at main + 0x{:x}", start);
+            emit::FunctionEmitter emitter(program, m, *f, stats);
+            emit::FunctionOut body;
+            for (const auto& hook : hooks[start]) {
+                const auto callback = std::format("exlaunch_{:08x}", hook.callback);
+                if (hook.kind != HookKind::Inline) {
+                    // As with native wrappers, the trampoline must bypass the mod on its way back to the game.
+                    const auto name = program.fn_name(m, start);
+                    if (hook.kind == HookKind::Trampoline) {
+                        body = emitter.run("_original");
+                        variants.dispatch.push_back({(original.base + start) | kOriginalAlias, name + "_original"});
+                    }
+                    body.externs.insert(callback);
+                    body.text += std::format("void {}_{}(Context& c) {{ return {}(c); }}\n", name, flag, callback);
+                } else {
+                    emitter.inline_hook(hook.site, callback, hook.capture_floats);
+                }
+            }
+            if (body.text.empty()) body = emitter.run("_" + flag);
+            if (!stats.unsupported.empty()) fail("Unsupported instruction in mod: {}", stats.unsupported_examples.front());
+            variants.bodies[start].emplace_back(flag, std::move(body));
+            variants.registrations += std::format("0x{:x}ull,", start);
+        }
+        variants.registrations += std::format("}};\n        register_mod_code(\"{}\", &{}, functions_{}, {});\n", id, flag, id, changed.size());
+        if (!mod.executable.empty()) variants.registrations += std::format("        register_exlaunch(\"{}\", exlaunch_initialize);\n", id);
+    }
+    return variants;
+}
+
 }  // namespace
 
 u64 emit::remove_stale_sources(const fs::path& dir, const std::set<std::string>& produced, std::string_view header) {
@@ -81,6 +232,8 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     for (const ModuleAnalysis& m : analysis.modules)
         if (!m.analyzed) fail("generate needs the analysis of every module ({} was left out)", m.module->nso.name);
 
+    const auto variants = compile_mods(analysis, hints, options, trap_words);
+    result.field("mod_functions", variants.bodies.size());
     emit::Program program(analysis, trap_words, options.native);
     program.annotate = options.annotate;
     emit::Stats stats;
@@ -92,9 +245,13 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
         u64 functions = 0, plt_stubs = 0, instructions = 0, shards = 0, bytes = 0, analysis_words = 0, native = 0;
     };
     std::vector<ModuleCounts> counts(analysis.modules.size());
-    std::vector<Entry> dispatch;
+    std::vector<Entry> dispatch = variants.dispatch;
     std::vector<Entry> symbols;
     std::vector<std::string> shard_files;
+    if (!variants.module.empty()) {
+        out.put("exlaunch.cpp", variants.module);
+        shard_files.push_back("exlaunch.cpp");
+    }
     u32 patch_points_emitted[kPatchPointCount] = {};  // by point: how many times the text calls it (exactly once each, checked below)
 
     for (size_t m = 0; m < analysis.modules.size(); ++m) {
@@ -141,6 +298,15 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
                 if (!stub) fail("{} 0x{:08x} is marked as a PLT stub but has no stub record", mname, f.start);
                 fo = emit::emit_plt_stub(program, m, f, *stub, stats);
                 ++counts[m].plt_stubs;
+            } else if (auto it = variants.bodies.find(f.start); mname == "main" && it != variants.bodies.end()) {
+                std::string entry;
+                for (const auto& [flag, body] : it->second) {
+                    text += "extern bool " + flag + ";\n" + body.text;
+                    externs.insert(body.externs.begin(), body.externs.end());
+                    shard_patch_points |= !body.patch_points.empty();
+                    entry += std::format("    if ({}) return {}_{}(c);\n", flag, program.fn_name(m, f.start), flag);
+                }
+                fo = emit::FunctionEmitter(program, m, f, stats).run({}, entry);
             } else {
                 fo = emit::emit_function(program, m, f, stats);
             }
@@ -226,6 +392,12 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
         text += "};\n\n";
         text += std::format("namespace ttyd {{\nconst GuestTables& guest_tables() {{\n    static const GuestTables tables = {{kModules, {}, 0x{:x}ull, 0x{:x}ull, kGuestBindings, kGuestBindingCount, kParts, {}, kSymbols, {}}};\n    return tables;\n}}\n}}  // namespace ttyd\n",
                             analysis.modules.size(), linked.layout.bindings_base, linked.layout.bindings_end, parts, symbols.size());
+        if (!variants.bodies.empty()) {
+            text += variants.globals;
+            if (!variants.module.empty()) text += "void exlaunch_initialize(Context&);\nnamespace ttyd { void register_exlaunch(const char*, GuestFn); }\n";
+            text += "namespace ttyd {\nvoid register_mod_code(const char*, bool*, const u64*, size_t);\n";
+            text += "namespace { struct ModRegistration { ModRegistration() {\n" + variants.registrations + "    }\n} mod_registration; }\n}\n";
+        }
         out.put("tables.cpp", text);
     }
 

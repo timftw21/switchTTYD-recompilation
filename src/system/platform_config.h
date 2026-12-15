@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/file.h"
+#include "system/mods.h"
 
 namespace ttyd {
 
@@ -48,6 +49,7 @@ struct PlatformConfig {
 
     // Files.
     fs::path romfs_root;       // data/local/romfs
+    ModPackage mods;
     fs::path romfs_index;      // knowledge/romfs_index.tsv
     fs::path supported_target; // knowledge/supported_target.json (the RomFS summary)
     fs::path control_nacp;     // data/local/control/control.nacp

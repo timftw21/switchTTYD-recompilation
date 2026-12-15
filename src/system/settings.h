@@ -23,6 +23,7 @@
 #include "common/file.h"
 #include "common/json.h"
 #include "system/input.h"
+#include "system/mods.h"
 #include "graphics/anti_aliasing.h"
 #include "system/aspect_ratio.h"
 #include "system/text_speed.h"
@@ -122,6 +123,7 @@ struct Settings {
     AudioSettings audio;
     InputSettings input;
     EnhancementSettings enhancements;
+    std::vector<ModEntry> mods;
     AdvancedSettings advanced;
     bool operator==(const Settings&) const;
 };

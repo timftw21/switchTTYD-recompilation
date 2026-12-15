@@ -92,6 +92,7 @@ const PltStub* Program::stub(size_t module, u64 offset) const {
 u32 Program::word(size_t module, u64 offset) const { return load<u32>(analysis.modules[module].module->nso.image.data() + offset); }
 
 Target Program::resolve(u64 address) const {
+    if (auto it = redirects.find(address); it != redirects.end()) return it->second;
     Target t;
     u64 at = address;
     std::set<u64> visited_stubs;
@@ -303,6 +304,14 @@ void FunctionEmitter::classify_flow() {
                         break;
                 }
             }
+            if (in.patch >= 0) {
+                const auto& point = kPatchPoints[in.patch];
+                if (point.branch_target) {
+                    if (point.replace_function || point.branch_target <= in.off || !is_block_start(point.branch_target))
+                        fail("patch point {} needs a forward target block in the same function", point.name);
+                    internal_target(point.branch_target);
+                }
+            }
             // flag use and definition
             switch (i.op) {
                 case Op::BCond: case Op::Csel: case Op::Csinc: case Op::Csinv: case Op::Csneg: case Op::Fcsel:
@@ -377,6 +386,7 @@ void FunctionEmitter::compute_liveness() {
                     if (conditional_branch && !is_block_start(in.off + static_cast<u64>(in.insn.imm))) live |= exit_mask;
                 }
                 if (in.patch >= 0 || in.insn.unpredictable) live |= exit_mask;
+                if (!inline_hooks_.empty() && inline_hooks_.contains(in.off)) live |= exit_mask;
             }
             if (live != blk.live_in) {
                 blk.live_in = live;
@@ -392,11 +402,14 @@ bool FunctionEmitter::is_getpc(const Inst& in) const {
     return in.insn.op == Op::Bl && in.insn.imm == 8 && is_block_start(in.off + 8) && !a64::decode(program_.word(module_, in.off + 4)).valid();
 }
 
-// A patch point (cpu/patch_points.h) at this instruction: the registers go to the context, the native handler may read and change them, and they come back, as around a call.
+// Only handlers with access to the guest registers need the save and reload around the call.
 void FunctionEmitter::emit_patch_point(const Inst& in) {
     if (in.patch >= 0) {
         const u32 i = static_cast<u32>(in.patch);
-        if (kPatchPoints[i].replace_function) {
+        if (kPatchPoints[i].branch_target) {
+            // The predicate cannot access guest state, so all registers stay live.
+            emit_goto(in, kPatchPoints[i].branch_target, std::format("guest_try_patch_point(c, {}u)", i));
+        } else if (kPatchPoints[i].replace_function) {
             if (in.off != function_.start) fail("patch point {} must be at a function entry", kPatchPoints[i].name);
             line(std::format("G_SAVE; if (guest_try_patch_point(c, {}u)) return; G_LOAD;  // {}", i, kPatchPoints[i].name));
         } else {
@@ -418,6 +431,21 @@ void FunctionEmitter::emit_blocks() {
                 body_ += std::format("    // {:08x} {}\n", in.off, text);
             }
             emit_patch_point(in);
+            if (!inline_hooks_.empty()) {
+                if (auto it = inline_hooks_.find(in.off); it != inline_hooks_.end()) {
+                    // The trampoline saves LR in the last GPR slot. InlineFloatCtx
+                    // additionally places q0..q31 immediately below InlineCtx.
+                    const auto& hook = it->second;
+                    externs_.insert(hook.callback);
+                    line("G_SAVE; { Context hook = c; hook.sp -= 256; auto* gpr = reinterpret_cast<void*>(hook.sp);");
+                    line("std::memcpy(gpr, c.x, sizeof(c.x));");
+                    if (hook.floats) line("hook.sp -= sizeof(c.v); auto* fp = reinterpret_cast<void*>(hook.sp); std::memcpy(fp, c.v, sizeof(c.v));");
+                    line("hook.x[0] = hook.sp; " + hook.callback + "(hook);");
+                    if (hook.floats) line("std::memcpy(c.v, fp, sizeof(c.v));");
+                    line("std::memcpy(c.x, gpr, sizeof(c.x)); } G_LOAD;");
+                    inline_hooks_.erase(it);
+                }
+            }
             emit_insn(in);
         }
         emit_block_end(b);
@@ -717,11 +745,14 @@ std::string FunctionEmitter::assemble() {
     return out;
 }
 
-FunctionOut FunctionEmitter::run() {
+FunctionOut FunctionEmitter::run(std::string_view suffix, std::string_view entry) {
+    name_ += suffix;
+    body_ += entry;
     decode_blocks();
     classify_flow();
     compute_liveness();
     emit_blocks();
+    if (!inline_hooks_.empty()) fail("No instruction at inline hook site 0x{:x}", inline_hooks_.begin()->first);
     FunctionOut out;
     out.text = assemble();
     out.externs = std::move(externs_);

@@ -87,6 +87,7 @@ public:
     const std::vector<std::string>& symbol_names(size_t module, u64 offset) const;
     // The function, binding or stop a call to guest address `address` leads to; PLT stubs are followed.
     Target resolve(u64 address) const;
+    std::map<u64, Target> redirects;  // local library routines resolved to a linked function or native binding
     const IndirectSite* site(size_t module, u64 address) const;
     const PltStub* stub(size_t module, u64 offset) const;
     bool is_trap_word(u32 word) const { return trap_words_.contains(word); }
@@ -137,7 +138,8 @@ constexpr u16 sysreg(u32 op0, u32 op1, u32 crn, u32 crm, u32 op2) {
 class FunctionEmitter {
 public:
     FunctionEmitter(const Program& program, size_t module, const Function& function, Stats& stats);
-    FunctionOut run();
+    FunctionOut run(std::string_view suffix = {}, std::string_view entry = {});
+    void inline_hook(u64 offset, const std::string& callback, bool floats) { inline_hooks_.emplace(offset, InlineHook{callback, floats}); }
     FunctionOut run_test(const std::string& name);  // see emit_insn_test
 
 private:
@@ -245,6 +247,8 @@ private:
     std::set<u64> labels_;
     std::string body_;
     std::set<std::string> externs_;
+    struct InlineHook { std::string callback; bool floats; };
+    std::map<u64, InlineHook> inline_hooks_;
     std::vector<u32> patch_points_;  // the patch points emitted (cpu/patch_points.h)
 
     // Registers: bit n for xn / vn.

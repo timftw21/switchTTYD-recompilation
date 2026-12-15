@@ -102,7 +102,7 @@ bool Settings::operator==(const Settings& o) const {
            display.fullscreen == o.display.fullscreen && display.vsync == o.display.vsync && display.scaling == o.display.scaling && display.filter == o.display.filter &&
            platform.docked == o.platform.docked && platform.language == o.platform.language && audio.volume == o.audio.volume && audio.mute == o.audio.mute && audio.mute_on_focus_loss == o.audio.mute_on_focus_loss && audio.device == o.audio.device &&
            input.keyboard == o.input.keyboard && input.gamepad == o.input.gamepad && enhancements.original == o.enhancements.original && enhancements.enabled == o.enhancements.enabled && enhancements.frame_rate == o.enhancements.frame_rate && enhancements.text_speed == o.enhancements.text_speed && enhancements.resolution_scale == o.enhancements.resolution_scale && enhancements.anisotropic_filtering == o.enhancements.anisotropic_filtering && enhancements.aspect_ratio == o.enhancements.aspect_ratio && enhancements.anti_aliasing == o.enhancements.anti_aliasing &&
-           advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
+           mods == o.mods && advanced.show_overlay == o.advanced.show_overlay && advanced.vk_validation == o.advanced.vk_validation && advanced.robust_images == o.advanced.robust_images;
 }
 
 std::vector<std::string> settings_languages(u32 supported_languages) {
@@ -125,6 +125,7 @@ bool settings_restore_defaults(Settings& settings, std::string_view section, u32
     else if (section == "audio") settings.audio = d.audio;
     else if (section == "input") settings.input = d.input;
     else if (section == "enhancements") settings.enhancements = d.enhancements;
+    else if (section == "mods") settings.mods.clear();
     else if (section == "advanced") settings.advanced = d.advanced;
     else return false;
     return true;
@@ -261,6 +262,9 @@ std::string settings_to_json(const Settings& s) {
     json.key("enhancements").begin_object().field("original", s.enhancements.original).key("enabled").begin_object();
     for (const auto& [name, on] : s.enhancements.enabled) json.field(name, on);
     json.end_object().field("frame_rate", s.enhancements.frame_rate).field("text_speed", s.enhancements.text_speed).field("resolution_scale", s.enhancements.resolution_scale).field("anisotropic_filtering", s.enhancements.anisotropic_filtering).field("aspect_ratio", s.enhancements.aspect_ratio).field("anti_aliasing", s.enhancements.anti_aliasing).end_object();
+    json.key("mods").begin_array();
+    for (const auto& mod : s.mods) json.begin_object().field("folder", mod.folder).field("enabled", mod.enabled).end_object();
+    json.end_array();
     json.key("advanced").begin_object().field("show_overlay", s.advanced.show_overlay).field("vk_validation", s.advanced.vk_validation).field("robust_images", s.advanced.robust_images).end_object();
     json.end_object();
     return json.text() + "\n";
@@ -411,6 +415,23 @@ bool settings_from_json(std::string_view text, u32 supported_languages, Settings
         }
         r.unknown(*o);
     }
+    sections.insert("mods");
+    if (const JsonValue* mods = root.find("mods")) {
+        if (!mods->is_array()) note(notes, "mods", "Expected a list of mod folders");
+        std::set<std::string> folders;
+        for (const auto& item : mods->array) {
+            ModEntry mod;
+            Reader r{notes, "mods"};
+            if (item.is_object()) {
+                r.text(item, "folder", mod.folder);
+                r.boolean(item, "enabled", mod.enabled);
+                r.unknown(item);
+            }
+            if (mod.folder.empty() || mod.folder.contains('\0') || !folders.insert(mod.folder).second)
+                note(notes, "mods", "Ignored a missing or duplicate mod folder");
+            else s.mods.push_back(std::move(mod));
+        }
+    }
     if (const JsonValue* o = section("advanced")) {
         Reader r{notes, "advanced"};
         r.boolean(*o, "show_overlay", s.advanced.show_overlay);
@@ -518,6 +539,7 @@ void settings_selftest(const std::function<void(std::string_view, bool)>& check)
         Settings s = defaults;
         s.game.game_dir = "D:/games/Paper Mario";
         s.game.keys_dir = "D:/keys";
+        s.mods = {{"D:/Mods/Text", false, "Disabled", true}, {"D:/Mods/Art", true, "Ready", true}};
         s.display = {1920, 1080, true, false, "integer", "nearest"};
         s.platform = {false, "ja"};
         s.audio = {0.35f, true, true, "Speakers (Realtek)"};

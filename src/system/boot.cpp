@@ -18,6 +18,7 @@
 // native functions below, so guest code can call them like any function pointer.
 
 #include "system/boot.h"
+#include "system/exlaunch.h"
 
 #include <algorithm>
 #include <chrono>
@@ -663,6 +664,11 @@ void configure_platform(const InstallPaths& paths, const RunOptions& options) {
         if (!parse_iso_time(options.clock, config.clock_posix_seconds, config.clock_utc_offset_seconds)) fail("--clock {} is not an ISO time such as 2026-01-02T03:04:05Z", options.clock);
     }
     config.romfs_root = paths.local / "romfs";
+    for (const auto& dir : options.mods) {
+        ModEntry mod{.folder = dir, .description = {}};
+        mod.inspect(&config.mods);
+        if (mod.needs_build) fail("Missing compiled code for {}. Enable the mod and restart through Settings.", dir);
+    }
     config.romfs_index = paths.knowledge / "romfs_index.tsv";
     config.supported_target = paths.knowledge / "supported_target.json";
     config.control_nacp = paths.local / "control" / "control.nacp";
@@ -701,13 +707,14 @@ void on_stop(const std::string&) {
 
 int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter& result) {
     if (!options.headless && !options.host) fail("run needs --headless (windowed play is ttyd's job)");
+    if (!options.selftest.empty() && !options.mods.empty()) fail("Self-tests require the original game");
     (void)result;  // the report is written by finish(), which ends the process
     if (!options.selftest.empty() && !selftest_known(options.selftest)) fail("unknown self-test {}: use sync, platform, audio, hang, threads, memory, cpu, graphics or vulkan", options.selftest);
     g_run.paths = paths;
     g_run.options = options;
-    if (options.selftest.empty() || options.selftest == "platform") configure_platform(paths, options);
     const GuestTables& tables = guest_tables();
     tables_install(&tables);
+    if (options.selftest.empty() || options.selftest == "platform") configure_platform(paths, options);
     for (size_t i = 0; i < tables.symbol_count; ++i)
         if (std::strcmp(tables.symbols[i].name, kStartSymbol) == 0) g_run.start_function = tables.symbols[i].address;
     if (!g_run.start_function) fail("{} is not exported by the translated modules", kStartSymbol);
@@ -719,7 +726,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     }
     std::println(stderr, "run: mapping the linked images into the guest arena");
     arena_reserve_or_restart();
-    arena_map_images(tables, paths.local / "recompiler");
+    arena_map_images(tables, paths.local / "recompiler", &platform_config().mods);
     arena_install_fault_handler();
     host_fine_timer();
     log_start(paths.local / "reports" / "guest-log.txt");
@@ -729,6 +736,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     faster_loading_install(options.faster_loading);
     kernel_set_trace(options.trace_svc);
     memory_init(tables);
+    if (platform_config().mods.initialize) start_exlaunch(platform_config().mods, tables);
     runtime_entry_set(kEntryStart, rtld_start, "rtld: _start");
     runtime_entry_set(kEntryEnableExceptions, rtld_enable_exceptions, "rtld: enable user exception handler");
     runtime_entry_set(kEntryRunInitializers, rtld_run_initializers, "rtld: run initializers");
