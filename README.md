@@ -161,11 +161,6 @@ One behaviour differs from the Switch version and has no setting: the opening mo
 
 ## Mods
 
-<p align="center">
-  <a href="resources/screenshots/modding-example.jpg"><img src="resources/screenshots/modding-example.jpg" alt="Mario wearing red and white sneakers beside Koops and a save block" width="800"></a><br>
-  <em>A mod swaps Mario's boots for sneakers.</em>
-</p>
-
 Use extracted **Switch 1.0.1** mods from authors you trust. Back up `data\user\save` before playing. Mods use the same save files as the original game.
 
 1. Unpack each mod in its own folder. Keep the package structure intact.
