@@ -350,7 +350,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         why = std::format("the installed shader index is out of date; run {}", translate);
         return false;
     }
-    if (frame_rate_interpolating() && c_uniform_reads < 0) {
+    if (frame_rate_supports_interpolation() && c_uniform_reads < 0) {
         why = std::format("the installed shader index needs uniform read offsets for frame interpolation; run {}", translate);
         return false;
     }
@@ -392,7 +392,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         row->input_locations = location_mask(f[c_inputs]);
         row->c0 = offsets_of(f[c_c0], row->c0_indirect);
         row->c2 = offsets_of(f[c_c2], row->c2_indirect);
-        if (c_uniform_reads >= 0 && frame_rate_interpolating()) {
+        if (c_uniform_reads >= 0 && frame_rate_supports_interpolation()) {
             const std::string_view field = f[c_uniform_reads];
             const size_t first = field.find('|'), second = first == std::string_view::npos ? first : field.find('|', first + 1);
             bool unused;

@@ -30,6 +30,7 @@ struct InterpHash {
 
 // True while the layer is on (frame_rate_interpolating(), one atomic load).
 bool vk_interp_on();
+void vk_interp_reset_clock();  // discard histories timed against the previous display epoch
 // View and inverse-view matrices at the front of the camera block shared by graphics and lighting.
 inline constexpr u32 kInterpCameraBank = 5, kInterpCameraBytes = 0x1f0;
 inline constexpr u32 kInterpViewProjectionOffset = 0x110, kInterpMatrixBytes = 0x40;

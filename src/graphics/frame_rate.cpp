@@ -26,6 +26,7 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
 #include "system/movie.h"
+#include "system/text_speed.h"
 
 namespace ttyd {
 
@@ -77,6 +78,9 @@ using Clock = std::chrono::steady_clock;
 
 std::atomic<double> g_hz{static_cast<double>(kFrameRateBase)};
 std::atomic<bool> g_interpolate{false}, g_paced{true};
+bool g_scheduled = false, g_allow_interpolation = false;
+std::atomic<double> g_requested_hz{0};
+std::atomic<RenderScale> g_requested_scale{RenderScale{0}};
 u64 g_uniform_main = 0;  // installed before the guest threads start
 u64 g_palette_main = 0;
 thread_local u64 g_decal_owner = 0;  // carried from the buffer selection to both shader binds on this worker
@@ -162,20 +166,20 @@ void pass_finished() {
     }
     ++g_passes_in_step;
 
-    const bool paced = g_paced.load(std::memory_order_relaxed);
+    const bool enhanced = frame_rate_on(), paced = g_paced.load(std::memory_order_relaxed);
     bool update = true;
     u64 slot = g_pass_number.load(std::memory_order_relaxed);
     double anchor = static_cast<double>(slot);
     bool restarted = false;
     u64 now_slot = 0, last_slot = 0;
-    if (paced && nvn_display_clock(now_slot, last_slot)) {
+    if (enhanced && paced && nvn_display_clock(now_slot, last_slot)) {
         if (presented && g_clock.started) g_dropped.fetch_add(frame_schedule_dropped(g_previous_flip_slot, g_flip_slot, g_pass_due.load(std::memory_order_relaxed)), std::memory_order_relaxed);
         const FrameDecision d = frame_schedule_next(g_clock, last_slot, now_slot, g_step_slots.load(std::memory_order_relaxed));
         update = d.update;
         slot = d.slot;
         anchor = d.anchor;
         restarted = d.restarted;
-    } else if (!paced) {
+    } else if (enhanced && !paced) {
         const u64 movie = g_movie_seen.exchange(0, std::memory_order_relaxed);
         const u64 previous_movie = g_movie_player.exchange(movie, std::memory_order_relaxed);
         if (movie) {
@@ -224,6 +228,8 @@ void pass_finished() {
     }
 }
 
+void apply_frame_settings();
+
 void scheduler_task(Context& c, u64 target, GuestFn fn) {
     (void)target;
     const u64 task = c.x[0];
@@ -249,12 +255,14 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
     }
     const u64 before = g_pass_number.load(std::memory_order_relaxed);
     fn(c);
-    if (g_pass_number.load(std::memory_order_relaxed) != before && task != g_render_task) {  // this task presented: it is the render task
+    const bool presented = g_pass_number.load(std::memory_order_relaxed) != before;
+    if (presented && task != g_render_task) {  // this task presented: it is the render task
         g_render_task = task;
         g_render_task_changes.fetch_add(1, std::memory_order_relaxed);
     }
-    if (task != g_render_task) return;
-    pass_finished();  // the render task has run, presenting or not: the next pass is decided
+    if (task != g_render_task || (!presented && !frame_rate_on())) return;
+    pass_finished();
+    if (!g_render_only.load(std::memory_order_relaxed)) apply_frame_settings();
 }
 
 // r, the step period in display periods, for the game's present interval n
@@ -329,43 +337,68 @@ void capture_sprite_instances(Context& c) {
     buffer->sprite_owner = ld<u64>(c.x[28] + 0xa18);
 }
 
-}  // namespace
-
-void frame_rate_install(double hz, bool interpolate, bool paced) {
+void configure_rate(double hz) {
     if (!(hz > static_cast<double>(kFrameRateBase)) || hz > static_cast<double>(kFrameRateMax)) hz = static_cast<double>(kFrameRateBase);
+    const bool enhanced = hz > kFrameRateBase, paced = frame_rate_paced();
     g_hz.store(hz);
-    g_paced.store(paced);
-    g_nominal_passes.store(std::max<u32>(1, static_cast<u32>(std::lround(hz / kFrameRateBase))));
+    g_nominal_passes.store(frame_rate_fixed_passes(hz));
     g_fixed_passes.store(frame_rate_fixed_passes(hz));
-    g_interpolate.store(interpolate && hz > kFrameRateBase);
-    g_step_slots.store(hz > kFrameRateBase ? step_slots_for(2) : 1.0);
-    g_index.store(0);
-    g_render_only.store(false);
-    g_movie_clock = {};
+    g_interpolate.store(g_allow_interpolation && enhanced);
+    g_step_slots.store(enhanced ? step_slots_for(2) : 1.0);
+    g_movie_clock.period = 0;
     g_movie_seen.store(0, std::memory_order_relaxed);
     g_movie_player.store(0, std::memory_order_relaxed);
     g_movie_game_interval.store(2, std::memory_order_relaxed);
     g_movie_interpolation_epoch.store(0, std::memory_order_relaxed);
-    const u64 base = guest_module_base("main");
-    g_uniform_main = frame_rate_interpolating() ? base : 0;
-    g_palette_main = hz > kFrameRateBase ? base : 0;
-    patch_point_set(patch_point_index("render_item_uniform"), g_uniform_main ? &capture_render_item : nullptr);
-    patch_point_set(patch_point_index("visible_instance_written"), g_uniform_main ? &capture_visible_instance : nullptr);
-    patch_point_set(patch_point_index("sprite_instance_lists"), g_uniform_main ? &capture_sprite_instances : nullptr);
-    if (hz <= kFrameRateBase) return;
+    const bool sample = frame_rate_interpolating();
+    patch_point_set(patch_point_index("render_item_uniform"), sample ? &capture_render_item : nullptr);
+    patch_point_set(patch_point_index("visible_instance_written"), sample ? &capture_visible_instance : nullptr);
+    patch_point_set(patch_point_index("sprite_instance_lists"), sample ? &capture_sprite_instances : nullptr);
     // The foliage render task scrolls a persistent texture, damps it, adds
     // the queued contacts and ages them. Only a game update advances it.
-    const auto repeat = [] { return g_render_only.load(std::memory_order_relaxed); };
-    patch_branch_set(patch_point_index("foliage_update"), repeat);
-    patch_branch_set(patch_point_index("foliage_age_contacts"), repeat);
-    patch_point_set(patch_point_index("movie_check_reuse"), paced ? &movie_reuse_picture : &movie_note_render);
-    patch_point_set(patch_point_index("movie_draw_current"), paced ? &movie_reuse_picture : nullptr);
-    if (!paced) {
-        patch_point_set(patch_point_index("movie_unpaced_next_picture"), &movie_unpaced_next_picture);
-        patch_point_set(patch_point_index("movie_unpaced_empty_queue"), &movie_unpaced_empty_queue);
-    }
-    if (base) dispatch_set_site_hook(base + kMainLoopTaskCall, &scheduler_task);
+    const PatchCondition repeat = [] { return g_render_only.load(std::memory_order_relaxed); };
+    patch_branch_set(patch_point_index("foliage_update"), enhanced ? repeat : nullptr);
+    patch_branch_set(patch_point_index("foliage_age_contacts"), enhanced ? repeat : nullptr);
+    patch_point_set(patch_point_index("movie_check_reuse"), !enhanced ? nullptr : paced ? &movie_reuse_picture : &movie_note_render);
+    patch_point_set(patch_point_index("movie_draw_current"), enhanced && paced ? &movie_reuse_picture : nullptr);
+    patch_point_set(patch_point_index("movie_unpaced_next_picture"), enhanced && !paced ? &movie_unpaced_next_picture : nullptr);
+    patch_point_set(patch_point_index("movie_unpaced_empty_queue"), enhanced && !paced ? &movie_unpaced_empty_queue : nullptr);
+    text_speed_install();
 }
+
+void apply_frame_settings() {
+    if (!g_requested_hz.load() && !g_requested_scale.load().sixths) return;
+    const double hz = g_requested_hz.exchange(0);
+    const RenderScale scale = g_requested_scale.exchange(RenderScale{0});
+    const bool rate_changed = hz && hz != frame_rate_display_hz();
+    const bool switch_ring = rate_changed && frame_rate_on() != (hz > kFrameRateBase);
+    if (!nvn_reconfigure_display(rate_changed, switch_ring, scale)) return;
+    if (rate_changed) configure_rate(hz);
+    // The display has a fresh epoch. Keep the game step and present counts monotonic.
+    g_clock = {};
+    g_step_shift = 0;
+    g_previous_flip_slot = g_flip_slot = 0;
+    const u64 slot = frame_rate_paced() ? 1 : frame_rate_pass_number();
+    set_pass(true, 0, slot, static_cast<double>(slot));
+}
+
+}  // namespace
+
+void frame_rate_install(double hz, bool interpolate, bool paced, bool live) {
+    g_scheduled = live || hz > kFrameRateBase;
+    g_allow_interpolation = g_scheduled && interpolate;
+    g_paced.store(paced);
+    const u64 base = guest_module_base("main");
+    g_uniform_main = g_allow_interpolation ? base : 0;
+    g_palette_main = g_scheduled ? base : 0;
+    configure_rate(hz);
+    if (base && g_scheduled) dispatch_set_site_hook(base + kMainLoopTaskCall, &scheduler_task);
+}
+
+bool frame_rate_scheduled() { return g_scheduled; }
+bool frame_rate_supports_interpolation() { return g_allow_interpolation; }
+void frame_rate_request(double hz) { g_requested_hz.store(hz); }
+void resolution_scale_request(RenderScale scale) { g_requested_scale.store(scale); }
 
 u64 frame_rate_decal_upload_owner(const Context& c) {
     // The writer walks the source model's 0xe0-byte decal records in x22.
@@ -460,7 +493,7 @@ bool frame_rate_shape_binding(const Context& c, u64& owner, ShapePose& pose) {
 }
 
 std::span<const u32> frame_rate_instance_binding(const Context& c, u64& owner) {
-    if (!g_uniform_main) return {};
+    if (!g_uniform_main || !frame_rate_interpolating()) return {};
     const u64 caller = c.x[30] - g_uniform_main;
     u64 batch;
     switch (caller) {
@@ -494,7 +527,7 @@ std::span<const u32> frame_rate_instance_binding(const Context& c, u64& owner) {
 }
 
 u64 frame_rate_model_owner(const Context& c) {
-    if (!g_uniform_main) return 0;
+    if (!g_uniform_main || !frame_rate_interpolating()) return 0;
     if (static_cast<u32>(c.x[1]) == 1) return c.x[30] - g_uniform_main == 0x3a3fdc ? g_decal_owner : 0;
     switch (c.x[30] - g_uniform_main) {
         case 0x26672c:  // main 0x2665c8 keeps the model in x23 and its part index in w19 across the call to model vtable slot 168
@@ -516,7 +549,7 @@ double frame_rate_display_hz() { return g_hz.load(std::memory_order_relaxed); }
 u32 frame_rate_hz() { return static_cast<u32>(std::lround(g_hz.load(std::memory_order_relaxed))); }
 u32 frame_rate_passes() { return g_nominal_passes.load(std::memory_order_relaxed); }
 bool frame_rate_interpolating() { return g_interpolate.load(std::memory_order_relaxed); }
-u64 frame_rate_step_number() { return frame_rate_on() ? g_step_number.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed) + 1; }
+u64 frame_rate_step_number() { return g_scheduled ? g_step_number.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed) + 1; }
 u64 frame_rate_pass_number() { return g_pass_number.load(std::memory_order_relaxed); }
 u32 frame_rate_pass_index() { return g_index.load(std::memory_order_relaxed); }
 u64 frame_rate_flip_slot_of(u64 pass) { return g_flip_log[pass % kFlipLog].load(std::memory_order_relaxed); }
@@ -560,12 +593,13 @@ FrameMovieInterpolationTime frame_rate_movie_interpolation_time() {
 
 void frame_rate_note_present(u64 slot, u32 game_interval) {
     const u64 number = g_pass_number.fetch_add(1, std::memory_order_relaxed);
-    if (!frame_rate_on()) return;
+    if (!g_scheduled) return;
     const s64 now = now_ns();
     if (!g_first_present_ns.load(std::memory_order_relaxed)) g_first_present_ns.store(now);
     g_last_present_ns.store(now, std::memory_order_relaxed);
     bump_second(g_presents_by_second, now);
     ++g_presents_in_run;
+    if (!frame_rate_on()) return;
     g_flip_log[number % kFlipLog].store(slot, std::memory_order_relaxed);
     g_step_slots.store(step_slots_for(game_interval), std::memory_order_relaxed);
     if (!g_paced.load(std::memory_order_relaxed)) {

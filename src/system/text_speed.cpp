@@ -20,7 +20,6 @@ namespace ttyd {
 namespace {
 
 std::atomic<u32> g_speed{static_cast<u32>(TextSpeed::Default)};
-bool g_sample_text = false;
 struct GlyphQuad {
     u64 texture, uv;
     std::array<float, 8> xy;
@@ -119,7 +118,7 @@ void text_vertices_ready(Context& c) {
 // is exact; at Default nothing is touched (the guest's registers are bit for bit what the game computed).
 void character_cost(Context& c) {
     const TextSpeed speed = static_cast<TextSpeed>(g_speed.load(std::memory_order_relaxed));
-    if (g_sample_text && speed != TextSpeed::Instant) {
+    if (frame_rate_interpolating() && speed != TextSpeed::Instant) {
         g_typing_step = frame_rate_step_number();
         g_typing_message = c.x[19];
     }
@@ -161,10 +160,10 @@ bool text_speed_parse(std::string_view name, TextSpeed& out) {
 }
 
 void text_speed_install() {
-    g_sample_text = frame_rate_interpolating();
-    patch_point_set(patch_point_index("message_primary_glyphs"), g_sample_text ? before_glyph_list_reset : nullptr);
-    patch_point_set(patch_point_index("message_secondary_glyphs"), g_sample_text ? before_glyph_list_reset : nullptr);
-    patch_point_set(patch_point_index("text_vertices_ready"), g_sample_text ? text_vertices_ready : nullptr);
+    const bool sample = frame_rate_interpolating();
+    patch_point_set(patch_point_index("message_primary_glyphs"), sample ? before_glyph_list_reset : nullptr);
+    patch_point_set(patch_point_index("message_secondary_glyphs"), sample ? before_glyph_list_reset : nullptr);
+    patch_point_set(patch_point_index("text_vertices_ready"), sample ? text_vertices_ready : nullptr);
     patch_point_set(patch_point_index("text_effect_decay"), frame_rate_on() ? text_effect_decay : nullptr);
     patch_point_set(patch_point_index("text_effect_tick"), frame_rate_on() ? text_effect_tick : nullptr);
     patch_point_set(patch_point_index("text_speed_character_cost"), &character_cost);

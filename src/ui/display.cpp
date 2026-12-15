@@ -377,6 +377,14 @@ void Display::hook(void* self, const PresentedFrame& frame) {
     d.mail_cv_.notify_one();
 }
 
+bool Display::reset_sources(void* self) {
+    auto& d = *static_cast<Display*>(self);
+    std::unique_lock lock(d.mail_lock_);
+    d.reset_sources_ = true;
+    d.mail_cv_.notify_one();
+    return d.mail_cv_.wait_for(lock, std::chrono::seconds(3), [&] { return !d.reset_sources_; });
+}
+
 void Display::start() {
     // Both backends are initialized before the guest starts; the display thread owns them from then on.
     if (swapchain_ == VK_NULL_HANDLE) {
@@ -387,7 +395,7 @@ void Display::start() {
     stop_ = false;
     running_ = true;
     fps_since_ = std::chrono::steady_clock::now();
-    vk_display_set_hook(&Display::hook, this);
+    vk_display_set_hook(&Display::hook, this, &Display::reset_sources);
     finished_ = false;
     thread_ = std::thread([this] {
         run();
@@ -491,7 +499,28 @@ void Display::run() {
                               : overlay_active_.load(std::memory_order_relaxed) ? std::chrono::milliseconds(8)
                                                                                  : std::chrono::milliseconds(50);
             PerfScope zone(PerfZone::DisplayWait);
-            mail_cv_.wait_for(lock, wait, [&] { return stop_.load() || mail_.has_value() || !events_.empty() || redraw_; });
+            mail_cv_.wait_for(lock, wait, [&] { return stop_.load() || reset_sources_ || mail_.has_value() || !events_.empty() || redraw_; });
+            if (reset_sources_) {
+                // Even an overlay redraw can still be reading the current image. The last display submit covers every outstanding read.
+                lock.unlock();
+                VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+                info.semaphoreCount = 1;
+                info.pSemaphores = &timeline_;
+                info.pValues = &timeline_value_;
+                if (timeline_value_ && vkWaitSemaphores(vk().device, &info, kWaitNs) != VK_SUCCESS)
+                    vk_stop("display", "timed out releasing the previous display images");
+                for (auto& [image, view] : source_views_) vkDestroyImageView(vk().device, view, nullptr);
+                source_views_.clear();
+                current_.reset();
+                releases_.clear();
+                lock.lock();
+                mail_.reset();
+                reset_sources_ = false;
+                mail_cv_.notify_one();
+                // Leave the last swap-chain picture on screen instead of drawing the overlay over a blank frame.
+                mail_cv_.wait(lock, [&] { return stop_.load() || reset_sources_ || mail_.has_value(); });
+                continue;
+            }
             fresh = std::move(mail_);
             mail_.reset();
             events.swap(events_);

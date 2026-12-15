@@ -349,6 +349,7 @@ struct CameraRingSource {
 };
 struct State {
     double step_span = 1.0, sample_lead = 1.0;
+    bool reset_clock = false;
     u64 movie_epoch = 0;
     u32 pass_index = 0;
     u64 step = 0;
@@ -439,7 +440,8 @@ void begin_pass(State& s, u64 pass, u64 movie_epoch) {
     }
     s.pass_ticks = 0;
     s.pass = pass;
-    const bool basis_changed = movie_epoch != s.movie_epoch;
+    const bool basis_changed = s.reset_clock || movie_epoch != s.movie_epoch;
+    s.reset_clock = false;
     s.movie_epoch = movie_epoch;
     if (basis_changed) {
         s.times = {};
@@ -1059,6 +1061,7 @@ const CameraRingSource& camera_ring_source(State& s, u64 address, const u32* wor
 }  // namespace
 
 bool vk_interp_on() { return frame_rate_interpolating(); }
+void vk_interp_reset_clock() { state().reset_clock = true; }
 u64 vk_interp_ticks() { return ticks(); }
 
 std::span<const u32> InterpBankLayout::read_words(u32 bank, u32 count) const {

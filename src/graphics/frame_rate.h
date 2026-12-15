@@ -21,7 +21,7 @@
 // The render task is the task during whose run a present happens (found at the first present: the game's own render task, main 0x30dcac through the wrapper main 0x2e7428).
 // A step ends when the render task has run, presenting or not. Should the render task ever be replaced (another task presents, and the old one is not called for several passes'
 // worth of task calls) the passes start again from a full one; the report counts those recoveries.
-// Nothing is hooked when the rate is 30: a run with the enhancement off is exactly the game as it was (and the window's clock stays 60 Hz with the game's own interval).
+// At 30 Hz every task runs normally. Play keeps the hook to apply settings between steps. Fixed 30 Hz tool runs install no hook.
 //
 // run --inputs scripts count game steps (update passes) while the enhancement is on (system/input.h), so the same script plays at every rate.
 
@@ -30,6 +30,7 @@
 #include <string_view>
 
 #include "common/json.h"
+#include "graphics/render_scale.h"
 
 namespace ttyd {
 
@@ -67,7 +68,12 @@ u64 frame_schedule_dropped(u64 previous_slot, u64 slot, double due);
 // ---- the installation -----------------------------------------------------------------------------------------------------------------------------------------------------------
 // Before guest code runs. hz is H (30 or less disables the enhancement). Without interpolation
 // the extra passes draw the game's current values.
-void frame_rate_install(double hz, bool interpolate, bool paced);
+void frame_rate_install(double hz, bool interpolate, bool paced, bool live);
+bool frame_rate_scheduled();  // the main loop counts steps, including across live changes
+bool frame_rate_supports_interpolation();  // prepare shader metadata and queue resources even when play starts at 30
+// The window thread requests changes. The render task takes the latest values together before the next game step.
+void frame_rate_request(double hz);
+void resolution_scale_request(RenderScale scale);
 
 // ---- what the rest of the program asks (safe from any thread, one atomic load each) ----------------------------------------------------------------------------------------------
 bool frame_rate_on();                 // H above 30: the hook is installed and the display clock is H Hz

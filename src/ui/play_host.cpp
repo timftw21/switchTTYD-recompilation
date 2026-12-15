@@ -19,11 +19,13 @@
 #endif
 
 #include "diagnostics/perf.h"
+#include "graphics/frame_rate.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_smaa.h"
 #include "graphics/vk_framecap.h"
 #include "system/aspect_ratio.h"
 #include "system/platform_state.h"
+#include "system/render_resolution.h"
 #include "system/text_speed.h"
 #include "ui/game_font.h"
 
@@ -343,6 +345,9 @@ void PlayHostImpl::poll_events(bool& keep_running) {
     while (SDL_PollEvent(&event)) {
         ++events_;
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) keep_running = false;
+        if ((event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) &&
+            enhancement_frame_rate(settings_) == kFrameRateMatchDisplay)
+            frame_rate_request(frame_rate_match_display(display_refresh_hz()));
         if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             focused_ = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
             if (audio_) audio_->set_mute(muted_for(settings_.audio, focused_));
@@ -667,7 +672,13 @@ void PlayHostImpl::apply_settings(const Settings& s) {
         audio_->set_volume(s.audio.volume);
         audio_->set_mute(muted_for(s.audio, focused_));
     }
-    aspect_ratio_set(enhancement_aspect_ratio(s));  // so does the aspect ratio (16:9, the game's own, while the Original switch is on): the game applies it at its next apply task, a few presents later
+    const u32 rate = enhancement_frame_rate(s);
+    if (rate != enhancement_frame_rate(settings_))
+        frame_rate_request(rate == kFrameRateMatchDisplay ? frame_rate_match_display(display_refresh_hz()) : rate);
+    // A pending play mode change only takes effect after restarting.
+    if (enhancement_resolution_scale(s) != enhancement_resolution_scale(settings_))
+        resolution_scale_request(render_resolution(enhancement_resolution_scale(s)).scale(docked_));
+    aspect_ratio_set(enhancement_aspect_ratio(s));
     text_speed_set(enhancement_text_speed(s));  // the text-speed enhancement applies at once (Default while the Original switch is on)
     vk_set_anti_aliasing(enhancement_anti_aliasing(s));  // and the anti-aliasing (the game's own FXAA while the Original switch is on): the next frame's anti-aliasing pass follows it
     vk_set_anisotropic_filtering(enhancement_anisotropic_filtering(s));  // so does the anisotropic-filtering level (0, the game's own, while the Original switch is on): the next draw that binds a sampler made at another level writes the new one

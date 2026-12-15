@@ -157,6 +157,7 @@ commands:
                                 game's present interval, 2); the pass that follows the render task is the step's update (every task of the main loop runs) when its planned
                                 flip is at or past the due time, else a render-only pass (only the render task runs), so a pass the machine cannot fit is the first thing
                                 dropped. Unpaced gameplay draws round(hz/30) passes per step outside movie playback. The report gives update and presentation rates and dropped slots
+               --frame-rate-at <present>:<hz>[,...]  request live rate changes after these presents, e.g. 60:120,240:30
                --skippable-opening on|off  the opening movie after a new file shows the game's skip prompt (ui::hud::Skip, bottom right) and ends when Plus is pressed (default on; off is the game as it
                                 shipped, which has no way to skip it: accuracy runs and the scripted inputs written for it). The report's opening_skip says what each opening movie of the run got
                                 (src/system/opening_skip.h)
@@ -165,6 +166,7 @@ commands:
                                 (src/system/text_speed.h); default is the game as it shipped. The report's text_speed counts the characters revealed
                --resolution-scale 1|2|3|4|1080p|1440p  internal resolution (never in accuracy runs). Multipliers scale the game's native targets; 2x docked presents 3840x2160.
                                 Fixed presets scale screen targets to produce the chosen output height in either play mode.
+               --resolution-scale-at <present>:<preset>[,...]  request live resolution changes, e.g. 60:1440p,120:2,180:1
                --anisotropic-filtering <n>  the anisotropic-filtering enhancement (never in accuracy runs): 0 (the default: the game's own anisotropy everywhere), 2, 4, 8 or 16. The samplers
                                 of the world's textures (mag filter LINEAR, min filter LINEAR with mipmaps, no depth compare, no min/max reduction) are made with at least that anisotropy,
                                 clamped to the device's limit; the game's own value (4 on some surfaces) is never lowered, and every other sampler is the game's. The report's
@@ -709,16 +711,28 @@ int main(int argc, char** argv) try {
                 return 2;
             }
         }
-        else if (arg == "--resolution-scale") {
-            const std::string text = display(value);
-            const bool pixels = input.ends_with('p');
-            const u32 n = number<u32>(arg, pixels ? input.substr(0, input.size() - 1) : input);
-            const auto& preset = render_resolution(n);
-            if (n != preset.setting || (pixels && !preset.fixed_height())) {
-                std::print(stderr, "--resolution-scale takes 1, 2, 3, 4, 1080p or 1440p (got {})\n{}", text, kUsage);
-                return 2;
+        else if (arg == "--resolution-scale" || arg == "--resolution-scale-at" || arg == "--frame-rate-at") {
+            auto preset = [&](std::string_view text) {
+                if (arg == "--frame-rate-at") return number<u32>(arg, text, kFrameRateBase, kFrameRateMax);
+                const bool pixels = text.ends_with('p');
+                if (pixels) text.remove_suffix(1);
+                const u32 n = number<u32>(arg, text);
+                if (render_resolution(n).setting != n || (pixels && !render_resolution(n).fixed_height())) throw InvalidValue{std::string(arg)};
+                return n;
+            };
+            if (arg == "--resolution-scale") run_options.resolution_scale = preset(input);
+            else {
+                auto& changes = arg == "--frame-rate-at" ? run_options.frame_rate_at : run_options.resolution_scale_at;
+                for (auto remaining = input;;) {
+                    const auto comma = remaining.find(',');
+                    const auto item = remaining.substr(0, comma);
+                    const auto colon = item.find(':');
+                    if (colon == std::string_view::npos) throw InvalidValue{std::string(arg)};
+                    changes.emplace_back(number<u32>(arg, item.substr(0, colon), 1), preset(item.substr(colon + 1)));
+                    if (comma == std::string_view::npos) break;
+                    remaining.remove_prefix(comma + 1);
+                }
             }
-            run_options.resolution_scale = preset.setting;
         }
         else if (arg == "--anti-aliasing") {
             const std::string text = display(value);
@@ -959,6 +973,10 @@ int main(int argc, char** argv) try {
     if (render_twice) {  // the old experiment: 60 Hz, the extra pass drawing the state again
         run_options.frame_rate = 60;
         run_options.frame_interpolation = false;
+    }
+    if (run_options.present_interval && !run_options.frame_rate_at.empty()) {
+        std::print(stderr, "--present-interval does not go with --frame-rate-at\n");
+        return 2;
     }
     if (run_options.present_interval && run_options.frame_rate > kFrameRateBase) {  // every pass flips at interval 1 of the hz clock: a forced interval has no meaning
         std::print(stderr, "--present-interval does not go with --frame-rate above 30 (every pass flips at interval 1 of the {} Hz clock){}\n{}", run_options.frame_rate, render_twice ? " or --render-twice" : "", kUsage);

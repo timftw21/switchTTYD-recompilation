@@ -8,6 +8,7 @@
 #include <format>
 #include <map>
 #include <mutex>
+#include <set>
 #include <tuple>
 
 #include "diagnostics/perf.h"
@@ -22,7 +23,8 @@
 
 namespace ttyd {
 
-RenderScale vk_resolution_scale() { return nvn_options().resolution_scale; }
+static std::atomic<RenderScale> g_scale{};
+RenderScale vk_resolution_scale() { return g_scale.load(std::memory_order_relaxed); }
 
 namespace {
 
@@ -376,6 +378,8 @@ namespace {
 using ImageKey = std::tuple<const NvnPool*, u64, u32, u32, u32, u32, u32, u32, u32, u32>;  // pool, offset, target, width, height, depth, levels, samples, layout flags, row stride
 std::mutex g_registry_lock;
 std::map<ImageKey, VkImageRec*> g_registry;
+std::set<VkImageRec*> g_screen_targets;  // includes independent format aliases, once per image
+std::mutex g_read_lock;  // CPU readbacks share a scratch image and must finish before resizing it
 
 ImageKey key_of(const NvnTexture& t) { return {t.pool, t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits, (t.flags & kFlagLinear) ? t.stride : 0u}; }
 
@@ -411,25 +415,23 @@ VkImageUsageFlags usage_for(VkFormat format, const VkFormatInfo& info) {
     vk_stop("texture", std::format("texture {} (target {}, format {}, {}x{}x{}, {} levels): {}", t.id, t.target, t.format, t.width, t.height, t.depth, t.levels, why));
 }
 
+void allocate_image(VkImageRec* img, const NvnTexture& t, RenderScale scale);
+
 VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
-    VkContext& v = vk();
     if (t.target == kTargetBuffer) texture_stop(t, "a buffer texture (target 10) is not an image");
     if (t.target == 7) texture_stop(t, "a rectangle texture (target 7) is not implemented");
     auto* img = new VkImageRec();
     img->nvn_format = t.format;
     img->info = info;
     img->format = info.format;
-    // The internal-resolution enhancement (vk_scaled_texture_scale): a scaled image is `scale` times the NVN size, but has the game's number of levels (the level count is the 1x one: it is
+    // The internal-resolution enhancement: a scaled image is `scale` times the NVN size, but has the game's number of levels (the level count is the 1x one: it is
     // clamped by the NVN size below) and the game's own layout in memory (img->layout, measured in NVN texels).
-    img->scale = vk_scaled_texture_scale(t, info, vk_resolution_scale());
     img->nvn_width = std::max(t.width, 1u);
     img->nvn_height = (t.target == 0 || t.target == 3) ? 1 : std::max(t.height, 1u);
     // The window's textures (DISPLAY) the game makes at the start, 1920x1080 in both modes, and never again; at 21:9 (system/aspect_ratio.h) it draws a picture of 2560x1080 into them and sets
     // that as the crop. So their images are as wide as that picture, which every size and region of theirs is measured against (the game's viewports, scissors and clears, the render area),
     // and only the crop of them is ever shown, copied or written out: the 16:9 picture is the same picture in a wider image.
     if ((t.flags & kFlagDisplay) && t.target == 1) img->nvn_width = std::max(img->nvn_width, aspect_ratio_wide_width(img->nvn_height));
-    img->width = img->scale.pixels(img->nvn_width);
-    img->height = img->scale.pixels(img->nvn_height);
     img->depth = t.target == 2 ? std::max(t.depth, 1u) : 1;
     img->type = (t.target == 0 || t.target == 3) ? VK_IMAGE_TYPE_1D : t.target == 2 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     img->layers = vk_target_layers(t.target, t.depth);
@@ -437,6 +439,31 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     img->samples = sample_count(t.samples);
     const u32 max_dim = std::max({img->nvn_width, img->nvn_height, img->depth});
     img->levels = std::clamp(t.levels, 1u, static_cast<u32>(std::bit_width(max_dim)));
+    const bool screen = vk_screen_target(t, info);
+    allocate_image(img, t, screen ? vk_resolution_scale() : RenderScale{});
+    if (screen) g_screen_targets.insert(img);
+    img->users.push_back(&t);
+    vk_lifetime_image_created(img, t);  // run --lifetime-check
+    if (info.astc) vk_count(kVcAstcImages);
+    std::string layout_why;
+    if (t.target != kTargetBuffer && !(t.flags & kFlagLinear)) {
+        if (vk_texture_layout(t.target, t.format, t.width, t.height, t.depth, img->levels, img->layout, layout_why)) {
+            // The rule's size against the driver's: it can only be larger when the driver rounds up (compressible textures); never smaller.
+            if (img->layout.source_bytes > t.size) texture_stop(t, std::format("the block-linear rule needs {} bytes, the driver sized the storage at {}", img->layout.source_bytes, t.size));
+            if (img->layout.source_bytes != t.size && !(t.flags & kFlagCompressible)) note(std::format("texture {} (target {}, format {}, {}x{}x{}, {} levels): the layout rule gives {} bytes, the driver {}", t.id, t.target, t.format, t.width, t.height, t.depth, t.levels, img->layout.source_bytes, t.size));
+        } else {
+            note(std::format("texture {}: no layout ({})", t.id, layout_why));
+        }
+    }
+    return img;
+}
+
+void allocate_image(VkImageRec* img, const NvnTexture& t, RenderScale scale) {
+    VkContext& v = vk();
+    const VkFormatInfo& info = img->info;
+    img->scale = scale;
+    img->width = scale.pixels(img->nvn_width);
+    img->height = scale.pixels(img->nvn_height);
     const VkImageUsageFlags usage = usage_for(img->format, info);
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) texture_stop(t, std::format("the Vulkan format {} cannot be a transfer destination", static_cast<int>(img->format)));
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -458,18 +485,14 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     if (vkGetPhysicalDeviceImageFormatProperties(v.physical, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &limits) != VK_SUCCESS) {
         ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
         if (vkGetPhysicalDeviceImageFormatProperties(v.physical, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &limits) != VK_SUCCESS) {
-            delete img;
             texture_stop(t, "the device cannot create an image of this shape and format");
         }
     }
     if (ci.mipLevels > limits.maxMipLevels || ci.arrayLayers > limits.maxArrayLayers || !(limits.sampleCounts & ci.samples)) {
-        delete img;
         texture_stop(t, "the shape exceeds the device's limits for this format");
     }
     if (ci.extent.width > limits.maxExtent.width || ci.extent.height > limits.maxExtent.height || ci.extent.depth > limits.maxExtent.depth) {
-        const float scale = img->scale.factor();
-        delete img;
-        texture_stop(t, std::format("the image would be {}x{}x{} (the NVN size times the internal resolution scale {}) and the device's limit for this format is {}x{}x{}", ci.extent.width, ci.extent.height, ci.extent.depth, scale, limits.maxExtent.width, limits.maxExtent.height, limits.maxExtent.depth));
+        texture_stop(t, std::format("the image would be {}x{}x{} (the NVN size times the internal resolution scale {}) and the device's limit for this format is {}x{}x{}", ci.extent.width, ci.extent.height, ci.extent.depth, scale.factor(), limits.maxExtent.width, limits.maxExtent.height, limits.maxExtent.depth));
     }
     VmaAllocationCreateInfo allocation{};
     allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -487,21 +510,7 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
         u64 peak = stats.bytes_peak.load(std::memory_order_relaxed);
         while (now > peak && !stats.bytes_peak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
     }
-    img->users.push_back(&t);
-    vk_lifetime_image_created(img, t);  // run --lifetime-check
     vk_count(kVcImagesCreated);
-    if (info.astc) vk_count(kVcAstcImages);
-    std::string layout_why;
-    if (t.target != kTargetBuffer && !(t.flags & kFlagLinear)) {
-        if (vk_texture_layout(t.target, t.format, t.width, t.height, t.depth, img->levels, img->layout, layout_why)) {
-            // The rule's size against the driver's: it can only be larger when the driver rounds up (compressible textures); never smaller.
-            if (img->layout.source_bytes > t.size) texture_stop(t, std::format("the block-linear rule needs {} bytes, the driver sized the storage at {}", img->layout.source_bytes, t.size));
-            if (img->layout.source_bytes != t.size && !(t.flags & kFlagCompressible)) note(std::format("texture {} (target {}, format {}, {}x{}x{}, {} levels): the layout rule gives {} bytes, the driver {}", t.id, t.target, t.format, t.width, t.height, t.depth, t.levels, img->layout.source_bytes, t.size));
-        } else {
-            note(std::format("texture {}: no layout ({})", t.id, layout_why));
-        }
-    }
-    return img;
 }
 
 VkImageRec* ensure(NvnTexture& t) {
@@ -531,14 +540,17 @@ VkImageRec* ensure(NvnTexture& t) {
     return d.image;
 }
 
-void destroy_image(VkImageRec* img) {
-    VkContext& v = vk();
-    if (img->scale.scaled()) {
+void free_image(VkImage image, VmaAllocation allocation, u64 scaled_bytes) {
+    if (scaled_bytes) {
         vk_scale_stats().images_live.fetch_sub(1, std::memory_order_relaxed);
-        vk_scale_stats().bytes_live.fetch_sub(img->bytes, std::memory_order_relaxed);
+        vk_scale_stats().bytes_live.fetch_sub(scaled_bytes, std::memory_order_relaxed);
     }
-    for (auto& [k, view] : img->views) vkDestroyImageView(v.device, view, nullptr);
-    vmaDestroyImage(v.vma, img->image, img->allocation);
+    vmaDestroyImage(vk().vma, image, allocation);
+}
+
+void destroy_image(VkImageRec* img) {
+    for (auto& [k, view] : img->views) vkDestroyImageView(vk().device, view, nullptr);
+    free_image(img->image, img->allocation, img->scale.scaled() ? img->bytes : 0);
     delete img;
 }
 
@@ -746,16 +758,70 @@ bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overw
 
 }  // namespace
 
-RenderScale vk_scaled_texture_scale(const NvnTexture& t, const VkFormatInfo& info, RenderScale n) {
+bool vk_screen_target(const NvnTexture& t, const VkFormatInfo& info) {
     constexpr u32 kTarget2D = 1;
-    if (!n.scaled()) return {};
-    if (!(t.flags & (kFlagCompressible | kFlagDisplay)) || t.target != kTarget2D || t.samples > 1 || (t.flags & kFlagLinear)) return {};
-    if (info.compressed || info.astc || vk_format_is_integer(info.format)) return {};
-    if (t.width < 64) return {};
+    if (!(t.flags & (kFlagCompressible | kFlagDisplay)) || t.target != kTarget2D || t.samples > 1 || (t.flags & kFlagLinear)) return false;
+    if (info.compressed || info.astc || vk_format_is_integer(info.format)) return false;
+    if (t.width < 64) return false;
     const s64 skew = 16 * s64{t.height} - 9 * s64{t.width};  // 16:9 within a texel
-    if (skew >= -16 && skew <= 16) return n;
+    if (skew >= -16 && skew <= 16) return true;
     const s64 wide_skew = 64 * s64{t.height} - 27 * s64{t.width};  // the targets the game makes at 21:9 (system/aspect_ratio.h), 64:27 within a texel of height
-    return wide_skew >= -64 && wide_skew <= 64 ? n : RenderScale{};
+    return wide_skew >= -64 && wide_skew <= 64;
+}
+
+void vk_resize_targets(RenderScale scale) {
+    std::scoped_lock lock(g_read_lock, g_registry_lock);
+    // Keep the records (aliases, upload state and GPU-use stamps) intact. Some targets, including transition masks,
+    // retain data between frames that no longer exists in guest memory.
+    std::unordered_set<VkImageView> views;
+    for (auto* img : g_screen_targets) {
+        for (const auto& [key, view] : img->views) views.insert(view);
+        img->views.clear();
+    }
+    vk_draw_discard_views(views);
+    for (VkImageView view : views) vkDestroyImageView(vk().device, view, nullptr);
+
+    struct OldImage {
+        VkImage image;
+        VmaAllocation allocation;
+        u64 scaled_bytes;
+    };
+    std::vector<OldImage> old;
+    auto next = g_screen_targets.begin();
+    while (next != g_screen_targets.end()) {
+        // Bound the extra video memory needed when switching between two large scales.
+        old.clear();
+        vk_immediate([&](VkCommandBuffer cb) {
+            barrier_all(cb);
+            u64 retiring = 0;
+            while (next != g_screen_targets.end() && retiring < (128u << 20)) {
+                VkImageRec* img = *next++;
+                const VkImage source = img->image;
+                const u32 width = img->width, height = img->height;
+                retiring += img->bytes;
+                old.push_back({source, img->allocation, img->scale.scaled() ? img->bytes : 0});
+                allocate_image(img, *img->users.front(), scale);
+                if (!img->initialized) continue;
+                init_layout(cb, *img);
+                if (!format_supported(img->format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+                    texture_stop(*img->users.front(), "the device cannot blit this format during a resolution change");
+                const bool linear = !img->info.depth && !img->info.stencil && format_supported(img->format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+                for (u32 level = 0; level < img->levels; ++level) {
+                    const auto extent = [level](u32 w, u32 h) -> VkOffset3D {
+                        return {static_cast<s32>(std::max(w >> level, 1u)), static_cast<s32>(std::max(h >> level, 1u)), 1};
+                    };
+                    VkImageBlit region{};
+                    region.srcSubresource = region.dstSubresource = {img->info.aspect, level, 0, img->layers};
+                    region.srcOffsets[1] = extent(width, height);
+                    region.dstOffsets[1] = extent(img->width, img->height);
+                    vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_GENERAL, img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+                }
+            }
+            barrier_all(cb);
+        });
+        for (const auto& entry : old) free_image(entry.image, entry.allocation, entry.scaled_bytes);
+    }
+    g_scale.store(scale);
 }
 
 VkScaleStats& vk_scale_stats() {
@@ -877,6 +943,7 @@ void vk_resolution_scale_report(JsonWriter& json) {
 }
 
 void vk_texture_init() {
+    g_scale.store(nvn_options().resolution_scale);
     auto make_pipeline
  = [](const auto& code, u32 push_size, VkPipelineLayout& layout, VkPipeline& pipeline) {
         VkDevice device = vk().device;
@@ -968,6 +1035,7 @@ void vk_texture_detach(NvnTexture& texture) {
             img->users.erase(std::remove(img->users.begin(), img->users.end(), &texture), img->users.end());
             if (img->users.empty()) {
                 last = true;
+                g_screen_targets.erase(img);
                 for (auto it = g_registry.begin(); it != g_registry.end(); ++it)
                     if (it->second == img) {
                         g_registry.erase(it);
@@ -983,6 +1051,7 @@ void vk_texture_detach(NvnTexture& texture) {
 VkImageRec& vk_texture_image(NvnTexture& texture) { return *ensure(texture); }
 
 bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, u32 block_bytes, u8* out, s64 row_stride, s64 image_stride, std::string& why) {
+    std::lock_guard lock(g_read_lock);
     VkImageRec& img = *ensure(texture);
     if (!img.initialized) {
         why = "the image has no contents yet";
@@ -1008,9 +1077,6 @@ bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32
     info.regionCount = 1;
     info.pRegions = &copy;
     // after everything submitted so far (the queue's order); the CPU waits, as the game's read does
-    static std::mutex read_lock;  // the scratch image of the immediate path is one: a scaled read holds it for the whole command
-    std::unique_lock scaled_hold(read_lock, std::defer_lock);
-    if (img.scale.scaled()) scaled_hold.lock();
     vk_immediate([&](VkCommandBuffer cb) {
         barrier_all(cb);
         if (img.scale.scaled()) {  // internal resolution: the region (times the scale) is filtered down into the 1x scratch image and read from there

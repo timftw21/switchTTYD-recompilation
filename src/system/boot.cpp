@@ -581,7 +581,11 @@ void run_guest_probe(const RunOptions::GuestProbe& probe, const fs::path& file) 
 }  // namespace
 
 void run_presented(u64 presents) {
-    if (!frame_rate_on()) input_script_after_present(presents);
+    if (!frame_rate_scheduled()) input_script_after_present(presents);
+    for (const auto& [present, hz] : g_run.options.frame_rate_at)
+        if (present == presents) frame_rate_request(hz);
+    for (const auto& [present, preset] : g_run.options.resolution_scale_at)
+        if (present == presents) resolution_scale_request(render_resolution(preset).scale(!g_run.options.handheld));
     // run --operation-mode-at: the console is docked or undocked after the present; nn::oe posts OperationModeChanged (30) to a game that asked for it
     for (const auto& [present, docked] : g_run.options.operation_mode_at)
         if (present == presents) {
@@ -600,7 +604,7 @@ void run_presented(u64 presents) {
 
 // The game's step `step` (1 is the first, and its state was set before the guest started) is about to run: the controller takes the state the script has for it.
 void run_step_begins(u64 step) {
-    if (frame_rate_on() && step > 1) input_script_after_present(step - 1);
+    if (step > 1) input_script_after_present(step - 1);
 }
 
 // The graphics layer counted the presents the run asked for (--frames): the run ends here, with the report.
@@ -785,11 +789,10 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.check_recording = options.check_recording;
         nvn.paced = !options.unpaced;
         nvn.present_interval = options.present_interval;
-        // the passes of the frame-rate enhancement (graphics/frame_rate.h): the hook on the game's main loop, before guest code runs; 30 installs nothing. The exact rate wins when the
-        // window resolved one ("Match display"); 0 means the display's rate is not known: 60.
-        frame_rate_install(options.frame_rate_exact > 0 ? options.frame_rate_exact : options.frame_rate == 0 ? frame_rate_match_display(0.0) : static_cast<double>(options.frame_rate), options.frame_interpolation, !options.unpaced);
-        // the text-speed enhancement (system/text_speed.h): its patch point's handler, before guest code runs; at Default it changes nothing
-        text_speed_install();
+        // Live settings use the step boundary even if the game starts at its native rate.
+        const bool live_display = options.host || !options.frame_rate_at.empty() || !options.resolution_scale_at.empty();
+        const double hz = options.frame_rate_exact > 0 ? options.frame_rate_exact : options.frame_rate == 0 ? frame_rate_match_display(0.0) : static_cast<double>(options.frame_rate);
+        frame_rate_install(hz, options.frame_interpolation, !options.unpaced, live_display);
         text_speed_set(options.text_speed);
         opening_skip_install(options.skippable_opening);  // the skip prompt and button of the opening movie after a new file (system/opening_skip.h); off: no handler is installed
         aspect_ratio_install(options.aspect_ratio);  // the aspect-ratio enhancement's patch points (system/aspect_ratio.h), with the ratio the game starts in; at 16:9 they change nothing

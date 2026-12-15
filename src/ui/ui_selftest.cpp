@@ -322,7 +322,7 @@ int ui_selftest(JsonWriter& result) {
               std::format("frame rates: {}; docked: {}; handheld: {}; a saved 1440p handheld shows as choice {}, 1080p docked as {}, 1440p docked as {}", rates, docked, handheld,
                           saved_1440_handheld, saved_1080_docked, saved_1440_docked));
     }
-    {  // A frame rate change updates the restart button even on another page. Reverting the change restores the ordinary button.
+    {  // Only settings that need a restart change the button on other pages.
         Settings started = settings;
         started.enhancements.original = false;
         SettingsUi pending_ui(started, kAllLanguages, {}, {});
@@ -338,14 +338,20 @@ int ui_selftest(JsonWriter& result) {
         };
         for (int i = 0; i < 3; ++i) draw_pending();
         const int plain = draw_pending();
-        pending_ui.script_edit([](Settings& s) { s.enhancements.frame_rate = s.enhancements.frame_rate == 60 ? 120 : 60; });
+        pending_ui.script_edit([](Settings& s) {
+            s.enhancements.frame_rate = s.enhancements.frame_rate == 60 ? 120 : 60;
+            s.enhancements.resolution_scale = s.enhancements.resolution_scale == 2 ? 1 : 2;
+        });
         for (int i = 0; i < 2; ++i) draw_pending();
+        const int live = draw_pending();
+        pending_ui.script_edit([](Settings& s) { s.advanced.vk_validation = !s.advanced.vk_validation; });
+        draw_pending();
         const int with_restart = draw_pending();
-        pending_ui.script_edit([&](Settings& s) { s.enhancements.frame_rate = started.enhancements.frame_rate; });
+        pending_ui.script_edit([&](Settings& s) { s.advanced.vk_validation = started.advanced.vk_validation; });
         draw_pending();
         const int reverted = draw_pending();
-        check("the restart button on Display reflects a frame rate change on Enhancements and clears when reverted", with_restart > plain && reverted == plain,
-              std::format("{} vertices, then {}, then {}", plain, with_restart, reverted));
+        check("the restart button stays unchanged for frame rate and resolution, reflects validation and clears when reverted", live == plain && with_restart > plain && reverted == plain,
+              std::format("{} vertices, then {}, {}, {}", plain, live, with_restart, reverted));
         Settings unused;
         pending_ui.take_changes(unused);
     }

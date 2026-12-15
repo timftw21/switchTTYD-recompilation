@@ -145,7 +145,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
 - **Console:** docked or handheld mode, and the game's language.
 - **Audio:** volume, mute, mute on focus loss (silent while another window is in front) and the output device.
 - **Controls:** rebind keys, controller buttons and stick directions.
-- **Enhancements:** off by default, and all of them stay off while **Original** is on.
+- **Enhancements:** off by default, and all of them stay off while **Original** is on. You can change the frame rate and resolution while playing.
   - **Frame rate:** 60, 120, 144, 165 or 240 Hz, or Match display. The game still runs 30 steps a second, and the frames between steps are interpolated.
   - **Resolution:** At 16:9, **1×** gives 1920×1080 in Docked mode or 1280×720 in Handheld mode. Handheld also offers **1080p**, and both modes offer **1440p**. The 2×, 3× and 4× options multiply the native resolution for the selected mode.
   - **Anisotropic filtering:** 2× to 16×.

@@ -1257,6 +1257,19 @@ void vk_queue_finish(VkQueueData& q, u64 timeout_ns) {
     }
 }
 
+void vk_finish_for_resize() {
+    for (u32 i = 0; i < vk_queue_count(); ++i)
+        if (auto* q = vk_queue_registry(i)) vk_queue_flush(*q);
+    for (u32 i = 0; i < vk_queue_count(); ++i) {
+        if (auto* q = vk_queue_registry(i)) {
+            vk_queue_finish(*q, 5'000'000'000ull);
+            VkOcclusion& oc = *q->occlusion;
+            oc.sum = occlusion_total(oc);
+            oc.scaled_sum = 0;
+        }
+    }
+}
+
 u64 g_vk_view_checks = 0;
 
 // ---- called by the front end ----------------------------------------------------------------------------------------------------------------
@@ -1591,7 +1604,7 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     const NvnOptions& options = nvn_options();
     bool wanted = std::binary_search(options.screenshots.begin(), options.screenshots.end(), static_cast<u32>(frame)) || (options.screenshot_every && frame % options.screenshot_every == 0);
     if (!wanted && !options.screenshot_steps.empty()) {  // run --screenshot-steps: every present of the game steps listed (the step being presented)
-        const u64 step = frame_rate_on() ? frame_rate_step_number() : frame;  // (a present is a step with the enhancement off)
+        const u64 step = frame_rate_scheduled() ? frame_rate_step_number() : frame;
         for (const auto& [from, to] : options.screenshot_steps) wanted |= step >= from && step <= to;
     }
     if (frame % 60 == 0) vk_vram_sample();
@@ -1642,7 +1655,7 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     // A window whose origin is the lower left (NVN's default) is shown flipped vertically: row 0 of its memory is the bottom of the picture (the game renders with that
     // origin and is upright on the console; see vk_draw.cpp's viewport note), so the screenshot flips it.
     const bool flip = vk_origin_lower_left();
-    const u64 step = frame_rate_on() ? frame_rate_step_number() : frame;
+    const u64 step = frame_rate_scheduled() ? frame_rate_step_number() : frame;
     const u32 pass_index = frame_rate_pass_index();
     vk_queue_after(q, value, [readback, w, h, frame, step, pass_index, flip]() mutable {
         const u8* pixels = static_cast<const u8*>(readback.mapped);
@@ -1677,13 +1690,13 @@ void flip_ring_destroy(VkFlipRing* ring) {
 }
 }  // namespace
 
-void vk_flip_ring_free(NvnWindow& window) {
+void vk_flip_ring_free(NvnWindow& window, bool display_released) {
     VkFlipRing* ring = window.flip_ring;
     if (!ring) return;
     window.flip_ring = nullptr;
     window.flip_count = 0;
     window.flip_last = -1;
-    if (vk_display_active()) {  // the display thread's blits and its views of them (display.cpp keeps a view per image): not destroyed while it runs
+    if (!display_released && vk_display_active()) {  // the display thread may still hold views of these images
         g_flip_rings_left.push_back(ring);
         return;
     }

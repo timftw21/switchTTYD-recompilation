@@ -46,9 +46,11 @@ struct PresentedFrame {
 };
 
 using DisplayHook = void (*)(void* user, const PresentedFrame& frame);
+// Between frames, with delivery suspended. Wait for outstanding reads and discard cached views before the producer replaces images.
+using DisplayResetHook = bool (*)(void* user);
 
 // Sets (or, with null, clears) the hook, before the guest starts (or after the display thread has stopped).
-void vk_display_set_hook(DisplayHook hook, void* user);
+void vk_display_set_hook(DisplayHook hook, void* user, DisplayResetHook reset = nullptr);
 bool vk_display_active();
 // The display thread has finished with the texture (its blit has completed on the GPU, or the frame was dropped): the game may draw into it again.
 void vk_display_release(NvnWindow& window, u32 index);

@@ -475,7 +475,7 @@ void settings_apply(const Settings& settings, InstallPaths& paths, RunOptions& o
     options.handheld = !settings.platform.docked;   // -> PlatformConfig::docked: the operation mode nn::oe reports and the controller style the input core feeds
     options.vk_validation = settings.advanced.vk_validation;
     options.robust_images = settings.advanced.robust_images;
-    options.frame_rate = enhancement_frame_rate(settings);  // -> frame_rate_install (graphics/frame_rate.h): read at start
+    options.frame_rate = enhancement_frame_rate(settings);
     options.text_speed = enhancement_text_speed(settings);  // -> text_speed_set (system/text_speed.h): ttyd also applies a change at once (play_host.cpp)
     options.resolution_scale = enhancement_resolution_scale(settings);
     options.faster_loading = enhancement_enabled(settings, "faster_loading");

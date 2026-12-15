@@ -94,6 +94,7 @@ u64 vk_queue_flush(VkQueueData& queue);
 void vk_queue_wait(VkQueueData& queue, u64 value);
 // Waits until everything submitted has completed and its actions have run.
 void vk_queue_finish(VkQueueData& queue, u64 timeout_ns = ~u64{0});
+void vk_finish_for_resize();  // drain commands and account for samples at the previous scale
 VkQueueData* vk_queue_registry(u32 index);
 u32 vk_queue_count();
 
@@ -135,7 +136,7 @@ bool vk_flip_ring_ensure(NvnWindow& window, u32 index, u32 images);
 // The copy of texture `index` into ring image `flip`, recorded on the queue and submitted (the caller holds the submit lock); sets window.flip_queue/flip_value[flip].
 void vk_flip_copy(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u32 flip);
 // The window is finalized: the ring is destroyed when nothing can read it (no display thread), after the queue's work on it completed.
-void vk_flip_ring_free(NvnWindow& window);
+void vk_flip_ring_free(NvnWindow& window, bool display_released = false);
 
 // Signals a sync, now or when `queue`'s timeline reaches `value`; the sync counts as fenced there (a wait on it is a GPU wait).
 void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value);

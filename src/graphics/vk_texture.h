@@ -98,7 +98,7 @@ struct VkImageRec {
     u32 nvn_format = 0;
     VkImageType type = VK_IMAGE_TYPE_2D;
     // The size of the VkImage: with the internal-resolution enhancement (vk_resolution_scale) a texture the game uses as a screen-sized render target is `scale` times its NVN size in each
-    // direction (scaled_texture_scale decides: 1 to 4; always 1 with the enhancement off). Everything of the game's, the NVN texture's size, its regions, its block-linear `layout` and its
+    // direction (vk_screen_target decides: 1 to 4; always 1 with the enhancement off). Everything of the game's, the NVN texture's size, its regions, its block-linear `layout` and its
     // level sizes, stays in the game's units.
     u32 width = 1, height = 1, depth = 1, levels = 1, layers = 1;
     RenderScale scale;
@@ -134,16 +134,17 @@ struct VkTexData {
 };
 
 void vk_texture_init();
-// The run's internal resolution factor N (1 to 4; NvnOptions::resolution_scale): 1 is the game as it shipped.
+// Current internal resolution. The render task replaces the backing images after all queues and the display have released them.
 RenderScale vk_resolution_scale();
+void vk_resize_targets(RenderScale scale);
 
 // Which textures the internal-resolution enhancement scales, decided once when an image is made, from the texture's own fields only (a pure function of them). It is the rule (d) of the
 // texture survey (scratchpad r1/survey.md section 3.3) without its first-use condition: a texture the GPU draws into or computes (flags COMPRESSIBLE 0x8, which no asset has, or DISPLAY
 // 0x1, the window's), 2D (target 1), one sample, not pitch-linear, a float, normalized or depth format (no integer, block-compressed or ASTC), at least 64 wide and 16:9 within a texel
 // (|16 h - 9 w| <= 16): the screen-sized render targets, the G-buffer, the lighting images, the half-resolution bloom chain and the window textures, and none of the square shadow maps,
 // probes, blur chains and dummies (all 256, 128, 64, 32 or 8 texels square), nor the 100 by 57 integer tile grid. The four transition masks (1600 by 900 R8 and 800 by 450 RG8, flags
-// 0xc) are in the set: the CPU fills them through CopyBufferToTexture, which goes through a 1x image (vk_scaled_scratch). Returns the factor `n` for a texture in the set, else 1.
-RenderScale vk_scaled_texture_scale(const NvnTexture& texture, const VkFormatInfo& info, RenderScale n);
+// 0xc) are in the set: the CPU fills them through CopyBufferToTexture, which goes through a 1x image (vk_scaled_scratch).
+bool vk_screen_target(const NvnTexture& texture, const VkFormatInfo& info);
 void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& image, VkDeviceAddress packed_address, const VkBufferImageCopy2& region, bool to_image);
 // ---- transfers between memory and a scaled image ------------------------------------------------------------------------------------------------------
 // Everything that moves texels between memory (a buffer, the pool's block-linear storage, the CPU) and a scaled image goes through a scratch image of the game's own size (1x), of the same

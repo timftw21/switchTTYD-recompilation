@@ -16,7 +16,7 @@ enum class TextSpeed : u32 { Default = 0, Fast, Faster, Instant };
 std::string_view text_speed_name(TextSpeed speed);
 bool text_speed_parse(std::string_view name, TextSpeed& out);
 
-// Installs the patch point's handler (cpu/patch_points.h): once, before guest code runs. With Default the handler changes nothing.
+// Install the text hooks at startup and refresh them when the frame rate changes.
 void text_speed_install();
 // The speed in effect (any thread, any time).
 void text_speed_set(TextSpeed speed);

@@ -22,7 +22,9 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/frame_rate.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_interpolate.h"
 #include "graphics/vk_queue.h"
+#include "graphics/vk_texture.h"
 #include "system/kernel.h"
 
 namespace ttyd {
@@ -33,6 +35,19 @@ std::atomic<u64> g_signal_order{0};
 std::mutex g_submit_lock;  // one submit at a time: the walk fills the frame's counters and records into the queue's command buffer
 
 }  // namespace
+
+bool nvn_reconfigure_display(bool rate_changed, bool switch_ring, RenderScale scale) {
+    const bool resize = scale.sixths && scale != vk_resolution_scale();
+    if (!resize && !rate_changed) return false;
+    std::lock_guard lock(g_submit_lock);
+    nvn_display_reset(resize || switch_ring);
+    if (resize) {
+        vk_finish_for_resize();
+        vk_resize_targets(scale);
+    }
+    if (vk_interp_on()) vk_interp_reset_clock();
+    return true;
+}
 
 void nvn_sync_signal(NvnSyncState& state, u64 epoch) {
     std::lock_guard lock(state.fence_lock);

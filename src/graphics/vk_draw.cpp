@@ -3433,6 +3433,23 @@ void vk_draw_start(const NvnOptions& options) {
     aniso_stats().level_at_start = level;
 }
 
+// All queues have finished. Unbind each retired view, including bindless entries whose guest registration hasn't changed.
+void vk_draw_discard_views(const std::unordered_set<VkImageView>& views) {
+    Globals* g = g_globals_made.load();
+    if (!g || views.empty()) return;
+    for (bool storage : {false, true}) {
+        auto& slots = storage ? g->storage : g->sampled;
+        for (u32 i = 0; i < slots.size(); ++i) {
+            TexSlot& slot = slots[i];
+            if (!slot.view || !views.contains(slot.view)) continue;
+            write_image_descriptor(*g, (storage ? 7 : 0) + slot.cls, i, storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_NULL_HANDLE);
+            g->type_table_mapped[(storage ? kSampledCount : 0) + i] = 0;
+            slot = {};
+            ++g->slot_writes;
+        }
+    }
+}
+
 void vk_set_anisotropic_filtering(u32 level) {
     level = level < 2 ? 0 : std::min(level, 16u);  // the settings take 0 and 2, 4, 8, 16; any whole number from 2 to 16 is a sampler Vulkan can make (1 is off, as it is the game's own default)
     if (g_anisotropic_level.exchange(level, std::memory_order_relaxed) != level) aniso_stats().level_changes.fetch_add(1, std::memory_order_relaxed);
@@ -3499,7 +3516,7 @@ void vk_draw_slot_reset(VkQueueData& q, u32 slot) {
 }
 
 void vk_draw_queue_create(VkQueueData& q) {
-    if (!vk_interp_on()) return;
+    if (!frame_rate_supports_interpolation()) return;
     ParticleHistory& h = queue_draw(q).particles;
     h.storage = vk_create_buffer(2 * ParticleHistory::kStepBytes, VkBufferKind::DeviceScratch);
     h.previous.reserve(64);

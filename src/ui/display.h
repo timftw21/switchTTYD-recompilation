@@ -102,6 +102,7 @@ private:
     };
 
     static void hook(void* self, const PresentedFrame& frame);
+    static bool reset_sources(void* self);
     void run();
     void init_imgui();
     void shutdown_imgui();
@@ -149,6 +150,7 @@ private:
     std::mutex mail_lock_;
     std::condition_variable mail_cv_;
     std::optional<PresentedFrame> mail_;
+    bool reset_sources_ = false;
     struct QueuedEvent {
         SDL_Event event;
         std::string text;

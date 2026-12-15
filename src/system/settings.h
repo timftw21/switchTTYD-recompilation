@@ -80,9 +80,9 @@ struct InputSettings {
 struct EnhancementSettings {
     bool original = true;                 // the one switch: on, every enhancement is off whatever its own setting
     std::map<std::string, bool> enabled;  // by name, only names in enhancement_names()
-    u32 frame_rate = 30;                  // the frame-rate enhancement (graphics/frame_rate.h): 30 is the game as it shipped (off), 0 is "Match display" (the refresh rate of the display the window is on, resolved when the game starts), else one of enhancement_frame_rates()
+    u32 frame_rate = 30;                  // 30 is the game's own rate, 0 follows the window's display, else one of enhancement_frame_rates()
     std::string text_speed = "default";   // the text-speed enhancement (system/text_speed.h): default (the game's own, off), fast (2x), faster (4x) or instant
-    u32 resolution_scale = 1;             // internal resolution preset (system/render_resolution.h), read when the game starts
+    u32 resolution_scale = 1;             // internal resolution preset (system/render_resolution.h)
     u32 anisotropic_filtering = 0;        // the anisotropic-filtering enhancement (graphics/nvn_enums.h effective_anisotropy, vk_draw.h): 0 is the game's own anisotropy (off), else 2, 4, 8 or 16 (enhancement_anisotropic_filtering_levels()): the level the world's mipmapped textures are filtered at when the game asks for less. Applies at once
     std::string aspect_ratio = "16:9";    // the aspect-ratio enhancement (system/aspect_ratio.h): 16:9 (the game as shipped, off) or 21:9 (ultrawide, 64:27: 2560x1080 docked). Applies at once
     std::string anti_aliasing = "fxaa";   // the anti-aliasing enhancement (graphics/anti_aliasing.h): fxaa (the game's own, off), off (none), smaa_low, smaa_medium, smaa_high or smaa_ultra (SMAA 1x in place of the game's FXAA). Applies at once
@@ -95,9 +95,8 @@ struct Settings;
 // Whether the named enhancement is in effect: the Original switch is off and the enhancement is on. What a native source change asks.
 bool enhancement_enabled(const Settings& settings, std::string_view name);
 // The frame rate in effect: 30 (the game's own) while the Original switch is on, else the setting (0: match the display, which ttyd resolves when the window exists, frame_rate.h).
-// Read at start (ttyd): a change applies after a restart.
 u32 enhancement_frame_rate(const Settings& settings);
-// The resolution preset applied at startup. Original selects the native multiplier.
+// Original selects the native multiplier.
 u32 enhancement_resolution_scale(const Settings& settings);
 // The anisotropic-filtering level in effect: 0 (the game's own anisotropy) while the Original switch is on, else the setting (0, 2, 4, 8 or 16). Applies at once (ttyd's play host sets it
 // when the settings change); the device's own limit clamps it at run time (vk_draw.h), which the settings do not know.

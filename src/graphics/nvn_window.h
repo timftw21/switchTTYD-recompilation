@@ -3,10 +3,13 @@
 
 #include "common/json.h"
 #include "graphics/nvn_objects.h"
+#include "graphics/render_scale.h"
 
 namespace ttyd {
 
 void nvn_display_start(bool paced);  // resets the vblank clock and the flips (run start)
+void nvn_display_reset(bool replace_images);  // begin a new clock epoch, optionally releasing all display images
+bool nvn_reconfigure_display(bool rate_changed, bool switch_ring, RenderScale scale);  // between steps, under the submit lock
 u64 nvn_display_flips();             // flips so far
 u64 nvn_display_late_flips();        // presents (paced runs) that the vblank they were due at had already passed when the game made them: the run was slower than the clock it is paced to (run --time-scale)
 // QueuePresentTexture's effect on the swap chain: queues texture `index` for the flip its interval allows. With the frame-rate enhancement the flip is of the flip ring image `flip`

@@ -138,7 +138,6 @@ private:
     mutable std::mutex lock_;
     Settings working_;
     const Settings started_;  // the settings the game started with (those read only at start need a restart when they differ: restart_pending)
-    u32 started_frame_rate_;  // the frame rate in effect when the game started (the setting is read at start: a different one needs a restart)
     std::atomic<bool> restart_requested_{false};  // the player answered yes to Restart game
     bool ask_restart_ = false;                    // ask_restart: ask on the Advanced page's next frame
     u32 supported_languages_;

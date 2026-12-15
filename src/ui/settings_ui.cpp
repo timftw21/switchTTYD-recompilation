@@ -202,7 +202,7 @@ std::vector<std::string> resolution_choice_labels(bool docked) { return resoluti
 int resolution_choice(u32 setting, bool docked) { return resolution_choices(docked).index_of(setting, docked); }
 
 SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::vector<std::string> audio_devices, std::vector<SettingsNote> load_notes)
-    : working_(initial), started_(initial), started_frame_rate_(enhancement_frame_rate(initial)), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
+    : working_(initial), started_(initial), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     for (const std::string& code : languages_) language_labels_.push_back(language_label(code));
     const auto pending = std::ranges::find_if(initial.mods, [](const auto& mod) { return mod.enabled && mod.needs_build; });
     if (pending != initial.mods.end()) selected_mod_ = static_cast<int>(pending - initial.mods.begin());
@@ -739,10 +739,7 @@ std::string SettingsUi::restart_pending() const {
     if (w.platform.docked != started_.platform.docked) what.push_back("the play mode");
     if (w.platform.language != started_.platform.language) what.push_back("the language");
     if (w.audio.device != started_.audio.device) what.push_back("the audio output");
-    if (enhancement_frame_rate(w) != started_frame_rate_) what.push_back("the frame rate");
     if (enhancement_enabled(w, "faster_loading") != enhancement_enabled(started_, "faster_loading")) what.push_back("faster loading");
-    auto scale = [](const Settings& s) { return render_resolution(enhancement_resolution_scale(s)).scale(s.platform.docked); };
-    if (scale(w) != scale(started_)) what.push_back("the resolution");
     if (w.advanced.vk_validation != started_.advanced.vk_validation) what.push_back("validation");
     if (w.advanced.robust_images != started_.advanced.robust_images) what.push_back("robust images");
     std::string text;
@@ -1007,13 +1004,13 @@ void SettingsUi::page_enhancements() {
     for (size_t i = 0; i < rates.size(); ++i)
         if (rates[i] == e.frame_rate) rate = static_cast<int>(i);
     if (row_choice("frame_rate", "Frame rate",
-                   "The game still runs 30 steps per second; the pictures between are interpolated. Match display follows the refresh rate of the window's display. Read when the game starts.",
+                   "The game runs 30 steps per second and interpolates the frames in between. Match display follows the refresh rate of the window's display. Applies at once.",
                    rate, frame_rate_labels_))
         e.frame_rate = rates[static_cast<size_t>(rate)];
     const ResolutionChoices& choices = resolution_choices(working_.platform.docked);
     int scale = choices.index_of(e.resolution_scale, working_.platform.docked);
     if (row_choice("resolution_scale", "Resolution",
-                   "Choose an output height or a multiple of the native resolution for this play mode. Takes effect after a restart.",
+                   "Choose an output height or a multiple of the native resolution for this play mode. Applies at once.",
                    scale, choices.labels))
         e.resolution_scale = choices.settings[scale];
     const std::vector<u32>& levels = enhancement_anisotropic_filtering_levels();

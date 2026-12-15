@@ -61,6 +61,7 @@ struct Display {
 
 // ttyd's display hook and its headless display diagnostic.
 std::atomic<DisplayHook> g_hook{nullptr};
+DisplayResetHook g_reset_hook = nullptr;
 std::mutex g_hook_lock;
 void* g_hook_user = nullptr;  // under g_hook_lock, which also drains an in-flight mailbox callback at shutdown
 // Windows with a texture on its way to the screen. Added to under g_display.lock and g_held_lock together (the flip, the window's finalize); vk_display_release_all takes g_held_lock
@@ -179,9 +180,10 @@ void notify_flip_timer() {
 
 // ---- the display hook (vk_display.h) ---------------------------------------------------------------------------------------------------------------
 
-void vk_display_set_hook(DisplayHook hook, void* user) {
+void vk_display_set_hook(DisplayHook hook, void* user, DisplayResetHook reset) {
     std::lock_guard lock(g_hook_lock);
     g_hook_user = user;
+    g_reset_hook = reset;
     g_hook.store(hook, std::memory_order_release);
 }
 
@@ -304,7 +306,6 @@ void fake_loop(std::stop_token stop) {
             g_fake.wake.wait_until(lock, stop, next.at, [] { return false; });
             continue;
         }
-        g_fake.held.pop_front();
         lock.unlock();
         VkSemaphoreWaitInfo wait{};
         wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
@@ -317,14 +318,22 @@ void fake_loop(std::stop_token stop) {
         vk_display_release(*next.window, next.index);
         ++g_fake.released;
         lock.lock();
+        g_fake.held.pop_front();
+        g_fake.wake.notify_all();
     }
+}
+
+bool fake_reset(void*) {
+    std::unique_lock lock(g_fake.lock);
+    g_fake.have_current = false;
+    return g_fake.wake.wait_for(lock, std::chrono::seconds(3), [] { return g_fake.held.empty(); });
 }
 }  // namespace
 
 void nvn_fake_display_start(u32 hold_ms) {
     g_fake.hold = std::chrono::milliseconds(hold_ms);
     g_fake.thread = std::jthread(fake_loop);
-    vk_display_set_hook(&fake_hook, nullptr);
+    vk_display_set_hook(&fake_hook, nullptr, &fake_reset);
 }
 
 void nvn_display_start(bool paced) {
@@ -387,6 +396,35 @@ bool nvn_display_clock(u64& now_slot, u64& last_slot) {
 
 double nvn_display_slot_seconds() { return vblank_real_seconds(); }
 
+void nvn_display_reset(bool replace_images) {
+    // Discard deadlines from the old clock before changing its period. No producer can queue a new flip between steps.
+    {
+        std::lock_guard lock(g_display.lock);
+        g_display.started = false;
+        for (auto& [window, pending] : g_pending) {
+            pending.count = 0;
+            pending.last_flip = 0;
+            window->queued_mask = 0;
+            window->front = -1;
+        }
+        ++g_flip_revision;
+        g_flip_wake.notify_one();
+    }
+    if (!replace_images) return;
+    bool released;
+    {
+        std::lock_guard callback(g_hook_lock);
+        released = !g_reset_hook || g_reset_hook(g_hook_user);
+    }
+    if (!released) vk_stop("display", "the display did not release its images for a settings change");
+    vk_display_release_all();
+    std::lock_guard lock(g_display.lock);
+    for (auto& [window, pending] : g_pending) {
+        vk_flip_ring_free(*window, true);
+        std::fill_n(pending.frames, kMaxFlipImages, PresentedFrame{});
+    }
+}
+
 void nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
     // (A stop does not happen under the display lock: its report asks for the lock.) The ring image was taken for this present by nvn_window_flip_take and nothing else queues one.
     std::unique_lock lock(g_display.lock);
@@ -432,7 +470,7 @@ void nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
 // The index of the next texture the game may draw into; waits (sleeping until the next vblank) while every texture is busy.
 u32 nvn_window_acquire(NvnWindow& window) {
     const u32 count = std::max<u32>(window.active_count ? window.active_count : window.texture_count, 1);
-    const bool ring = frame_rate_on();  // fixed for the run
+    const bool ring = frame_rate_on();
     std::chrono::steady_clock::time_point waited_from{};  // (the flip ring's pacing) when this call first had to wait, and for what
     int waited_for = 0;
     for (;;) {
@@ -572,7 +610,7 @@ NVN_FN(WindowInitialize) {
     window->crop[2] = window->textures[0]->width;
     window->crop[3] = window->textures[0]->height;
     nvn_register_object(*window, storage);
-    if (frame_rate_on())
+    if (frame_rate_scheduled())
         for (NvnTexture* texture : window->textures)
             if (texture) texture->window_id.store(window->id, std::memory_order_relaxed);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
@@ -583,7 +621,7 @@ NVN_FN(WindowInitialize) {
 NVN_FN(WindowFinalize) {
     const u64 storage = arg(c, 0);
     NvnWindow* window = nvn_object_at<NvnWindow>(storage);
-    if (frame_rate_on()) {
+    if (frame_rate_scheduled()) {
         const auto hold = nvn_texture_hold();
         for (u64 texture_storage : window->texture_storage) {
             if (NvnTexture* texture = nvn_texture_live_at_held(texture_storage)) {

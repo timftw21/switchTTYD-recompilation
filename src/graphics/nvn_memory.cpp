@@ -130,7 +130,7 @@ NvnPool* nvn_pool_at_gpu(u64 gpu_address) {
 
 // The guest's deferred-unmap window counts simulation steps. Intervening display frames can use the pool too.
 void nvn_pools_retire(u64 present) {
-    const u64 step = frame_rate_on() ? frame_rate_step_number() : present;
+    const u64 step = frame_rate_scheduled() ? frame_rate_step_number() : present;
     std::vector<NvnPool*> done;
     {
         std::lock_guard lock(g_space.lock);
@@ -255,7 +255,7 @@ NVN_FN(MemoryPoolFinalize) {
         if (g_space.finalized.size() > 4096) g_space.finalized.erase(g_space.finalized.begin(), g_space.finalized.begin() + 1024);
         pool->finalized_by = c.x[30];
         const u64 present = vk_diag_present_now();
-        g_space.retiring[pool->gpu_base] = {pool, present, frame_rate_on() ? frame_rate_step_number() : present};
+        g_space.retiring[pool->gpu_base] = {pool, present, frame_rate_scheduled() ? frame_rate_step_number() : present};
     }
     nvn_unregister_object(*pool);
     vk_lifetime_pool_finalized(*pool, vk_diag_present_now(), c.x[30]);  // run --lifetime-check (additive: records the pool dead, changes nothing above)
