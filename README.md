@@ -14,21 +14,20 @@
 
 Paper Mache is an unofficial native version of the Nintendo Switch game *Paper Mario: The Thousand-Year Door* for Windows x64. It aims for accurate gameplay and the original presentation, with optional enhancements. This fan project is independent of Nintendo and Intelligent Systems.
 
-**There are no game downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. Game files, keys and compiled game code are not distributed here; the [Releases page](https://github.com/timftw21/switchTTYD-recompilation/releases) holds only Paper Mache Setup, which installs the build tools. See [Legal](#legal).
+**There are no game downloads.** You build the game yourself from your own copy of the game, its 1.0.1 update and your console's keys. [Paper Mache Setup](https://github.com/timftw21/switchTTYD-recompilation/releases) installs the build tools and gets the source code. Releases contain no game files, keys or compiled game code. See [Legal](#legal).
 
 **Early development.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
-**[Download Paper Mache Setup 0.2.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.2.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
+**[Download Paper Mache Setup 0.3.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.3.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
 
-## What's new in 0.2.0
+## What's new in 0.3.0
 
-- Setup checks that each selected tool finished installing and leaves your Windows `PATH` alone if it cannot read the existing value.
-- Paper Mache retries failed settings saves. If the final save fails, it cancels the requested restart.
-- The renderer spreads work across two dimensions so large textures fit Vulkan's limits. Resizing the window also preserves display changes made during the resize.
-- Command-line options and diagnostic output now support Windows paths containing Japanese and other non-ASCII characters.
-- The diagnostic tools flag missing captures, image comparison files that could not be saved and Vulkan validation errors.
+- **Initial [mod support](#mods).** Open **F1 → Mods** to add Switch 1.0.1 mods, enable them and choose their load order.
+- **Higher frame rates.** Fixed several timing issues, including flickering curtains after loading a save and uneven motion on the Bingo reels. Work continues on other timing issues.
+- **Ultrawide.** Pipe transitions now fill the 21:9 screen, and objects near the edges stay visible as the battle camera moves. Some scenes still need work.
+- **Live display changes.** Change the frame rate or resolution in **F1 → Enhancements** without restarting the game.
 
-The [correctness audit](knowledge/source-correctness-audit.md) lists the source changes, the checks that passed and the remaining limits. The game still requires update **1.0.1**.
+See the [release notes](https://github.com/timftw21/switchTTYD-recompilation/releases/tag/v0.3.0) or [update your existing installation](#updating-an-existing-installation).
 
 ## AI disclosure
 
@@ -150,7 +149,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Resolution:** At 16:9, **1×** gives 1920×1080 in Docked mode or 1280×720 in Handheld mode. Handheld also offers **1080p**, and both modes offer **1440p**. The 2×, 3× and 4× options multiply the native resolution for the selected mode.
   - **Anisotropic filtering:** 2× to 16×.
   - **Anti-aliasing:** off, the game's own FXAA, or SMAA Low, Medium, High or Ultra in its place, applied at once. The HUD is drawn after it and stays sharp.
-  - **Aspect ratio:** 21:9 ultrawide (2560 by 1080 docked), applied at once. The world is shown wider and the menus and text stay centred as designed; speech balloons and message windows follow the characters, the menu dimming covers the whole picture, and movies keep their 16:9 picture between black bars. The map name, the button hints and the other one-sided HUD keep to their screen edge (the status bar and the menus stay centred), the cutscene bars and the curtain wipes cover the whole picture (the curtain is stretched 4/3), and scroll lists and the pause menu's pages are right. Not seen at 21:9 yet: the iris fade and the battle transitions, and the battle display (placed by the same conversion), which has not been seen in a battle.
+  - **Aspect ratio** switches to 21:9 ultrawide (2560×1080 docked) immediately. You see more of the world on both sides. Menus and the status bar stay centred, button hints stay near the edges and speech balloons follow the characters. Cutscene bars, curtain wipes and pipe transitions span the full screen. Movies keep their 16:9 framing with black bars on the sides.
   - **Text speed:** fast, faster or instant.
   - **Faster loading** uses native decompression, overlaps graphics uploads with room setup, and shortens the hold after a room is ready. Enable it and restart to apply.
 - **Mods** lets you add folders, enable packages and choose their [load order](#mods).
@@ -161,6 +160,11 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
 One behaviour differs from the Switch version and has no setting: the opening movie that plays after a new file on a fresh save shows the game's own skip prompt at the bottom right and ends when you press **+** (Enter, M or Start), where the Switch version offers no way to skip it.
 
 ## Mods
+
+<p align="center">
+  <a href="https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.3.0/modding-example.jpg"><img src="https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.3.0/modding-example.jpg" alt="Mario wearing red and white sneakers beside Koops and a save block" width="800"></a><br>
+  <em>A mod swaps Mario's boots for sneakers.</em>
+</p>
 
 Use extracted **Switch 1.0.1** mods from authors you trust. Back up `data\user\save` before playing. Mods use the same save files as the original game.
 
