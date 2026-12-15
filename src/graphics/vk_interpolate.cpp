@@ -1324,7 +1324,9 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layou
     // The vertex camera is bound before the pose banks. In an orthographic
     // canvas the translations can be in pixels. Allow a quarter of the short
     // side in one step, while retaining the jump check for reel wraps.
-    if (nvn_stage == 0 && camera && !producer.depth_view && orthographic_clip(host)) {
+    // Depth and color passes must sample the same pose or moving folds can
+    // fail the depth test. Projection-only shadow views were excluded above.
+    if (nvn_stage == 0 && camera && orthographic_clip(host)) {
         const float scale = std::max(std::abs(as_float(host[kLens])), std::abs(as_float(host[kLens + 5])));
         if (scale > 0.f) s.planar_snap = std::max(kSnapThreshold, 0.5f / scale);
         const u32* y = host + kViewProjection + 4;
