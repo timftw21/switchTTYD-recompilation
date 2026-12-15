@@ -162,7 +162,7 @@ One behaviour differs from the Switch version and has no setting: the opening mo
 ## Mods
 
 <p align="center">
-  <a href="https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.3.0/modding-example.jpg"><img src="https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.3.0/modding-example.jpg" alt="Mario wearing red and white sneakers beside Koops and a save block" width="800"></a><br>
+  <a href="resources/screenshots/modding-example.jpg"><img src="resources/screenshots/modding-example.jpg" alt="Mario wearing red and white sneakers beside Koops and a save block" width="800"></a><br>
   <em>A mod swaps Mario's boots for sneakers.</em>
 </p>
 
