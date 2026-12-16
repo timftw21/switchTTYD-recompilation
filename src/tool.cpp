@@ -37,6 +37,7 @@
 #include "recompiler/lz4.h"
 #include "recompiler/nso.h"
 #include "cpu/cpu_command.h"
+#include "cpu/dispatch_selftest.h"
 #include "cpu/report_watchdog.h"
 #include "recompiler/recompile.h"
 #include "system/boot.h"
@@ -369,6 +370,9 @@ int command_selftest(JsonWriter& result) {
     frame_rate_selftest(check);   // the frame-rate scheduler: a pure decision, simulated against a model of the display
     stop_recovery_selftest(fs::temp_directory_path() / "ttyd-stop-selftest", check);  // children that stop with a bad text pointer, a faulting or blocked hook, two threads at once
     settings_selftest(check);
+#ifdef TTYD_HAVE_GUEST
+    dispatch_selftest(guest_tables(), check);  // the constant-time indirect-call lookup against a binary search of the generated tables
+#endif
 
     // The Maxwell decoder (words built from the public ISA description, not from the game's shaders).
     const std::string mx_table = mx_table_check();

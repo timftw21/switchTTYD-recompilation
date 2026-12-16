@@ -113,6 +113,7 @@ add_library(ttyd_core STATIC
     src/common/sha256.cpp
     src/cpu/arena.cpp
     src/cpu/dispatch.cpp
+    src/cpu/dispatch_selftest.cpp
     src/cpu/patch_points.cpp
     src/cpu/report_watchdog.cpp
     src/cpu/runtime.cpp

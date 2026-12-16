@@ -2,10 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <new>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "common/bytes.h"
 #include "cpu/dispatch_hook.h"
+#include "cpu/dispatch_selftest.h"
 #include "cpu/service_entries.h"
 #include "cpu/stop.h"
 
@@ -14,6 +19,127 @@ namespace ttyd {
 namespace {
 
 const GuestTables* g_tables = nullptr;
+
+// ---- the constant-time lookup ---------------------------------------------------------------------------------------
+//
+// dispatch_find answers from structures that tables_install builds once from the generated tables, before any guest thread
+// exists, and that nothing writes afterwards:
+//
+//   windows   one per module text range: a dense array with one GuestFn per 4-byte instruction slot, set at the slots that
+//             start a function (an AArch64 function is 4-byte aligned) and null elsewhere. Almost every indirect call lands here.
+//   residual  every other entry (bindings, the translated originals behind the alias bit, exlaunch code, and any entry that is
+//             not 4-byte aligned inside a text range): a small open-addressing hash table.
+//
+// The answer is the same as a search of the sorted entries: the exact entry's function, or null. The sorted entries stay for
+// function_start_at and symbol_at (floor_entry), which are not hot.
+constexpr size_t kWindowCapacity = 4;
+struct Window {
+    u64 base = 0;
+    u64 size = 0;                   // bytes of the text range; a window with size 0 matches nothing
+    const GuestFn* slots = nullptr;  // (size + 3) / 4 slots
+};
+struct ResidualSlot {
+    u64 address = 0;
+    GuestFn fn = nullptr;  // null: the slot is free (an entry's function is never null)
+};
+Window g_windows[kWindowCapacity];
+size_t g_window_count = 0;
+const ResidualSlot* g_residual = nullptr;
+u64 g_residual_mask = 0;
+unsigned g_residual_shift = 0;
+u64 g_fast_bytes = 0;
+const GuestTables* g_fast_for = nullptr;  // the tables the structures above were built from
+
+inline size_t residual_home(u64 address) { return static_cast<size_t>((address * 0x9E3779B97F4A7C15ull) >> g_residual_shift); }
+
+GuestFn residual_find(u64 address) {
+    for (size_t i = residual_home(address);; i = (i + 1) & g_residual_mask) {
+        const ResidualSlot& s = g_residual[i];
+        if (!s.fn) return nullptr;
+        if (s.address == address) return s.fn;
+    }
+}
+
+void fast_release() {
+    for (size_t i = 0; i < g_window_count; ++i) {
+        std::free(const_cast<GuestFn*>(g_windows[i].slots));
+        g_windows[i] = {};
+    }
+    std::free(const_cast<ResidualSlot*>(g_residual));
+    g_window_count = 0;
+    g_residual = nullptr;
+    g_residual_mask = 0;
+    g_residual_shift = 0;
+    g_fast_bytes = 0;
+    g_fast_for = nullptr;
+}
+
+// Builds the structures for `t`. Tables in address order with a function in every entry are the generated tables' contract;
+// anything else stops here, because the lookup would answer differently from a search.
+void fast_build(const GuestTables& t) {
+    Window windows[kWindowCapacity];
+    size_t window_count = 0;
+    u64 bytes = 0;
+    std::vector<DispatchEntry> residual;
+    try {
+        for (size_t m = 0; m < t.module_count && window_count < kWindowCapacity; ++m) {
+            if (t.modules[m].text_size < 4) continue;
+            const u64 slots = (t.modules[m].text_size + 3) / 4;
+            void* memory = std::calloc(slots, sizeof(GuestFn));  // fresh pages come zeroed from the system, untouched until set
+            if (!memory) throw std::bad_alloc();
+            windows[window_count++] = {t.modules[m].base, t.modules[m].text_size, static_cast<const GuestFn*>(memory)};
+            bytes += slots * sizeof(GuestFn);
+        }
+        bool first = true;
+        u64 previous = 0;
+        for (size_t p = 0; p < t.part_count; ++p) {
+            for (size_t i = 0; i < t.parts[p].count; ++i) {
+                const DispatchEntry& e = t.parts[p].entries[i];
+                if (!e.fn || (!first && e.address <= previous))
+                    fail("the dispatch tables are not in strictly increasing address order with a function at every entry (entry 0x{:x}): generate the code again", e.address);
+                first = false;
+                previous = e.address;
+                bool placed = false;
+                for (size_t w = 0; w < window_count; ++w) {
+                    const u64 offset = e.address - windows[w].base;
+                    if (offset >= windows[w].size) continue;
+                    if ((offset & 3) == 0) {
+                        const_cast<GuestFn*>(windows[w].slots)[offset >> 2] = e.fn;
+                        placed = true;
+                    }
+                    break;  // the first window holding the address answers for it
+                }
+                if (!placed) residual.push_back(e);
+            }
+        }
+    } catch (...) {
+        for (size_t w = 0; w < window_count; ++w) std::free(const_cast<GuestFn*>(windows[w].slots));
+        throw;
+    }
+    // At most a quarter of the residual slots are used, so a probe ends at a free slot after a step or two.
+    size_t capacity = 16;
+    while (capacity < residual.size() * 4) capacity *= 2;
+    auto* hash = static_cast<ResidualSlot*>(std::calloc(capacity, sizeof(ResidualSlot)));
+    if (!hash) {
+        for (size_t w = 0; w < window_count; ++w) std::free(const_cast<GuestFn*>(windows[w].slots));
+        throw std::bad_alloc();
+    }
+    bytes += capacity * sizeof(ResidualSlot);
+
+    fast_release();  // the tables are installed before the guest runs: nothing reads the old structures any more
+    for (size_t w = 0; w < window_count; ++w) g_windows[w] = windows[w];
+    g_window_count = window_count;
+    g_residual_mask = capacity - 1;
+    g_residual_shift = static_cast<unsigned>(64 - std::countr_zero(capacity));
+    for (const DispatchEntry& e : residual) {
+        size_t i = residual_home(e.address);
+        while (hash[i].fn) i = (i + 1) & g_residual_mask;
+        hash[i] = {e.address, e.fn};
+    }
+    g_residual = hash;
+    g_fast_bytes = bytes;
+    g_fast_for = &t;
+}
 
 struct RuntimeEntry {
     GuestFn fn = nullptr;
@@ -55,8 +181,15 @@ const DispatchEntry* floor_entry(u64 address) {
 
 }  // namespace
 
-void tables_install(const GuestTables* tables) { g_tables = tables; }
+// Installs the tables and builds the lookup structures. Called before any guest thread exists (the structures are plain data that nothing
+// writes afterwards); installing the tables already installed does nothing.
+void tables_install(const GuestTables* tables) {
+    if (!tables) fast_release();
+    else if (tables != g_fast_for) fast_build(*tables);
+    g_tables = tables;
+}
 const GuestTables* tables_installed() { return g_tables; }
+u64 dispatch_fast_bytes() { return g_fast_bytes; }
 
 u64 service_entry_address(u32 index) {
     const GuestTables* t = g_tables;
@@ -77,8 +210,14 @@ GuestFn dispatch_find(u64 address) {
         const u64 slot = (address - g_runtime_lo) / 16;
         return (address - g_runtime_lo) % 16 == 0 && g_runtime[slot].fn ? kRuntimeWrappers[slot] : nullptr;
     }
-    const DispatchEntry* e = floor_entry(address);
-    return e && e->address == address ? e->fn : nullptr;
+    for (size_t i = 0; i < g_window_count; ++i) {
+        const u64 offset = address - g_windows[i].base;
+        if (offset < g_windows[i].size) {
+            if (offset & 3) break;  // not at an instruction: only an entry placed in the residual (none, unless the tables are odd) can match
+            return g_windows[i].slots[offset >> 2];
+        }
+    }
+    return g_residual ? residual_find(address) : nullptr;
 }
 
 u64 runtime_entry_address(u32 index) {
