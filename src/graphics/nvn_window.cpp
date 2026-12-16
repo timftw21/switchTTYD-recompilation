@@ -19,10 +19,13 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <format>
+#include <limits>
 #include <map>
+#include <vector>
 #include <stop_token>
 #include <thread>
 
@@ -330,6 +333,154 @@ bool fake_reset(void*) {
 }
 }  // namespace
 
+// ---- the readiness measure (nvn_window.h): when did each flip's GPU work complete, against the start of its slot ----------------------------------------------------------------------------
+// The game thread writes a ring entry for the present (its slot's start, the lag still pending) and registers one vk_queue_after on the flip copy's timeline value; the callback, on the queue's
+// completion thread (or on the game thread, in the rare case that the value was already reached), computes the lag and adds it to the whole run's histogram (a mutex: its own thread). The capture's
+// analysis reads the ring by present number (presents are at most a few hundred behind it) and the run report the histogram.
+namespace {
+
+constexpr u32 kReadyRing = 8192;                       // presents (a capture window is at most 3600, and its analysis runs within seconds of its end)
+constexpr double kLagBucketMs = 0.02, kLagFromMs = -50.0;  // the whole run's histogram: 10,000 buckets of 0.02 ms from -50 to +150 ms (the ends take what lies beyond; the maximum and minimum are exact)
+constexpr u32 kLagBuckets = 10000;
+constexpr u32 kLagPending = 0x7fc00000u;               // a quiet NaN: the copy has not completed
+
+struct ReadyEntry {
+    std::atomic<u64> present{0};
+    std::atomic<s64> slot_ns{0};                       // the slot's start, steady clock nanoseconds
+    std::atomic<u32> lag_bits{kLagPending};            // the lag in ms as a float
+};
+ReadyEntry g_ready_ring[kReadyRing];
+
+struct ReadyStats {
+    std::mutex lock;
+    std::atomic<u64> armed{0};
+    u64 measured = 0, late = 0;
+    double min_ms = 0, max_ms = 0;
+    std::vector<u32> histogram = std::vector<u32>(kLagBuckets, 0);
+    bool have_window = false;
+    u64 window_first = 0, window_count = 0;
+    FlipReadiness window;
+} g_ready;
+
+void ready_reset() {
+    std::lock_guard lock(g_ready.lock);
+    g_ready.armed = 0;
+    g_ready.measured = g_ready.late = 0;
+    g_ready.min_ms = g_ready.max_ms = 0;
+    std::fill(g_ready.histogram.begin(), g_ready.histogram.end(), 0u);
+    g_ready.have_window = false;
+    g_ready.window = {};
+    for (ReadyEntry& e : g_ready_ring) e.present.store(0, std::memory_order_relaxed);
+}
+
+void ready_complete(u64 present) {
+    const s64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    ReadyEntry& e = g_ready_ring[present % kReadyRing];
+    if (e.present.load(std::memory_order_acquire) != present) return;
+    const double lag_ms = static_cast<double>(now_ns - e.slot_ns.load(std::memory_order_relaxed)) / 1e6;
+    e.lag_bits.store(std::bit_cast<u32>(static_cast<float>(lag_ms)), std::memory_order_release);
+    std::lock_guard lock(g_ready.lock);
+    if (g_ready.measured == 0) g_ready.min_ms = g_ready.max_ms = lag_ms;
+    g_ready.min_ms = std::min(g_ready.min_ms, lag_ms);
+    g_ready.max_ms = std::max(g_ready.max_ms, lag_ms);
+    ++g_ready.measured;
+    g_ready.late += lag_ms > 0;
+    const double bucket = std::floor((lag_ms - kLagFromMs) / kLagBucketMs);
+    ++g_ready.histogram[bucket < 0 ? 0 : bucket >= kLagBuckets ? kLagBuckets - 1 : static_cast<u32>(bucket)];
+}
+
+// The value at rank floor(q * n) of the sorted lags (the performance capture's percentile), from the histogram: the middle of the bucket it falls in (the ends: the exact extreme).
+double ready_quantile(double q) {
+    if (g_ready.measured == 0) return 0;
+    const u64 rank = std::min<u64>(g_ready.measured - 1, static_cast<u64>(q * static_cast<double>(g_ready.measured)));
+    u64 seen = 0;
+    for (u32 i = 0; i < kLagBuckets; ++i) {
+        seen += g_ready.histogram[i];
+        if (seen > rank) {
+            if (i == 0) return g_ready.min_ms;
+            if (i == kLagBuckets - 1) return g_ready.max_ms;
+            return std::clamp(kLagFromMs + (static_cast<double>(i) + 0.5) * kLagBucketMs, g_ready.min_ms, g_ready.max_ms);
+        }
+    }
+    return g_ready.max_ms;
+}
+
+void ready_write(JsonWriter& json, u64 flips, u64 late, double min_ms, double median_ms, double p95_ms, double p99_ms, double max_ms) {
+    json.field("flips_measured", flips).field("frames_ready_late", late).field("share_ready_late", flips ? static_cast<double>(late) / static_cast<double>(flips) : 0.0);
+    json.key("lag_ms").begin_object().field("min", min_ms).field("median", median_ms).field("p95", p95_ms).field("p99", p99_ms).field("max", max_ms).end_object();
+}
+
+}  // namespace
+
+void nvn_flip_readiness_arm(VkQueueData& queue, u64 value, u64 present, std::chrono::steady_clock::time_point slot_start) {
+    if (slot_start == std::chrono::steady_clock::time_point{} || value == 0) return;
+    ReadyEntry& e = g_ready_ring[present % kReadyRing];
+    e.lag_bits.store(kLagPending, std::memory_order_relaxed);
+    e.slot_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(slot_start.time_since_epoch()).count(), std::memory_order_relaxed);
+    e.present.store(present, std::memory_order_release);
+    g_ready.armed.fetch_add(1, std::memory_order_relaxed);
+    vk_queue_after(queue, value, [present] { ready_complete(present); });  // one pointer-sized capture: no allocation of the function's own
+}
+
+FlipReadiness nvn_flip_readiness_window(u64 first_present, u32 count, std::vector<double>* lags) {
+    FlipReadiness out;
+    std::vector<double> values;
+    values.reserve(count);
+    if (lags) lags->assign(count, std::numeric_limits<double>::quiet_NaN());
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (u32 i = 0; i < count; ++i) {
+        const u64 present = first_present + i;
+        const ReadyEntry& e = g_ready_ring[present % kReadyRing];
+        for (;;) {
+            if (e.present.load(std::memory_order_acquire) != present) break;  // no lag for this present (not a ring flip, an unpaced run), or the ring has moved on
+            const u32 bits = e.lag_bits.load(std::memory_order_acquire);
+            if (bits != kLagPending) {
+                values.push_back(static_cast<double>(std::bit_cast<float>(bits)));
+                if (lags) (*lags)[i] = values.back();
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= until) {
+                ++out.pending;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    out.flips = values.size();
+    for (const double v : values) out.late += v > 0;
+    if (!values.empty()) {
+        std::sort(values.begin(), values.end());
+        auto at = [&](double q) { return values[std::min(values.size() - 1, static_cast<size_t>(q * static_cast<double>(values.size())))]; };
+        out.min_ms = values.front();
+        out.median_ms = at(0.5);
+        out.p95_ms = at(0.95);
+        out.p99_ms = at(0.99);
+        out.max_ms = values.back();
+    }
+    std::lock_guard lock(g_ready.lock);
+    g_ready.have_window = true;
+    g_ready.window_first = first_present;
+    g_ready.window_count = count;
+    g_ready.window = out;
+    return out;
+}
+
+void nvn_flip_readiness_report(JsonWriter& json) {
+    std::lock_guard lock(g_ready.lock);
+    const u64 armed = g_ready.armed.load(std::memory_order_relaxed);
+    json.key("readiness").begin_object();
+    json.field("what", "per flip of the ring in a paced run: the time its copy's GPU work completed (the queue's completion thread) minus the start of the slot it flips at; negative is ready early, positive is a frame that reaches the screen late");
+    json.field("flips_armed", armed).field("flips_pending", armed - std::min(armed, g_ready.measured));
+    ready_write(json, g_ready.measured, g_ready.late, g_ready.min_ms, ready_quantile(0.5), ready_quantile(0.95), ready_quantile(0.99), g_ready.max_ms);
+    json.field("quantiles", "from a histogram of 0.02 ms buckets (the minimum and maximum are exact)");
+    if (g_ready.have_window) {
+        json.key("window").begin_object().field("first_present", g_ready.window_first).field("presents", g_ready.window_count).field("flips_pending", g_ready.window.pending);
+        ready_write(json, g_ready.window.flips, g_ready.window.late, g_ready.window.min_ms, g_ready.window.median_ms, g_ready.window.p95_ms, g_ready.window.p99_ms, g_ready.window.max_ms);
+        json.end_object();
+    }
+    json.end_object();
+}
+
 void nvn_fake_display_start(u32 hold_ms) {
     g_fake.hold = std::chrono::milliseconds(hold_ms);
     g_fake.thread = std::jthread(fake_loop);
@@ -342,6 +493,7 @@ void nvn_display_start(bool paced) {
     g_display.started = false;
     g_display.flips = 0;
     g_pending.clear();
+    ready_reset();
 }
 
 u64 nvn_display_flips() {
@@ -425,7 +577,7 @@ void nvn_display_reset(bool replace_images) {
     }
 }
 
-void nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
+std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
     // (A stop does not happen under the display lock: its report asks for the lock.) The ring image was taken for this present by nvn_window_flip_take and nothing else queues one.
     std::unique_lock lock(g_display.lock);
     if (flip != ~0u && (flip >= window.flip_count || (window.queued_mask & (1u << flip)))) {
@@ -464,7 +616,12 @@ void nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
     window.acquired_mask &= ~(1u << index);
     ++window.presents;
     frame_rate_note_present(target, std::max<u32>(window.present_interval, 1));
+    // The readiness measure's reference: when the slot this flip is queued for starts (the clock of process_flips and the flip timer). Only a flip of the ring in a paced run has one.
+    std::chrono::steady_clock::time_point slot_start{};
+    if (flip != ~0u && g_display.paced)
+        slot_start = g_display.epoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(target) * vblank_real_seconds()));
     process_flips(window, now);
+    return slot_start;
 }
 
 // The index of the next texture the game may draw into; waits (sleeping until the next vblank) while every texture is busy.

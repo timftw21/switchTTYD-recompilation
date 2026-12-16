@@ -229,6 +229,8 @@ NVN_FN(QueuePresentTexture) {
     if (index >= window->texture_count) nvn_unsupported(c, __func__, "a texture index the window does not have");
     NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
     u32 flip = ~0u;
+    VkQueueData* flip_queue = nullptr;  // the readiness measure: the GPU work of the flip's copy
+    u64 flip_value = 0;
     if (frame_rate_on()) {
         // The frame-rate enhancement (vk_queue.h, the flip ring): the finished texture is copied on the GPU, right behind the frame's work, into a ring image, and the ring image is what the
         // window flips and the display thread reads. The game's texture is free for its next frame as soon as this returns. The copy comes before the flip is queued: a flip that is already
@@ -242,10 +244,13 @@ NVN_FN(QueuePresentTexture) {
         flip = nvn_window_flip_take(*window);
         std::lock_guard lock(g_submit_lock);
         vk_flip_copy(c, *queue, *window, index, flip);
+        flip_queue = window->flip_queue[flip];
+        flip_value = window->flip_value[flip];
     }
-    nvn_window_present(*window, index, flip);
+    const auto slot_start = nvn_window_present(*window, index, flip);
     const NvnTexture* texture = window->textures[index];
     const u64 frame = capture_present(window->storage, index, window->present_interval, texture ? texture->id : 0);
+    if (flip_queue) nvn_flip_readiness_arm(*flip_queue, flip_value, frame, slot_start);  // when did the copy complete, against the start of the slot the flip is for (nvn_window.h); nothing for an unpaced run
     perf_note_present_interval(nvn_window_interval(*window), frame_rate_on() ? frame_rate_display_hz() : 60.0, frame_rate_on());  // the cadence (the interval in the vblanks of the clock: 60 Hz, or H Hz at interval 1 with the frame-rate enhancement), for the performance capture's verdict (perf_present, called by vk_present below)
     {
         std::lock_guard lock(g_submit_lock);

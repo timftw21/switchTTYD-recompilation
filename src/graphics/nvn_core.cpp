@@ -9,6 +9,7 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_programs.h"
 #include "graphics/frame_rate.h"
+#include "graphics/nvn_census.h"
 #include "graphics/nvn_window.h"
 #include "graphics/vk_device.h"
 #include "graphics/vk_diag.h"
@@ -130,6 +131,7 @@ void nvn_report(JsonWriter& json) {
     nvn_zeroed_counter_report(json);
     json.end_object();
     nvn_table_report(json);
+    nvn_census_report(json);  // the NVN calls of each present of the performance capture's window, by entry point and thread (nothing without a window)
     nvn_device_report(json);
     nvn_objects_report(json);
     nvn_address_space_report(json);

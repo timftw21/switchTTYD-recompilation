@@ -667,6 +667,7 @@ void frame_rate_report(JsonWriter& json) {
     json.key("presents_per_second_by_second").begin_array();
     for (u32 i = 0; i < buckets; ++i) json.value(static_cast<u64>(g_presents_by_second[i].load()));
     json.end_array();
+    nvn_flip_readiness_report(json);  // when the flips' GPU work completed against the start of their slots (nvn_window.h)
     json.end_object();
 }
 

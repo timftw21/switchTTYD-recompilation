@@ -21,6 +21,8 @@
 #include "common/time_scale.h"
 #include "cpu/dispatch.h"
 #include "graphics/frame_rate.h"
+#include "graphics/nvn_census.h"
+#include "graphics/nvn_window.h"
 #include "graphics/vk_device.h"
 #include "graphics/vk_gpu_timing.h"
 #include "graphics/vk_resources.h"
@@ -428,6 +430,7 @@ void begin_window(Capture& cap, u64 frame) {
     snapshot_zones(cap, false);
     for (u32 id = 0; id < kVcCount; ++id) cap.last_vk[id] = vk_counter(static_cast<VkCounterId>(id));
     for (u32 c = 0; c < kPerfCounters; ++c) cap.last_perf[c] = g_counters[c].load(std::memory_order_relaxed);
+    nvn_census_begin(cap.first_present, cap.request.frames);  // the NVN calls of each present of the window, by thread (before the zones are on: the threads count while they are)
     g_perf_zones_on.store(true, std::memory_order_release);
     vk_gpu_timing_enable(true);
 #ifdef _WIN32
@@ -464,6 +467,7 @@ void record_frame(Capture& cap, u64 frame) {
         cap.peak_vram = std::max(cap.peak_vram, f.vram);
     }
     cap.frames.push_back(f);
+    nvn_census_present(frame, f.pass_index);
 }
 
 void analyse(std::unique_ptr<Capture> cap);
@@ -471,6 +475,7 @@ void analyse(std::unique_ptr<Capture> cap);
 void end_window() {
     Capture& cap = *g_cap;
     g_perf_zones_on.store(false, std::memory_order_release);
+    nvn_census_end();
     vk_gpu_timing_enable(false);
     cap.sampling = false;
     if (cap.sampler.joinable()) cap.sampler.join();
@@ -790,6 +795,11 @@ void analyse(std::unique_ptr<Capture> owned) {
             gpu_busy.push_back(g.busy_ms);
             gpu_span.push_back(g.span_ms);
         }
+        // when each present's flip copy completed against the start of its slot (nvn_window.h: the paced frame-rate enhancement only; the lags arrive after the presents, so they are joined by present
+        // number from the window's ring here, waiting for the last few)
+        std::vector<double> ready_lag;
+        FlipReadiness ready;
+        if (cap.enhanced && frame_rate_paced()) ready = nvn_flip_readiness_window(cap.first_present, nframes, &ready_lag);
         // samples
         struct ThreadSamples {
             u64 total = 0, on_cpu = 0, stacks = 0;
@@ -919,6 +929,8 @@ void analyse(std::unique_ptr<Capture> owned) {
         } else {
             verdict.push_back(std::format("The cadence holds. Headroom: the busiest thread ({}) needs {:.2f} ms and the GPU {:.2f} ms of the {:.2f} ms a frame has.", order.empty() ? std::string("?") : names[top_thread], cpu_median, gpu_median, target));
         }
+        if (ready.flips)
+            verdict.push_back(std::format("Ready by their slot: {} of {} frames ({:.1f}%); lag p99 {:.2f} ms", ready.flips - ready.late, ready.flips, 100.0 * static_cast<double>(ready.flips - ready.late) / static_cast<double>(ready.flips), ready.p99_ms));
         if (paced && limiter_ms > 0)
             verdict.push_back(std::format("Unpaced, the frame would take about {:.2f} ms ({:.0f} fps), limited by {}; the benchmark target is 2.778 ms (360 fps): {:.1f}x away.", limiter_ms, 1000.0 / limiter_ms,
                                           gpu_median >= cpu_median ? std::string("the GPU") : names[top_thread], limiter_ms / 2.778));
@@ -995,6 +1007,10 @@ void analyse(std::unique_ptr<Capture> owned) {
         j.end_array();
         j.key("frame_interval_ms").begin_object().field("median", median_interval).field("p95", percentile(intervals, 0.95)).field("p99", percentile(intervals, 0.99)).field("max", intervals.empty() ? 0.0 : *std::max_element(intervals.begin(), intervals.end())).field("mean", mean_of(intervals)).end_object();
         j.key("gpu_ms_per_frame").begin_object().field("frames_timed", static_cast<u64>(gpu.size())).field("busy_median", gpu_median).field("busy_p95", gpu_p95).field("span_median", percentile(gpu_span, 0.5)).end_object();
+        if (ready.flips || ready.pending) {  // the flips' GPU completion against the start of their slots (negative lag: ready early); frames[].ready_lag_ms has each present's
+            j.key("ready_by_slot").begin_object().field("flips_measured", ready.flips).field("frames_ready_late", ready.late).field("share_ready_late", ready.flips ? static_cast<double>(ready.late) / static_cast<double>(ready.flips) : 0.0);
+            j.field("flips_pending", ready.pending).key("lag_ms").begin_object().field("min", ready.min_ms).field("median", ready.median_ms).field("p95", ready.p95_ms).field("p99", ready.p99_ms).field("max", ready.max_ms).end_object().end_object();
+        }
         j.key("process").begin_object().field("cpu_cores_used", window_ms > 0 ? (cap.cpu1 - cap.cpu0) * 1000.0 / window_ms : 0.0).field("private_bytes_start", cap.mem0.private_bytes).field("private_bytes_end", cap.mem1.private_bytes);
         j.field("private_bytes_peak_sampled", cap.peak_private).field("vram_start", cap.vram0.used).field("vram_end", cap.vram1.used).field("vram_peak_sampled", cap.peak_vram).end_object();
         j.key("sampler").begin_object().field("ticks", cap.ticks).field("samples", static_cast<u64>(cap.samples.size())).field("dropped", cap.dropped).field("sample_ms", sample_ms);
@@ -1132,6 +1148,7 @@ void analyse(std::unique_ptr<Capture> owned) {
             j.begin_object().field("present", fr.present).field("ms", intervals[f]);
             if (cap.enhanced) j.field("pass_index", fr.pass_index);
             if (const auto g = gpu.find(fr.present); g != gpu.end()) j.field("gpu_ms", g->second.busy_ms).field("gpu_commands", g->second.commands);
+            if (f < ready_lag.size() && !std::isnan(ready_lag[f])) j.field("ready_lag_ms", ready_lag[f]);
             j.key("busy_ms").begin_object();
             for (size_t k = 0; k < order.size() && k < 6; ++k)
                 if (busy[order[k]][f] > 0.05) j.field(std::to_string(order[k]), busy[order[k]][f]);
@@ -1159,6 +1176,7 @@ void analyse(std::unique_ptr<Capture> owned) {
                 if (perf_total[c]) j.field(kCounterNames[c], perf_total[c]);
         }
         j.end_object();
+        nvn_census_report(j);  // "call_census": the NVN calls of each present of the window (graphics/nvn_census.h)
         j.field("analysis_seconds", std::chrono::duration<double>(Clock::now() - analysis_start).count());
         j.end_object();
         write_text(cap.dir / "perf.json", j.text());

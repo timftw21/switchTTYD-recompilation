@@ -1,6 +1,9 @@
 #pragma once
 // The display side of NVN: the swap chain's flips against the virtual vblank (60 Hz, or H Hz with the frame-rate enhancement, frame_rate.h; nvn_window.cpp), used by the queue.
 
+#include <chrono>
+#include <vector>
+
 #include "common/json.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/render_scale.h"
@@ -14,7 +17,25 @@ u64 nvn_display_flips();             // flips so far
 u64 nvn_display_late_flips();        // presents (paced runs) that the vblank they were due at had already passed when the game made them: the run was slower than the clock it is paced to (run --time-scale)
 // QueuePresentTexture's effect on the swap chain: queues texture `index` for the flip its interval allows. With the frame-rate enhancement the flip is of the flip ring image `flip`
 // (nvn_window_flip_take; vk_flip_copy has made it a copy of the texture): the game's texture is then free as soon as this returns. ~0u: the texture itself is what flips.
-void nvn_window_present(NvnWindow& window, u32 index, u32 flip = ~0u);
+// Returns when the slot the flip is queued for starts (the host's steady clock) for a flip of the ring in a paced run, the readiness measure's reference below; time_point{} for any other present.
+std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 index, u32 flip = ~0u);
+// ---- the readiness measure (the frame-rate enhancement, paced runs; nvn_window.cpp) -------------------------------------------------------------------------------------------------
+// A present only queues a flip: the frame's GPU work, and the flip ring's copy behind it (vk_flip_copy), complete later, and a frame whose work completes after the start of the slot it flips
+// at reaches the screen late. For each such present the lag is the time the copy's timeline value was reached (the queue's completion thread, vk_queue_after) minus the start of its slot
+// (negative: ready early). `queue` and `value` are the flip's (window.flip_queue/flip_value[flip], known right after vk_flip_copy), `present` the present's number (capture_present's), `slot_start`
+// nvn_window_present's result. One vk_queue_after per present; nothing is allocated, and the lag is kept in a ring indexed by the present number for the performance capture's analysis.
+void nvn_flip_readiness_arm(VkQueueData& queue, u64 value, u64 present, std::chrono::steady_clock::time_point slot_start);
+struct FlipReadiness {
+    u64 flips = 0;          // the presents of the window whose lag is known
+    u64 late = 0;           // of them, lag > 0: the frame was not ready when its slot started
+    u64 pending = 0;        // presents of the window whose copy had not completed when the wait for it ended
+    double min_ms = 0, median_ms = 0, p95_ms = 0, p99_ms = 0, max_ms = 0;
+};
+// The lags of presents [first_present, first_present + count) (the capture window), waiting up to 3 s for the ones still in flight; `lags` (when given) gets one value in ms per present, NaN for a
+// present that has none (not a flip of the ring, a run that is not paced). The statistics are kept for the run report (nvn_flip_readiness_report). Any thread.
+FlipReadiness nvn_flip_readiness_window(u64 first_present, u32 count, std::vector<double>* lags = nullptr);
+// The run report's nvn.frame_rate member "readiness": the whole run's lags, and the last window nvn_flip_readiness_window measured.
+void nvn_flip_readiness_report(JsonWriter& json);
 // ---- the flip ring's pacing (the frame-rate enhancement only, nvn_window.cpp; the images are vk_queue.h's) ------------------------------------------------------------------
 // The images of a window's ring: the flips the game may have queued (run --flip-queue, 2 by default), what the display thread can hold at once (the frame on screen, the one it has been
 // given and has not drawn yet, and two whose blits are still running: 4) and one to spare, so that a display thread that is slow to release does not at once stop the copy: the queue

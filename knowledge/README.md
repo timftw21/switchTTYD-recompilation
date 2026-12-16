@@ -1150,6 +1150,15 @@ section stands).
   waited, the mean and the largest wait, what the first wait was for (the queue, a ring image, the game's texture), the fewest free ring images); `nvn.frame_rate.flip_gaps` (the slots between consecutive flips: histogram,
   median/p95/p99/max in slots and ms, the share that is one slot); `frame_timing` gains p95 (only with the enhancement: the 30 Hz report keeps its shape). `run --flip-queue <1..4>` sets D (1 is the pacing the two
   textures gave); `run --gpu-frame-timing` and `run --fake-display <ms>` are diagnostics (below).
+- **Readiness (2026-12-15): did the frame reach the screen on time?** A present only queues a flip; the frame's GPU work and the ring copy behind it complete later, and a frame whose copy completes after the start of its
+  slot reaches the screen a slot late (the display waits for it). Every flip of the ring in a paced run is measured: lag = the time the copy's timeline value was reached (`vk_queue_after`, the queue's completion thread) minus
+  `epoch + target * slot` (the slot `nvn_window_present` assigned), negative = ready early (nvn_window.cpp: `nvn_flip_readiness_arm`, one `vk_queue_after` per present, a ring of lags indexed by present number; the whole run's
+  lags go into a histogram of 0.02 ms buckets). Reports: `nvn.frame_rate.readiness` (flips measured, `frames_ready_late` = lag > 0, share, lag min/median/p95/p99/max, and the capture window's own, exact),
+  the capture's `perf.json` (`ready_by_slot`, `frames[].ready_lag_ms`) and its `summary.txt` verdict ("Ready by their slot: N of M frames (x%); lag p99 y ms"). Not measured: 30 Hz, unpaced runs. A value that was already complete
+  when the present registered it runs inline on the game thread, so its lag can read up to a few microseconds high.
+- **NVN call census.** While a performance capture records, the calls of each NVN entry point between presents are counted (the presenting thread reads the table's `calls` at each present) and by calling guest thread (one array of
+  counters per thread, written by its own thread, only while the window records: nvn_proc_table.cpp, nvn_census.h): `nvn.call_census` in the run report and `call_census` in perf.json (per entry: total, mean, median and max per
+  present, presents with a call, medians for update and render-only passes, calls by thread).
 - **Results (headless, play-like: `--capture off --breadcrumbs`, medians of two runs; each pair is the P1 build and this one in a run of its own; the capture window is 150 presents).**
   Capture-window presents a second (1000 / mean interval), median / p95 / p99 / max of the interval in ms, and the main thread of a render-only pass (busy + waiting in the acquire) and of an update pass:
 

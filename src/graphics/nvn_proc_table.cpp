@@ -7,8 +7,10 @@
 // The address of a name can always be asked for: only calling a missing entry stops the run.
 
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <map>
+#include <mutex>
 #include <print>
 #include <stdexcept>
 #include <string>
@@ -17,8 +19,11 @@
 
 #include "cpu/dispatch.h"
 #include "cpu/service_entries.h"
+#include "diagnostics/perf.h"
+#include "graphics/nvn_census.h"
 #include "graphics/nvn_internal.h"
 #include "system/bindings.h"
+#include "system/kernel.h"
 
 namespace ttyd {
 
@@ -61,10 +66,50 @@ u64 sdk_base() {
     guest_stop(c, StopReason::UnimplementedBinding, service_entry_address(index), 0, text);
 }
 
+// ---- the call census (nvn_census.h): the performance capture's window, per present and per guest thread ----
+
+constexpr u32 kCensusThreads = 32;
+struct CensusThread {
+    std::atomic<u64> guest_id{0};
+    std::atomic<u32> calls[kNvnFunctionCount];  // one thread's: a plain read and store (counted only while a window records)
+};
+CensusThread g_census_threads[kCensusThreads];
+std::atomic<u32> g_census_threads_used{0};
+thread_local u32 t_census_slot = ~0u;
+
+struct Census {
+    std::mutex lock;
+    bool have = false;
+    u64 first_present = 0;
+    u32 frames_wanted = 0;
+    std::vector<u32> deltas;      // [frame * kNvnFunctionCount + entry]: the calls since the present before
+    std::vector<u32> pass;        // each frame's pass index
+    std::vector<u64> previous;    // the table's counters at the last present
+    u32 threads = 0;
+    std::vector<u32> thread_base;   // [thread * kNvnFunctionCount + entry] at the window's start
+    std::vector<u32> thread_calls;  // the window's calls by thread
+    std::vector<std::string> thread_names;
+    std::vector<u64> thread_ids;
+} g_census;
+
+// Counts a call of entry `index` for the calling thread (the first time a thread calls while a window records it takes the next slot: a guest thread's id names it).
+[[gnu::noinline]] void census_note(u32 index) {
+    u32 slot = t_census_slot;
+    if (slot == ~0u) {
+        slot = std::min(g_census_threads_used.fetch_add(1), kCensusThreads - 1);  // (the last slot is shared if there are more threads than slots: its counts may lose a call or two)
+        const KThread* thread = current_thread();
+        g_census_threads[slot].guest_id.store(thread ? thread->id : 0, std::memory_order_relaxed);
+        t_census_slot = slot;
+    }
+    std::atomic<u32>& count = g_census_threads[slot].calls[index];
+    count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
 template <size_t I>
 void entry(Context& c) {
     Slot& slot = g_slots[I];
     slot.calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_perf_zones_on.load(std::memory_order_relaxed)) census_note(static_cast<u32>(I));
     if (slot.native) {
         FpScope fp(c, FpDomain::Host);
         return slot.native(c);
@@ -226,6 +271,113 @@ void nvn_table_report(JsonWriter& json) {
 }
 
 u64 nvn_function_calls(u32 index) { return g_slots[index].calls.load(std::memory_order_relaxed); }
+
+// ---- the call census (nvn_census.h) ----
+
+void nvn_census_begin(u64 first_present, u32 frames) {
+    std::lock_guard lock(g_census.lock);
+    g_census.have = true;
+    g_census.first_present = first_present;
+    g_census.frames_wanted = frames;
+    g_census.deltas.clear();
+    g_census.deltas.reserve(static_cast<size_t>(frames) * kNvnFunctionCount);
+    g_census.pass.clear();
+    g_census.pass.reserve(frames);
+    g_census.previous.assign(kNvnFunctionCount, 0);
+    for (u32 i = 0; i < kNvnFunctionCount; ++i) g_census.previous[i] = g_slots[i].calls.load(std::memory_order_relaxed);
+    g_census.threads = std::min(g_census_threads_used.load(), kCensusThreads);
+    g_census.thread_base.assign(static_cast<size_t>(kCensusThreads) * kNvnFunctionCount, 0);
+    for (u32 t = 0; t < g_census.threads; ++t)
+        for (u32 i = 0; i < kNvnFunctionCount; ++i) g_census.thread_base[static_cast<size_t>(t) * kNvnFunctionCount + i] = g_census_threads[t].calls[i].load(std::memory_order_relaxed);
+    g_census.thread_calls.clear();
+    g_census.thread_names.clear();
+    g_census.thread_ids.clear();
+}
+
+void nvn_census_present(u64, u32 pass_index) {
+    std::lock_guard lock(g_census.lock);
+    if (!g_census.have || g_census.pass.size() >= g_census.frames_wanted) return;
+    const size_t at = g_census.deltas.size();
+    g_census.deltas.resize(at + kNvnFunctionCount);
+    for (u32 i = 0; i < kNvnFunctionCount; ++i) {
+        const u64 now = g_slots[i].calls.load(std::memory_order_relaxed);
+        g_census.deltas[at + i] = static_cast<u32>(now - g_census.previous[i]);
+        g_census.previous[i] = now;
+    }
+    g_census.pass.push_back(pass_index);
+}
+
+void nvn_census_end() {
+    std::lock_guard lock(g_census.lock);
+    if (!g_census.have) return;
+    const u32 threads = std::min(g_census_threads_used.load(), kCensusThreads);  // threads that called for the first time during the window have a base of 0
+    g_census.threads = threads;
+    g_census.thread_calls.assign(static_cast<size_t>(threads) * kNvnFunctionCount, 0);
+    g_census.thread_names.assign(threads, {});
+    g_census.thread_ids.assign(threads, 0);
+    for (u32 t = 0; t < threads; ++t) {
+        const size_t row = static_cast<size_t>(t) * kNvnFunctionCount;
+        for (u32 i = 0; i < kNvnFunctionCount; ++i) {
+            const u32 base = row + i < g_census.thread_base.size() ? g_census.thread_base[row + i] : 0;
+            g_census.thread_calls[row + i] = g_census_threads[t].calls[i].load(std::memory_order_relaxed) - base;
+        }
+        const u64 id = g_census_threads[t].guest_id.load(std::memory_order_relaxed);
+        g_census.thread_ids[t] = id;
+        const std::string name = id ? perf_guest_thread_name(id) : std::string();
+        g_census.thread_names[t] = id ? std::format("guest {} {}", id, name.empty() ? std::string("(unnamed)") : "\"" + name + "\"") : std::string("host thread");
+    }
+}
+
+bool nvn_census_report(JsonWriter& json) {
+    std::lock_guard lock(g_census.lock);
+    if (!g_census.have) return false;
+    const size_t frames = g_census.pass.size();
+    if (frames == 0 || g_census.thread_calls.empty()) return false;
+    size_t updates = 0;
+    for (const u32 pass : g_census.pass) updates += pass == 0;
+    json.key("call_census").begin_object();
+    json.field("what", "calls of each NVN entry point the game made, per present, over the performance capture's window (the calls between one present and the next); by_thread is the window's total by calling thread");
+    json.field("first_present", g_census.first_present).field("presents", static_cast<u64>(frames)).field("update_passes", static_cast<u64>(updates)).field("render_only_passes", static_cast<u64>(frames - updates));
+    json.key("threads").begin_array();
+    for (u32 t = 0; t < g_census.threads; ++t) json.begin_object().field("index", t).field("guest_thread_id", g_census.thread_ids[t]).field("name", g_census.thread_names[t]).end_object();
+    json.end_array();
+    auto median_of = [](std::vector<u32>& v) -> u32 {
+        if (v.empty()) return 0;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    u64 command_buffer_total = 0;
+    json.key("entries").begin_array();
+    std::vector<u32> all, update, render_only;
+    for (u32 i = 0; i < kNvnFunctionCount; ++i) {
+        all.clear();
+        update.clear();
+        render_only.clear();
+        u64 total = 0;
+        u32 largest = 0, with_calls = 0;
+        for (size_t f = 0; f < frames; ++f) {
+            const u32 n = g_census.deltas[f * kNvnFunctionCount + i];
+            all.push_back(n);
+            (g_census.pass[f] == 0 ? update : render_only).push_back(n);
+            total += n;
+            largest = std::max(largest, n);
+            with_calls += n != 0;
+        }
+        if (total == 0) continue;
+        if (std::string_view(kNvnFunctionNames[i].name).starts_with("CommandBuffer")) command_buffer_total += total;
+        json.begin_object().field("name", std::string("nvn") + kNvnFunctionNames[i].name).field("total", total).field("per_present_mean", static_cast<double>(total) / static_cast<double>(frames));
+        json.field("per_present_median", median_of(all)).field("per_present_max", largest).field("presents_with_calls", with_calls);
+        json.field("median_update_pass", median_of(update)).field("median_render_only_pass", median_of(render_only));
+        json.key("by_thread").begin_array();
+        for (u32 t = 0; t < g_census.threads; ++t)
+            if (const u32 n = g_census.thread_calls[static_cast<size_t>(t) * kNvnFunctionCount + i]) json.begin_array().value(t).value(n).end_array();
+        json.end_array().end_object();
+    }
+    json.end_array();
+    json.field("command_buffer_calls_total", command_buffer_total).field("command_buffer_calls_per_present_mean", static_cast<double>(command_buffer_total) / static_cast<double>(frames));
+    json.end_object();
+    return true;
+}
 
 }  // namespace ttyd
 
