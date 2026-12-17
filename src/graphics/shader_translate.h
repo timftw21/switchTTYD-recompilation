@@ -197,6 +197,9 @@ struct ParticleShaderInputs {
     u32 velocity = 32;                    // xyz velocity, w birth tick. 32 means absent.
 };
 inline constexpr u32 kParticleTimeWord = 8, kParticleStepWord = 10;
+// The emitter's static block (the archive's sysEmitterStaticUniformBlock: the emitter's name and settings, in the effect resource) is bank 9 of every particle program in the game's
+// archives (in the captures, Turf_* of win.ptcl and WindBreath and Spiral_Smoke of NPC.ptcl). Its address names the emitter while the effect is loaded (vk_interp_particle_rewind).
+inline constexpr u32 kParticleStaticBank = 9;
 inline constexpr u32 kParticlePositionRewindPush = 13, kParticleClockRewindPush = 14;
 // Words 16–21 are reserved for tessellation. The history address occupies two words.
 inline constexpr u32 kParticleWeightPush = 15, kParticleHistoryPush = 22, kParticleCountPush = 24;

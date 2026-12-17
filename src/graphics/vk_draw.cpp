@@ -543,7 +543,7 @@ SlotData& slot_data(VkQueueData& q) {
         vk_check(vkCreateDescriptorPool(v.device, &info, nullptr, &s.pool), "vkCreateDescriptorPool (banks)");
         VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         buffer_info.size = kRingBytes;
-        buffer_info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        buffer_info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;  // (vertex: the blended vertex streams of the frame-rate enhancement, vk_interp_stream)
         VmaAllocationCreateInfo allocation{};
         allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
@@ -1941,17 +1941,19 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                     producer.clip_center_y = (2.f * (d.scissor[0][1] - d.viewport[0][1]) + d.scissor[0][3]) / d.viewport[0][3] - 1.f;
                 }
                 const u32* source = anchor ? anchor_words : reinterpret_cast<const u32*>(range.pool->pool->memory + range.offset);
-                if (animation && bank == row.particle.bank && range_size >= (kParticleStepWord + 1) * sizeof(u32)) {
+                const bool particle_block = animation && bank == row.particle.bank;
+                if (particle_block && range_size >= (kParticleStepWord + 1) * sizeof(u32)) {
                     const auto& attr = d.attrib[row.particle.position];
                     const auto& positions = d.vertex_buffer[attr.stream];
-                    if (attr.format && d.stream[attr.stream].divisor == 1 && positions.bound) {
-                        if (const NvnPool* pool = nvn_pool_at_gpu(positions.address)) {
-                            InterpHash stream;
-                            stream.add(pool->id);
-                            stream.add(positions.address + attr.offset);
-                            animation->particle = vk_interp_particle_rewind(stream.value, source[kParticleTimeWord], source[kParticleStepWord]);
-                            if (vertex) particle_history(q, d, *vertex, row.particle, stream.value, animation->particle);
-                        }
+                    const BufferRange& resource = binding.uniform[kParticleStaticBank - 3];
+                    if (attr.format && d.stream[attr.stream].divisor == 1 && positions.bound && resource.bound) {
+                        // The emitter is named by its program and its static block, which the effect's resource holds while it is loaded (the particle streams and the dynamic
+                        // block are carved from a scratch buffer sized by the live particle counts, so their addresses move whenever an earlier emitter's count changes).
+                        InterpHash emitter;
+                        emitter.add(reinterpret_cast<u64>(&row));
+                        emitter.add(resource.address);
+                        animation->particle = vk_interp_particle_rewind(emitter.value, source[kParticleTimeWord], source[kParticleStepWord]);
+                        if (vertex) particle_history(q, d, *vertex, row.particle, animation->particle.key, animation->particle);
                     }
                 }
                 constexpr u32 vat_slots = (1u << kVatPositionSlot) | (1u << kVatRotationSlot);
@@ -1959,8 +1961,12 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                     !((masks.unsigned_mask | masks.signed_mask) & vat_slots)) {
                     *animation = vk_interp_vertex_animation(source[kVatCountWord], source[kVatFrameWord]);
                 }
-                const InterpBank blend = vk_interp_bank(nvn_stage, bank, plan.interp[k], address, source, range_size, interp_ring, producer);
-                if (blend.blended) info = {ring, blend.offset, range_size};
+                // A particle program reads the emitter's clock through the rewind (shader_translate.cpp: the clock word less kParticleClockRewindPush), so its dynamic block is bound as the
+                // game wrote it: blended too, the clock would be rewound twice.
+                if (!particle_block) {
+                    const InterpBank blend = vk_interp_bank(nvn_stage, bank, plan.interp[k], address, source, range_size, interp_ring, producer);
+                    if (blend.blended) info = {ring, blend.offset, range_size};
+                }
             }
             if (anchor && info.buffer != ring && !copy_palette_anchor(*anchor, anchor_words, slot, g.min_uniform_alignment, info)) address = u.address;
             if (palette_owner && palette_address) *palette_address = address;
@@ -2087,8 +2093,9 @@ inline void replay_notes(const DynamicShadow::NoteLog& log) {
 }
 
 // The vertex streams of the draw: each one's buffer and range, bound when the command buffer does not hold it already. The streams are the ones the last pass of the vertex input listed
-// (a draw that skips it has the same vertex input).
-void emit_vertex_buffers(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow, CallTally& tally, DrawState& d) {
+// (a draw that skips it has the same vertex input). `blend_streams` (the frame-rate enhancement interpolates, and the program is not a particle program, whose positions the rewind moves):
+// a stream in CPU-visible memory of kInterpStreamBytes or less is bound as vk_interp_stream blends it between the game's steps (an effect's ribbon the CPU builds anew each step).
+void emit_vertex_buffers(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow, CallTally& tally, DrawState& d, bool blend_streams) {
     for (u32 b = 0; b < shadow.vb_count; ++b) {
         const u32 s = shadow.vb_list[b];
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -2102,6 +2109,15 @@ void emit_vertex_buffers(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shad
             buffer = range.buffer;
             offset = range.offset;
             size = d.vertex_buffer[s].size;
+            if (blend_streams && size <= kInterpStreamBytes && size % 4 == 0 && range.pool->host_visible && range.pool->pool && !range.pool->pool->virtual_pool) {
+                SlotData& slot = slot_data(q);
+                InterpRing ring{slot.ring_mapped, &slot.ring_used, kRingBytes - 5 * kBankBytes, globals().min_uniform_alignment, slot.ring_allocation, &slot, slot.generation};
+                const InterpBank blend = vk_interp_stream(s, d.vertex_buffer[s].address, reinterpret_cast<const u32*>(range.pool->pool->memory + range.offset), size, ring);
+                if (blend.blended) {
+                    buffer = slot.ring;
+                    offset = blend.offset;
+                }
+            }
         }
         set_if_changed(tally, shadow.vertex_buffer[s], VertexBufferKey{buffer, offset, size}, [&] { vkCmdBindVertexBuffers2(cb, s, 1, &buffer, &offset, &size, nullptr); });
     }
@@ -2307,7 +2323,7 @@ void emit_vertex_input(VkCommandBuffer cb, DynamicShadow& shadow, CallTally& tal
     for (u32 b = 0; b < e.binding_count; ++b) shadow.vb_list[b] = e.binding_keys[b].binding;
 }
 
-void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow, CallTally& tally, DrawState& d, const DrawInfo& draw, const VertexInputEntry& vin) {
+void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow, CallTally& tally, DrawState& d, const DrawInfo& draw, const VertexInputEntry& vin, bool blend_streams) {
     (void)c;
     RecordState& r = *q.record;
     // The fast paths: the inputs of each part are what the last full pass of the part saw (the render block, vk_state.h, with the primitive, the targets and the device's two mode words; the
@@ -2353,7 +2369,8 @@ void emit_state(Context& c, VkQueueData& q, VkCommandBuffer cb, DynamicShadow& s
         if (input_same && tally.made != made_at_start) vk_stop("recording check", "emit_state would have made a vertex input call for a draw its fast path takes as unchanged");
         shadow.sig_input = vin.serial;
         shadow.input_valid = !vin.notes.overflow;
-    }    emit_vertex_buffers(q, cb, shadow, tally, d);
+    }
+    emit_vertex_buffers(q, cb, shadow, tally, d, blend_streams);
 }
 }  // namespace
 
@@ -3266,7 +3283,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         if (!bound) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
     }
     push_parameters(cb, q, shadow, d, draw.base_vertex, draw.base_instance, true, q.record->pass_scale, 0, animation);
-    emit_state(c, q, cb, shadow, tally, d, draw, vin);
+    emit_state(c, q, cb, shadow, tally, d, draw, vin, interpolating && !vertex.particle.bank);
     if (tess_eval) {
         set_if_changed(tally, shadow.patch_control_points, d.patch_size, [&] { vkCmdSetPatchControlPointsEXT(cb, d.patch_size); });
         if (vk().tess_domain_origin)

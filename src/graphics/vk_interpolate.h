@@ -8,9 +8,12 @@
 // also says when each pass is planned to flip; the fraction of the way is (t[pass] - t[change] + d) / T for display times t, display period d and step period T). The shown words go into the command buffer's
 // ring and the draw binds that range; a buffer that shows the game's content as it is keeps the zero-copy binding of its pool. Nothing in the game's memory is touched.
 //
-// A draw is recognised across passes by its key (queue, targets and their subresources, programs, vertex layout, index buffer, counts and resolved texture views).
-// Draws with the same key can share a bank's history when there is a single source of data per pass. When several sources appear for a bank, the series uses the game's
-// data for that bank. Shared banks in those draws retain their histories. Only the recording thread calls this (the submit lock holds it), and only while frame_rate_interpolating().
+// A draw is recognised across passes by its key (queue, targets and their subresources, programs, vertex layout, index buffer, counts and resolved texture views). A key is often
+// drawn several times in a pass with different data (the cells of a menu list, the emitters of an effect, identical props): each of its draws has a history of its own, an
+// instance, found by the order the draws come in and checked against their words (a render-only pass repeats its update pass exactly; at a step a sort or an added or removed draw
+// moves the others, and a nearby instance whose words moved much less takes the draw). A buffer that several draws bind is shown as the first made it. The CPU-visible vertex
+// streams a draw reads (16 KiB or less: an effect's ribbon, the instance data of an emitter) are blended the same way, vertices the game rewrites in a render-only pass excepted.
+// Only the recording thread calls this (the submit lock holds it), and only while frame_rate_interpolating().
 
 #include <span>
 #include <vector>
@@ -47,6 +50,7 @@ struct ParticleRewind {
     float previous_weight = 0;
     u64 previous_address = 0;
     u32 previous_count = 0;
+    u64 key = 0;  // the emitter's history (its identity and its place among the pass's draws of that emitter): the particle streams kept for the next step go by it
 };
 struct VertexAnimationBlend {
     float previous_phase = 0;
@@ -54,7 +58,10 @@ struct VertexAnimationBlend {
     ParticleRewind particle;
 };
 VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits);
-ParticleRewind vk_interp_particle_rewind(u64 stream_key, u32 clock_bits, u32 step_bits);
+// A particle draw's rewind: `emitter_key` names the emitter for as long as its effect is loaded (the program and the address of its static uniform block, which the effect's resource
+// holds; the streams and the dynamic block are allocated anew each step and name nothing), and the draws of one emitter in a pass are told apart by their order. The clock and its step
+// are the dynamic block's words (kParticleTimeWord, kParticleStepWord); the rewind needs the emitter's clock at the step before to have advanced by exactly the step before's length.
+ParticleRewind vk_interp_particle_rewind(u64 emitter_key, u32 clock_bits, u32 step_bits);
 
 // The command buffer's ring the blended copies go into (SlotData's): `used` advances; `generation` changes whenever the slot is opened again.
 struct InterpRing {
@@ -97,6 +104,11 @@ struct InterpProducer {
     float clip_center_y = 0, clip_height = 0;  // vertical scissor in clip space, when narrower than the viewport
 };
 InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, InterpProducer producer);
+// A CPU-visible vertex stream (`stream`: its binding) of the draw begun last: `gpu_address` where it is, `host` its guest memory, `bytes` what the draw binds (at most
+// kInterpStreamBytes). A blended copy goes into the ring as for vk_interp_bank (the ring's buffer is also a vertex buffer). A stream at the address its instance had in the last pass,
+// with no motion left, is not compared: the streams the game builds each step are allocated anew (a stream it rewrites in place between steps is shown as it is).
+inline constexpr u64 kInterpStreamBytes = 16u << 10;
+InterpBank vk_interp_stream(u32 stream, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring);
 // What the draw begun last binds for a bank instead of the guest's memory (the words in the ring), or null: for --trace-commands.
 const u32* vk_interp_shown(u32 nvn_stage, u32 bank);
 // The display slot the layer timed the pass being recorded by (for --trace-commands).
