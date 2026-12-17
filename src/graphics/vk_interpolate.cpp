@@ -12,6 +12,7 @@
 #include <format>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -112,7 +113,6 @@ struct Entry {
     u64 source_pass = ~u64{0}, source_address = 0, source_bytes = 0;
     const Entry* source = nullptr;  // the entry supplying this pass's data, possibly shared with another draw
     bool ambiguous = false;        // several sources have appeared for this draw and bank in one pass
-    bool per_pass = false;         // a vertex stream the game rewrote in a render-only pass: made for each pass already, shown as it is (vk_interp_stream)
     CameraLayout camera_layout = CameraLayout::ViewPair;  // the independent fields this camera history tracks
     std::shared_ptr<Entry> camera;  // the camera history this logical graphics consumer saw
     u32 words = 0;
@@ -203,57 +203,6 @@ struct HistoryTable {
         }
         rehash_slots.clear();
         return dropped;
-    }
-};
-
-// The instances of one bank of one draw key (vk_interp_bank: the key, the stage and the bank; vk_interp_stream: the key and the stream). A key is often drawn several times in a
-// pass with different data: the cells of a menu list, the emitters of an effect, identical props. Each draw of it has a history of its own, an instance, found by the order the draws
-// come in, checked against their data (claim_instance). `order_prev` holds the instances in the order the last pass that drew the key took them, `order_cur` this pass's.
-struct InstanceGroup {
-    u64 pass = ~u64{0};
-    u32 next_id = 0;
-    u32 expected = 0;  // the place in order_prev the next draw of this pass is expected at
-    std::vector<u32> order_prev, order_cur;
-};
-struct GroupTable {
-    struct Slot {
-        u64 key = 0;
-        InstanceGroup group;
-    };
-    std::vector<Slot> slots = std::vector<Slot>(1u << 12);
-    std::vector<Slot> rehash_slots;
-    size_t count = 0;
-    InstanceGroup& get(u64 key) {
-        key = HistoryTable::fix(key);
-        for (size_t at = table_hash(key, 3) & (slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
-            Slot& slot = slots[at];
-            if (slot.key == key) return slot.group;
-            if (slot.key == 0) {
-                if ((count + 1) * 2 > slots.size()) {
-                    rebuild(slots.size() * 2, [](const InstanceGroup&) { return true; });
-                    return get(key);
-                }
-                slot.key = key;
-                ++count;
-                return slot.group;
-            }
-        }
-    }
-    template <class Keep>
-    void rebuild(size_t size, Keep&& keep) {
-        rehash_slots.resize(size);
-        rehash_slots.swap(slots);
-        count = 0;
-        for (Slot& s : rehash_slots) {
-            if (!s.key || !keep(s.group)) continue;
-            for (size_t at = table_hash(s.key, 3) & (size - 1);; at = (at + 1) & (size - 1))
-                if (!slots[at].key) {
-                    slots[at] = std::move(s);
-                    ++count;
-                    break;
-                }
-        }
-        rehash_slots.clear();
     }
 };
 
@@ -371,8 +320,7 @@ struct Counters {
     u64 recovered_camera_sources = 0, recovered_moving_cameras = 0;
     u64 rejected_camera_histories = 0, fresh_camera_histories_after_rejection = 0, ambiguous_native_camera_links = 0;
     u64 movie_clock_passes = 0, clock_basis_changes = 0;
-    u64 instances_same_words = 0, instances_in_order = 0, instances_realigned = 0, instances_new = 0;  // claim_instance: how each draw of a key found its history
-    u64 streams_seen = 0, streams_blended = 0, streams_rewritten_per_pass = 0, streams_unchanged_address = 0;  // vk_interp_stream
+    u64 streams_seen = 0, streams_blended = 0;
     u64 particle_emitters_matched = 0, particle_emitters_unmatched = 0;                                // vk_interp_particle_rewind
     u64 words_blended = 0, words_changed = 0, pointer_words = 0, snaps = 0, snaps_large = 0, snaps_wrap = 0, gap_resets = 0, evictions = 0, bytes_written = 0, entries_peak = 0;
     u64 ticks_draw_begin = 0, ticks_buffers = 0;
@@ -402,6 +350,22 @@ struct CameraRingSource {
     size_t cameras_checked = 0;
     bool matched = false, lagged = false, conflicted = false, lens_changed = false;
 };
+
+// A clipped list can reassign every visible model to a neighbouring row in
+// one update. Keep the previous layout in canvas space, independently of
+// which shape slot supplied the icon, text or background at each position.
+struct CanvasCell {
+    u64 view, mesh;
+    float x, y, clip_height, clip_center;
+    float dx = 0, dy = 0, pitch = 0;
+};
+
+struct Emitter {
+    u64 resource, address, pass;
+    float clock, duration, elapsed;
+    ParticleRewind sample;
+};
+
 struct State {
     double step_span = 1.0, sample_lead = 1.0;
     bool reset_clock = false;
@@ -421,7 +385,6 @@ struct State {
     CacheTable cache;
     Memo memo[kStageCount][kBankCount];
     DrawTable draws;
-    GroupTable groups;
     // the draw begun last
     u64 draw_key = 0, geometry_key = 0;
     float planar_snap = kSnapThreshold;
@@ -431,6 +394,9 @@ struct State {
     std::vector<CameraSource> graphics_cameras;
     std::vector<CameraSource> previous_cameras;
     std::vector<CameraRingSource> camera_ring;
+    std::vector<CanvasCell> cells, previous_cells;
+    std::vector<Emitter> emitters, previous_emitters;
+    u64 next_emitter = 0;
     std::vector<std::array<u32, 12>> stencil_views;
     std::vector<u8> blendable;                 // scratch: per word of the buffer being processed, whether its change may be blended
     std::vector<std::pair<u64, u64>> pools;    // the live memory pools' GPU address ranges [base, end), sorted: a word pair that is an address into one is a pointer
@@ -486,10 +452,6 @@ void evict(State& s) {
         const double ago = time_since(s, draw.pass);
         return !(ago < 0.0 || ago > limit);
     });
-    s.groups.rebuild(s.groups.slots.size(), [&](const InstanceGroup& group) {
-        const double ago = time_since(s, group.pass);
-        return !(ago < 0.0 || ago > limit);
-    });
 }
 
 void begin_pass(State& s, u64 pass, u64 movie_epoch) {
@@ -526,7 +488,19 @@ void begin_pass(State& s, u64 pass, u64 movie_epoch) {
         s.times[pass % kTimeRing] = {pass, s.sample_time, frame_rate_pass_anchor()};
     }
     s.pass_index = frame_rate_pass_index();
-    s.step = frame_rate_step_number();
+    const u64 step = frame_rate_step_number();
+    if (step != s.step || basis_changed) {
+        s.previous_cells.swap(s.cells);
+        s.cells.clear();
+        s.previous_emitters.swap(s.emitters);
+        s.emitters.clear();
+        if (basis_changed || step != s.step + 1) {
+            s.previous_cells.clear();
+            s.previous_emitters.clear();
+        }
+        std::ranges::sort(s.previous_cells, {}, &CanvasCell::y);
+    }
+    s.step = step;
     s.fraction = static_cast<float>(frame_rate_step_fraction_at(s.sample_time, movie_epoch != 0));
     ++s.counters.passes;
     s.cache.new_pass();
@@ -554,11 +528,10 @@ bool is_pointer(const State& s, u32 low, u32 high) {
 }
 
 // What a word's change is: 0 a motion (blended), 1 a large step, 2 a wrap-around in the unit range (jumps: the buffer snaps), 3 not a number. `previous_step` is the signed step the word
-// made at its last change (0: none). `snap` is the draw's jump threshold: kSnapThreshold, or more in an orthographic canvas whose units are pixels (State::planar_snap: a menu that scrolls
-// 40 pixels in a step moves, it does not jump).
-inline u32 change_kind(float a, float b, float previous_step, float snap) {
+// made at its last change (0: none).
+inline u32 change_kind(float a, float b, float previous_step) {
     const float step = b - a, length = std::fabs(step);
-    const bool large = length > snap, wrap = !large && length > kWrapStep && std::fabs(a) <= 1.0f && std::fabs(b) <= 1.0f;
+    const bool large = length > kSnapThreshold, wrap = !large && length > kWrapStep && std::fabs(a) <= 1.0f && std::fabs(b) <= 1.0f;
     if (!large && !wrap) return 0;
     // a step that continues the word's own motion (the same way, not much longer than the one before) is a motion, however long
     if (previous_step != 0.0f && (previous_step > 0.0f) == (step > 0.0f) && length <= kTrendRatio * std::fabs(previous_step)) return 0;
@@ -612,7 +585,7 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, std::span<cons
             if (w + 1 < n && (is_pointer(s, a, cur[w + 1]) || is_pointer(s, b, now[w + 1]))) {
                 ++c.pointer_words;
             } else {
-                kind = change_kind(as_float(a), as_float(b), step[w], s.planar_snap);
+                kind = change_kind(as_float(a), as_float(b), step[w]);
                 step[w] = as_float(b) - as_float(a);
             }
         }
@@ -708,123 +681,6 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, std::span<cons
     }
     c.words_blended += blended;
     return blended != 0;
-}
-
-// ---- the instances of a draw key (InstanceGroup) ----------------------------------------------------------------------------------------
-
-constexpr u64 kInstanceSalt = 0x696e7374616e6365ull;  // an instance's history key: mix(group key, salt + instance id)
-constexpr u32 kInstanceWindow = 8;                     // how far past the expected place a draw looks for its instance (a row of a menu grid that scrolled out of view: 7 cells)
-constexpr float kMuchCloser = 0.25f;                   // a draw takes an instance other than the expected one when its words moved at most this part as far
-
-// How far the game's words `now` are from what an instance's history holds, by the rules of process: `exact` (the same words), `jump` (a word jumped: the instance would snap), the
-// words that changed into or out of something that is not a number (`discrete`), and the largest step of a word that is a number (`motion`). Words that change wildly at every step (the
-// unused words of a buffer) are not counted.
-struct InstanceMatch {
-    bool exact = false, jump = false;
-    u32 discrete = 0;
-    float motion = 0;
-    u32 rank() const { return exact ? 0 : jump ? 3 : discrete ? 2 : 1; }
-};
-InstanceMatch compare_instance(const State& s, Entry& e, const u32* now, u32 n, std::span<const u32> words, bool all_words) {
-    InstanceMatch m;
-    if (e.words != n || e.data.empty()) {
-        m.jump = true;
-        return m;
-    }
-    const u32* cur = e.cur();
-    if (std::memcmp(cur, now, size_t{n} * 4) == 0) {
-        m.exact = true;
-        return m;
-    }
-    const u32 nread = all_words ? n : static_cast<u32>(words.size());
-    for (u32 i = 0; i < nread; ++i) {
-        const u32 w = all_words ? i : words[i] & 0x3fffu;
-        const u32 a = cur[w], b = now[w];
-        if (a == b || e.wild[w] >= 2) continue;
-        if (plausible(a) && plausible(b) && !(w + 1 < n && (is_pointer(s, a, cur[w + 1]) || is_pointer(s, b, now[w + 1])))) {
-            if (change_kind(as_float(a), as_float(b), e.step[w], s.planar_snap)) m.jump = true;
-            else m.motion = std::max(m.motion, std::fabs(as_float(b) - as_float(a)));
-        } else {
-            ++m.discrete;
-        }
-    }
-    return m;
-}
-
-// Whether `a` is a better instance for the draw than `b`. `b_expected`: `b` is the instance at the expected place, which keeps the draw unless `a` moved much less (a sort that swapped
-// two draws, a draw added or removed before this one).
-bool better_instance(const InstanceMatch& a, const InstanceMatch& b, bool b_expected) {
-    if (a.rank() != b.rank()) return a.rank() < b.rank();
-    if (a.rank() != 1 && a.rank() != 2) return false;
-    if (a.discrete != b.discrete) return a.discrete < b.discrete;
-    return b_expected ? a.motion < kMuchCloser * b.motion : a.motion < b.motion;
-}
-
-// The instances of `group_key`, their order of the last pass in order_prev (the first draw of the key in a pass moves this pass's order there).
-InstanceGroup& instance_group(State& s, u64 group_key) {
-    InstanceGroup& g = s.groups.get(group_key);
-    if (g.pass != s.pass) {
-        if (g.pass != ~u64{0}) g.order_prev.swap(g.order_cur);
-        g.order_cur.clear();
-        g.pass = s.pass;
-        g.expected = 0;
-    }
-    return g;
-}
-inline Entry& instance_entry(State& s, u64 group_key, u32 id) { return s.history.get(mix(group_key, kInstanceSalt + id)); }
-// Takes the instance at the expected place for this draw, as claim_instance would when its words are the same.
-Entry& take_expected(State& s, u64 group_key, InstanceGroup& g) {
-    const u32 id = g.order_prev[g.expected++];
-    g.order_cur.push_back(id);
-    ++s.counters.instances_same_words;
-    Entry& entry = instance_entry(s, group_key, id);
-    entry.source_pass = s.pass;
-    return entry;
-}
-
-// The history of this draw's buffer (`now`, n words, read at `words` or all of them) among the instances of `group_key`. A render-only pass repeats its update pass's draws, so the
-// instance at the expected place holds the same words; at a game step the draws mostly come in the same order, and when they do not (a sort, a draw added or removed) a nearby instance
-// whose words moved much less takes the draw and the expected place follows it. A draw for which no instance is left starts a new one. The instance is claimed for this pass.
-Entry& claim_instance(State& s, u64 group_key, const u32* now, u32 n, std::span<const u32> words, bool all_words) {
-    Counters& c = s.counters;
-    InstanceGroup& g = instance_group(s, group_key);
-    const auto entry_of = [&](u32 id) -> Entry& { return instance_entry(s, group_key, id); };
-    const auto free_at = [&](u32 place) { return place < g.order_prev.size() && entry_of(g.order_prev[place]).source_pass != s.pass; };
-    const u32 expected = g.expected;
-    s64 chosen = -1;
-    InstanceMatch chosen_match;
-    if (free_at(expected)) {
-        chosen = expected;
-        chosen_match = compare_instance(s, entry_of(g.order_prev[expected]), now, n, words, all_words);
-    }
-    if (!chosen_match.exact && !g.order_prev.empty()) {
-        const u32 first = expected >= 2 ? expected - 2 : 0;
-        const u32 last = std::min<u32>(expected + kInstanceWindow, static_cast<u32>(g.order_prev.size()) - 1);
-        for (u32 place = first; place <= last; ++place) {
-            if (place == expected || !free_at(place)) continue;
-            const InstanceMatch m = compare_instance(s, entry_of(g.order_prev[place]), now, n, words, all_words);
-            if (chosen < 0 || better_instance(m, chosen_match, chosen == static_cast<s64>(expected))) {
-                chosen = place;
-                chosen_match = m;
-            }
-        }
-    }
-    u32 id;
-    if (chosen >= 0) {
-        id = g.order_prev[static_cast<size_t>(chosen)];
-        g.expected = static_cast<u32>(chosen) + 1;
-        if (chosen_match.exact) ++c.instances_same_words;
-        else if (chosen == static_cast<s64>(expected)) ++c.instances_in_order;
-        else ++c.instances_realigned;
-    } else {
-        id = g.next_id++;
-        ++g.expected;
-        ++c.instances_new;
-    }
-    g.order_cur.push_back(id);
-    Entry& entry = entry_of(id);
-    entry.source_pass = s.pass;
-    return entry;
 }
 
 // The camera block begins with a pair of affine 3x4 matrices. Check that they are
@@ -1392,6 +1248,79 @@ void sample_records(State& s, u64 key, const u32* raw, u32 count, u32 stride, co
     }
 }
 
+// The positions in a clipped column are visited in ascending y. A selected
+// row can replace a regular background, leaving a hole in that sequence.
+struct Column {
+    const CanvasCell* low = nullptr;
+    const CanvasCell* high = nullptr;
+    u32 count = 0;
+    float spacing = 0;
+
+    void add(const CanvasCell& c) {
+        if (!low) low = &c;
+        if (high && (!spacing || c.y - high->y < spacing)) spacing = c.y - high->y;
+        high = &c;
+        ++count;
+    }
+};
+
+void match_canvas_cell(const State& s, CanvasCell& cell) {
+    const auto same_column = [&](const CanvasCell& c) {
+        return c.view == cell.view && c.clip_height == cell.clip_height &&
+               c.clip_center == cell.clip_center && std::abs(c.x - cell.x) < 1.f;
+    };
+    // Other layers can have a different origin, mesh or owner. Reuse
+    // the column's motion only if it maps back to a previous row.
+    const auto motion = std::ranges::find_if(s.cells, [&](const CanvasCell& c) { return c.pitch && same_column(c); });
+    Column all, mesh;
+    for (const auto& c : s.previous_cells) {
+        if (!same_column(c)) continue;
+        if (motion != s.cells.end() && std::abs(std::remainder(cell.y - c.y - motion->dy, motion->pitch)) < 0.01f) {
+            cell.dx = motion->dx;
+            cell.dy = motion->dy;
+            cell.pitch = motion->pitch;
+            return;
+        }
+        all.add(c);
+        if (c.mesh == cell.mesh) mesh.add(c);
+    }
+    // Repeated backgrounds can be recognised by their mesh. A label's
+    // mesh contains its own glyphs, so verify the column by position alone.
+    const Column& rows = mesh.count >= 3 ? mesh : all;
+    if (rows.count < 3 || rows.spacing < 1.f || rows.spacing > cell.clip_height) return;
+    const auto& low = *rows.low;
+    const auto& high = *rows.high;
+    const float intervals = std::round((high.y - low.y) / rows.spacing);
+    const float pitch = (high.y - low.y) / intervals;
+    if (cell.y < all.low->y - 1.5f * pitch || cell.y > all.high->y + 1.5f * pitch) return;
+    for (const auto& c : s.previous_cells) {
+        if (!same_column(c) || (mesh.count >= 3 && c.mesh != cell.mesh)) continue;
+        if (std::abs(std::remainder(c.y - low.y, pitch)) > 0.01f) return;
+    }
+    const float row = std::round((cell.y - low.y) / pitch);
+    cell.dx = cell.x - (low.x + row * (high.x - low.x) / intervals);
+    cell.dy = cell.y - (low.y + row * pitch);
+    cell.pitch = pitch;
+}
+
+void sample_canvas_cell(State& s, const InterpProducer& producer, const u32* raw, u32* out) {
+    const float x = as_float(raw[3]), y = as_float(raw[7]);
+    if (!std::isfinite(x) || !std::isfinite(y)) return;
+    auto cell = std::ranges::find_if(s.cells, [&](const CanvasCell& c) {
+        return c.view == producer.view && c.x == x && c.y == y;
+    });
+    if (cell == s.cells.end()) {
+        if (!producer.mesh || !s.clip_height) return;
+        s.cells.push_back({producer.view, producer.mesh, x, y, s.clip_height, s.clip_center_y});
+        cell = std::prev(s.cells.end());
+        match_canvas_cell(s, *cell);
+    }
+    if (cell->pitch && s.fraction < 1.f) {
+        out[3] = as_bits(std::lerp(x - cell->dx, x, s.fraction));
+        out[7] = as_bits(std::lerp(y - cell->dy, y, s.fraction));
+    }
+}
+
 void sample_producer(State& s, const InterpProducer& producer, u32 bank, u64 key, const u32* raw, u32 n,
                      const InterpBankLayout& layout) {
     std::copy_n(raw, n, s.scratch.begin());
@@ -1399,6 +1328,7 @@ void sample_producer(State& s, const InterpProducer& producer, u32 bank, u64 key
         const auto& pose = *producer.shape;
         const u32* previous = std::equal(pose.current.begin(), pose.current.end(), raw) ? pose.previous.data() : nullptr;
         sample_records(s, key, raw, 12, 12, previous, 0xfff, true, s.scratch.data());
+        if (s.planar_snap > kSnapThreshold) sample_canvas_cell(s, producer, raw, s.scratch.data());
     } else if (bank == 8) {
         const u32 stride = producer.batch_palette ? 16 : 12;
         sample_records(s, key, raw, n, stride, producer.previous_palette, 0xffff, true, s.scratch.data());
@@ -1449,97 +1379,111 @@ VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits) 
     return {phase - std::floor(phase), 1.f - s.fraction, {}};
 }
 
-ParticleRewind vk_interp_particle_rewind(u64 emitter_key, u32 clock_bits, u32 step_bits) {
+ParticleRewind vk_interp_particle_rewind(u64 emitter_key, u64 dynamic_address, u32 clock_bits, u32 step_bits) {
     State& s = state();
-    // The emitter's draws of a pass in their order: an effect that runs one emitter twice (two instances of one effect) draws both in the order it keeps them, and each has its clock.
-    InstanceGroup& order = s.groups.get(mix(emitter_key, 0x6f72646572ull));
-    if (order.pass != s.pass) {
-        order.pass = s.pass;
-        order.order_cur.clear();
+    const float clock = as_float(clock_bits), step = as_float(step_bits);
+    // A depth sort can split one emitter into many draws. Its dynamic
+    // address is stable within a pass, but can change on the next one.
+    Emitter* current = nullptr;
+    for (auto& e : s.emitters) {
+        if (e.resource != emitter_key || e.clock != clock || e.duration != step) continue;
+        if (e.pass == s.pass) {
+            if (e.address == dynamic_address) return e.sample;
+        } else if (!current) current = &e;
     }
-    const u64 key = mix(mix(emitter_key, 0x7061727469636c65ull), order.order_cur.size());
-    order.order_cur.push_back(0);
-    const u32 raw[] = {clock_bits, step_bits};
-    Entry& e = pose_endpoints(s, key, raw, 2, 2, nullptr, false);
-    ParticleRewind none;
-    none.key = key;
-    if (e.ambiguous || !std::equal(std::begin(raw), std::end(raw), e.cur()) || s.fraction >= 1.f) return none;
-    const float clock = as_float(clock_bits), previous = as_float(e.from()[0]);
-    const float step = as_float(step_bits), previous_step = as_float(e.from()[1]);
-    const float elapsed = clock - previous;
-    // The clock names the start of the compute step. It advances by the
-    // preceding duration, but the displacement just written was divided by
-    // the current duration. They differ when the update interval changes.
-    if (!(elapsed > 0 && step > 0 && previous_step > 0) || !std::isfinite(elapsed) || !std::isfinite(step) ||
-        previous + previous_step != clock) {
+    if (!current) {
+        current = &s.emitters.emplace_back(Emitter{emitter_key, dynamic_address, s.pass, clock, step, 0, {}});
+        // Expiring emitters compact the draw list. Match the next clock
+        // each previous emitter actually predicted, once per live emitter.
+        for (auto& prior : s.previous_emitters) {
+            if (!prior.sample.key || prior.resource != emitter_key || prior.clock + prior.duration != clock ||
+                !(clock > prior.clock) || !std::isfinite(clock - prior.clock)) continue;
+            current->sample.key = std::exchange(prior.sample.key, 0);
+            current->elapsed = clock - prior.clock;
+            break;
+        }
+        if (!current->sample.key) current->sample.key = mix(0x7061727469636c65ull, ++s.next_emitter);
+    }
+    current->pass = s.pass;
+    current->address = dynamic_address;
+    ParticleRewind& rewind = current->sample;
+    rewind.position = rewind.clock = rewind.previous_weight = 0;
+    if (s.fraction >= 1.f) return rewind;
+    // The clock advances by the previous duration. The displacement just
+    // written was divided by the current duration, which can be different.
+    if (!current->elapsed || !(step > 0) || !std::isfinite(step)) {
         ++s.counters.particle_emitters_unmatched;
-        return none;
+        return rewind;
     }
     ++s.counters.particle_emitters_matched;
     const float weight = 1.f - s.fraction;
-    ParticleRewind rewind;
     rewind.position = step * weight;
-    rewind.clock = elapsed * weight;
+    rewind.clock = current->elapsed * weight;
     rewind.previous_weight = weight;
-    rewind.key = key;
     return rewind;
 }
 
-InterpBank vk_interp_stream(u32 stream, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring) {
-    const u64 started = ticks();
+InterpBank vk_interp_stream(const ParticleRewind& emitter, InterpStream stream, const u32* host, InterpRing& ring) {
     State& s = state();
-    Counters& c = s.counters;
-    InterpBank result;
-    const auto finish = [&] {
+    const u64 started = ticks();
+    const auto finish = [&](InterpBank result = {}) {
         const u64 spent = ticks() - started;
         s.pass_ticks += spent;
-        c.ticks_buffers += spent;
+        s.counters.ticks_buffers += spent;
         return result;
     };
-    const u32 n = static_cast<u32>(bytes / 4);
-    if (n == 0 || n > kMaxWords || bytes % 4) return finish();
-    ++c.streams_seen;
-    const u64 group_key = mix(s.draw_key, 0x73747265616d0000ull | stream);
-    {
-        // The stream at the address the expected instance read it from in the last pass, its motion over: a mesh the game does not rewrite between steps (the streams it builds
-        // each step are allocated anew), passed through without comparing its bytes.
-        InstanceGroup& g = instance_group(s, group_key);
-        if (g.expected < g.order_prev.size()) {
-            Entry& e = instance_entry(s, group_key, g.order_prev[g.expected]);
-            double x;
-            if (e.source_pass != s.pass && e.source_address == gpu_address && e.source_bytes == bytes && e.words == n && motion_over(s, e.latest, x)) {
-                take_expected(s, group_key, g).last_seen = s.pass;
-                ++c.streams_unchanged_address;
-                return finish();
-            }
+    ++s.counters.streams_seen;
+    const u64 bytes = u64{stream.count} * stream.stride;
+    const u64 prefix = u64{stream.first} * stream.stride;
+    if (!bytes || prefix + bytes > ring.capacity) return finish();
+    const size_t words = bytes / sizeof(u32);
+    const u32 stride = stream.stride / sizeof(u32);
+    const u64 key = mix(mix(emitter.key, (u64{stream.binding} << 32) | stream.first), stream.stride);
+    // The same scratch allocation can be filled again, and the length of a
+    // strip can change. Retain only active records, once per simulation step.
+    Entry& current = s.history.get(mix(key, s.step & 1));
+    current.source_pass = s.pass;
+    if (current.pose_step != s.step) {
+        current.pose_step = s.step;
+        current.words = static_cast<u32>(words);
+        current.data.resize(words + (stream.velocities ? stream.count : 0));
+        std::copy_n(host, words, current.data.begin());
+        if (stream.velocities)
+            for (u32 i = 0; i < stream.count; ++i) current.data[words + i] = stream.velocities[4 * i + 3];
+    }
+    if (emitter.previous_weight <= 0.f || current.words != words ||
+        std::memcmp(host, current.data.data(), bytes) != 0) return finish();
+    const Entry& previous = s.history.get(mix(key, (s.step & 1) ^ 1));
+    if (previous.pose_step + 1 != s.step || !previous.words) return finish();
+    const u32 count = std::min(stream.count, previous.words / stride);
+    if (stream.velocities && previous.data.size() < previous.words + count) return finish();
+    s.scratch.assign(host, host + words);
+    bool changed = false;
+    for (u32 i = 0; i < count; ++i) {
+        if (stream.velocities && stream.velocities[i * 4 + 3] != previous.data[previous.words + i]) continue;
+        for (u64 mask = stream.float_words; mask; mask &= mask - 1) {
+            const u32 w = i * stride + std::countr_zero(mask);
+            if (host[w] == previous.data[w]) continue;
+            const float a = as_float(previous.data[w]), b = as_float(host[w]);
+            if (!std::isfinite(a) || !std::isfinite(b)) continue;
+            s.scratch[w] = as_bits(std::lerp(a, b, s.fraction));
+            changed |= s.scratch[w] != host[w];
         }
     }
-    Entry& entry = claim_instance(s, group_key, host, n, {}, true);
-    entry.source_address = gpu_address;
-    entry.source_bytes = bytes;
-    // Vertices the game writes again in a render-only pass are made for that pass already (a text quad sampled for it, a clock read): they are shown as they are, from then on.
-    if (!entry.per_pass && s.pass_index != 0 && entry.words == n && !entry.data.empty() && std::memcmp(entry.cur(), host, size_t{n} * 4) != 0) {
-        entry.per_pass = true;
-        ++c.streams_rewritten_per_pass;
-    }
-    if (entry.per_pass) {
-        if (entry.words == n && !entry.data.empty()) std::memcpy(entry.cur(), host, size_t{n} * 4);  // (the next draws find this instance by its words)
-        return finish();
-    }
-    s.scratch.resize(n);
-    if (!process(s, entry, host, n, static_cast<u32>(s.pass), {}, true, s.scratch.data())) return finish();
-    const u64 offset = (*ring.used + ring.alignment - 1) & ~(ring.alignment - 1);
+    if (!changed) return finish();
+    // Preserve firstVertex/firstInstance (including shader built-ins). Bias
+    // the binding back so the first active fetch lands on the copied bytes.
+    const u64 offset = (std::max(*ring.used, prefix) + ring.alignment - 1) & ~(ring.alignment - 1);
     if (offset + bytes > ring.capacity) {
-        ++c.buffers_ring_full;
+        ++s.counters.buffers_ring_full;
         return finish();
     }
     std::memcpy(ring.mapped + offset, s.scratch.data(), bytes);
     *ring.used = (offset + bytes + ring.alignment - 1) & ~(ring.alignment - 1);
     vmaFlushAllocation(vk().vma, static_cast<VmaAllocation>(ring.allocation), offset, bytes);
-    ++c.streams_blended;
-    c.bytes_written += bytes;
-    result = {true, offset};
-    return finish();
+    ++s.counters.streams_blended;
+    s.counters.bytes_written += bytes;
+    return finish({true, offset - prefix});
 }
 
 InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layout, u64 gpu_address, const u32* host, u64 bytes, InterpRing& ring, InterpProducer producer) {
@@ -1607,49 +1551,7 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layou
     if (model_owner) key = mix(key, model_owner);
     if (typed) key = mix(mix(0x706f7365, bank), model_owner);
     if (camera_ring) key = mix(key, gpu_address);
-    if (!typed && !camera && !camera_ring && !model_owner) {
-        // A buffer of the draw's own (no camera, no owner that names it): each draw of the key has its history (claim_instance). A buffer another draw of this pass bound already is
-        // shown as it was then, if the game's words are still the ones it was made from.
-        const CacheKey cache_key{gpu_address, bytes, layout.key, 0, ring.slot, ring.generation};
-        Memo& memo = s.memo[nvn_stage][bank];
-        const CacheValue* hit = memo.pass == s.pass && memo.key == cache_key ? &memo.value : s.cache.find(cache_key);
-        if (hit && hit->revision == hit->entry->revision && hit->entry->words == n && std::memcmp(host, hit->entry->cur(), size_t{n} * 4) == 0) {
-            ++c.buffers_cached;
-            result = {hit->blended, hit->offset};
-            s.shown[nvn_stage][bank] = hit->shown;
-            memo = {s.pass, cache_key, *hit};
-            return finish();
-        }
-        const bool all_words = layout.indirect;
-        const auto selected = all_words ? std::span<const u32>{} : layout.read_words(bank, n);
-        s.scratch.resize(n);
-        Entry& instance = claim_instance(s, key, host, n, selected, all_words);
-        instance.source = &instance;
-        CacheValue value;
-        value.entry = &instance;
-        value.revision = instance.revision;
-        if (process(s, instance, host, n, static_cast<u32>(s.pass), selected, all_words, s.scratch.data())) {
-            const u64 offset = (*ring.used + ring.alignment - 1) & ~(ring.alignment - 1);
-            if (offset + bytes > ring.capacity) {
-                ++c.buffers_ring_full;
-            } else {
-                std::memcpy(ring.mapped + offset, s.scratch.data(), size_t{n} * 4);
-                if (bytes % 4) std::memcpy(ring.mapped + offset + size_t{n} * 4, reinterpret_cast<const u8*>(host) + size_t{n} * 4, bytes % 4);
-                *ring.used = (offset + bytes + ring.alignment - 1) & ~(ring.alignment - 1);
-                vmaFlushAllocation(vk().vma, static_cast<VmaAllocation>(ring.allocation), offset, bytes);
-                value.blended = true;
-                value.offset = offset;
-                value.shown = reinterpret_cast<const u32*>(ring.mapped + offset);
-                ++c.buffers_written;
-                c.bytes_written += bytes;
-            }
-        }
-        s.cache.put(cache_key, value);
-        memo = {s.pass, cache_key, value};
-        result = {value.blended, value.offset};
-        s.shown[nvn_stage][bank] = value.shown;
-        return finish();
-    }
+    if (producer.emitter) key = mix(producer.emitter, bank);
     Entry& entry = s.history.get(key);
     if (entry.source_pass != s.pass) {
         entry.source_pass = s.pass;
@@ -1775,10 +1677,8 @@ void vk_interp_report(JsonWriter& json) {
     json.key("interpolation").begin_object();
     json.field("passes", c.passes).field("draws_seen", c.draws).field("draws_matched_by_the_pass_before", c.draws_matched).field("draws_with_ambiguous_sources", c.draws_ambiguous);
     json.field("passes_using_movie_clock", c.movie_clock_passes).field("interpolation_clock_changes", c.clock_basis_changes);
-    json.key("draw_instances").begin_object().field("what", "the draws of a key in a pass each have their history: found holding the same words, at the expected place, at another place nearby, or new");
-    json.field("same_words", c.instances_same_words).field("in_order", c.instances_in_order).field("realigned", c.instances_realigned).field("new", c.instances_new).end_object();
-    json.key("vertex_streams").begin_object().field("what", "the CPU-visible vertex streams of 16 KiB or less a draw reads, blended between the game's steps like its uniform buffers");
-    json.field("seen", c.streams_seen).field("passed_through_at_the_same_address", c.streams_unchanged_address).field("blended", c.streams_blended).field("rewritten_in_render_only_passes", c.streams_rewritten_per_pass).end_object();
+    json.key("vertex_streams").begin_object().field("what", "active float records of particle instances and strips");
+    json.field("seen", c.streams_seen).field("blended", c.streams_blended).end_object();
     json.field("particle_emitters_rewound", c.particle_emitters_matched).field("particle_emitters_without_a_continuous_clock", c.particle_emitters_unmatched);
     json.field("buffers_seen", c.buffers).field("buffers_served_from_the_pass_cache", c.buffers_cached).field("buffers_new_or_reset", c.buffers_new).field("history_gap_resets", c.gap_resets);
     json.field("buffers_settled", c.buffers_settled).field("buffers_moving", c.buffers_moving).field("buffers_blended_into_the_ring", c.buffers_written).field("buffers_skipped_by_size", c.buffers_skipped_size).field("buffers_ring_full", c.buffers_ring_full);

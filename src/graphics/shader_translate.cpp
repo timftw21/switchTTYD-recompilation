@@ -373,14 +373,14 @@ u32 Tx::input_component(u32 address) {
     const u32 current = native_input_component(address);
     const auto& particle = options.particle;
     const u32 position = 0x80 + 16 * particle.position;
-    if (particle.bank && address >= position && address < position + 12) {
+    if (particle.bank && particle.delta < 32 && address >= position && address < position + 12) {
         const u32 delta = native_input_component(0x80 + 16 * particle.delta + address - position);
         const u32 rewind = render_param(kParticlePositionRewindPush);
         const u32 sampled = fsub(bits_to_f(current), fmul(bits_to_f(delta), bits_to_f(rewind)));
         return sel(ine(rewind, c0), f_to_bits(sampled), current);
     }
     const u32 direction = 0x80 + 16 * particle.delta;
-    if (particle.bank && particle.velocity < 32 && address >= direction && address < direction + 12)
+    if (particle.bank && particle.delta < 32 && particle.velocity < 32 && address >= direction && address < direction + 12)
         return particle_direction(current, (address - direction) / 4);
     return current;
 }

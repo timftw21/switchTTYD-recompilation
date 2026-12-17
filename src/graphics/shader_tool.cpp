@@ -732,10 +732,16 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             const int pos = reflected_binding(blob, 0, "sysLocalPosAttr");
             const int delta = reflected_binding(blob, 0, "sysLocalDiffAttr");
             const int block = reflected_binding(blob, 3, "sysEmitterDynamicUniformBlock");
-            if (pos >= 0 && pos < 32 && delta >= 0 && delta < 32 && block >= 0 && block < 15) {
+            if (block >= 0 && block < 15) {
                 const int velocity = reflected_binding(blob, 0, "sysLocalVecAttr");
-                row.particle = {static_cast<u32>(pos), static_cast<u32>(delta), static_cast<u32>(block + 3)};
-                if (velocity >= 0 && velocity < 32) row.particle.velocity = static_cast<u32>(velocity);
+                if (pos >= 0 && pos < 32 && ((delta >= 0 && delta < 32) || (velocity >= 0 && velocity < 32))) {
+                    row.particle.position = static_cast<u32>(pos);
+                    if (delta >= 0 && delta < 32) row.particle.delta = static_cast<u32>(delta);
+                    if (velocity >= 0 && velocity < 32) row.particle.velocity = static_cast<u32>(velocity);
+                    row.particle.bank = static_cast<u32>(block + 3);
+                } else if (reflected_binding(blob, 0, "sysEmitterPluginAttr0") == 0) {
+                    row.particle.bank = static_cast<u32>(block + 3);
+                }
                 topt.particle = row.particle;
             }
         }
