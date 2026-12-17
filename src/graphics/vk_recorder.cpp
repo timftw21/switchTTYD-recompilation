@@ -19,6 +19,10 @@
 #include "graphics/vk_queue.h"
 #include "graphics/vk_survey.h"
 
+#ifdef _WIN32
+#include <windows.h>  // (last: its macros collide with the project's headers)
+#endif
+
 namespace ttyd {
 
 namespace {
@@ -93,7 +97,7 @@ Recorder& R() {
     return *recorder;
 }
 
-std::atomic<bool> g_wanted{false}, g_started{false};
+std::atomic<bool> g_wanted{false}, g_started{false}, g_priority_above{false};
 std::string g_why_not;  // written once at nvn_start
 std::once_flag g_once;
 thread_local bool t_recorder = false;
@@ -141,6 +145,9 @@ void run(Recorder& r, Item& it) {
 
 void recorder_main() {
     perf_thread_register("vk recorder");
+#ifdef _WIN32
+    if (g_priority_above.load(std::memory_order_relaxed)) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
     t_recorder = true;
     Recorder& r = R();
     for (;;) {
@@ -271,6 +278,7 @@ void vk_recorder_configure(const NvnOptions& o) {
     else if (o.gpu_sync != NvnOptions::GpuSync::Off) why = "--gpu-sync";
     else if (!o.probe_stage.empty()) why = "--probe";
     g_why_not = why;
+    g_priority_above.store(o.recorder_priority_above);
     g_wanted.store(why.empty(), std::memory_order_release);
 }
 
@@ -381,7 +389,7 @@ void vk_recorder_report(JsonWriter& json) {
     Recorder& r = R();
     json.key("recording_thread").begin_object();
     json.field("what", "the NVN calls that reach the Vulkan back end (submit, fence, wait, flush, the acquire's arm, the flip ring's copy and the present) run on a thread of their own with the frame-rate enhancement (vk_recorder.h)");
-    json.field("wanted", g_wanted.load()).field("started", g_started.load());
+    json.field("wanted", g_wanted.load()).field("started", g_started.load()).field("priority", g_priority_above.load() ? "above normal" : "normal");
     if (!g_wanted.load()) json.field("off_because", g_why_not);
     if (g_started.load()) {
         json.field("ring_items", kRing).field("items_enqueued", r.tail_a.load()).field("items_run", r.done_a.load()).field("submits_too_large_for_an_item_run_on_the_game_thread", r.oversize_submits.load());

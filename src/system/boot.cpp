@@ -782,8 +782,13 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.lifetime_check = options.lifetime_check;
         nvn.nv_diagnostics = options.nv_diagnostics;
         nvn.robust_images = options.robust_images;
+        nvn.recorder_priority_above = options.recorder_priority_above;
         nvn.recording_thread = options.recording_thread && options.guest_probes.empty();  // (--guest-scan and --guest-peek read the guest's memory after a present: the recording stays on the game's thread)
         nvn.breadcrumbs = options.breadcrumbs;
+        if (options.gpu_split_next != ~0u) {
+            nvn.gpu_split_first = options.gpu_split_first;
+            nvn.gpu_split_next = options.gpu_split_next;
+        }
         nvn.flip_queue = options.flip_queue;
         const RenderResolution& resolution = render_resolution(options.resolution_scale);
         nvn.resolution_scale = resolution.scale(!options.handheld);

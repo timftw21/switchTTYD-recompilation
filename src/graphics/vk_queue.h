@@ -60,6 +60,8 @@ struct VkQueueData {
     } ring[kCommandRing];
     u32 ring_next = 0;
     VkCommandBuffer cb = VK_NULL_HANDLE;  // the open recording
+    u32 open_draws = 0;                   // the draws and dispatches recorded into it (the GPU split's count: vk_gpu_split_configure)
+    u32 submit_splits = 0;                // the command buffers this submit has handed to the GPU before its end (descriptor room and the GPU split)
     std::vector<VkSemaphoreSubmitInfo> waits;  // GPU waits that the next submit carries
     u32 open_slot = 0;                         // the ring slot of the open command buffer
     RecordState* record = nullptr;
@@ -92,6 +94,9 @@ u64 vk_queue_open_value(VkQueueData& queue);
 u64 vk_queue_flush(VkQueueData& queue);
 // Waits until the queue's timeline has reached `value` (a submitted command buffer's value; the wait has the limit every GPU wait has).
 void vk_queue_wait(VkQueueData& queue, u64 value);
+// The GPU split (the frame-rate enhancement only, vk_command): a submit's open command buffer is handed to the GPU at a rendering scope's end, before the next draw, once it holds
+// `next` draws and dispatches (the first of a submit: `first`), so the GPU runs the first part of a pass while the rest is recorded. 0: off, as at 30 Hz.
+void vk_gpu_split_configure(u32 first, u32 next);
 // Waits until everything submitted has completed and its actions have run.
 void vk_queue_finish(VkQueueData& queue, u64 timeout_ns = ~u64{0});
 void vk_finish_for_resize();  // drain commands and account for samples at the previous scale

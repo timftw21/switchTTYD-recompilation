@@ -1265,6 +1265,31 @@ section stands).
   Paced movie passes wait for each item (1,568 times, 1.1 ms in the run): correct, not tuned. (4) The census of the perf capture counts calls between the recorder's presents, so its per-present rows are up to a pass behind.
   (5) A window whose textures change under a live ring is not remade with the recorder on. (6) The paced path of `Cmd::Fence` (a fence recorded in a stream) resets its sync on the recorder: the game never uses it.
 
+## The GPU split: the GPU starts before the pass is recorded (M2c, 2026-12-16)
+
+- **What it is.** The game submits a pass as one `nvnQueueSubmitCommands`, and until now the walk made one command buffer of it and handed it to the GPU at the end (`vk_submit_end`): recording (4.6 ms of an update pass, 3.3 of a
+  render-only one) and the GPU (4.1 ms) ran one after the other. With the frame-rate enhancement on (`frame_rate_on()`, whichever thread records, so `--recording-thread off` gets it too), `vk_command` now hands the open command buffer to the
+  GPU before a draw or dispatch when no rendering scope is open (the last scope was ended by a SetRenderTargets, a clear, a copy or a barrier: the split is never mid-scope) and the buffer holds `next` draws and dispatches
+  (`first` for the first buffer of a submit). It is the descriptor split's own path (`vk_queue_flush`; `vk_queue_cb` makes the next buffer and forgets the dynamic state): `vulkan_backend.counters.command_buffers_split_to_start_the_gpu`,
+  `gpu_split` in the report, `gpu_splits`, `ring_waits` and `ring_wait_us` per frame in `perf.json`. `run --gpu-split <first>[:<next>]|off`; **the default is 24:128** (about 3.8 command buffers a pass: a submit of 500 draws has 3 to 4).
+  At 30 Hz nothing changes: the boot presents 60, 100 and 243 are still byte-identical to the old build's.
+- **Tuning (alternated runs, medians of 2 to 3 runs each, walking window, a quiet machine; late = frames ready after the start of their slot, update/render-only = the share of each kind).** No split: late 41 to 56 %,
+  render-only passes 25 to 45 %, lag p99 6.5 to 8.5 ms. 32:64 (6.7 buffers a pass): 24.5 %, render-only 6.5 %, p99 3.3, the recorder 5.43 / 4.14 ms. 16:96, 96:96, 48:160, 24:128, 32:128: 21.7 to 24 %, p99 3.0 to 3.5,
+  the recorder 4.95 to 5.2 / 3.8 to 3.9 ms (no real difference between them: three buffers a pass are enough). One early split only (32 or 64 draws, then the rest in one buffer): 36 to 46 %; two (24:256): 25 to 33 %, p99 4.4:
+  the GPU must be kept fed all through the recording. 24:128 is the cheapest of the group for the readiness it gives. Each split costs the recorder about 0.1 ms (32:64 against no split, the zones that rise: vk_descriptors +0.37 and vk_draw +0.29 ms for 6.7 splits, the state
+  emitted again and the per-buffer sets and stamps; vk_queue_submit +0.025 ms a split); the command ring (16 buffers) never ran out: 0 waits that blocked in any run.
+- **Result (24:128, alternated with no split, 3 runs each).** 144.0 presents a second (143.8), 0.0 % slots without a frame (0.1), frames ready late 20.8 to 24.3 % (21.3 median; no split 40.0 to 44.8 %, 42.8), lag p99 3.5 ms (8.1),
+  update passes late 90 % (100 %; lag median 1.2 to 1.6 ms, p99 3.2 to 5.5; no split 3.0 to 3.4 and 8.6 to 9.5), render-only passes late 4.2 % (27.8 %; lag median -4.4 ms), main thread 7.7 and 1.0 ms (the
+  same), the recorder 4.98 / 3.75 ms (4.60 / 3.32), GPU 4.06 ms. Idle window (one run each): 11.0 % late (20.3 %), update passes 45 % (94 %), lag p99 4.4 ms (2.9). **An update pass is still late** whatever the split: its flip's
+  slot is the next one after its present (the queue of flips is empty after the update's long main-thread time), on average 3.5 ms away, and the pass completes about 5 ms after its present (recording and GPU now overlap,
+  but 5 ms of recording is the floor). Only an update pass planned a slot later (the scheduler's `frame_schedule_next`, one slot of latency for those frames) would make them on time; that is not part of this change.
+- **The recording thread's priority (`run --recorder-priority above|normal`, THREAD_PRIORITY_ABOVE_NORMAL on Windows; the default is above).** Alternated with normal, same split: on a quiet machine (3 rounds) frames late 22.8, 18.7, 19.8 %
+  against 21.0, 23.2, 22.0 %, the recorder 4.9 / 3.7 ms against 5.1 / 3.8; with four spinning threads on the machine (4 rounds: a stand-in for a browser and other apps) late 53.2 % against 57.0 %, slots without a frame 3.8 against
+  4.5 %, 139.4 against 138.2 presents a second, 5 of the 7 paired rounds better and none much worse. A small gain; kept. Under that load the split is worth far more than the priority: no split 129.7 presents a second, 10.4 % of slots
+  without a frame, 90.7 % late; split 138.2, 4.5 %, 57 %.
+- **Open.** (1) The update pass's slot (above). (2) The per-split cost (0.1 ms) was not taken apart: the bindless walk stamps every registered texture (6,000) for each command buffer, probably the largest part.
+  (3) `--gpu-frame-timing` was not looked at with the split (it takes two timestamps around each command buffer).
+
 ## Text speed and patch points (2026-12-01)
 
 - **Patch points** (`src/cpu/patch_points.h`). A list of guest instructions where native code runs first, with the registers in the Context: the generator emits

@@ -104,6 +104,10 @@ commands:
                                 presents, except with --frame-rate above 30: then they count game steps (the game's own 30 per second), so one script plays at every rate
                --unpaced        benchmark: the window does not wait for the 60 Hz virtual vblank (the report's frame_timing then shows what the renderer can do)
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
+               --gpu-split <first>[:<next>]|off  with --frame-rate above 30: the draws and dispatches the open command buffer of a submit holds before it is handed to the GPU at the end of a rendering scope (the first
+                                one of a submit: <first>, then <next>; one number is both), so the GPU runs the first part of a pass while the rest is recorded. off: one command buffer a submit, as at 30 Hz. Default 24:128
+                                (the report's vulkan_backend.counters: command_buffers_split_to_start_the_gpu, command_ring_waits_that_blocked)
+               --recorder-priority above|normal  the recording thread's priority (Windows: THREAD_PRIORITY_ABOVE_NORMAL, the default, or normal)
                --recording-thread on|off  with --frame-rate above 30 (default on, as in play): the walk of the game's command streams and its translation to Vulkan run on a thread of their own
                                 (src/graphics/vk_recorder.h), so the game's main thread keeps only the game's work; off records on the game's thread, as at 30 Hz. Runs that ask for a frame summary
                                 (--capture summary|full) or for --trace-commands, --trace-steps, --dump-targets, --texture-survey, --gpu-sync, --probe, --guest-scan or --guest-peek record on the game's thread whatever this says
@@ -846,6 +850,16 @@ int main(int argc, char** argv) try {
         else if (arg == "--inputs") run_options.inputs = display(value);
         else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";
         else if (arg == "--recording-thread" && (display(value) == "on" || display(value) == "off")) run_options.recording_thread = display(value) == "on";
+        else if (arg == "--recorder-priority" && (display(value) == "above" || display(value) == "normal")) run_options.recorder_priority_above = display(value) == "above";
+        else if (arg == "--gpu-split") {  // <first>[:<next>] | off
+            const std::string text = display(value);
+            if (text == "off") run_options.gpu_split_first = run_options.gpu_split_next = 0;
+            else {
+                const size_t colon = text.find(':');
+                run_options.gpu_split_first = number<u32>(arg, std::string_view(text).substr(0, colon), 1, 100000);
+                run_options.gpu_split_next = colon == std::string::npos ? run_options.gpu_split_first : number<u32>(arg, std::string_view(text).substr(colon + 1), 1, 100000);
+            }
+        }
         else if (arg == "--gpu-sync" && (display(value) == "submit" || display(value) == "command" || display(value) == "before-dispatch" || display(value) == "after-dispatch")) run_options.gpu_sync = display(value);
         else if (arg == "--time-scale") {
             const double scale = number<double>(arg, input);

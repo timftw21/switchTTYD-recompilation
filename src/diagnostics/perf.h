@@ -58,6 +58,7 @@ enum class PerfZone : u8 {
     CaptureWork,       // the captures' own work (read-backs, PNG encoding, analysis): left out of the verdict
     RecorderIdle,      // the recording thread (vk_recorder.h) waiting for an item
     RecorderWait,      // a game thread waiting for the recording thread: the pass before at a present, a drain before an update pass or at an NVN entry point, a place in the FIFO, a movie's item
+    VkRingWait,        // the recording thread (or the game's) waiting for the GPU to finish the command buffer a ring slot held, to record into it (vk_queue_cb)
     Count
 };
 inline constexpr u32 kPerfZones = static_cast<u32>(PerfZone::Count);

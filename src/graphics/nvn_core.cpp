@@ -77,6 +77,7 @@ void nvn_start(const NvnOptions& options) {
     nvn_install_entries();
     nvn_display_start(options.paced);
     capture_start(options);
+    vk_gpu_split_configure(options.gpu_split_first, options.gpu_split_next);
     vk_recorder_configure(options);  // the recording thread (vk_recorder.h): whether the run records on a thread of its own with the frame-rate enhancement
     // Crash forensics: the file that outlives a process that dies (diagnostics/crash_ring.h). Before the device exists, so that a death in the driver's own start is on record.
     if (!options.crash_file.empty() && !crash_ring_start(options.crash_file)) std::fprintf(stderr, "run: the crash forensics file %s could not be made; going on without it\n", display(options.crash_file).c_str());

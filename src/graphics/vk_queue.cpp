@@ -1199,7 +1199,14 @@ VkCommandBuffer vk_queue_cb(VkQueueData& q) {
     VkQueueData::Slot& slot = q.ring[q.ring_next];
     q.open_slot = q.ring_next;
     q.ring_next = (q.ring_next + 1) % kCommandRing;
-    if (slot.value) wait_timeline(q, slot.value, ~u64{0});
+    if (slot.value && timeline_value(q) < slot.value) {  // the ring has gone round: the GPU has not finished the command buffer this one replaces (counted: a split makes several a pass)
+        PerfScope zone(PerfZone::VkRingWait);
+        const auto started = std::chrono::steady_clock::now();
+        wait_timeline(q, slot.value, ~u64{0});
+        vk_count(kVcCommandRingWaits);
+        vk_count(kVcCommandRingWaitUs, static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count()));
+    }
+    q.open_draws = 0;
     vk_check(vkResetCommandBuffer(slot.cb, 0), "vkResetCommandBuffer");
     vk_draw_slot_reset(q, q.open_slot);  // what the command buffer's last use held (descriptor sets, the driver banks' memory) is free
     vk_draw_state_invalidate(q);         // and a new command buffer holds no dynamic state, shader object or vertex buffer yet (vk_draw.cpp skips a call that repeats what it holds)
@@ -1282,6 +1289,15 @@ void vk_finish_for_resize() {
 
 u64 g_vk_view_checks = 0;
 
+namespace {
+u32 g_gpu_split_first = 0, g_gpu_split_next = 0;  // the draws a command buffer holds before the GPU split hands it over (the first of a submit, then each): vk_gpu_split_configure
+}  // namespace
+
+void vk_gpu_split_configure(u32 first, u32 next) {
+    g_gpu_split_first = next ? (first ? first : next) : 0;
+    g_gpu_split_next = next;
+}
+
 // ---- called by the front end ----------------------------------------------------------------------------------------------------------------
 
 void vk_submit_begin(Context&, NvnQueue& nq) {
@@ -1293,6 +1309,7 @@ void vk_submit_begin(Context&, NvnQueue& nq) {
     r.rendering = false;
     r.query_open = false;
     r.scissor_set = false;
+    q.submit_splits = 0;
     vk_framecap_first_submit(q);
     vk_diag_guard_check("submit");
     vk_queue_cb(q);
@@ -1321,7 +1338,16 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
     // state; the global set is bound again in a new buffer), and an occlusion query ends with its rendering scope, so nothing spans the split.
     if ((kind == Cmd::Draw || kind == Cmd::Dispatch) && vk_draw_slot_full(q)) {
         vk_queue_flush(q);
+        ++q.submit_splits;
         vk_count(kVcSplitsForDescriptors);
+    } else if (kind == Cmd::Draw || kind == Cmd::Dispatch) {
+        // The GPU split: no rendering scope is open (the last command that ended one was a SetRenderTargets, a clear, a copy or a barrier) and the open command buffer holds enough work: it goes to the GPU
+        // now, and the draw starts a new one (the same path as the descriptor split above: a draw records all its state into the buffer it is in, a scope's occlusion query ends with it).
+        if (g_gpu_split_next && q.cb && !q.record->rendering && q.open_draws >= (q.submit_splits ? g_gpu_split_next : g_gpu_split_first) && frame_rate_on()) {
+            vk_queue_flush(q);
+            ++q.submit_splits;
+            vk_count(kVcSplitsForGpu);
+        }
     }
     // The captures (vk_framecap.h, vk_gpu_timing.h, diagnostics/perf.h): commands that do GPU work are timed, and in a captured frame followed by the GPU diff of what they wrote.
     const bool work = kind >= Cmd::ClearColor && kind <= Cmd::Dispatch;
@@ -1360,8 +1386,14 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             vk_draw_render_targets_set(q);
             if (vk_framecap_recording()) vk_framecap_targets_set(q);
             break;
-        case Cmd::Draw: vk_draw_command(c, q, opcode, name, at, words); break;
-        case Cmd::Dispatch: vk_dispatch_command(c, q, at); break;
+        case Cmd::Draw:
+            vk_draw_command(c, q, opcode, name, at, words);
+            ++q.open_draws;
+            break;
+        case Cmd::Dispatch:
+            vk_dispatch_command(c, q, at);
+            ++q.open_draws;
+            break;
         case Cmd::Barrier:
             // Ending a rendering scope records the same barrier (end_rendering): a second one right behind it orders nothing more.
             if (q.record->rendering) end_rendering(q);
@@ -1891,6 +1923,9 @@ void vk_queue_report(JsonWriter& json) {
     json.end_object();
     json.key("samples_passed_counter").begin_object().field("served_by", nvn_options().zero_counters ? "run --counters zero (reports say 0)" : "occlusion queries, one per rendering scope after the first reset");
     json.field("precise_queries", vk().occlusion_precise).field("ring_slots", kOcclusionSlots).end_object();
+    json.key("gpu_split").begin_object().field("what", "with the frame-rate enhancement a submit's open command buffer goes to the GPU at a rendering scope's end once it holds this many draws and dispatches, so the GPU runs the first part of a pass while the rest is recorded");
+    json.field("first_draws", g_gpu_split_first).field("next_draws", g_gpu_split_next).field("splits", vk_counter(kVcSplitsForGpu)).field("command_ring_slots", kCommandRing);
+    json.field("ring_waits_that_blocked", vk_counter(kVcCommandRingWaits)).field("ring_wait_ms", static_cast<double>(vk_counter(kVcCommandRingWaitUs)) / 1e3).end_object();
     vk_timing_report(json);
     vk_gpu_frame_report(json);  // (run --gpu-frame-timing only)
     vk_dump_report(json);

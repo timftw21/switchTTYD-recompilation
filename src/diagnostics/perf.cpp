@@ -91,6 +91,7 @@ constexpr ZoneDef kZoneDefs[kPerfZones] = {
     {"capture_work", "the captures' own work", false},
     {"recorder_idle", "recording thread: waiting for an item", true},
     {"recorder_wait", "graphics: waiting for the recording thread (the pass before, a drain)", true},
+    {"vk_ring_wait", "graphics: waiting for the GPU to finish the command buffer a ring slot held", true},
 };
 
 constexpr const char* kCounterNames[kPerfCounters] = {"fs_opens", "fs_reads", "fs_read_bytes", "shader_objects_queued", "shader_objects_made", "shader_waits", "pools_created", "pool_bytes", "textures_created"};
@@ -1155,7 +1156,7 @@ void analyse(std::unique_ptr<Capture> owned) {
             for (size_t k = 0; k < order.size() && k < 6; ++k)
                 if (busy[order[k]][f] > 0.05) j.field(std::to_string(order[k]), busy[order[k]][f]);
             j.end_object();
-            j.field("draws", fr.vk[kVcDraws]).field("dispatches", fr.vk[kVcDispatches]).field("submits", fr.vk[kVcSubmits]).field("barriers", fr.vk[kVcBarriers]).field("render_passes", fr.vk[kVcRenderPasses]);
+            j.field("draws", fr.vk[kVcDraws]).field("dispatches", fr.vk[kVcDispatches]).field("submits", fr.vk[kVcSubmits]).field("gpu_splits", fr.vk[kVcSplitsForGpu]).field("descriptor_splits", fr.vk[kVcSplitsForDescriptors]).field("ring_waits", fr.vk[kVcCommandRingWaits]).field("ring_wait_us", fr.vk[kVcCommandRingWaitUs]).field("barriers", fr.vk[kVcBarriers]).field("render_passes", fr.vk[kVcRenderPasses]);
             if (fr.vk[kVcUploads]) j.field("uploads", fr.vk[kVcUploads]).field("upload_bytes", fr.vk[kVcUploadBytes]);
             if (fr.vk[kVcImagesCreated]) j.field("images_created", fr.vk[kVcImagesCreated]);
             for (u32 c = 0; c < kPerfCounters; ++c)
