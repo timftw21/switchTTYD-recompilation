@@ -1265,6 +1265,16 @@ section stands).
   Paced movie passes wait for each item (1,568 times, 1.1 ms in the run): correct, not tuned. (4) The census of the perf capture counts calls between the recorder's presents, so its per-present rows are up to a pass behind.
   (5) A window whose textures change under a live ring is not remade with the recorder on. (6) The paced path of `Cmd::Fence` (a fence recorded in a stream) resets its sync on the recorder: the game never uses it.
 
+## Three queued flips by default, and the present timeline (2026-12-16)
+
+- **Why update passes were late.** `perf.json` frames[] now carry each ring present's timeline (`nvn_present_timeline`): `queued_at_present` (flips queued ahead of it), `acquire_to_present_ms` and
+  `present_to_slot_ms`. With D = 2 (walking, 144 Hz, GPU split on), 114 of 125 update passes presented with no flip queued ahead: the game spends ~11.8 ms of the update pass before its acquire (3.3 of
+  it the drain before an update pass), so the two flips queued behind the pass before have both gone to the screen. The flip then takes the next slot, 5.6 ms away (median), and completes 6.9 ms after
+  its present (~5 ms of recording, then the last chunk's GPU tail): 88 to 95 % late. Render-only passes present with one flip ahead, 10.6 to 11 ms before their slot: 0 to 8 % late.
+- **The fix: D = 3** (`nvn.h` and `boot.h` `flip_queue`, the user's decision: one 144 Hz frame, ~7 ms, more input latency at high frame rates for frames that are on time; 30 Hz is unchanged). Alternated with D = 2,
+  walking, two rounds each: late 0.2 % and 9.5 % (the second a slow spell in frames 8 to 111 of the window, update-pass intervals of 16 to 18 ms; nothing late after it), against 22.5 and 22.7 %;
+  update passes 0.8 and 18.4 % late against 89.6 and 95.2 %. Missed slots 0.1 / 0.5 % against 0.0 / 0.3 %; GPU and recorder unchanged.
+
 ## The GPU split: the GPU starts before the pass is recorded (M2c, 2026-12-16)
 
 - **What it is.** The game submits a pass as one `nvnQueueSubmitCommands`, and until now the walk made one command buffer of it and handed it to the GPU at the end (`vk_submit_end`): recording (4.6 ms of an update pass, 3.3 of a

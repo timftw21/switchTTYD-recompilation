@@ -90,7 +90,7 @@ struct RunOptions {
     bool recorder_priority_above = true;   // --recorder-priority above|normal
     bool recording_thread = true;   // --recording-thread on|off: with the frame-rate enhancement the Vulkan recording runs on a thread of its own (graphics/vk_recorder.h); play always does
     bool breadcrumbs = false;       // --breadcrumbs
-    u32 flip_queue = 2;             // --flip-queue <n>: the flips the game may have queued (the frame-rate enhancement's flip ring, nvn.h)
+    u32 flip_queue = 3;             // --flip-queue <n>: the flips the game may have queued (the frame-rate enhancement's flip ring, nvn.h)
     u32 fake_display_ms = 0;        // --fake-display <ms>
     bool gpu_frame_timing = false;  // --gpu-frame-timing
     bool check_recording = false;   // --check-recording

@@ -378,6 +378,17 @@ struct ReadyEntry {
 };
 ReadyEntry g_ready_ring[kReadyRing];
 
+// Each ring present's timeline (the performance capture's frames[]: nvn_present_timeline): written by nvn_window_present under the display lock, read by present number.
+struct PresentTimelineNote {
+    std::atomic<u64> present{0};
+    std::atomic<s64> present_ns{0}, acquire_ns{0}, slot_ns{0};
+    std::atomic<u32> queued{0};
+};
+PresentTimelineNote g_present_notes[kReadyRing];
+s64 g_last_acquire_ns = 0;  // (the display lock) when the game's last acquire of the ring's pacing returned
+
+s64 steady_ns(std::chrono::steady_clock::time_point t) { return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count(); }
+
 struct ReadyStats {
     std::mutex lock;
     std::atomic<u64> armed{0};
@@ -454,6 +465,16 @@ void nvn_flip_readiness_arm(VkQueueData& queue, u64 value, u64 present, std::chr
     e.present.store(present, std::memory_order_release);
     g_ready.armed.fetch_add(1, std::memory_order_relaxed);
     vk_queue_after(queue, value, [present] { ready_complete(present); });  // one pointer-sized capture: no allocation of the function's own
+}
+
+bool nvn_present_timeline(u64 present, PresentTimeline& out) {
+    const PresentTimelineNote& note = g_present_notes[present % kReadyRing];
+    if (note.present.load(std::memory_order_acquire) != present) return false;
+    const s64 at = note.present_ns.load(std::memory_order_relaxed), acquired = note.acquire_ns.load(std::memory_order_relaxed);
+    out.queued = note.queued.load(std::memory_order_relaxed);
+    out.acquire_to_present_ms = acquired ? static_cast<double>(at - acquired) / 1e6 : 0.0;
+    out.present_to_slot_ms = static_cast<double>(note.slot_ns.load(std::memory_order_relaxed) - at) / 1e6;
+    return note.present.load(std::memory_order_acquire) == present;
 }
 
 FlipReadiness nvn_flip_readiness_window(u64 first_present, u32 count, std::vector<double>* lags) {
@@ -660,8 +681,15 @@ std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 
     frame_rate_note_present(target, std::max<u32>(window.present_interval, 1));
     // The readiness measure's reference: when the slot this flip is queued for starts (the clock of process_flips and the flip timer). Only a flip of the ring in a paced run has one.
     std::chrono::steady_clock::time_point slot_start{};
-    if (flip != ~0u && g_display.paced)
+    if (flip != ~0u && g_display.paced) {
         slot_start = g_display.epoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(target) * vblank_real_seconds()));
+        PresentTimelineNote& note = g_present_notes[window.presents % kReadyRing];
+        note.present_ns.store(steady_ns(std::chrono::steady_clock::now()), std::memory_order_relaxed);
+        note.acquire_ns.store(g_last_acquire_ns, std::memory_order_relaxed);
+        note.slot_ns.store(steady_ns(slot_start), std::memory_order_relaxed);
+        note.queued.store(pending.count - 1, std::memory_order_relaxed);  // the flips queued ahead of this one
+        note.present.store(window.presents, std::memory_order_release);
+    }
     process_flips(window, now);
     return slot_start;
 }
@@ -693,6 +721,7 @@ u32 nvn_window_acquire(NvnWindow& window) {
                 if (!g_display.paced || (texture_free && queue_free && free_images)) {
                     window.last_acquired = static_cast<s32>(next);
                     window.acquired_mask |= 1u << next;
+                    g_last_acquire_ns = steady_ns(now);
                     RingStats& s = pending.ring;
                     ++s.acquires;
                     if (window.flip_count) s.free_images_min = std::min<u32>(s.free_images_min, static_cast<u32>(std::popcount(free_images)));

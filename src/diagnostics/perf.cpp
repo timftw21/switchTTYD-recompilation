@@ -1152,6 +1152,8 @@ void analyse(std::unique_ptr<Capture> owned) {
             if (cap.enhanced) j.field("pass_index", fr.pass_index);
             if (const auto g = gpu.find(fr.present); g != gpu.end()) j.field("gpu_ms", g->second.busy_ms).field("gpu_commands", g->second.commands);
             if (f < ready_lag.size() && !std::isnan(ready_lag[f])) j.field("ready_lag_ms", ready_lag[f]);
+            if (PresentTimeline t; cap.enhanced && nvn_present_timeline(fr.present, t))
+                j.field("queued_at_present", t.queued).field("acquire_to_present_ms", t.acquire_to_present_ms).field("present_to_slot_ms", t.present_to_slot_ms);
             j.key("busy_ms").begin_object();
             for (size_t k = 0; k < order.size() && k < 6; ++k)
                 if (busy[order[k]][f] > 0.05) j.field(std::to_string(order[k]), busy[order[k]][f]);

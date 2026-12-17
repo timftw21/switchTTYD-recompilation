@@ -39,10 +39,17 @@ struct FlipReadiness {
 // The lags of presents [first_present, first_present + count) (the capture window), waiting up to 3 s for the ones still in flight; `lags` (when given) gets one value in ms per present, NaN for a
 // present that has none (not a flip of the ring, a run that is not paced). The statistics are kept for the run report (nvn_flip_readiness_report). Any thread.
 FlipReadiness nvn_flip_readiness_window(u64 first_present, u32 count, std::vector<double>* lags = nullptr);
+// A ring present's timeline (the performance capture's frames[]): the flips queued ahead of it, the time from the game's acquire (the last one the ring's pacing let through) to the present, and
+// from the present to the start of its slot. False when the ring has no note of it.
+struct PresentTimeline {
+    u32 queued = 0;
+    double acquire_to_present_ms = 0, present_to_slot_ms = 0;
+};
+bool nvn_present_timeline(u64 present, PresentTimeline& out);
 // The run report's nvn.frame_rate member "readiness": the whole run's lags, and the last window nvn_flip_readiness_window measured.
 void nvn_flip_readiness_report(JsonWriter& json);
 // ---- the flip ring's pacing (the frame-rate enhancement only, nvn_window.cpp; the images are vk_queue.h's) ------------------------------------------------------------------
-// The images of a window's ring: the flips the game may have queued (run --flip-queue, 2 by default), what the display thread can hold at once (the frame on screen, the one it has been
+// The images of a window's ring: the flips the game may have queued (run --flip-queue, 3 by default), what the display thread can hold at once (the frame on screen, the one it has been
 // given and has not drawn yet, and two whose blits are still running: 4) and one to spare, so that a display thread that is slow to release does not at once stop the copy: the queue
 // depth plus 5 (7 images of 1920x1080 RGBA8, 62 MB of device memory, by default; at most kMaxFlipImages, so the depth is 3 at most with that spare).
 u32 nvn_window_flip_images();
@@ -54,7 +61,7 @@ void nvn_window_flip_reset(NvnWindow& window);
 // The interval the window flips at, in vblanks of the virtual clock (60 Hz, or H Hz with the frame-rate enhancement, where every pass flips at interval 1): the game's own, or run --present-interval's.
 u32 nvn_window_interval(const NvnWindow& window);
 // WindowAcquireTexture's: the next texture to draw into, waiting for a free one. With the frame-rate enhancement the game's texture is free once its present is recorded, and the wait
-// is the pacing of the flips: while run --flip-queue (2) presents are queued and not yet flipped, or while no ring image is free.
+// is the pacing of the flips: while run --flip-queue (3) presents are queued and not yet flipped, or while no ring image is free.
 u32 nvn_window_acquire(NvnWindow& window);
 // The run report's window facts: the swap chain's textures (the game's own count: with N textures a pass cannot start drawing before the flip of the pass N-1 passes ago), the game's present interval.
 void nvn_display_report(JsonWriter& json);

@@ -114,7 +114,7 @@ commands:
                                 (the report's nvn.recording_thread says which)
                --breadcrumbs    the GPU breadcrumbs (VK_AMD_buffer_marker: two marker writes a draw, what a crash report names the unfinished command by) in a headless run, as in play, where
                                 they are always on: to measure what play pays for them
-               --flip-queue <n>  with --frame-rate above 30 (1 to 4, default 2): how many presents the game may have queued and not yet flipped when it starts a pass. The window copies each
+               --flip-queue <n>  with --frame-rate above 30 (1 to 4, default 3): how many presents the game may have queued and not yet flipped when it starts a pass. The window copies each
                                 finished frame into an image of a ring of its own (src/graphics/vk_queue.h) and flips that, so the game's two textures no longer set the pace; 1 is the
                                 pacing the two textures gave (a pass waits for the flip of the pass before), 2 one frame of latency more, and so on
                --fake-display <ms>  headless: stands in for ttyd's display thread (which cannot run without a window): the display hook is set and a thread holds each flipped frame until the
