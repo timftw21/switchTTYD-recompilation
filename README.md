@@ -18,16 +18,16 @@ Paper Mache is an unofficial native version of the Nintendo Switch game *Paper M
 
 **Early development.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
-**[Download Paper Mache Setup 0.3.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.3.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
+**[Download Paper Mache Setup 0.4.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.4.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
 
-## What's new in 0.3.0
+## What's new in 0.4.0
 
-- **Initial [mod support](#mods).** Open **F1 → Mods** to add Switch 1.0.1 mods, enable them and choose their load order.
-- **Higher frame rates.** Fixed several timing issues, including flickering curtains after loading a save and uneven motion on the Bingo reels. Work continues on other timing issues.
-- **Ultrawide.** Pipe transitions now fill the 21:9 screen, and objects near the edges stay visible as the battle camera moves. Some scenes still need work.
-- **Live display changes.** Change the frame rate or resolution in **F1 → Enhancements** without restarting the game.
+- **Performance.** Reduced repeated rendering work and let the graphics card start drawing each frame sooner at higher frame rates. More optimizations are on the way.
+- **Timing.** Fixed jitter when scrolling through the Badge List and Song Gallery at higher frame rates. Floating flowers, Flurrie's wind and the dust from Mario's footsteps also move more smoothly.
+- **Ultrawide.** Fixed the background shift when pausing and the brief squish during pipe travel. Splash screens and movies now fill the sides of a 21:9 display without stretching or cropping the picture.
+- **[Switch save imports](#import-a-switch-save).** Open **F1 → Game Files → Import Switch save** to bring your progress into Paper Mache. The game backs up your local save before replacing it.
 
-See the [release notes](https://github.com/timftw21/switchTTYD-recompilation/releases/tag/v0.3.0) or [update your existing installation](#updating-an-existing-installation).
+See the [release notes](https://github.com/timftw21/switchTTYD-recompilation/releases/tag/v0.4.0) or [update your existing installation](#updating-an-existing-installation).
 
 ## AI disclosure
 
