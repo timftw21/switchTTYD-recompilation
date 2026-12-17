@@ -267,7 +267,9 @@ void begin_rendering(Context& c, VkQueueData& q) {
     if (r.rendering) return;
     if (r.colors.empty() && !r.depth.texture) vk_stop("render targets", "a clear needs render targets and none are set");
     vk_queue_cb(q);
-    std::vector<VkRenderingAttachmentInfo> colors;
+    if (r.colors.size() > 8) vk_stop("render targets", std::format("{} colour targets in one rendering scope (Vulkan's dynamic rendering here takes 8, as NVN does)", r.colors.size()));
+    std::array<VkRenderingAttachmentInfo, 8> colors;  // (a scope begins about a hundred times a pass: no allocation)
+    u32 color_count = 0;
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     bool has_depth = false, has_stencil = false;
     u32 width = ~0u, height = ~0u, layers = 1;
@@ -299,7 +301,7 @@ void begin_rendering(Context& c, VkQueueData& q) {
             a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             fit(img, t.view, *t.texture);
         }
-        colors.push_back(a);
+        colors[color_count++] = a;
     }
     if (r.depth.texture) {
         vk_texture_prepare(c, q, *r.depth.texture, VkTexUse::RenderTarget, false);
@@ -323,7 +325,7 @@ void begin_rendering(Context& c, VkQueueData& q) {
     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
     info.renderArea = {{0, 0}, {width, height}};
     info.layerCount = layers;
-    info.colorAttachmentCount = static_cast<u32>(colors.size());
+    info.colorAttachmentCount = color_count;
     info.pColorAttachments = colors.data();
     info.pDepthAttachment = has_depth ? &depth : nullptr;
     info.pStencilAttachment = has_stencil ? &stencil : nullptr;
@@ -342,7 +344,7 @@ void begin_rendering(Context& c, VkQueueData& q) {
         note.kind = "begin rendering scope";
         note.queue = q.index;
         note.a = query ? r.query_slot : ~0u;
-        note.b = static_cast<u32>(colors.size());
+        note.b = color_count;
         note.c = width;
         note.d = height;
         vk_diag_mark(q.cb, note);

@@ -100,6 +100,7 @@ struct Stats {
     std::atomic<u64> dynamic_calls_made{0}, dynamic_calls_skipped{0};  // dynamic state, shader object and vertex buffer calls a draw made, and the ones it skipped as the command buffer held them already
     std::atomic<u64> nonzero_base_vertex{0}, nonzero_base_instance{0}, texture_descriptor_writes{0}, slots_of_recreated_textures{0}, descriptor_class_changes{0}, sampler_creates{0}, set_allocations{0}, render_passes_split_for_textures{0}, descriptor_waits{0};
     std::atomic<u64> palette_ring_full{0};
+    std::atomic<u64> stage_sets_reused{0}, index_binds_skipped{0};  // a draw's stage set that equals the set its kind has bound in the command buffer (no write, no bind), and the index buffer binds a draw did not make
     // the values the game's state commands carry, by field
     std::atomic<u64> small_values[kStateFieldCount][kSmallValues] = {};
     struct Slot {
@@ -191,6 +192,16 @@ struct SlotData {
     std::unique_ptr<C02Entry[]> c02[kShaderKindCount];  // the driver banks' bytes made in this command buffer, by stage kind (build_stage_set)
     VkCommandBuffer bound_in = VK_NULL_HANDLE;  // the command buffer the global set is bound in (it is bound once per command buffer)
     u64 bound_value = 0;
+    // The last set a draw built and bound for each stage kind in the open command buffer (`value`: its timeline value), and what it was written from: a draw whose stage set would be written from
+    // the same buffers (the driver banks' ranges in the ring, the uniform buffers it reads) finds that set bound already at its set index (graphics draws only: the set index is the kind's and
+    // nothing binds another at it in a command buffer) and writes and binds nothing.
+    struct SetMemo {
+        u64 value = 0;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        u32 n = 0;
+        u32 banks[17] = {};
+        VkDescriptorBufferInfo infos[17] = {};
+    } set_memo[kShaderKindCount];
 };
 
 // ---- the dynamic state the open command buffer holds ----------------------------------------------------------------------------------------
@@ -282,6 +293,7 @@ struct DynamicShadow {
     LastArray<VertexBindingKey, 32> vertex_bindings;
     LastArray<VertexAttributeKey, 64> vertex_attributes;
     Last<VertexBufferKey> vertex_buffer[32];
+    Last<std::array<u64, 2>> index_buffer;  // the buffer and index type the command buffer's index buffer is bound as (the whole buffer: a draw's indices start at a first index), for the indexed draws
     // tessellation and the shader objects
     Last<u32> patch_control_points, tessellation_domain_origin;
     Last<std::array<VkShaderEXT, 5>> shaders;  // vertex, tessellation control, tessellation evaluation, geometry, fragment
@@ -1712,13 +1724,16 @@ void particle_history(VkQueueData& q, const DrawState& d, const VertexFormats& f
 
 // `groups`: a dispatch's group counts (x, y, z), which a compute stage reads from c0[0x200], [0x204] and [0x208]: the grid size (the pattern in the game's code is `group y * c0[0x200] +
 // group x`, the linear index of a workgroup; it is the only meaning of the word that fits every read, and the runtime does not give any other word of c0 a value).
-VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nvn_stage, const ShaderRow& row, const StageMasks& masks, const u32* groups = nullptr, const VertexFormats* vertex = nullptr, u64* palette_address = nullptr, u64 view_key = 0, VertexAnimationBlend* animation = nullptr) {
+// `bound`: a graphics draw's (null for a dispatch's): set true when the set returned is the one the stage's kind has bound in the open command buffer already (written from the same buffers: the
+// caller binds nothing); false when it is a new set to bind.
+VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nvn_stage, const ShaderRow& row, const StageMasks& masks, const u32* groups = nullptr, const VertexFormats* vertex = nullptr, u64* palette_address = nullptr, u64 view_key = 0, VertexAnimationBlend* animation = nullptr, bool* bound = nullptr) {
     (void)c;
     Globals& g = globals();
     SlotData& slot = slot_data(q);
     const StageBinding& binding = d.stage[nvn_stage];
     const u64 value = vk_queue_open_value(q);
     const StagePlan& plan = stage_plan(row, nvn_stage, groups != nullptr, binding);
+    if (bound) *bound = false;
     if (slot.ring_used + kBankBytes > kRingBytes) vk_stop("draw", "the ring of the driver's constant banks of one command buffer is full");
     if (slot.sets_used >= kSetsPerSlot) vk_stop("draw", "the descriptor sets of one command buffer are used up");
     // A stage that reads a storage buffer's descriptor takes its address from it: an unbound slot reads as address 0, and a load or store through it faults the GPU (a device loss,
@@ -1855,24 +1870,9 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         ++g_checks.stage_bytes;
         if (!ok) vk_stop("recording check", std::format("the stage {} ({}) reads other bytes of c0/c2 than the old algorithm wrote (reuse {})", row.hash.substr(0, 12), shader_kind_name(row.kind), reuse));
     }
-    // the set
+    // Only the banks the stage reads are written (the set layout's bindings are partially bound: one the module does not use is never read), 0 and 2 first. They are worked out before the set is
+    // taken: a draw whose banks are the ones the last set of its kind was written from needs no new set.
     const u32 kind = static_cast<u32>(row.kind);
-    if (slot.set_next[kind] >= kSetCapacity[kind]) vk_stop("draw", std::format("the {} descriptor sets of one command buffer for {} stages are used up", kSetCapacity[kind], shader_kind_name(row.kind)));
-    if (slot.set_next[kind] == slot.sets[kind].size()) {  // none left that were made: a chunk more
-        VkDescriptorSetLayout layouts[kSetChunk];
-        std::fill(std::begin(layouts), std::end(layouts), g.creator->bank_layout(kind));
-        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocate.descriptorPool = slot.pool;
-        allocate.descriptorSetCount = kSetChunk;
-        allocate.pSetLayouts = layouts;
-        VkDescriptorSet made[kSetChunk];
-        vk_check(vkAllocateDescriptorSets(vk().device, &allocate, made), "vkAllocateDescriptorSets (banks)");
-        slot.sets[kind].insert(slot.sets[kind].end(), made, made + kSetChunk);
-    }
-    const VkDescriptorSet set = slot.sets[kind][slot.set_next[kind]++];
-    ++slot.sets_used;
-    bump(stats().set_allocations);
-    // Only the banks the stage reads are written (the set layout's bindings are partially bound: one the module does not use is never read), 0 and 2 first
     std::array<VkDescriptorBufferInfo, 17> infos;
     std::array<VkWriteDescriptorSet, 17> writes;
     u32 n = 0;
@@ -1880,7 +1880,6 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         infos[n] = info;
         VkWriteDescriptorSet& w = writes[n];
         w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = set;
         w.dstBinding = bank;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -1968,7 +1967,42 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         }
         add(bank, info);
     }
+    SlotData::SetMemo& memo = slot.set_memo[kind];
+    const auto same_as_memo = [&] {
+        if (memo.value != value || memo.n != n) return false;
+        for (u32 i = 0; i < n; ++i)
+            if (memo.banks[i] != writes[i].dstBinding) return false;
+        return std::memcmp(memo.infos, infos.data(), n * sizeof(VkDescriptorBufferInfo)) == 0;
+    };
+    if (bound && same_as_memo()) {
+        bump(stats().stage_sets_reused);
+        *bound = true;
+        return memo.set;
+    }
+    if (slot.set_next[kind] >= kSetCapacity[kind]) vk_stop("draw", std::format("the {} descriptor sets of one command buffer for {} stages are used up", kSetCapacity[kind], shader_kind_name(row.kind)));
+    if (slot.set_next[kind] == slot.sets[kind].size()) {  // none left that were made: a chunk more
+        VkDescriptorSetLayout layouts[kSetChunk];
+        std::fill(std::begin(layouts), std::end(layouts), g.creator->bank_layout(kind));
+        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocate.descriptorPool = slot.pool;
+        allocate.descriptorSetCount = kSetChunk;
+        allocate.pSetLayouts = layouts;
+        VkDescriptorSet made[kSetChunk];
+        vk_check(vkAllocateDescriptorSets(vk().device, &allocate, made), "vkAllocateDescriptorSets (banks)");
+        slot.sets[kind].insert(slot.sets[kind].end(), made, made + kSetChunk);
+    }
+    const VkDescriptorSet set = slot.sets[kind][slot.set_next[kind]++];
+    ++slot.sets_used;
+    bump(stats().set_allocations);
+    for (u32 i = 0; i < n; ++i) writes[i].dstSet = set;
     vkUpdateDescriptorSets(vk().device, n, writes.data(), 0, nullptr);
+    if (bound) {  // the caller binds it now: the memo is what the kind has bound in this command buffer
+        memo.value = value;
+        memo.set = set;
+        memo.n = n;
+        for (u32 i = 0; i < n; ++i) memo.banks[i] = writes[i].dstBinding;
+        std::memcpy(memo.infos, infos.data(), n * sizeof(VkDescriptorBufferInfo));
+    }
     return set;
 }
 
@@ -3227,8 +3261,9 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     for (size_t s = 0; s < rows.size(); ++s) {
         PerfScope zone(PerfZone::VkDescriptors);
         const u32 stage = nvn_stage_of_kind(rows[s]->kind);
-        const VkDescriptorSet set = build_stage_set(c, q, d, stage, *rows[s], masks[s], nullptr, rows[s] == &vertex ? &formats : nullptr, &palette_address, view_key, &animation);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
+        bool bound = false;
+        const VkDescriptorSet set = build_stage_set(c, q, d, stage, *rows[s], masks[s], nullptr, rows[s] == &vertex ? &formats : nullptr, &palette_address, view_key, &animation, &bound);
+        if (!bound) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
     }
     push_parameters(cb, q, shadow, d, draw.base_vertex, draw.base_instance, true, q.record->pass_scale, 0, animation);
     emit_state(c, q, cb, shadow, tally, d, draw, vin);
@@ -3263,8 +3298,18 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         const u64 size = u64{draw.count} * bytes;
         const VkBufferRange range = vk_resolve(draw.index_address, size, "DrawElements");
         gpu_use_note(range.pool->use, q, value);
-        vkCmdBindIndexBuffer2KHR(cb, range.buffer, range.offset, size, type);
-        vkCmdDrawIndexed(cb, draw.count, draw.instance_count, 0, draw.base_vertex, draw.base_instance);
+        // The index buffer is bound as the whole buffer of the pool and the draw starts at its first index: the buffer is bound again only when the pool or the index type changes (the indices
+        // of a draw are the same ones either way). A range that does not start at a whole index (the game's addresses always do) is bound at its offset, as it was.
+        u32 first_index = 0;
+        if (range.offset % bytes == 0 && range.offset / bytes <= 0x7fffffffull) {
+            first_index = static_cast<u32>(range.offset / bytes);
+            if (shadow.index_buffer.changed({reinterpret_cast<u64>(range.buffer), static_cast<u64>(type)})) vkCmdBindIndexBuffer2KHR(cb, range.buffer, 0, VK_WHOLE_SIZE, type);
+            else bump(stats().index_binds_skipped);
+        } else {
+            shadow.index_buffer.known = false;
+            vkCmdBindIndexBuffer2KHR(cb, range.buffer, range.offset, size, type);
+        }
+        vkCmdDrawIndexed(cb, draw.count, draw.instance_count, first_index, draw.base_vertex, draw.base_instance);
     } else {
         vkCmdDraw(cb, draw.count, draw.instance_count, draw.first, draw.base_instance);
     }
@@ -3557,7 +3602,7 @@ void vk_draw_report(JsonWriter& json) {
     json.field("state_commands_recorded", n(s.state_commands)).field("draws_with_a_base_vertex", n(s.nonzero_base_vertex)).field("draws_with_a_base_instance", n(s.nonzero_base_instance));
     json.field("dynamic_state_calls_made", n(s.dynamic_calls_made)).field("dynamic_state_calls_skipped_as_held", n(s.dynamic_calls_skipped));
     if (frame_rate_on()) json.field("palette_buffers_skipped_ring_full", n(s.palette_ring_full));
-    json.field("texture_descriptor_writes", n(s.texture_descriptor_writes)).field("descriptor_slots_of_textures_made_again_at_the_same_address", n(s.slots_of_recreated_textures)).field("descriptor_ids_whose_view_class_changed", n(s.descriptor_class_changes)).field("samplers_created", n(s.sampler_creates)).field("bank_sets_allocated", n(s.set_allocations)).field("render_passes_split_for_textures", n(s.render_passes_split_for_textures)).field("descriptor_rewrites_that_waited", n(s.descriptor_waits));
+    json.field("texture_descriptor_writes", n(s.texture_descriptor_writes)).field("descriptor_slots_of_textures_made_again_at_the_same_address", n(s.slots_of_recreated_textures)).field("descriptor_ids_whose_view_class_changed", n(s.descriptor_class_changes)).field("samplers_created", n(s.sampler_creates)).field("bank_sets_allocated", n(s.set_allocations)).field("stage_sets_reused_without_a_write", n(s.stage_sets_reused)).field("index_buffer_binds_skipped", n(s.index_binds_skipped)).field("render_passes_split_for_textures", n(s.render_passes_split_for_textures)).field("descriptor_rewrites_that_waited", n(s.descriptor_waits));
     {
         const Globals& g = globals();
         json.field("descriptor_reads_retried", nvn_descriptor_read_retries());  // a read of a pool entry that met a registration under way (nvn_objects.h): the race the sequence numbers close

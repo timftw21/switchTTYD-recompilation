@@ -1300,6 +1300,41 @@ section stands).
 - **Open.** (1) The update pass's slot (above). (2) The per-split cost (0.1 ms) was not taken apart: the bindless walk stamps every registered texture (6,000) for each command buffer, probably the largest part.
   (3) `--gpu-frame-timing` was not looked at with the split (it takes two timestamps around each command buffer).
 
+## The recording thread's cost, taken apart (M3, 2026-12-16)
+
+- **Measuring it without a capture.** `run` reports `nvn.recording_thread.ms_per_pass`: the recording thread's time for every item of a pass (submit, fence, wait, flush, flip copy, present), by the pass's kind (update
+  or render-only), mean, median and p95, over the whole run (reserved storage on the thread: nothing allocated in play). The perf capture's "recorder ms" of the sections above carries the capture's own cost
+  (zone enter and leave, per-command GPU timing, thread cycle queries: 8 to 10 % of the thread's samples), so 5.0 / 3.7 ms there are 3.7 / 2.7 ms here (walking route, 144 Hz, D = 3, medians; means 3.2 / 2.3).
+- **Where the time goes** (a temporary rdtsc instrument in `vk_draw_command`, `build_stage_set`, `bind_handles` and `vk_interp_bank`, taken out again; average ms per pass over the 5,400-present walk, 5,360 passes, 1.85
+  million draws; the instrument adds about 0.1 ms; a submit's mean is 2.4 ms). Draws 1.85 ms (5.3 us each): the interpolation layer 0.40 (11.1 million bank calls, 193 ns: pass-cache hits 5.5 million at 131 ns, 0.13 ms;
+  banks processed and finished 2.1 million at 217 ns, 0.08; typed and camera banks 1.5 million at 379 ns, 0.11; banks no word of which is read 1.3 million at 14 ns), `bind_handles` 0.30 (`bind_pools` 0.15, the rest
+  0.15: handles 0.03, samplers 0.03, texture resolve 0.02, masks 0.02, slot writes and stamps 0.03), the rest of `build_stage_set` 0.25 (`vkUpdateDescriptorSets` 3.2 million calls at 118 ns, 0.07; the set binds 0.075),
+  the diagnostic note 0.18 (the two breadcrumb markers of `note_end` 0.10), `emit_state` 0.14, `begin_rendering` and the global set 0.135 (84 scopes a pass), the draw's own start 0.07, shader objects 0.07,
+  index buffer and draw 0.04. Outside the draws about 0.5 (state commands, scope ends, the GPU split's submits, the command walk). Nothing is more than 17 % of the thread, and the driver's own calls (vkCmd*, markers,
+  submits) are about a third of it. **The bindless stamp is not the big item** it was taken for: `bind_pools` runs 6,200 refreshes (one per command buffer with a bindless draw, 89 us each: 53 us are the write watch of the
+  CPU-visible pools, `GetWriteWatch` at 13 us a pool, which cannot be skipped without changing when a texture the game writes is uploaded; 29 us the stamps of 5,900 images' uses; 7 us the slots) and 32 walks (7 ms each,
+  at scene changes): 0.15 ms a pass, 6 %.
+- **What changed (small).** A draw whose stage set would be written from the same buffers as the last set its kind bound in the command buffer binds that set again and writes nothing (`SlotData::set_memo`: the banks
+  and buffer infos compared bytewise; 0.5 million of 3.7 million sets in the walk; `stage_sets_reused_without_a_write`). An indexed draw binds the pool's buffer whole, once per command buffer and index type, and starts at its first
+  index (`DynamicShadow::index_buffer`; 1.27 million of 1.69 million index binds skipped; a range that is not a whole number of indices, or past 2^31 indices, is bound at its offset as before). `begin_rendering` builds its
+  attachment list in an array (a vector allocated about a hundred times a pass). Alternated against the build before, three rounds, walking, D = 3: update passes 3.70 / 3.17 ms (median / mean) against 3.73 / 3.24, render-only
+  2.70 / 2.27 against 2.74 / 2.31, GPU 4.08 against 4.03, update-pass present to done 6.89 (p90 7.40) against 6.82 (7.27): **1 to 2 %, inside the run-to-run noise**. With four spinning threads on the machine (three rounds):
+  late 29.7 % (update passes 63.3, render-only 19.7) against 33.2 % (66.7, 24.0), 140.3 against 138.9 presents a second, present to done 7.37 against 7.55 ms: the direction is right, the size is not established. At 30 Hz the boot
+  presents 60, 100 and 243 are byte-identical to the build before (and 13 of 13 screenshots of the first 1,400 presents at 144 Hz are identical to it, as they are between two runs of it).
+- **Tried and not kept.** (1) Continuing a rendering scope when SetRenderTargets names the targets it already renders into (beginning a scope costs about 1.6 us, and its end a full barrier on the GPU): of 440,000 SetRenderTargets
+  commands in the walk, 25,800 (5.9 %) name the open scope's targets; the others change them. Not worth the hazards (a scope's end is the barrier the game's own code may rely on). (2) Evicting the interpolation histories
+  every fourth update pass instead of every one (the 0.2 ms of an update pass): a history that is older than the limit and is asked for again keeps its sticky `ambiguous` flag until the next eviction, so the output can change;
+  taken out. A cheaper exact eviction (deleting in place, scanning without rebuilding) is open. (3) A bindless draw's answer without the texture lock, and skipping the 5,900 verdict checks while the texture epoch holds: bindless
+  draws are 2 % of the draws (30,000 of 1.85 million), and the refreshes are the write watch and the use stamps above, so neither moved the time; taken out.
+- **The cost of the breadcrumbs** (alternated, three rounds, same build with and without `--breadcrumbs`): update passes 3.47 / 3.32 / 3.44 ms against 3.67 / 3.59 / 3.56, render-only 2.60 / 2.52 / 2.62 against 2.68 / 2.69 / 2.67:
+  0.15 to 0.25 ms of an update pass and 0.05 to 0.15 of a render-only one (two `vkCmdWriteBufferMarkerAMD` and the note a draw: 6 %). Play has them on; whether one marker a draw (the bottom-of-pipe one) is enough for the crash
+  report is a decision about forensics, not made here.
+- **Open.** The target (an update pass of 3.5 ms and a render-only one of 2.5, from 5.0 and 3.7 *with the capture*) is 2.5 and 1.8 ms without it: 30 % off a thread that has no item above 17 %. What would do it: (1) the
+  interpolation layer's compare of whole banks: bounding it by the highest word the shader reads needs the translator to record it per bank (the shaders retranslated; P1's notes); (2) the breadcrumbs (above); (3) the bindless
+  refresh: lazy stamps (a slot's and an image's last use named by the command buffer's value, read by `settle_entry` and `vk_defer_destroy`) instead of 5,900 writes, a change to the lifetime rules; (4) descriptor sets: the banks
+  c0 and c2 as dynamic-offset buffers of the ring would remove a set update and bind per stage, at the cost of the set layout (the shaders' interface); (5) recording the segments between GPU splits on more than one thread
+  (each from a snapshot of the draw state at its start; the interpolation layer is order-dependent and would stay serial). None is a few hours' work; (1) and (3) are the best value for the risk.
+
 ## Text speed and patch points (2026-12-01)
 
 - **Patch points** (`src/cpu/patch_points.h`). A list of guest instructions where native code runs first, with the registers in the Context: the generator emits

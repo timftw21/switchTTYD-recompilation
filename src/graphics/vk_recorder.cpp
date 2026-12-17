@@ -83,7 +83,13 @@ struct Recorder {
     std::atomic<u64> items_run[kKinds], busy_ns[kKinds], busy_max_ns[kKinds], start_lag_ns[kKinds], start_lag_max_ns[kKinds];
     std::atomic<u64> depth[kDepthBuckets];
     std::atomic<u64> oversize_submits{0};
+    // The recorder's time for a whole pass (every item from the one after the last present to this present, in ms), by the pass's kind: update passes and render-only passes. The recorder's own
+    // thread fills them (reserved once: no allocation in a run of a few hours), the report reads them after a drain. What a pass costs the recording thread, with no capture running.
+    std::vector<float> pass_ms[2];
+    double pass_acc_ms = 0;
     Recorder() {
+        pass_ms[0].reserve(1u << 17);
+        pass_ms[1].reserve(1u << 17);
         for (auto& n : entry_drains) n.store(0);
         for (auto& n : entry_blocked) n.store(0);
         for (u32 k = 0; k < kKinds; ++k) items_run[k] = busy_ns[k] = busy_max_ns[k] = start_lag_ns[k] = start_lag_max_ns[k] = 0;
@@ -139,6 +145,12 @@ void run(Recorder& r, Item& it) {
     stop_set_current_context(nullptr);
     r.items_run[kind].fetch_add(1, std::memory_order_relaxed);
     r.busy_ns[kind].fetch_add(ns, std::memory_order_relaxed);
+    r.pass_acc_ms += static_cast<double>(ns) / 1e6;
+    if (it.kind == Kind::Present) {
+        std::vector<float>& v = r.pass_ms[it.view.pass_index == 0 ? 0 : 1];
+        if (v.size() < v.capacity()) v.push_back(static_cast<float>(r.pass_acc_ms));
+        r.pass_acc_ms = 0;
+    }
     u64 seen = r.busy_max_ns[kind].load(std::memory_order_relaxed);
     while (ns > seen && !r.busy_max_ns[kind].compare_exchange_weak(seen, ns, std::memory_order_relaxed)) {}
 }
@@ -404,6 +416,17 @@ void vk_recorder_report(JsonWriter& json) {
         }
         json.end_object();
         json.field("recorder_busy_ms_total", busy_ms);
+        json.key("ms_per_pass").begin_object();  // the recorder's time for a whole pass (its items from the pass before's present to this one's): no capture is needed for this
+        json.field("what", "the recording thread's CPU time for all the items of a pass, by the kind of the pass; the whole run, loads included (the median is the walk's)");
+        for (u32 k = 0; k < 2; ++k) {
+            std::vector<float> v = r.pass_ms[k];
+            std::sort(v.begin(), v.end());
+            double sum = 0;
+            for (const float x : v) sum += x;
+            const auto at = [&](double q) { return v.empty() ? 0.0 : static_cast<double>(v[std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size())))]); };
+            json.key(k == 0 ? "update" : "render_only").begin_object().field("passes", static_cast<u64>(v.size())).field("mean", v.empty() ? 0.0 : sum / static_cast<double>(v.size())).field("median", at(0.5)).field("p95", at(0.95)).end_object();
+        }
+        json.end_object();
         json.key("items_pending_when_one_was_enqueued").begin_array();  // [k]: k items waiting (the last: that many or more)
         for (const auto& d : r.depth) json.value(d.load());
         json.end_array();
