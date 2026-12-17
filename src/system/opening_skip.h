@@ -16,8 +16,7 @@ namespace ttyd {
 
 // Installs the handlers (once, before guest code runs); with `enabled` false none is installed and the game runs as shipped.
 void opening_skip_install(bool enabled);
-// Whether the opening movie's skip prompt is up (the game thread only). The 21:9 layout of the HUD (system/aspect_ratio.cpp) keeps the prompt inside the 16:9 picture then: the movie is drawn
-// with black bars beyond it, which would cover the prompt at the wide picture's edge.
+// Whether the opening movie's skip prompt is up (the game thread only). Keep it inside the original movie frame.
 bool opening_skip_prompt_showing();
 // The run report's opening_skip object: whether it was on, and what each opening movie of the run got (the prompt, a skip, the natural end).
 void opening_skip_report(JsonWriter& json);

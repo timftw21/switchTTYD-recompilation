@@ -78,8 +78,10 @@ struct VkQueueData {
     std::thread completion;
 };
 
+// In-place image passes for masked clears and the sides of fixed-aspect pictures.
+void vk_image_passes_init();
+void vk_extend_sides(VkQueueData& queue);
 // Creates and destroys the queue behind an NVN queue.
-void vk_masked_clear_init();
 void vk_queue_create(NvnQueue& queue);
 void vk_queue_destroy(NvnQueue& queue);
 u64 vk_queue_completed(VkQueueData& queue);  // the timeline's counter now

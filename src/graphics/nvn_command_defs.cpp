@@ -18,6 +18,7 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_shaders.h"
 #include "graphics/vk_state.h"
+#include "system/aspect_ratio.h"
 
 namespace ttyd {
 
@@ -58,9 +59,13 @@ NVN_FN(CommandBufferBindUniformBuffer) {
     u64 owner = 0;
     if (arg32(c, 1) <= 1 && arg32(c, 2) == 7) owner = frame_rate_model_owner(c);
     std::span<const std::byte> extra;
-    ShapePose pose;
-    if (owner && arg32(c, 1) == 0 && arg32(c, 2) == 7 && frame_rate_shape_binding(c, owner, pose))
-        extra = std::as_bytes(std::span(&pose, 1));
+    if (arg32(c, 1) == 0 && arg32(c, 2) == 7) {
+        ShapeBinding shape{owner};
+        shape.extend_sides = aspect_ratio_extend_sides(c);
+        shape.has_pose = owner && frame_rate_shape_binding(c, shape.owner, shape.pose);
+        if (shape.has_pose || shape.extend_sides)
+            return record_command(c, nvn_opcode_BindUniformBuffer, "iiqq", 0, std::as_bytes(std::span(&shape, 1)));
+    }
     if (arg32(c, 2) == 9 || arg32(c, 2) == 10) extra = std::as_bytes(frame_rate_instance_binding(c, owner));
     record_command(c, nvn_opcode_BindUniformBuffer, "iiqq", owner, extra);
 }

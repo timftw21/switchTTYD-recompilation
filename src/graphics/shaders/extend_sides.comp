@@ -1,0 +1,52 @@
+#version 450
+#extension GL_EXT_shader_image_load_formatted : require
+
+// The movie or splash plate has just been composited. Read only its 16:9
+// interior and write only the two margins, with one workgroup layer per side.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform image2DArray target;
+
+shared vec4 sums[64];
+shared vec4 corners[4];
+
+void main() {
+    const ivec2 size = imageSize(target).xy;
+    const int side = (size.x + 4) / 8;
+    const int inward = gl_WorkGroupID.z == 0 ? 1 : -1;
+    const int edge = inward == 1 ? side : size.x - side - 1;
+    const ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
+    const ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+
+    // A soft reflection with a blur radius that grows away from the seam.
+    // Filter at shared tile corners, so the large outer kernels cost just
+    // four reads per output pixel. A solid backdrop stays the same colour.
+    const uint lane = gl_LocalInvocationIndex;
+    const uint k = lane / 16u;
+    const ivec2 corner = origin + ivec2(k & 1u, k >> 1u) * 8;
+    const float radius = float(corner.x);
+    vec4 sum = vec4(0.0);
+    for (uint i = lane % 16u; i < 64u; i += 16u) {
+        // Equal-area samples on a disk, spaced by the golden angle.
+        const float angle = 2.39996323 * float(i);
+        const vec2 offset = radius * sqrt((float(i) + 0.5) / 64.0) * vec2(cos(angle), sin(angle));
+        const int depth = int(round(radius + offset.x));
+        const int y = clamp(corner.y + int(round(offset.y)), 0, size.y - 1);
+        sum += imageLoad(target, ivec3(edge + inward * depth, y, 0));
+    }
+    sums[lane] = sum;
+    barrier();
+    if (lane < 4) {
+        vec4 total = vec4(0.0);
+        for (uint i = 0; i < 16; ++i) total += sums[lane * 16u + i];
+        corners[lane] = total / 64.0;
+    }
+    barrier();
+    if (pos.x >= side || pos.y >= size.y) return;
+    const vec2 f = vec2(gl_LocalInvocationID.xy) / 8.0;
+    vec4 color = mix(mix(corners[0], corners[1], f.x), mix(corners[2], corners[3], f.x), f.y);
+    if (pos.x < 8) {
+        const vec4 reflected = imageLoad(target, ivec3(edge + inward * pos.x, pos.y, 0));
+        color = mix(reflected, color, smoothstep(0.0, 8.0, float(pos.x)));
+    }
+    imageStore(target, ivec3(edge - inward * (pos.x + 1), pos.y, 0), color);
+}

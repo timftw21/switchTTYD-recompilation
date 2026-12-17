@@ -41,7 +41,6 @@
 #include "graphics/vk_state.h"
 #include "graphics/vk_survey.h"
 #include "graphics/vk_texture.h"
-#include "system/movie.h"
 
 namespace ttyd {
 
@@ -1916,15 +1915,15 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                 const u64 capacity = kRingBytes - 5 * kBankBytes - (bank < 8 ? palette_space : 0);
                 InterpRing interp_ring{slot.ring_mapped, &slot.ring_used, capacity, g.min_uniform_alignment, slot.ring_allocation, &slot, slot.generation};
                 InterpProducer producer;
-                producer.owner = bank == 10 ? binding.model_owner : palette_owner;
+                producer.owner = bank == 10 ? binding.shape.owner : palette_owner;
                 if (anchor && anchor->has_previous) producer.previous_palette = anchor_words + anchor->word_count;
-                if (bank == 10 && binding.has_shape_pose) {
+                if (bank == 10 && binding.shape.has_pose) {
                     InterpHash shape{view_key};
-                    shape.add(binding.model_owner);
+                    shape.add(binding.shape.owner);
                     producer.owner = shape.value;
                     producer.view = view_key;
                     producer.mesh = d.vertex_buffer[0].address;
-                    producer.shape = &binding.shape_pose;
+                    producer.shape = &binding.shape.pose;
                 }
                 if (bank == 12 || bank == 13) {
                     const auto& batch = binding.batch[bank - 12];
@@ -2491,10 +2490,9 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
         case S::BindUniformBuffer:
             if (at[1] < kNvnStages) bind_range(d.stage[at[1]].uniform, at[2], u64_of(at + 3), u64_of(at + 5), "uniform buffer");
             if (at[1] <= 1 && at[2] == 7) {
-                auto& stage = d.stage[at[1]];
-                stage.model_owner = words >= 9 ? u64_of(at + 7) : 0;
-                stage.has_shape_pose = words == 9 + sizeof(ShapePose) / sizeof(u32);
-                if (stage.has_shape_pose) std::memcpy(&stage.shape_pose, at + 9, sizeof(ShapePose));
+                auto& shape = d.stage[at[1]].shape;
+                if (words == 7 + sizeof(ShapeBinding) / sizeof(u32)) std::memcpy(&shape, at + 7, sizeof shape);
+                else shape = ShapeBinding{words == 9 ? u64_of(at + 7) : 0};
             }
             if (at[1] <= 1 && (at[2] == 9 || at[2] == 10)) {
                 auto& batch = d.stage[at[1]].batch[at[2] - 9];
@@ -2515,8 +2513,7 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
             }
             if (uniform && at[1] <= 1 && at[2] <= 7 && at[3] > 7 - at[2]) {
                 const u32 end = 4 + 4 * at[3];
-                d.stage[at[1]].model_owner = words == end + 2 ? u64_of(at + end) : 0;
-                d.stage[at[1]].has_shape_pose = false;
+                d.stage[at[1]].shape = ShapeBinding{words == end + 2 ? u64_of(at + end) : 0};
             }
             break;
         }
@@ -3120,25 +3117,6 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
     return j.text();
 }
 
-// The game's movies are 16:9 pictures: at 21:9 (system/aspect_ratio.h) the window's picture is wider, and what the game draws behind a movie, which it covers entirely at 16:9, would show at the
-// sides. The last draw of a frame copies the output picture into the window's texture (a DISPLAY texture) with a viewport as wide as the picture: while a movie is showing
-// (movie_video_showing) the bars beyond the picture's 16:9 centre are cleared to black after it, so the movie keeps its shape and the sides are black (DESIGN.txt section 12).
-void pillarbox_movie(VkCommandBuffer cb, const VkQueueData& q, const DrawState& d) {
-    const RecordState& r = *q.record;
-    constexpr u32 kFlagDisplay = 0x1;
-    if (r.colors.empty() || !r.colors[0].texture || !(r.colors[0].texture->flags & kFlagDisplay) || !movie_video_showing()) return;
-    const s64 width = static_cast<s64>(d.viewport[0][2]), height = static_cast<s64>(d.viewport[0][3]);
-    const s64 bar = (width - height * 16 / 9) / 2;  // pixels of the game's picture on each side
-    if (bar <= 0) return;
-    VkClearAttachment clear{};
-    clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    clear.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
-    const u32 left = r.pass_scale.pixels(static_cast<u32>(bar)), right = r.pass_scale.pixels(static_cast<u32>(width - bar));
-    const u32 w = r.pass_scale.pixels(static_cast<u32>(width)), h = r.pass_scale.pixels(static_cast<u32>(height));
-    VkClearRect rects[2] = {{{{0, 0}, {left, h}}, 0, 1}, {{{static_cast<s32>(right), 0}, {w - right, h}}, 0, 1}};
-    vkCmdClearAttachments(cb, 1, &clear, 2, rects);
-}
-
 }  // namespace
 
 void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words) {
@@ -3372,7 +3350,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vkCmdDraw(cb, draw.count, draw.instance_count, draw.first, draw.base_instance);
     }
     vk_framecap_query_end(cb);
-    pillarbox_movie(cb, q, d);
+    if (d.stage[0].shape.extend_sides && (vertex.banks & (1u << 10))) vk_extend_sides(q);
     vk_count(kVcDraws);
     (void)r;
 }

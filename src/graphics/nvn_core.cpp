@@ -84,7 +84,7 @@ void nvn_start(const NvnOptions& options) {
     // The one back end: Vulkan 1.3 on the discrete GPU, headless. A machine that lacks anything it needs stops here, with one message that lists it all.
     vk_init(options);
     vk_texture_init();
-    vk_masked_clear_init();
+    vk_image_passes_init();
     vk_smaa_start(options);          // the anti-aliasing enhancement: the game's FXAA stages, the SMAA passes and their lookup textures
     vk_framecap_init();
     vk_diag_gpu_sync_start(options);  // run --gpu-sync (off by default)

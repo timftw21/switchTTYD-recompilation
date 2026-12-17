@@ -7,6 +7,7 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <span>
 
 #include "diagnostics/perf.h"
 #include "graphics/frame_rate.h"
@@ -555,19 +556,49 @@ Cmd kind_of(u32 opcode) {
 const u32 kMaskedClearSpirv[] =
 #include "masked_clear.comp.spv.inc"
     ;
+const u32 kExtendSidesSpirv[] =
+#include "extend_sides.comp.spv.inc"
+    ;
 struct MaskedClearPush {
     s32 rect[4];
     float value[4];
     u32 mask, layers, pad[2];
 };
 static_assert(sizeof(MaskedClearPush) == 48);
-struct MaskedClear {
+struct ImagePasses {
     std::mutex lock;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline clear = VK_NULL_HANDLE, extend = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-} g_masked_clear;
+    struct Slot {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        u64 value = 0;
+        VkImageView view = VK_NULL_HANDLE;
+    } sides[kMaxVkQueues][kCommandRing];
+} g_image_passes;
+
+// The attachment's own level, with identity swizzle for storage access.
+VkImageView storage_view(const Target& target) {
+    VkViewInfo view = target.view;
+    view.attachment = false;
+    view.sampled = true;
+    view.target = 4;  // 2D array
+    view.level_count = 1;
+    for (u32 i = 0; i < 4; ++i) view.swizzle[i] = 2 + i;
+    return vk_texture_view(*target.texture, view);
+}
+
+void write_storage_view(VkDescriptorSet set, VkImageView view) {
+    VkDescriptorImageInfo image_info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write.pImageInfo = &image_info;
+    vkUpdateDescriptorSets(vk().device, 1, &write, 0, nullptr);
+}
 
 void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* value, u32 mask, Cmd kind) {
     RecordState& r = *q.record;
@@ -588,15 +619,9 @@ void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* v
     vk_texture_prepare(c, q, *target.texture, VkTexUse::RenderTarget, false);  // the image exists and has contents
     vk_queue_flush(q);
     vk_count(kVcSplits);
-    VkViewInfo view = target.view;  // the render target's level and layers, seen as a 2D array
-    view.attachment = false;
-    view.sampled = true;
-    view.target = 4;
-    view.level_count = 1;  // a storage view names one level
-    for (u32 i = 0; i < 4; ++i) view.swizzle[i] = 2 + i;
-    const VkImageView image_view = vk_texture_view(*target.texture, view);
-    std::lock_guard lock(g_masked_clear.lock);
-    MaskedClear& m = g_masked_clear;
+    const VkImageView image_view = storage_view(target);
+    ImagePasses& m = g_image_passes;
+    std::lock_guard lock(m.lock);
 
     VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocate.descriptorPool = m.pool;
@@ -604,14 +629,7 @@ void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* v
     allocate.pSetLayouts = &m.set_layout;
     VkDescriptorSet set;
     vk_check(vkAllocateDescriptorSets(v.device, &allocate, &set), "vkAllocateDescriptorSets (masked clear)");
-    VkDescriptorImageInfo image_info{VK_NULL_HANDLE, image_view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = set;
-    write.dstBinding = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    write.pImageInfo = &image_info;
-    vkUpdateDescriptorSets(v.device, 1, &write, 0, nullptr);
+    write_storage_view(set, image_view);
     MaskedClearPush push{};
     push.rect[0] = rect.rect.offset.x;
     push.rect[1] = rect.rect.offset.y;
@@ -622,7 +640,7 @@ void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* v
     push.layers = rect.layerCount;
     vk_immediate([&](VkCommandBuffer cb) {
         barrier_all(cb);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.pipeline);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.clear);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cb, m.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
@@ -1020,39 +1038,83 @@ void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
 
 // ---- the queue --------------------------------------------------------------------------------------------------------------------------
 
-void vk_masked_clear_init() {
+void vk_image_passes_init() {
     VkContext& v = vk();
-    MaskedClear& m = g_masked_clear;
-    if (m.pipeline) return;
+    ImagePasses& m = g_image_passes;
+    if (m.clear) return;
     VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     set_info.bindingCount = 1;
     set_info.pBindings = &binding;
-    vk_check(vkCreateDescriptorSetLayout(v.device, &set_info, nullptr, &m.set_layout), "vkCreateDescriptorSetLayout (masked clear)");
+    vk_check(vkCreateDescriptorSetLayout(v.device, &set_info, nullptr, &m.set_layout), "vkCreateDescriptorSetLayout (image passes)");
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MaskedClearPush)};
     VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &m.set_layout;
     layout_info.pushConstantRangeCount = 1;
     layout_info.pPushConstantRanges = &range;
-    vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &m.layout), "vkCreatePipelineLayout (masked clear)");
-    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    module_info.codeSize = sizeof kMaskedClearSpirv;
-    module_info.pCode = kMaskedClearSpirv;
-    VkShaderModule module;
-    vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (masked clear)");
-    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
-    info.layout = m.layout;
-    vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &m.pipeline), "vkCreateComputePipelines (masked clear)");
-    vkDestroyShaderModule(v.device, module, nullptr);
-    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
+    vk_check(vkCreatePipelineLayout(v.device, &layout_info, nullptr, &m.layout), "vkCreatePipelineLayout (image passes)");
+    const auto make_pipeline = [&](std::span<const u32> code, VkPipeline& pipeline) {
+        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module_info.codeSize = code.size_bytes();
+        module_info.pCode = code.data();
+        VkShaderModule module;
+        vk_check(vkCreateShaderModule(v.device, &module_info, nullptr, &module), "vkCreateShaderModule (image passes)");
+        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+        info.layout = m.layout;
+        vk_check(vkCreateComputePipelines(v.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateComputePipelines (image passes)");
+        vkDestroyShaderModule(v.device, module, nullptr);
+    };
+    make_pipeline(kMaskedClearSpirv, m.clear);
+    make_pipeline(kExtendSidesSpirv, m.extend);
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 + kMaxVkQueues * kCommandRing};
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    pool_info.maxSets = 1;
+    pool_info.maxSets = size.descriptorCount;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &size;
-    vk_check(vkCreateDescriptorPool(v.device, &pool_info, nullptr, &m.pool), "vkCreateDescriptorPool (masked clear)");
+    vk_check(vkCreateDescriptorPool(v.device, &pool_info, nullptr, &m.pool), "vkCreateDescriptorPool (image passes)");
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = m.pool;
+    allocate.descriptorSetCount = 1;
+    allocate.pSetLayouts = &m.set_layout;
+    for (auto& queue : m.sides)
+        for (auto& slot : queue) vk_check(vkAllocateDescriptorSets(v.device, &allocate, &slot.set), "vkAllocateDescriptorSets (side fill)");
+}
+
+// Extend the composited plate before any overlaid artwork, prompts or fades.
+// The UI camera maps the central 1920 of its 2560 units to the source picture.
+void vk_extend_sides(VkQueueData& q) {
+    const RecordState& r = *q.record;
+    const auto [width, height] = r.area.extent;
+    if (r.colors.empty() || !r.colors[0].texture || width * 9 <= height * 16) return;
+    const u32 side = (width + 4) / 8;
+    if (!side) return;
+    end_rendering(q);
+    ImagePasses& m = g_image_passes;
+    const Target& target = r.colors[0];
+    const VkImageView view = storage_view(target);
+    // Each slot is retired before reuse. Keep a bound descriptor intact if
+    // another output needs the pass before this command buffer is submitted.
+    const auto& bound = m.sides[q.index][q.open_slot];
+    if (bound.value == q.open_value && bound.view != view) {
+        vk_queue_flush(q);
+        vk_count(kVcSplits);
+    }
+    vk_queue_cb(q);
+    gpu_use_note(vk_texture_image(*target.texture).use, q, q.open_value);
+    gpu_use_note(vk_pool_data(*target.texture->pool).use, q, q.open_value);
+    auto& slot = m.sides[q.index][q.open_slot];
+    if (slot.value != q.open_value) {
+        write_storage_view(slot.set, view);
+        slot.value = q.open_value;
+        slot.view = view;
+    }
+    vkCmdBindPipeline(q.cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.extend);
+    vkCmdBindDescriptorSets(q.cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.layout, 0, 1, &slot.set, 0, nullptr);
+    vkCmdDispatch(q.cb, (side + 7) / 8, (height + 7) / 8, 2);
+    barrier_all(q.cb);
 }
 
 void vk_end_rendering(VkQueueData& q) { end_rendering(q); }

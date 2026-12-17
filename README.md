@@ -149,7 +149,7 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
   - **Resolution:** At 16:9, **1×** gives 1920×1080 in Docked mode or 1280×720 in Handheld mode. Handheld also offers **1080p**, and both modes offer **1440p**. The 2×, 3× and 4× options multiply the native resolution for the selected mode.
   - **Anisotropic filtering:** 2× to 16×.
   - **Anti-aliasing:** off, the game's own FXAA, or SMAA Low, Medium, High or Ultra in its place, applied at once. The HUD is drawn after it and stays sharp.
-  - **Aspect ratio** switches to 21:9 ultrawide (2560×1080 docked) immediately. You see more of the world on both sides. Menus and the status bar stay centred, button hints stay near the edges and speech balloons follow the characters. Cutscene bars, curtain wipes and pipe transitions span the full screen. Movies keep their 16:9 framing with black bars on the sides.
+  - **Aspect ratio** switches to 21:9 ultrawide (2560×1080 docked) immediately. You see more of the world on both sides. Menus and the status bar stay centred, button hints stay near the edges and speech balloons follow the characters. Cutscene bars, curtain wipes and pipe transitions span the full screen. Splash screens extend the background behind each logo. Movies keep the entire 16:9 picture and fill the sides with a softly blurred reflection of the edges.
   - **Text speed:** fast, faster or instant.
   - **Faster loading** uses native decompression, overlaps graphics uploads with room setup, and shortens the hold after a room is ready. Enable it and restart to apply.
 - **Mods** lets you add folders, enable packages and choose their [load order](#mods).

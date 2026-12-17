@@ -35,10 +35,12 @@ std::atomic<u64> g_live_changes{0};
 bool wide() { return g_applied.load(std::memory_order_relaxed) == static_cast<u32>(AspectRatio::Ratio21x9); }
 
 // The patch points of this file (cpu/patch_points.h has their addresses and what each instruction does).
-enum Point : u32 { kDockedSize, kHandheldSize, kModeSize, kOutputSize, kWindowCrop, kOutputViewport, kSceneWidth, kLens, kViewFrustum, kOrthoFirst, kOrthoSecond, kOrthoFrustum, kLensMade, kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed, kApply,
+enum Point : u32 { kDockedSize, kHandheldSize, kModeSize, kOutputSize, kWindowCrop, kOutputViewport, kSceneWidth, kCaptureWidth, kBlurSize,
+             kLens, kViewFrustum, kOrthoFirst, kOrthoSecond, kOrthoFrustum, kLensMade, kCameraDestroyed, kCameraDeleted, kMainCameraDestroyed, kCameraManagerDestroyed, kApply,
              kNdcView, kNdcClipA, kNdcClipB, kBalloonLimit, kDamageLimit, kJudgementLimit, kMessageVisibleLeft, kMessageVisibleRight, kMessageLimit, kMessageLimitLeft, kMessageLimitRight, kUiNode, kUiLocator, kOutputClear, kScissorNodes, kFadeModel, kIrisLeftStart, kIrisRightStart, kIrisLeftPlace, kIrisRightPlace, kPointCount };
 constexpr u32 kIndex[kPointCount] = {
     patch_point_index("aspect_ratio_docked_size"),   patch_point_index("aspect_ratio_handheld_size"), patch_point_index("aspect_ratio_mode_size"), patch_point_index("aspect_ratio_output_size"), patch_point_index("aspect_ratio_window_crop"), patch_point_index("aspect_ratio_output_viewport"), patch_point_index("aspect_ratio_scene_width"),
+    patch_point_index("aspect_ratio_capture_width"), patch_point_index("aspect_ratio_blur_size"),
     patch_point_index("aspect_ratio_lens"),          patch_point_index("aspect_ratio_view_frustum"),
     patch_point_index("aspect_ratio_ortho_first"),   patch_point_index("aspect_ratio_ortho_second"), patch_point_index("aspect_ratio_ortho_frustum"),
     patch_point_index("aspect_ratio_lens_made"),
@@ -90,15 +92,22 @@ void output_viewport(Context& c) {
     g_changed[kOutputViewport].fetch_add(1, std::memory_order_relaxed);
 }
 
-// At main 0x33159c, before `scvtf s0, w8` in the width getter (0x331554) of the scenes that draw into the output set: w8 is their width, 3840, 1920 or 1280, which they make their viewport
-// from together with the height getter's. The height is the width's 16:9 (a scene with a size of its own, which the getter returns before this, is not touched).
-void scene_width(Context& c) {
+// Both paths select a 16:9 output width in w8 before the height is available.
+void widen_output_width(Context& c, Point point) {
     if (!wide()) return;
     const u32 width = static_cast<u32>(c.x[8]);
     if (width % 16 != 0) return;
     c.x[8] = aspect_ratio_wide_width(width / 16 * 9);
-    g_changed[kSceneWidth].fetch_add(1, std::memory_order_relaxed);
+    g_changed[point].fetch_add(1, std::memory_order_relaxed);
 }
+// The scene getter at 0x33159c has already returned for scenes with a custom size.
+void scene_width(Context& c) { widen_output_width(c, kSceneWidth); }
+
+// The screen capture (0x3866d4) and the two blur passes (0x386844) use
+// the output viewport. Size their textures to match before storage is
+// allocated, or the first pass clips the right side of the picture.
+void capture_width(Context& c) { widen_output_width(c, kCaptureWidth); }
+void blur_size(Context& c) { widen_size(c, kBlurSize, 21, 22); }
 
 // ---- the lenses ---------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -108,7 +117,11 @@ constexpr float kAspect21x9 = 64.0f / 27.0f;
 // The perspective builder (0x23c488) uses s2 for both the projection and its initial frustum. Camera pose updates then rebuild just the frustum at 0x1f2d0c,
 // reloading the original aspect from lens + 32 into s1. Use the same aspect in both paths and keep the stored lens intact for a switch back to 16:9.
 void widen_aspect(Context& c, Point point, unsigned reg) {
-    if (!wide() || static_cast<u32>(c.v[reg][0]) != kAspect16x9) return;
+    if (!wide()) return;
+    // The camera blend at 0x240e84 computes a*t + b*(1-t) in single precision.
+    // Even with two 16:9 lenses, the result can round to either adjacent float.
+    const u32 bits = static_cast<u32>(c.v[reg][0]);
+    if (bits < kAspect16x9 - 1 || bits > kAspect16x9 + 1) return;
     set_float(c.v[reg], kAspect21x9);
     g_changed[point].fetch_add(1, std::memory_order_relaxed);
 }
@@ -441,7 +454,7 @@ void ui_node(Context& c) {
                 break;
             }
     if (shift == 0.0f) return;
-    // The skip prompt of the opening movie stays at the 16:9 picture's right edge: the movie has black bars beyond it, drawn over the HUD (the prompt of a cutscene is anchored to the wide edge).
+    // Keep the movie's skip prompt on the original picture, inside the soft side fill.
     if (name_is(name, "Info_System_Key") && opening_skip_prompt_showing()) return;
     set_float(c.v[0], float_of(c.v[0][0]) + shift);
     g_changed[kUiNode].fetch_add(1, std::memory_order_relaxed);
@@ -551,7 +564,7 @@ void iris_right_place(Context& c) { iris_limit(c, kIrisRightPlace, 3, 1820.0f, 1
 // ---- the sides of a 16:9 picture -------------------------------------------------------------------------------------------------------------------------------------------
 
 // At main 0x30e1c0, the `bl 0x1ff320` of the render task (0x30dcac) that clears the output set (the picture the UI draws into and the window shows) to the colour the set holds, which is gray
-// (0.5, 0.5, 0.5, 1) in s0 to s3. The game draws a whole 16:9 picture over it, so it is never seen; at 21:9 the sides of what the game draws only in a 16:9 picture (the logos, the file select's
+// (0.5, 0.5, 0.5, 1) in s0 to s3. The game draws a whole 16:9 picture over it, so it is never seen; at 21:9 the sides of what the game draws only in a 16:9 picture (the file select's
 // stage, a scene change in flight) show it, so it is black there: the sides the game never draws (DESIGN.txt section 12).
 void output_clear(Context& c) {
     if (!wide() || float_of(c.v[0][0]) != 0.5f || float_of(c.v[1][0]) != 0.5f || float_of(c.v[2][0]) != 0.5f) return;
@@ -560,6 +573,25 @@ void output_clear(Context& c) {
 }
 
 }  // namespace
+
+bool aspect_ratio_extend_sides(const Context& c) {
+    if (!wide()) return false;
+    // At the shape bind in 0x2665c8, x23 holds the model and w19 the part.
+    // Both BFRES resources (FMDL and FSHP) point at a length-prefixed name at +8.
+    static const u64 main_base = guest_module_base("main");
+    if (c.x[30] - main_base != 0x26672c) return false;
+    const auto resource_name = [](u64 resource) -> std::string_view {
+        if (!resource) return {};
+        const auto* name = *reinterpret_cast<const u16* const*>(resource + 8);
+        return name ? std::string_view(reinterpret_cast<const char*>(name + 1), *name) : std::string_view{};
+    };
+    const auto model = resource_name(*reinterpret_cast<const u64*>(c.x[23] + 0x600));
+    if (model == "Movie") return true;
+    if (model != "Nin_Logo" && model != "IS_Logo") return false;
+    // The logo itself is a separate shape drawn over this solid plate.
+    const u64 shapes = *reinterpret_cast<const u64*>(c.x[23] + 0x640);
+    return resource_name(*reinterpret_cast<const u64*>(shapes + 0x70 * u64{static_cast<u32>(c.x[19])})) == "BG__Mt_BG";
+}
 
 std::string_view aspect_ratio_name(AspectRatio ratio) { return ratio == AspectRatio::Ratio21x9 ? "21:9" : "16:9"; }
 
@@ -584,6 +616,8 @@ void aspect_ratio_install(AspectRatio initial) {
     patch_point_set(kIndex[kWindowCrop], &window_crop);
     patch_point_set(kIndex[kOutputViewport], &output_viewport);
     patch_point_set(kIndex[kSceneWidth], &scene_width);
+    patch_point_set(kIndex[kCaptureWidth], &capture_width);
+    patch_point_set(kIndex[kBlurSize], &blur_size);
     patch_point_set(kIndex[kLens], &lens);
     patch_point_set(kIndex[kViewFrustum], &view_frustum);
     patch_point_set(kIndex[kOrthoFirst], &ortho_first);

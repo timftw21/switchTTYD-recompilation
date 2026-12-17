@@ -33,12 +33,18 @@ struct BufferRange {
     bool bound = false;
 };
 
+// Optional metadata recorded with a vertex c10 bind. The recorder can run
+// after the game has released the model, so it only consumes copied values.
+struct ShapeBinding {
+    u64 owner = 0;
+    u32 has_pose = 0, extend_sides = 0;
+    ShapePose pose{};
+};
+
 // One shader stage's bindings: what BindUniformBuffer(s), BindStorageBuffer(s), BindTexture(s) and BindImage(s) set, and the stage the program put there.
 struct StageBinding {
     BufferRange uniform[16];  // uniform buffer index i is constant bank c[3 + i]
-    u64 model_owner = 0;      // model part or decal that supplied this stage's c10
-    ShapePose shape_pose;
-    bool has_shape_pose = false;
+    ShapeBinding shape;
     struct BatchBinding {
         u64 owner = 0;
         std::vector<u32> instances;

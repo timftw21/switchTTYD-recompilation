@@ -1654,6 +1654,11 @@ The audience disappearance also occurs without frame interpolation. In a 30 Hz r
 
 ## Aspect ratio (2026-12-05)
 
+- **Splash screens and movies (2026-12-17).** At the vertex c10 bind from `0x26672c`, x23 is the model and w19 selects its part. The FMDL pointer is at model + 0x600. The table at model + 0x640 has a 0x70-byte entry for each part, starting with its FSHP pointer. Both resources point to a length-prefixed name at +8. The `Nin_Logo` and `IS_Logo` layouts draw a solid `BG__Mt_BG` plate and then the artwork. Movies draw the converted video on the `Movie` layout. The bind records which shapes need side fill along with their pose, so the renderer follows the actual draw even on a held movie frame.
+  After the plate or movie is drawn, `extend_sides.comp` reads the centre of the output and writes only the outer eighth on each side. It reflects the adjacent edge with a blur that increases towards the outside. This preserves solid colours, leaves the original picture intact and runs before later artwork and fades. In a docked replay the centre 1920×1080 matched the 16:9 output byte for byte for both logos and eleven matching video frames. In handheld mode both margins were 213 pixels wide and followed live aspect changes during the first logo and the opening movie.
+
+- **Pause background (2026-12-17).** In a docked 21:9 replay, the pause effect drew with a 2560×1080 viewport into a 1920×1080 capture and two 1920×1080 blur targets. This clipped the rightmost 640 columns. Draw 38 at present 1280 then stretched the remaining image across the output. The capture and blur passes call the output viewport builder at `0x3866d4` and `0x386844`. Their texture sizes are chosen separately. The patch at `0x364a60` widens the capture width in w8 and the one at `0x386f74` widens w21 for both blur targets using the height in w22. Both paths run on creation and resize. The paused image now covers the full 2560×1080 docked or 1706×720 handheld output. Comparing twelve vertical strips of the docked blur texture to the field frame just before pausing gave horizontal offsets within one pixel.
+
 - **What the enhancement is** (`src/system/aspect_ratio.{h,cpp}`, setting `enhancements.aspect_ratio`: 16:9 the default, 21:9; 16:9 while Original is on; `run --aspect-ratio`, `--aspect-ratio-at <present>:<ratio>`;
   a row on the Enhancements page; applies at once). 21:9 is exactly 64:27 at the output: docked 2560x1080, handheld 1706x720, a 2134x900 (handheld 1536x648) G-buffer; a width is
   `2 * round(height * 32 / 27)` (576 gives 1366, 648 1536, 720 1706, 864 2048, 900 2134, 1080 2560, 2160 5120). The vertical field of view is the game's (Hor+). Seventeen patch points at first, thirty-one after M3, thirty-seven now (M4, below)
@@ -1674,12 +1679,15 @@ The audience disappearance also occurs without frame interpolation. In a 30 Hz r
   `_output_size` 0x30e4c0 (w1, w2) and `_window_crop` 0x30e78c (w3, w4) do the same for the output set and the crop. `_output_viewport` 0x30fc48 (before `fmov s0, w11`): w9 and w10 are the
   scissor's int width and height, the viewport's float width was stored by the game just before; the handler writes the wide width to w9 and to that float. `_scene_width` 0x33159c
   (before `scvtf s0, w8` in the width getter): the width of 3840, 1920 or 1280 becomes the wide one of its 16:9 height. `_lens` 0x23c488 (the instruction after `ldr s2, [x19, #32]` in the
-  perspective lens builder 0x23c304): when s2 is exactly 16/9 (0x3fe38e39) it becomes 64/27; the lens object keeps 16/9, so offscreen cameras (0x335ea4 copies fov and aspect from it) and a
-  later switch back follow. The initial culling frustum (tail call 0x1f2d9c) uses that same register.
+  perspective lens builder 0x23c304) widens s2 to 64/27 when it is within one float step of 16/9 (0x3fe38e39). The lens object keeps its original aspect for offscreen cameras
+  (0x335ea4 copies fov and aspect from it) and a later switch back to 16:9. The initial culling frustum (tail call 0x1f2d9c) uses that same register.
   **Camera movement.** Four view updates (0x23d100, 0x23da6c, 0x23e80c and 0x23f490) rebuild the perspective frustum from the original aspect at lens + 32.
   `_view_frustum` at their common destination 0x1f2d0c applies the lens rule to s1. The battle camera calls 0x23da6c at 0x453ee0 after setting its projection at 0x452dcc.
   In a 21:9 headless battle with the camera zoomed to z = 51.2, switching this correction on restored ten distinct indexed meshes with vertices inside the picture,
   including four entirely within the left extension (x between -0.944 and -0.767 in normalized device coordinates). The game's audience visibility rules are unchanged.
+  **Camera blends (2026-12-17).** The blend at 0x240e84 through 0x240ed0 computes `a*t + b*(1-t)` in single precision. Even when both lenses are 16:9, rounding can produce either adjacent float.
+  Outside Flurrie's house (`win_03`), the aspect reached 0x3fe38e3a on both pipe trips. The old exact comparison let the horizontal projection scale jump from 1.90296 to 2.53727
+  while the vertical scale stayed at 4.51071. In a 360-frame round trip, the world projection fell back to 16:9 on 12 frames before the change and zero afterward.
   `_ortho_first` 0x23bfcc, `_ortho_second` 0x23c064, `_ortho_frustum` 0x23c15c: the
   orthographic builder 0x23bf84 reads left, right, bottom and top **three** times (projection, matrix products, culling extents handed to 0x1f33f4); when they are exactly -960, 960, -540,
   540 the two UI cameras' left and right become -1280 and 1280 in each read (registers; bottom and top from memory in the first two), so the 1920x1080 canvas keeps its scale and sits
@@ -1746,9 +1754,8 @@ The audience disappearance also occurs without frame interpolation. In a 30 Hz r
     `IS_Logo`, `Nin_Logo`, `Screen_Flash` and `StaffCredit_BG`): `aspect_ratio_ui_node` (0x2eb770, the root model's node matrix store: v6, v17, v4 the axes' images, v0 the translation) multiplies the x of
     all four by 4/3 for `Fade` and `Screen_Flash`, so the plate covers +-1293 (the models contain nothing else). `ui_node` is idempotent (the node matrix is rebuilt from scratch each time it runs). The
     opening book (and every movie: `opening.webm`, `ending.webm`, `evt_*.webm`) is a 16:9 video drawn on the `Movie` model (z -100) over a 3D scene the game keeps rendering behind it: at 21:9 the
-    scene showed at the sides. `movie_video_showing` (src/system/bind_movie.cpp: a decoded video picture was taken in the last 250 ms) and, in the Vulkan back end, the last draw of a frame into a
-    DISPLAY texture (`pillarbox_movie`, vk_draw.cpp) clear the bars beyond the picture's 16:9 centre to black with `vkCmdClearAttachments`: the movie keeps its shape (pictures are never stretched) and the
-    window texture itself has the bars, so screenshots, F9 and the flip ring agree. The logos, the file select's stage and a scene change in flight showed the output set's own clear colour at the
+    scene showed at the sides. M3 cleared the margins of the display texture to black for 250 ms after each decoded picture. The splash and movie fill above supersedes that timer.
+    The file select's stage and a scene change in flight showed the output set's own clear colour at the
     sides, gray (0.5, 0.5, 0.5, 1): `aspect_ratio_output_clear` (0x30e1c0, the `bl 0x1ff320` of the render task 0x30dcac that clears the set at manager + 12384; the colour is in s0 to s3) makes it black.
     Not covered at 21:9 in M3 (the curtain and the cutscene bars are since M4, below): the red curtain of the file select and of the scene-change wipe (`OFF_d_maku_center`, 154 bones, built from pieces at +-864 and further, spans only the
     16:9 canvas; the field shows beside it during a wipe), the iris/circle fade (centred on a world point by `fade::FadeSubModel`: see the converters left above) and the pipe/door transitions that
@@ -1899,7 +1906,7 @@ The audience disappearance also occurs without frame interpolation. In a 30 Hz r
   own timeline ends the movie (last poll at present 3,970 to 4,081 in four runs; the movie would end at about 4,240; the script's `Stop` destroys it at 4,116 to 4,228, 136 to 148 frames after the last poll) and crossfades to the Rogueport scene while the
   decoders still run. So the prompt follows the polling (the longest gap between two polls in a movie is 22 frames; hidden after 36 unpolled frames, shown again if polling resumes). The boot's short
   opening (title sequence 1) is not touched: it has its own skip, which destroys the movie at the scene change (`mov::Stop()` is not called there), and Plus would land in the Peach scene rather than at the title.
-  The 21:9 HUD shift of `Info_System_Key` (+320, M4) is skipped while the opening's prompt is up, since the movie's black bars (`pillarbox_movie`) would paint over the wide edge.
+  The 21:9 HUD shift of `Info_System_Key` (+320, M4) is skipped while the opening's prompt is up so it stays inside the movie picture.
 - **Measured (an empty save folder, `--time-scale 3`; every number from the run reports).** Prompt up from present 985 (the layout is loaded at boot; the first update after Playback), through the
   whole movie, 1 show, hidden 36 frames after the script's last poll; Plus at present 1003, 1503 (also held for 60), 3903: skips at 1004, 1504, 3904; each left 1 extractor made and destroyed and 2 decoders made
   and destroyed (the movie report's new `extractors_destroyed` and `decoders_destroyed`; the natural run: the same), threads unchanged against a no-movie run (36, the same three `undefined` ones); the AudioOut's frames played at the skip and at the script's `Stop` differ by 0 to

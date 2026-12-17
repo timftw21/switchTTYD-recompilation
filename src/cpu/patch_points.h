@@ -161,6 +161,10 @@ inline constexpr PatchPoint kPatchPoints[] = {
     {"main", 0x379da4, "foliage_age_contacts", false, 0x379e90},
     // Camera pose updates rebuild the perspective frustum from the lens's stored aspect in s1.
     {"main", 0x1f2d0c, "aspect_ratio_view_frustum"},
+    // Full-screen capture and blur targets. Before the width stores, w8 is the
+    // selected capture width and w21/w22 are the size of both blur targets.
+    {"main", 0x364a60, "aspect_ratio_capture_width"},
+    {"main", 0x386f74, "aspect_ratio_blur_size"},
 };
 inline constexpr u32 kPatchPointCount = static_cast<u32>(sizeof(kPatchPoints) / sizeof(kPatchPoints[0]));
 
