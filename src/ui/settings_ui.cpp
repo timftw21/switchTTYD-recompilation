@@ -177,7 +177,7 @@ std::string fit_text(ImFont* font, float& size, std::string_view text, float wid
 }
 
 constexpr PageInfo kPages[SettingsUi::kPageCount] = {
-    {"Game files", "Game Files", IM_COL32(232, 96, 76, 255), "Where the game's NSP files and the console keys are. ttyd reads them when it starts: a change takes effect at the next start."},
+    {"Game files", "Game Files", IM_COL32(232, 96, 76, 255), "Choose the folders for the game's NSP files and console keys, or import a Switch save."},
     {"Display", "Display", IM_COL32(238, 147, 190, 255), "The window and how the game's picture fills it."},
     {"Console", "Console", IM_COL32(242, 196, 82, 255), "What the game believes it runs on. It reads these when it starts: a change takes effect at the next start."},
     {"Audio", "Audio", IM_COL32(107, 203, 119, 255), "The game's sound."},
@@ -258,6 +258,29 @@ void SettingsUi::set_install_root(const fs::path& root) {
     install_root_ = root.lexically_normal();
 }
 
+void SettingsUi::set_save_destination(const fs::path& path, u64 capacity) {
+    save_destination_ = save_tree_paths(path);
+    save_capacity_ = capacity;
+}
+
+std::optional<SwitchSave> SettingsUi::take_save_import() {
+    std::lock_guard lock(lock_);
+    return std::exchange(save_import_, std::nullopt);
+}
+
+void SettingsUi::save_import_failed(std::string message) {
+    std::lock_guard lock(lock_);
+    save_error_ = std::move(message);
+}
+
+bool SettingsUi::choose_folder(Folder kind, std::string start) {
+    if (folder_row_ != Folder::None) return false;
+    folder_row_ = kind;
+    folder_start_ = std::move(start);
+    folder_asked_ = true;
+    return true;
+}
+
 bool SettingsUi::take_folder_request(std::string& start) {
     std::lock_guard lock(lock_);
     if (!std::exchange(folder_asked_, false)) return false;
@@ -267,7 +290,19 @@ bool SettingsUi::take_folder_request(std::string& start) {
 
 void SettingsUi::deliver_folder(const std::string& folder) {
     std::unique_lock lock(lock_);
-    if (folder_row_ == 3 && !folder.empty()) {
+    if (folder_row_ == Folder::Save && !folder.empty()) {
+        lock.unlock();
+        std::optional<SwitchSave> save;
+        std::string error;
+        try {
+            save.emplace(utf8_path(folder), save_destination_, save_capacity_);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        lock.lock();
+        picked_save_ = std::move(save);
+        save_error_ = std::move(error);
+    } else if (folder_row_ == Folder::Mod && !folder.empty()) {
         lock.unlock();  // no file I/O while the display thread needs this lock
         ModEntry mod{.folder = folder, .description = {}};
         try {
@@ -284,11 +319,7 @@ void SettingsUi::deliver_folder(const std::string& folder) {
 
 bool SettingsUi::script_choose_folder(bool keys) {
     std::lock_guard lock(lock_);
-    if (folder_row_ != 0) return false;
-    folder_row_ = keys ? 2 : 1;
-    folder_asked_ = true;
-    folder_start_ = folder_path(keys);
-    return true;
+    return choose_folder(keys ? Folder::Keys : Folder::Game, folder_path(keys));
 }
 
 bool SettingsUi::take_changes(Settings& out) {
@@ -481,17 +512,14 @@ void SettingsUi::row_folder(const char* id, const char* label, const char* help,
     const float s = s_;
     ImGui::PushID(id);
     const RowRects r = row_rects();
-    const bool waiting = folder_row_ == (keys ? 2 : 1);
+    const Folder kind = keys ? Folder::Keys : Folder::Game;
+    const bool waiting = folder_row_ == kind;
     ImGui::SetCursorScreenPos(r.pill_a);
     focus_here();
     const bool pressed = ImGui::InvisibleButton("row", ImVec2(r.box_b.x - r.pill_a.x, r.pill_b.y - r.pill_a.y), ImGuiButtonFlags_EnableNav);
     const float cy = (r.pill_a.y + r.pill_b.y) * 0.5f;
     const bool picked = pick(waiting ? "Pick the folder in the window that opened, or cancel it there." : help, ImVec2(r.pill_a.x - 4 * s, cy));
-    if (pressed && folder_row_ == 0) {
-        folder_row_ = keys ? 2 : 1;
-        folder_asked_ = true;
-        folder_start_ = folder_path(keys);
-    }
+    if (pressed) choose_folder(kind, folder_path(keys));
     ImDrawList* dl = ImGui::GetWindowDrawList();
     theme::pill(dl, r.pill_a, r.pill_b, pal_, s, picked);
     theme::outlined_text_centred(dl, f_, kTextPill * s, ImVec2((r.pill_a.x + r.pill_b.x) * 0.5f, cy), kWhite, picked ? pal_.pick_outline : pal_.pill_outline, 2.2f * s, label);
@@ -545,7 +573,10 @@ std::string SettingsUi::folder_setting(const std::string& chosen, bool keys) con
 
 void SettingsUi::take_folder_answer() {
     if (!std::exchange(folder_answered_, false)) return;
-    if (folder_row_ == 3 && !folder_answer_.empty()) {
+    if (folder_row_ == Folder::Save) {
+        ask_import_ = picked_save_.has_value() && !folder_answer_.empty() && is_open();
+        if (!ask_import_) picked_save_.reset();
+    } else if (folder_row_ == Folder::Mod && !folder_answer_.empty()) {
         auto& mods = working_.mods;
         auto it = std::ranges::find(mods, folder_answer_, &ModEntry::folder);
         selected_mod_ = static_cast<int>(it - mods.begin());
@@ -557,8 +588,8 @@ void SettingsUi::take_folder_answer() {
             if (it->enabled != picked_mod_.enabled) mark_changed();
             *it = std::move(picked_mod_);
         }
-    } else if (folder_row_ != 0 && !folder_answer_.empty()) {
-        const bool keys = folder_row_ == 2;
+    } else if (folder_row_ != Folder::None && !folder_answer_.empty()) {
+        const bool keys = folder_row_ == Folder::Keys;
         std::string& value = keys ? working_.game.keys_dir : working_.game.game_dir;
         const std::string saved = folder_setting(folder_answer_, keys);
         if (saved != value) {
@@ -566,7 +597,7 @@ void SettingsUi::take_folder_answer() {
             mark_changed();
         }
     }
-    folder_row_ = 0;
+    folder_row_ = Folder::None;
     folder_asked_ = false;
 }
 
@@ -803,7 +834,26 @@ void SettingsUi::page_game() {
                "The folder with your console's keys: prod.keys, and title.keys if you have it. Unless you pick another, it is the Keys folder inside the game files folder. Choose it to "
                "pick a folder. Read when ttyd starts.",
                true);
-    row_restore("game");
+
+    row_section("Save data");
+    if (row_button("import_save", folder_row_ == Folder::Save ? "Choosing a folder..." : "Import Switch save",
+                   "Choose the extracted save folder containing cf.bin and the numbered data files. You can review the import before restarting.") &&
+        choose_folder(Folder::Save, {})) save_error_.clear();
+    if (save_error_.empty()) row_lines({}, "Select the extracted folder with cf.bin and the numbered save files.");
+    else row_lines({save_error_}, "");
+
+    constexpr const char* question = "Import Switch save?";
+    if (std::exchange(ask_import_, false)) ImGui::OpenPopup(question);
+    if (picked_save_ && ImGui::IsPopupOpen(question)) {
+        const size_t count = picked_save_->data_files();
+        float size = kTextHelp * s_;
+        const std::string source = fit_text(f_, size, folder_answer_, 490 * s_, true);
+        const std::string message = std::format("Import {} save file{} from\n{}\n\nThis replaces all local slots and restarts the game. Unsaved progress will be lost. "
+                                                "Your current save will be backed up in data/user/save-backups.",
+                                                count, count == 1 ? "" : "s", source);
+        if (confirm_popup(question, message.c_str(), "Import & restart", "Cancel")) save_import_ = std::exchange(picked_save_, std::nullopt);
+    }
+    if (!ImGui::IsPopupOpen(question)) picked_save_.reset();
 }
 
 void SettingsUi::page_display() {
@@ -1050,12 +1100,9 @@ void SettingsUi::page_enhancements() {
 
 void SettingsUi::page_mods() {
     auto& mods = working_.mods;
-    if (row_button("add", folder_row_ == 3 ? "Choosing a folder..." : "Add mod folder",
-                   "Choose one extracted Switch mod package. Keep its files in place. Only enable mods you trust and back up your save first.") && !folder_row_) {
-        folder_row_ = 3;
-        folder_asked_ = true;
-        folder_start_ = display(install_root_);
-    }
+    if (row_button("add", folder_row_ == Folder::Mod ? "Choosing a folder..." : "Add mod folder",
+                   "Choose one extracted Switch mod package. Keep its files in place. Only enable mods you trust and back up your save first."))
+        choose_folder(Folder::Mod, display(install_root_));
     if (mods.empty()) {
         row_section("No mods added");
         row_lines({"Choose a 1.0.1 mod folder containing romfs, exefs, exefs_patches or cheats.",

@@ -1,6 +1,7 @@
 #include "system/save_tree.h"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <mutex>
 #include <cstring>
@@ -212,7 +213,9 @@ bool save_import_disjoint(const fs::path& from, const SaveTreePaths& p) {
     return true;
 }
 
-bool save_tree_install(const SaveTreePaths& p, const fs::path& source) {
+// Both normal commits and imports publish a flushed tree through the same
+// marker and renames. The active game keeps its own working copy throughout.
+static bool replace_save(const SaveTreePaths& p, const auto& prepare_next) {
     std::error_code ec;
     const auto parent = p.committed.parent_path();
     const bool committed = fs::is_directory(p.committed, ec);
@@ -220,7 +223,7 @@ bool save_tree_install(const SaveTreePaths& p, const fs::path& source) {
     // A previous failed promotion must be recovered before starting another transaction.
     if (!committed && fs::exists(p.previous, ec)) return false;
     fs::remove(p.marker(), ec);
-    if (ec || !save_tree_copy(source, p.next, true) || !atomic_write_file(p.marker(), "complete\n")) return false;
+    if (ec || !prepare_next() || !atomic_write_file(p.marker(), "complete\n")) return false;
     fs::remove_all(p.previous, ec);
     if (ec) return false;
     if (committed) {
@@ -236,6 +239,10 @@ bool save_tree_install(const SaveTreePaths& p, const fs::path& source) {
     fs::remove_all(p.previous, ec);
     if (!ec) fs::remove(p.marker(), ec);
     return !ec && sync_directory(parent);
+}
+
+bool save_tree_install(const SaveTreePaths& p, const fs::path& source) {
+    return replace_save(p, [&] { return save_tree_copy(source, p.next, true); });
 }
 
 bool save_tree_commit(const SaveTreePaths& p) { return save_tree_install(p, p.work); }
@@ -266,6 +273,65 @@ bool save_tree_recover(const SaveTreePaths& p) {
         if (ec) return false;
     }
     return true;
+}
+
+SwitchSave::SwitchSave(const fs::path& source, const SaveTreePaths& destination, u64 capacity) {
+    if (!save_path_is_plain(source) || !save_import_disjoint(source, destination))
+        fail("Choose an extracted Switch save folder outside the game's active save folders.");
+#ifdef _WIN32
+    const auto held = hold_save_directory(source);
+    if (!held) fail("Cannot open the selected save folder.");
+#endif
+    // A console export can also contain notes or metadata from the export tool.
+    // Only the game's configuration and numbered save files belong in the save.
+    u64 blocks = capacity / kSaveBlock;
+    for (const auto& entry : fs::directory_iterator(source)) {
+        const std::string name = display(entry.path().filename());
+        std::string pattern = name;
+        for (char& c : pattern)
+            if (c >= '0' && c <= '9') c = '0';
+        if (name != "cf.bin" && pattern != "data00_0.bin") continue;
+        if (!save_path_is_plain(entry.path()) || !entry.is_regular_file()) fail("The save file {} must be a regular file.", name);
+        const InputFile file(entry.path());
+        if (!file.size()) fail("The save file {} is empty.", name);
+        if (file.size() > blocks * kSaveBlock) fail("The selected files exceed the game's save space.");
+        blocks -= (file.size() + kSaveBlock - 1) / kSaveBlock;
+        auto& bytes = files_[name];
+        bytes.resize(static_cast<size_t>(file.size()));
+        file.read(0, bytes);
+    }
+    if (!files_.contains("cf.bin") || files_.size() < 2)
+        fail("Choose the folder containing cf.bin and a save file such as data00_0.bin. Extract any ZIP archive first.");
+}
+
+void SwitchSave::install(const SaveTreePaths& p) const {
+    for (const auto& path : {p.committed, p.next, p.previous, p.marker()})
+        if (!save_path_is_plain(path)) fail("Cannot import into a linked or inaccessible save folder.");
+    // This backup outlives ordinary commits and crash recovery. Reserve a fresh
+    // directory so two imports in one second can never overwrite each other.
+    std::error_code ec;
+    if (!fs::is_empty(p.committed, ec)) {
+        const fs::path backups = p.committed.parent_path() / "save-backups";
+        if (ec || !save_path_is_plain(backups) || !ensure_directory(backups)) fail("Cannot open the save backup folder.");
+        const auto stamp = std::format("{:%Y%m%d-%H%M%S}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
+        fs::path backup = backups / stamp;
+        for (unsigned n = 1; !fs::create_directory(backup, ec); ++n) {
+            if (ec) fail("Cannot create a save backup. Check folder permissions.");
+            backup = backups / std::format("{}-{}", stamp, n);
+        }
+        if (!copy_contents(p.committed, backup, true) || !sync_directory(backups)) {
+            fs::remove_all(backup, ec);
+            fail("Could not back up the current save. Check free space and folder permissions.");
+        }
+    }
+    const bool installed = replace_save(p, [&] {
+        fs::remove_all(p.next, ec);
+        if (ec || !ensure_directory(p.next)) return false;
+        for (const auto& [name, bytes] : files_)
+            if (!atomic_write_file(p.next / name, {reinterpret_cast<const char*>(bytes.data()), bytes.size()})) return false;
+        return true;
+    });
+    if (!installed) fail("Could not finish importing the save. Check free space and folder permissions.");
 }
 
 // ---- the self-test ----------------------------------------------------------------------------------------------------------------------------------------

@@ -73,7 +73,6 @@ constexpr u32 kUnsupportedWriteForReadOnlyFileSystem = fs_result(6300);  // not 
 constexpr s32 kOpenRead = 1, kOpenWrite = 2, kOpenAppend = 4;
 constexpr s32 kEntryDirectory = 0, kEntryFile = 1;
 constexpr u64 kEntrySize = 0x310, kNameMax = 0x300;
-constexpr u64 kSaveBlock = 16 * 1024;  // the save file system's allocation unit: space and journal are counted in blocks
 constexpr u64 kFileTag = 0xF11E0001ull << 32, kDirTag = 0xF11E0002ull << 32, kTagMask = 0xFFFFFFFFull << 32;
 
 // ---- a read-write host file ----------------------------------------------------------------------------------------------
@@ -327,7 +326,7 @@ struct Directory {
 struct Save {
     fs::path committed, work, next, previous;
     u64 size = 0, journal = 0;
-    bool mounted = false;
+    bool mounted = false, replaced = false;
     std::set<std::pair<std::string, u64>> dirty;  // (file, block) pairs written since the last commit: the journal's contents
     u64 commits = 0;
     u64 bytes_written = 0;
@@ -547,6 +546,16 @@ void fs_start(const PlatformConfig& config) {
     if (!save_tree_prepare(save.committed)) fail("cannot prepare the committed save directory: {}", display(save.committed));
 }
 
+void fs_import_switch_save(const SwitchSave& incoming) {
+    // Serialize the backup and publication with Commit. A late commit from
+    // this session must never publish the old working copy over the import.
+    std::lock_guard lock(g_fs.lock);
+    Save& save = g_fs.save;
+    if (save.replaced || save.committed.empty()) fail("The save folder is unavailable.");
+    incoming.install(save_tree_paths(save.committed));
+    save.replaced = true;
+}
+
 void fs_report(JsonWriter& json) {
     std::lock_guard lock(g_fs.lock);
     json.key("fs").begin_object();
@@ -616,6 +625,7 @@ TTYD_NATIVE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
     std::lock_guard lock(g_fs.lock);
     if (g_fs.mounts.contains(name)) return set_result(c, kMountNameAlreadyExists);
     Save& save = g_fs.save;
+    if (save.replaced) return set_result(c, kTargetNotFound);
     if (!save.mounted) {  // the working tree starts as the committed one
         if (!save_tree_copy(save.committed, save.work, false)) return set_result(c, kTargetNotFound);
         save.mounted = true;
@@ -663,6 +673,7 @@ TTYD_NATIVE(_ZN2nn2fs6CommitEPKc) {
     std::lock_guard lock(g_fs.lock);
     if (!mount->active) return set_result(c, kTargetNotFound);
     Save& save = g_fs.save;
+    if (save.replaced) return set_result(c, kTargetNotFound);
     for (const auto& file : g_fs.files)
         if (file && file->mount->kind == Kind::Save && (file->mode & kOpenWrite) && !file->host.flush()) return set_result(c, kTargetNotFound);
     // The working tree is copied and flushed, marked whole, and swapped in by two renames (save_tree.h): a stop at any point leaves the old save or the new one.

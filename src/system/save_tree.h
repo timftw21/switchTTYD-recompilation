@@ -13,12 +13,15 @@
 // is put back. Runs keep their tree in data/local/runs/save (the run's own copy of a console save: `run --save`), play keeps the player's in data/user/save.
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string_view>
 
 #include "common/file.h"
 
 namespace ttyd {
+
+inline constexpr u64 kSaveBlock = 16 * 1024;  // the console counts save space and journal usage in blocks
 
 struct SaveTreePaths {
     fs::path committed, work, next, previous;
@@ -47,6 +50,19 @@ bool save_path_is_plain(const fs::path& path);
 #ifdef _WIN32
 std::shared_ptr<void> hold_save_directory(const fs::path& path);
 #endif
+
+// Read the selected files once, before asking for confirmation. Even a removable
+// drive can then be disconnected without changing what the player approved.
+class SwitchSave {
+public:
+    SwitchSave(const fs::path& source, const SaveTreePaths& destination, u64 capacity);
+    size_t data_files() const { return files_.size() - 1; }  // exclude cf.bin
+    // The caller serializes this with game commits. Throws Failure on error.
+    void install(const SaveTreePaths& destination) const;
+
+private:
+    std::map<std::string, std::vector<u8>> files_;
+};
 
 // The self-test (ttyd-tool selftest): a save and a load, a stop at each point of a commit, a commit that fails.
 void save_tree_selftest(const std::function<void(std::string_view, bool)>& check);

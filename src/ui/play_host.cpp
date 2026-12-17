@@ -267,6 +267,7 @@ void PlayHostImpl::graphics_ready() {
     if (!display_->create({settings_.display.scaling, settings_.display.filter, settings_.display.vsync}, error)) fail("the window's picture: {}", error);
     ui_ = std::make_unique<SettingsUi>(settings_, supported_languages_, AudioOutput::playback_devices(), notes_);
     ui_->set_install_root(install_root_);
+    ui_->set_save_destination(platform_config().save_dir, platform_config().control.user_save_size);
     if (mods_need_build(settings_.mods)) {
         ui_->open_page(SettingsUi::kModsPage);
         ui_->set_open(true);
@@ -726,6 +727,19 @@ bool PlayHostImpl::pump() {
     if (std::string start; ui_ && ui_->take_folder_request(start)) open_folder_dialog(start);  // a folder row was chosen: SDL's dialogs open on this thread
     Settings changed;
     if (ui_ && ui_->take_changes(changed)) apply_settings(changed);
+    if (ui_) {
+        if (auto incoming = ui_->take_save_import()) {
+            try {
+                // Finish any pending settings write before retiring the current save.
+                if (dirty_ && !settings_save(settings_path_, settings_)) fail("Could not save your settings. The Switch save was not imported.");
+                dirty_ = false;
+                fs_import_switch_save(*incoming);
+                restart_.store(true, std::memory_order_release);
+            } catch (const std::exception& e) {
+                ui_->save_import_failed(e.what());
+            }
+        }
+    }
     if (ui_ && ui_->take_restart()) restart_.store(true, std::memory_order_release);
     if (restart_.load(std::memory_order_acquire)) {
         // A patch can be replaced on disk while the game is open. Check the current files before handing off the restart.

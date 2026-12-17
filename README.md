@@ -139,7 +139,7 @@ The compile is the longest step. Your NSPs and keys are never modified. If somet
 
 Press **F1**, or the **Home** button on a controller, to open settings. Preferences save automatically to `data\user\settings.json`.
 
-- **Game Files:** where your NSPs and keys are.
+- **Game Files** lets you select your NSP and key folders and import a Switch save.
 - **Display:** fullscreen, vertical sync, window size, scaling and filtering.
 - **Console:** docked or handheld mode, and the game's language.
 - **Audio:** volume, mute, mute on focus loss (silent while another window is in front) and the output device.
@@ -158,6 +158,14 @@ Press **F1**, or the **Home** button on a controller, to open settings. Preferen
 **Restart game** stays beside the title on every settings tab. It changes to **Restart to apply** when a setting needs a restart. Selecting it shows which changes are pending and asks for confirmation.
 
 One behaviour differs from the Switch version and has no setting: the opening movie that plays after a new file on a fresh save shows the game's own skip prompt at the bottom right and ends when you press **+** (Enter, M or Start), where the Switch version offers no way to skip it.
+
+## Import a Switch save
+
+1. Extract your Switch save backup if it is zipped. Find the folder containing `cf.bin` and numbered files such as `data00_0.bin`.
+2. Press **F1** or **Home**, open **Game Files** and choose **Import Switch save**. Select that folder.
+3. Check the folder and file count, then choose **Import & restart**. This replaces all local slots. Save any progress you want to keep before importing.
+
+The game backs up existing saves in a new folder under `data\user\save-backups` and leaves the selected source files untouched. To restore a backup, import its dated folder the same way.
 
 ## Mods
 

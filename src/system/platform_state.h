@@ -101,6 +101,8 @@ void platform_report(JsonWriter& json);
 
 // Called once before the guest starts (run --headless): opens what the fs binding serves (the RomFS index, the save directory).
 void fs_start(const PlatformConfig& config);
+// Replace the committed save and retire this session's working copy just before restarting.
+void fs_import_switch_save(const class SwitchSave& incoming);
 // Loads the host time zone data (bind_time.cpp), likewise.
 void time_start();
 

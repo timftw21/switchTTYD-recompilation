@@ -21,10 +21,12 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "system/save_tree.h"
 #include "system/settings.h"
 #include "ui/settings_theme.h"
 
@@ -67,6 +69,11 @@ public:
     void set_install_root(const fs::path& root);
     bool take_folder_request(std::string& start);
     void deliver_folder(const std::string& folder);
+    // The host sets the active save location before the first frame. An
+    // import is a one-time action, never part of the saved settings.
+    void set_save_destination(const fs::path& path, u64 capacity);
+    std::optional<SwitchSave> take_save_import();
+    void save_import_failed(std::string message);
     // The scripted session: chooses the Game files folder or the Keys folder's row, as the player does (the host then opens the dialog). False while a dialog is open.
     bool script_choose_folder(bool keys);
     // The scripted session (`ttyd --script`, a test aid): `edit` changes the working copy as a widget would and the change is taken like one; `script_capture` starts the rebinding
@@ -154,11 +161,17 @@ private:
     float slide_ = 0, slide_seconds_ = 0.5f, slide_y_ = 0;
     bool slide_moving_ = false;  // the last frame moved it: a slide that starts from rest does not count the time since the frame before
     bool controls_gamepad_ = false;  // the Controls page shows the gamepad's bindings (Keyboard and Gamepad at its top choose)
-    // the folder being chosen: 0 none, 1 Game files, 2 Keys, 3 Mod
+    enum class Folder { None, Game, Keys, Mod, Save };
+    bool choose_folder(Folder kind, std::string start);
     fs::path install_root_;
-    int folder_row_ = 0;
+    Folder folder_row_ = Folder::None;
     bool folder_asked_ = false, folder_answered_ = false;
     std::string folder_start_, folder_answer_;
+    SaveTreePaths save_destination_;
+    u64 save_capacity_ = 0;
+    std::optional<SwitchSave> picked_save_, save_import_;
+    std::string save_error_;
+    bool ask_import_ = false;
     ModEntry picked_mod_;
     int selected_mod_ = 0;
     // the rebinding in progress
