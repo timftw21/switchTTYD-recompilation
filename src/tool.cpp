@@ -104,6 +104,10 @@ commands:
                                 presents, except with --frame-rate above 30: then they count game steps (the game's own 30 per second), so one script plays at every rate
                --unpaced        benchmark: the window does not wait for the 60 Hz virtual vblank (the report's frame_timing then shows what the renderer can do)
                --robust-images on|off  robust image access when the device has it (default on; off to measure its cost)
+               --recording-thread on|off  with --frame-rate above 30 (default on, as in play): the walk of the game's command streams and its translation to Vulkan run on a thread of their own
+                                (src/graphics/vk_recorder.h), so the game's main thread keeps only the game's work; off records on the game's thread, as at 30 Hz. Runs that ask for a frame summary
+                                (--capture summary|full) or for --trace-commands, --trace-steps, --dump-targets, --texture-survey, --gpu-sync, --probe, --guest-scan or --guest-peek record on the game's thread whatever this says
+                                (the report's nvn.recording_thread says which)
                --breadcrumbs    the GPU breadcrumbs (VK_AMD_buffer_marker: two marker writes a draw, what a crash report names the unfinished command by) in a headless run, as in play, where
                                 they are always on: to measure what play pays for them
                --flip-queue <n>  with --frame-rate above 30 (1 to 4, default 2): how many presents the game may have queued and not yet flipped when it starts a pass. The window copies each
@@ -841,6 +845,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--counters" && display(value) == "zero") run_options.zero_counters = true;
         else if (arg == "--inputs") run_options.inputs = display(value);
         else if (arg == "--robust-images" && (display(value) == "on" || display(value) == "off")) run_options.robust_images = display(value) == "on";
+        else if (arg == "--recording-thread" && (display(value) == "on" || display(value) == "off")) run_options.recording_thread = display(value) == "on";
         else if (arg == "--gpu-sync" && (display(value) == "submit" || display(value) == "command" || display(value) == "before-dispatch" || display(value) == "after-dispatch")) run_options.gpu_sync = display(value);
         else if (arg == "--time-scale") {
             const double scale = number<double>(arg, input);

@@ -22,6 +22,7 @@
 #include "diagnostics/perf.h"
 #include "graphics/nvn_census.h"
 #include "graphics/nvn_internal.h"
+#include "graphics/vk_recorder.h"
 #include "system/bindings.h"
 #include "system/kernel.h"
 
@@ -45,6 +46,20 @@ struct Slot {
     NvnImpl native = nullptr;
     GuestFn driver = nullptr;
     std::atomic<u64> calls{0};
+    bool drain = false;  // the entry runs after the recording thread has run every item enqueued before the call (vk_recorder.h)
+};
+
+// The entry points that call into the back end outside the recorder's items, or change a host object it reads (what its items name by storage address, the pools the draws resolve addresses in, the
+// descriptor pools, the shaders of a program, a queue's or a window's state): with the recording thread on they run on an idle recorder, then as they ever did. None is called in the steady
+// state of a scene (the call census of the walk, knowledge/README.md): a loading screen or a scene change pays for the drain, a play pass does not. A drain never waits for a call that is
+// not enqueued yet, so a thread that is not the game's main thread is not held by the main thread's later work.
+constexpr std::string_view kDrainFirst[] = {
+    "DeviceFinalize",
+    "MemoryPoolInitialize", "MemoryPoolFinalize", "BufferFinalize", "ProgramFinalize", "ProgramSetShaders", "ProgramSetShadersExt", "QueueFinalize", "QueueFinish", "SyncFinalize",
+    "TextureInitialize", "TextureFinalize", "TextureWriteTexels", "TextureWriteTexelsStrided", "TextureReadTexels", "TextureReadTexelsStrided",
+    "TexturePoolInitialize", "TexturePoolFinalize", "TexturePoolRegisterTexture", "TexturePoolRegisterImage",
+    "SamplerPoolInitialize", "SamplerPoolFinalize", "SamplerPoolRegisterSampler", "SamplerPoolRegisterSamplerBuilder",
+    "WindowFinalize",
 };
 Slot g_slots[kNvnFunctionCount];
 const char* g_entry_names[kNvnFunctionCount];
@@ -111,6 +126,7 @@ void entry(Context& c) {
     slot.calls.fetch_add(1, std::memory_order_relaxed);
     if (g_perf_zones_on.load(std::memory_order_relaxed)) census_note(static_cast<u32>(I));
     if (slot.native) {
+        if (slot.drain && vk_recorder_started()) vk_recorder_drain_entry(static_cast<u32>(I));
         FpScope fp(c, FpDomain::Host);
         return slot.native(c);
     }
@@ -231,6 +247,11 @@ void nvn_install_entries() {
         if (found == registrations().end()) continue;
         if (found->second.native) slot.native = found->second.native;
         else if (found->second.driver_original) slot.driver = dispatch_find(nvn_driver_address(i));
+    }
+    for (const std::string_view name : kDrainFirst) {
+        const int index = nvn_find(name);
+        if (index < 0) throw std::runtime_error("nvn_proc_table.cpp: a drain-first entry that is not in the NVN table: " + std::string(name));
+        g_slots[index].drain = true;
     }
     service_entries_set(g_entry_functions, g_entry_names, kNvnFunctionCount);
 }

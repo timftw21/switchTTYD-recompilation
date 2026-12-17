@@ -18,7 +18,11 @@ u64 nvn_display_late_flips();        // presents (paced runs) that the vblank th
 // QueuePresentTexture's effect on the swap chain: queues texture `index` for the flip its interval allows. With the frame-rate enhancement the flip is of the flip ring image `flip`
 // (nvn_window_flip_take; vk_flip_copy has made it a copy of the texture): the game's texture is then free as soon as this returns. ~0u: the texture itself is what flips.
 // Returns when the slot the flip is queued for starts (the host's steady clock) for a flip of the ring in a paced run, the readiness measure's reference below; time_point{} for any other present.
-std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 index, u32 flip = ~0u);
+// `defer_frame` (the recording thread, vk_recorder.h): the copy into the ring image is not recorded yet, so the display's frame for the flip is not known: the flip waits for nvn_window_flip_publish.
+std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 index, u32 flip = ~0u, bool defer_frame = false);
+// The recording thread has recorded the copy into ring image `flip` (window.flip_queue/flip_value[flip] are set): the display's frame for the flip is now known. Delivers the flips that are due
+// and were waiting for it. `crop`: the window's crop at the present.
+void nvn_window_flip_publish(NvnWindow& window, u32 flip, const u32* crop);
 // ---- the readiness measure (the frame-rate enhancement, paced runs; nvn_window.cpp) -------------------------------------------------------------------------------------------------
 // A present only queues a flip: the frame's GPU work, and the flip ring's copy behind it (vk_flip_copy), complete later, and a frame whose work completes after the start of the slot it flips
 // at reaches the screen late. For each such present the lag is the time the copy's timeline value was reached (the queue's completion thread, vk_queue_after) minus the start of its slot
@@ -29,6 +33,7 @@ struct FlipReadiness {
     u64 flips = 0;          // the presents of the window whose lag is known
     u64 late = 0;           // of them, lag > 0: the frame was not ready when its slot started
     u64 pending = 0;        // presents of the window whose copy had not completed when the wait for it ended
+    u64 waited_for_recording = 0;  // of them, flips that were due at their slot while the recording thread had not yet recorded their copy (vk_recorder.h), so they were delivered later than their slot
     double min_ms = 0, median_ms = 0, p95_ms = 0, p99_ms = 0, max_ms = 0;
 };
 // The lags of presents [first_present, first_present + count) (the capture window), waiting up to 3 s for the ones still in flight; `lags` (when given) gets one value in ms per present, NaN for a

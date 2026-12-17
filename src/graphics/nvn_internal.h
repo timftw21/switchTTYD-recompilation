@@ -4,7 +4,9 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -51,6 +53,22 @@ u64 nvn_driver_call(Context& c, u64 offset, std::initializer_list<u64> args);
 std::string nvn_table_difference(const NvnFunctionName* table, u32 count);
 
 void nvn_install_entries();
+// The queue calls' bodies (nvn_queue.cpp). The game's thread runs them at the call, or the recording thread (vk_recorder.h) for each item; each takes the submit lock itself. `epoch` is
+// vk_sync_reset's (0: the sync is reset here); `crop` is the window's crop as it was at the present.
+struct PresentNote;
+void nvn_queue_submit_body(Context& c, NvnQueue& queue, u32 count, const u64* handles);
+void nvn_queue_fence_body(NvnQueue& queue, NvnSync& sync, u64 epoch);
+void nvn_queue_wait_body(Context& c, NvnQueue& queue, NvnSync& sync);
+void nvn_queue_flush_body(NvnQueue& queue);
+// The recording thread's flip copy: the copy of the finished texture into ring image `flip`, the readiness measure's arm for it (slot_start: nvn_window_present's) and the publication of the flip's
+// frame to the window's flips.
+void nvn_queue_flip_copy_body(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u32 flip, const u32* crop, u64 frame, std::chrono::steady_clock::time_point slot_start);
+// The recording thread's present: the present itself and the retirement of the pools.
+void nvn_queue_present_body(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u64 frame, const u32* crop, const PresentNote& note);
+// The submit lock (nvn_queue.cpp): one submit at a time, the recording thread's and any inline call's.
+std::mutex& nvn_submit_lock();
+// The run report's nvn.sync_waits (nvn_queue.cpp): the nvnSyncWait calls that blocked, by sync.
+void nvn_sync_wait_report(JsonWriter& json);
 // Signals a sync (nvn_queue.cpp): its work is complete. The Vulkan back end calls it from a completion thread when the fence's timeline value is reached.
 void nvn_sync_signal(NvnSyncState& state, u64 epoch = 0);
 // Writes the GPU description the driver's translated sizing code reads into the game's device storage (nvn_texture.cpp).

@@ -113,11 +113,18 @@ struct NvnSyncState {
     std::shared_ptr<KEvent> event;
     // Where it is fenced: the queue and the timeline value at which it signals (null while it has no fence; a signal with no queue, such as the one a
     // window's texture gets when nothing was drawn into it, leaves the queue null). A wait on it from another queue is a GPU wait on that value.
+    // With the recording thread (vk_recorder.h) these two are the recording thread's view: the fence the last item that armed the sync gave it, in the order of the items (the game's thread
+    // only resets the sync at the call: epoch, signaled, event), so a wait item that precedes a later fence of the same sync still finds the fence it was made for.
     std::atomic<VkQueueData*> fence_queue{nullptr};
     std::atomic<u64> fence_value{0};
+    std::atomic<bool> ever_fenced{false};  // an arm has run (fence_queue null then means "signalled at once"): a wait on a sync that never was is where the game would hang
     // A sync can be fenced again once it has signalled (the game reuses them): each fence takes a new epoch, and a signal that belongs to an older one is dropped.
     std::mutex fence_lock;
     u64 epoch = 0;  // protected by fence_lock
+    // The last fence (reset) of the sync, for the report of what nvnSyncWait waited for (nvn_queue.cpp): the pass number it was made in, and by what (1 nvnQueueFenceSync, 2 the window's
+    // acquire, 3 a command in a stream).
+    std::atomic<u64> fenced_pass{0};
+    std::atomic<u8> fenced_by{0};
 };
 
 struct NvnSync : NvnHeader {
@@ -152,6 +159,8 @@ struct NvnWindow : NvnHeader {
     // The GPU work that drew into texture i: the texture is free to draw into again once that queue's timeline reaches the value (vk_queue.cpp).
     VkQueueData* ready_queue[4] = {};
     u64 ready_value[4] = {};
+    // With the recording thread (vk_recorder.h): the item that presented texture i last (0: none), so the acquire can tell whether ready_queue/ready_value[i] are final.
+    u64 present_item[4] = {};
     // The flip ring (frame-rate enhancement only; null otherwise, and then nothing below is touched): vk_present copies the finished texture into a ring image and the flips, the display
     // thread and the acquire's pacing work on the ring images, so a game texture is free for the game as soon as its present is recorded (vk_queue.cpp, nvn_window.cpp).
     VkFlipRing* flip_ring = nullptr;

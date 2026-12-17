@@ -116,6 +116,22 @@ struct FrameMovieInterpolationTime {
 u64 frame_rate_movie_interpolation_epoch();
 FrameMovieInterpolationTime frame_rate_movie_interpolation_time();
 
+// ---- the pass as the recording thread sees it (vk_recorder.h) -----------------------------------------------------------------------------------------------------------------------
+// The accessors above that the Vulkan back end reads while it records (pass number, index, slot, anchor and expected slot, the step number and period, the movie epoch and time, the
+// interpolating flag) describe the pass the game's thread is in. The recording thread runs later, when the game's thread may be in the next pass, so every item it is given carries the view
+// of the moment it was enqueued (a snapshot on the game's thread, one per item); while the recording thread executes an item it installs that view, and these accessors answer from it. Any
+// other thread (the guest's) never has one installed and reads the live values.
+struct FramePassView {
+    u64 pass_number = 0, step_number = 0, pass_slot = 0, expected_slot = 0;
+    u32 pass_index = 0;
+    double pass_anchor = 0, step_slots = 1, update_anchor = 0, display_period_ns = 1;
+    bool interpolating = false, paced = true;
+    u64 movie_epoch = 0, movie_anchor = 0, movie_period = 0, movie_sample_tick = 0;  // the movie clock's epoch, anchor and period, and the guest clock at the snapshot (the sample of a movie pass)
+    bool movie_drawn = false;  // paced play: the pass draws a movie's picture (the movie epoch above is only set without a display clock): the recorder is waited for after each item, as with an epoch
+};
+FramePassView frame_rate_pass_view();                      // the live values now (the expected slot is worked out against the display clock now)
+void frame_rate_set_pass_view(const FramePassView* view);  // this thread's accessors answer from `view` until it is set to null
+
 // nvn_window_present: a present happened, flipping at display slot `slot` (the game's own present interval is `game_interval`): tells the hook which task presents and counts the pass.
 void frame_rate_note_present(u64 slot, u32 game_interval);
 

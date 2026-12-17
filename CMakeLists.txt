@@ -202,6 +202,7 @@ add_library(ttyd_core STATIC
     src/graphics/vk_lifetime.cpp
     src/graphics/vk_png.cpp
     src/graphics/vk_queue.cpp
+    src/graphics/vk_recorder.cpp
     src/graphics/vk_smaa.cpp
     src/graphics/vk_resources.cpp
     src/graphics/vk_shaders.cpp

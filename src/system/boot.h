@@ -86,6 +86,7 @@ struct RunOptions {
     u32 time_scale_milli = 1000;  // --time-scale <x>: the guest's clock runs x times as fast as the host's (common/time_scale.h); 1000 = 1.0, the default
     std::string inputs;         // --inputs <file>: a scripted controller timeline (system/input.h)
     bool robust_images = true;  // --robust-images on|off
+    bool recording_thread = true;   // --recording-thread on|off: with the frame-rate enhancement the Vulkan recording runs on a thread of its own (graphics/vk_recorder.h); play always does
     bool breadcrumbs = false;       // --breadcrumbs
     u32 flip_queue = 2;             // --flip-queue <n>: the flips the game may have queued (the frame-rate enhancement's flip ring, nvn.h)
     u32 fake_display_ms = 0;        // --fake-display <ms>

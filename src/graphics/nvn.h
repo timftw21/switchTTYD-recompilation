@@ -66,6 +66,11 @@ struct NvnOptions {
     bool nv_diagnostics = false;
     bool robust_images = true;       // run --robust-images on|off: robustImageAccess2 when the device has it (off to measure its cost)
     bool breadcrumbs = false;        // run --breadcrumbs: the GPU breadcrumbs (VK_AMD_buffer_marker, vk_diag.h) in a headless run, as in play: to measure what play pays for them
+    // run --recording-thread on|off (the frame-rate enhancement only; default on, as in play): the walk of the game's command streams and its translation to Vulkan run on a thread of their own
+    // (vk_recorder.h), so the game's main thread keeps only the game's work. Off: the game's thread records, as at 30 Hz. The run also records on the game's thread whatever this says when it
+    // asks for something that needs the walk in the game's order: a frame summary (--capture summary|full), --trace-commands, --trace-steps, --dump-targets, --texture-survey, --gpu-sync,
+    // --probe, --guest-scan and --guest-peek.
+    bool recording_thread = true;
     u32 flip_queue = 2;              // run --flip-queue <1..4> (the frame-rate enhancement only): how many presents the game may have queued and not yet flipped when it starts a pass (nvn_window.cpp: the flip ring). 1 is the pacing of the game's own two textures
     u32 anisotropic_filtering = 0;   // run --anisotropic-filtering <0|2|4|8|16> (the enhancement only): the level the run starts at (vk_draw.h, nvn_enums.h effective_anisotropy); 0: the game's own anisotropy everywhere
     AntiAliasing anti_aliasing = AntiAliasing::GameFxaa;  // run --anti-aliasing (the enhancement only): what replaces the game's own FXAA pass at the start (graphics/anti_aliasing.h, vk_smaa.h)

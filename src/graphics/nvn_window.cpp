@@ -40,6 +40,7 @@
 #include "graphics/vk_display.h"
 #include "graphics/vk_draw.h"
 #include "graphics/vk_queue.h"
+#include "graphics/vk_recorder.h"
 #include "graphics/vk_texture.h"
 
 namespace ttyd {
@@ -98,6 +99,9 @@ struct RingStats {
     u64 wait_ns = 0, wait_ns_max = 0;
     u32 free_images_min = ~0u;                       // the fewest free ring images an acquire went on with
     u64 take_waits = 0;                              // presents that had to wait for a ring image (the acquire leaves one free: only a slow release by the display thread)
+    // With the recording thread (vk_recorder.h): flips that were due at their slot while the recorder had not yet recorded their copy (the display's frame is not known before), how late they were
+    // delivered because of it (from their slot's start), and the flips that were delivered with their frame known when queued.
+    u64 waited_for_recording = 0, recording_wait_ns = 0, recording_wait_ns_max = 0;
 };
 
 // One window's queue of presents, oldest first: the image index (the texture; with the frame-rate enhancement a flip ring image) and the vblank it flips at. Held in the window's own
@@ -106,6 +110,10 @@ struct PendingFlips {
     u32 index[kMaxFlipImages];
     u64 vblank[kMaxFlipImages];
     PresentedFrame frames[kMaxFlipImages];  // ring image metadata captured with its GPU copy
+    // With the recording thread the copy is recorded after the flip is queued: its frame is known when nvn_window_flip_publish says so (true at once without the recording thread).
+    bool frame_ready[kMaxFlipImages] = {};
+    u64 present_no[kMaxFlipImages] = {};  // the present (counted from 1, as capture_present's) each queued ring image is for: the readiness measure marks the ones that waited for the recording
+    bool head_blocked = false;  // the first entry is due and waits for its frame: the flip timer does not look at its slot again, only at the publication
     u32 count = 0;
     u64 last_flip = 0;
     RingStats ring;
@@ -124,20 +132,38 @@ u32 flip_free_mask(const NvnWindow& window) {
     return all & ~busy;
 }
 
-PresentedFrame display_frame(NvnWindow& window, u32 index);
+PresentedFrame display_frame(NvnWindow& window, u32 index, const u32* crop);
 bool deliver(PresentedFrame frame);
+void ready_note_waited(u64 present);
 
 void process_flips(NvnWindow& window, u64 now) {
     PendingFlips& pending = g_pending[&window];
     while (pending.count > 0 && pending.vblank[0] <= now) {
+        const bool enhanced = frame_rate_on();
+        // The display's frame of a ring image is known when its copy is recorded; with the recording thread that is after the present queued the flip. A due flip whose frame is not known
+        // yet stays queued (the window's front, the queue and the free images do not change), and nvn_window_flip_publish goes on from here when the recorder has recorded the copy.
+        if (enhanced && vk_display_active() && !pending.frame_ready[pending.index[0]]) {
+            if (!pending.head_blocked) {
+                pending.head_blocked = true;
+                ++pending.ring.waited_for_recording;
+            }
+            return;
+        }
+        if (pending.head_blocked) {  // it was due since the start of its slot
+            pending.head_blocked = false;
+            const auto due = g_display.epoch + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(pending.vblank[0]) * vblank_real_seconds()));
+            const u64 late = static_cast<u64>(std::max<s64>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - due).count()));
+            pending.ring.recording_wait_ns += late;
+            pending.ring.recording_wait_ns_max = std::max(pending.ring.recording_wait_ns_max, late);
+            ready_note_waited(pending.present_no[pending.index[0]]);
+        }
         window.front = static_cast<s32>(pending.index[0]);
         window.queued_mask &= ~(1u << pending.index[0]);
         pending.last_flip = pending.vblank[0];
         ++g_display.flips;
         if (vk_display_active()) {
             const u32 index = pending.index[0];
-            const bool enhanced = frame_rate_on();
-            if (deliver(enhanced ? pending.frames[index] : display_frame(window, index)) && enhanced) {
+            if (deliver(enhanced ? pending.frames[index] : display_frame(window, index, window.crop)) && enhanced) {
                 const u64 lag = now - pending.last_flip;
                 ++pending.ring.deliveries;
                 pending.ring.late_deliveries += lag > 0;
@@ -164,7 +190,7 @@ void notify_flip_timer() {
             const u64 now = vblank_at(std::chrono::steady_clock::now());
             for (auto& [window, pending] : g_pending) {
                 process_flips(*window, now);
-                if (pending.count) earliest = std::min(earliest, pending.vblank[0]);
+                if (pending.count && !pending.head_blocked) earliest = std::min(earliest, pending.vblank[0]);  // (a flip that waits for its frame is due already: the publication wakes the timer)
             }
             auto changed = [&] { return revision != g_flip_revision; };
             if (earliest == ~u64{0}) {
@@ -195,7 +221,7 @@ bool vk_display_active() { return g_hook.load(std::memory_order_acquire) != null
 namespace {
 
 // Read image, crop and orientation on the producing thread while they describe this frame.
-PresentedFrame display_frame(NvnWindow& window, u32 index) {
+PresentedFrame display_frame(NvnWindow& window, u32 index, const u32* crop) {
     PresentedFrame frame;
     if (window.flip_ring) {  // the frame-rate enhancement: `index` is a ring image, made by vk_flip_copy (the display thread waits for that copy on the game queue's timeline)
         const VkFlipRing& ring = *window.flip_ring;
@@ -219,7 +245,7 @@ PresentedFrame display_frame(NvnWindow& window, u32 index) {
     }
     NvnTexture* first = window.textures[0];
     const RenderScale scale = first ? vk_texture_image(*first).scale : RenderScale{};
-    frame.set_crop(window.crop[0], window.crop[1], window.crop[2], window.crop[3], scale);
+    frame.set_crop(crop[0], crop[1], crop[2], crop[3], scale);
     frame.flip_y = vk_origin_lower_left();
     frame.interval = nvn_window_interval(window);
     frame.window = &window;
@@ -348,6 +374,7 @@ struct ReadyEntry {
     std::atomic<u64> present{0};
     std::atomic<s64> slot_ns{0};                       // the slot's start, steady clock nanoseconds
     std::atomic<u32> lag_bits{kLagPending};            // the lag in ms as a float
+    std::atomic<u8> waited{0};                         // the flip was due at its slot and waited for the recording thread's copy (vk_recorder.h)
 };
 ReadyEntry g_ready_ring[kReadyRing];
 
@@ -410,12 +437,19 @@ void ready_write(JsonWriter& json, u64 flips, u64 late, double min_ms, double me
     json.key("lag_ms").begin_object().field("min", min_ms).field("median", median_ms).field("p95", p95_ms).field("p99", p99_ms).field("max", max_ms).end_object();
 }
 
+// A flip that was due while the recording thread had not recorded its copy was delivered when it had: marks the present (a flip of the readiness measure's ring) for the capture window's count.
+void ready_note_waited(u64 present) {
+    ReadyEntry& e = g_ready_ring[present % kReadyRing];
+    if (e.present.load(std::memory_order_acquire) == present) e.waited.store(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 void nvn_flip_readiness_arm(VkQueueData& queue, u64 value, u64 present, std::chrono::steady_clock::time_point slot_start) {
     if (slot_start == std::chrono::steady_clock::time_point{} || value == 0) return;
     ReadyEntry& e = g_ready_ring[present % kReadyRing];
     e.lag_bits.store(kLagPending, std::memory_order_relaxed);
+    e.waited.store(0, std::memory_order_relaxed);
     e.slot_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(slot_start.time_since_epoch()).count(), std::memory_order_relaxed);
     e.present.store(present, std::memory_order_release);
     g_ready.armed.fetch_add(1, std::memory_order_relaxed);
@@ -435,6 +469,7 @@ FlipReadiness nvn_flip_readiness_window(u64 first_present, u32 count, std::vecto
             if (e.present.load(std::memory_order_acquire) != present) break;  // no lag for this present (not a ring flip, an unpaced run), or the ring has moved on
             const u32 bits = e.lag_bits.load(std::memory_order_acquire);
             if (bits != kLagPending) {
+                out.waited_for_recording += e.waited.load(std::memory_order_relaxed);
                 values.push_back(static_cast<double>(std::bit_cast<float>(bits)));
                 if (lags) (*lags)[i] = values.back();
                 break;
@@ -518,6 +553,8 @@ void nvn_display_report(JsonWriter& json) {
             json.key("flip_ring").begin_object().field("images", ring.count).field("width", ring.width).field("height", ring.height).field("vk_format", static_cast<u32>(ring.format)).field("image_bytes", ring.bytes_each);
             json.field("queue_depth", flip_queue_depth()).field("copies", ring.copies);
             json.field("frames_delivered", s.deliveries).field("delivered_at_least_one_slot_late", s.late_deliveries).field("max_delivery_lag_slots", s.max_delivery_lag);
+            // (the recording thread, vk_recorder.h: a flip that was due while the recorder had not yet recorded its copy waits for it; how long after the start of its slot it was delivered)
+            json.field("flips_waiting_for_recording", s.waited_for_recording).field("recording_wait_ms_total", static_cast<double>(s.recording_wait_ns) / 1e6).field("recording_wait_ms_max", static_cast<double>(s.recording_wait_ns_max) / 1e6);
             json.key("queued_flips_at_each_present").begin_array();  // [k]: presents made with k flips queued and not yet flipped (a 1 is the window's old two-texture pacing; deeper is the queue absorbing an overrun)
             for (u32 i = 0; i <= ring.count && i <= kMaxFlipImages; ++i) json.value(s.presents_by_queued[i]);
             json.end_array();
@@ -555,6 +592,7 @@ void nvn_display_reset(bool replace_images) {
         g_display.started = false;
         for (auto& [window, pending] : g_pending) {
             pending.count = 0;
+            pending.head_blocked = false;
             pending.last_flip = 0;
             window->queued_mask = 0;
             window->front = -1;
@@ -574,10 +612,11 @@ void nvn_display_reset(bool replace_images) {
     for (auto& [window, pending] : g_pending) {
         vk_flip_ring_free(*window, true);
         std::fill_n(pending.frames, kMaxFlipImages, PresentedFrame{});
+        std::fill_n(pending.frame_ready, kMaxFlipImages, false);
     }
 }
 
-std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 index, u32 flip) {
+std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 index, u32 flip, bool defer_frame) {
     // (A stop does not happen under the display lock: its report asks for the lock.) The ring image was taken for this present by nvn_window_flip_take and nothing else queues one.
     std::unique_lock lock(g_display.lock);
     if (flip != ~0u && (flip >= window.flip_count || (window.queued_mask & (1u << flip)))) {
@@ -597,7 +636,10 @@ std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 
     if (g_display.paced && now + 1 > previous + interval && previous != 0) ++g_display.late_flips;  // the vblank this flip was due at is past
     if (flip != ~0u) {  // the frame-rate enhancement: the ring image `flip` flips, and the game's texture is free at once
         if (vk_display_active()) {
-            pending.frames[flip] = display_frame(window, flip);
+            // The frame is known now (the copy is recorded: the present is on the game's thread), or, with the recording thread, when the recorder publishes it (nvn_window_flip_publish).
+            pending.frame_ready[flip] = !defer_frame;
+            pending.present_no[flip] = window.presents + 1;  // (++window.presents below: the present's number, as capture_present counts it)
+            if (!defer_frame) pending.frames[flip] = display_frame(window, flip, window.crop);
             if (g_display.paced && pending.count == 0) notify_flip_timer();
         }
         ++pending.ring.presents_by_queued[pending.count];
@@ -736,8 +778,22 @@ void nvn_window_flip_reset(NvnWindow& window) {
     std::lock_guard lock(g_display.lock);
     PendingFlips& pending = g_pending[&window];
     pending.count = 0;
+    pending.head_blocked = false;
     window.queued_mask = 0;
     window.front = -1;
+}
+
+void nvn_window_flip_publish(NvnWindow& window, u32 flip, const u32* crop) {
+    std::lock_guard lock(g_display.lock);
+    const auto found = g_pending.find(&window);
+    if (found == g_pending.end()) return;
+    PendingFlips& pending = found->second;
+    if (vk_display_active()) pending.frames[flip] = display_frame(window, flip, crop);
+    pending.frame_ready[flip] = true;
+    // A flip that was due and waited for this frame goes now (and the ones behind it that are due), and the timer, which does not look at a waiting flip's slot again, looks at the queue.
+    process_flips(window, vblank_at(std::chrono::steady_clock::now()));
+    ++g_flip_revision;
+    g_flip_wake.notify_one();
 }
 
 }  // namespace ttyd
@@ -807,7 +863,13 @@ NVN_FN(WindowAcquireTexture) {
     const u64 sync_storage = arg(c, 1);
     const u32 index = nvn_window_acquire(*window);
     *arg_ptr<s32>(c, 2) = static_cast<s32>(index);
-    if (sync_storage) vk_window_acquire(*window, index, nvn_object_at<NvnSync>(sync_storage));
+    if (sync_storage) {
+        NvnSync* sync = nvn_object_at<NvnSync>(sync_storage);
+        // With the recording thread the sync is armed with the queue and the value of the present that last drew into the texture (vk_present). When that item has run (it has, but for a texture
+        // presented in the pass just before: the next present waits for the pass before it) they are final and the game's thread arms the sync as ever; else it is reset now and armed by an item.
+        if (vk_recorder_active() && !vk_recorder_done(window->present_item[index])) vk_recorder_acquire_arm(c, *window, index, *sync, vk_sync_reset(*sync, 2));
+        else vk_window_acquire(*window, index, sync);
+    }
     set_result(c, 0);
 }
 

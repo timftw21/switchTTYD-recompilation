@@ -56,6 +56,8 @@ enum class PerfZone : u8 {
     CompletionAction,  // a completion thread running what a finished command buffer owed (syncs, reports, deferred destroys, read-backs)
     ShaderCompile,     // a shader worker making a shader object
     CaptureWork,       // the captures' own work (read-backs, PNG encoding, analysis): left out of the verdict
+    RecorderIdle,      // the recording thread (vk_recorder.h) waiting for an item
+    RecorderWait,      // a game thread waiting for the recording thread: the pass before at a present, a drain before an update pass or at an NVN entry point, a place in the FIFO, a movie's item
     Count
 };
 inline constexpr u32 kPerfZones = static_cast<u32>(PerfZone::Count);

@@ -20,6 +20,7 @@
 #include "graphics/vk_draw.h"
 #include "graphics/vk_png.h"
 #include "graphics/vk_queue.h"
+#include "graphics/vk_recorder.h"
 #include "graphics/vk_shaders.h"
 #include "graphics/vk_smaa.h"
 #include "graphics/vk_texture.h"
@@ -76,6 +77,7 @@ void nvn_start(const NvnOptions& options) {
     nvn_install_entries();
     nvn_display_start(options.paced);
     capture_start(options);
+    vk_recorder_configure(options);  // the recording thread (vk_recorder.h): whether the run records on a thread of its own with the frame-rate enhancement
     // Crash forensics: the file that outlives a process that dies (diagnostics/crash_ring.h). Before the device exists, so that a death in the driver's own start is on record.
     if (!options.crash_file.empty() && !crash_ring_start(options.crash_file)) std::fprintf(stderr, "run: the crash forensics file %s could not be made; going on without it\n", display(options.crash_file).c_str());
     // The one back end: Vulkan 1.3 on the discrete GPU, headless. A machine that lacks anything it needs stops here, with one message that lists it all.
@@ -127,6 +129,10 @@ void nvn_report(JsonWriter& json) {
     if (nvn_options().present_interval) json.field("present_interval_forced", nvn_options().present_interval);
     nvn_display_report(json);
     frame_rate_report(json);  // the frame-rate enhancement's passes (only when it is on)
+    if (frame_rate_scheduled()) {  // (a 30 Hz run's report keeps the shape it had)
+        vk_recorder_report(json);  // the recording thread: what it ran and what the game's threads waited for it
+        nvn_sync_wait_report(json);  // the nvnSyncWait calls that blocked, by sync
+    }
     json.key("diagnostics").begin_object().field("counters_zero", nvn_options().zero_counters).field("deepest_call_commands_nesting", nvn_deepest_call());
     nvn_zeroed_counter_report(json);
     json.end_object();

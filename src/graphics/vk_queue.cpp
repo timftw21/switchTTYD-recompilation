@@ -20,6 +20,7 @@
 #include "graphics/vk_framecap.h"
 #include "graphics/vk_gpu_timing.h"
 #include "graphics/vk_png.h"
+#include "graphics/vk_recorder.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_shaders.h"
 #include "graphics/vk_smaa.h"
@@ -379,17 +380,26 @@ u64 u64_at(const u32* words) { return u64{words[0]} | (u64{words[1]} << 32); }
 VkViewInfo decode_view_with_driver(Context& c, const u32* words, bool present) {
     VkViewInfo view;
     if (!present) return view;
+    // On the recording thread (vk_recorder.h) `c` is a copy of the registers of a guest thread that is running on: the translated getters push their frames below its sp. They run on a stack of
+    // the recording thread's own.
+    Context own;
+    Context* ctx = &c;
+    if (vk_recorder_on_thread()) {
+        own = c;
+        own.sp = vk_recorder_guest_stack();
+        ctx = &own;
+    }
     const u64 ptr = reinterpret_cast<u64>(words);
     s32 base = 0, count = 0, value = 0;
-    if (nvn_driver_value(c, "TextureViewGetLevels", {ptr, reinterpret_cast<u64>(&base), reinterpret_cast<u64>(&count)}) & 1) {
+    if (nvn_driver_value(*ctx, "TextureViewGetLevels", {ptr, reinterpret_cast<u64>(&base), reinterpret_cast<u64>(&count)}) & 1) {
         view.base_level = static_cast<u32>(base);
         view.level_count = static_cast<u32>(count);
     }
-    if (nvn_driver_value(c, "TextureViewGetLayers", {ptr, reinterpret_cast<u64>(&base), reinterpret_cast<u64>(&count)}) & 1) {
+    if (nvn_driver_value(*ctx, "TextureViewGetLayers", {ptr, reinterpret_cast<u64>(&base), reinterpret_cast<u64>(&count)}) & 1) {
         view.base_layer = static_cast<u32>(base);
         view.layer_count = static_cast<u32>(count);
     }
-    if (nvn_driver_value(c, "TextureViewGetFormat", {ptr, reinterpret_cast<u64>(&value)}) & 1) view.format = static_cast<u32>(value);
+    if (nvn_driver_value(*ctx, "TextureViewGetFormat", {ptr, reinterpret_cast<u64>(&value)}) & 1) view.format = static_cast<u32>(value);
     return view;
 }
 
@@ -1485,18 +1495,36 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
     }
 }
 
-void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value) {
+u64 vk_sync_reset(NvnSync& sync, u8 kind) {
+    NvnSyncState& state = *sync.state;
+    std::lock_guard lock(state.fence_lock);
+    const u64 epoch = ++state.epoch;
+    state.signaled.store(false, std::memory_order_release);
+    event_clear(*state.event);
+    state.fenced_pass.store(frame_rate_pass_number(), std::memory_order_relaxed);
+    state.fenced_by.store(kind, std::memory_order_relaxed);
+    return epoch;
+}
+
+void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value, u64 epoch, u8 kind) {
     std::shared_ptr<NvnSyncState> state = sync.state;
-    u64 epoch;
+    bool current;
     {
         std::lock_guard lock(state->fence_lock);
-        epoch = ++state->epoch;
-        state->signaled.store(false, std::memory_order_release);
-        event_clear(*state->event);
+        if (epoch == 0) {
+            epoch = ++state->epoch;
+            state->signaled.store(false, std::memory_order_release);
+            event_clear(*state->event);
+            state->fenced_pass.store(frame_rate_pass_number(), std::memory_order_relaxed);
+            state->fenced_by.store(kind, std::memory_order_relaxed);
+        }
         state->fence_queue.store(queue, std::memory_order_release);
         state->fence_value.store(value, std::memory_order_release);
+        state->ever_fenced.store(true, std::memory_order_release);
+        current = epoch == state->epoch;
     }
     vk_count(kVcFences);
+    if (!current) return;  // fenced again since the game's thread reset it for this fence: the signal would be dropped (nvn_sync_signal)
     if (!queue) {
         nvn_sync_signal(*state, epoch);
         return;
@@ -1506,10 +1534,10 @@ void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value) {
     });
 }
 
-void vk_queue_fence_sync(NvnQueue& nq, NvnSync& sync) {
+void vk_queue_fence_sync(NvnQueue& nq, NvnSync& sync, u64 epoch) {
     VkQueueData& q = *nq.vk;
     vk_queue_flush(q);  // a wait recorded by nvnQueueWaitSync is in an open command buffer: it goes first, so the fence is behind it
-    vk_sync_arm(sync, &q, q.submitted.load());  // what has been submitted so far; no work at all signals at once
+    vk_sync_arm(sync, &q, q.submitted.load(), epoch, 1);  // what has been submitted so far; no work at all signals at once
 }
 
 void vk_queue_wait_sync(Context& c, NvnQueue& nq, NvnSync& sync) {
@@ -1517,7 +1545,8 @@ void vk_queue_wait_sync(Context& c, NvnQueue& nq, NvnSync& sync) {
     NvnSyncState& state = *sync.state;
     std::unique_lock fence_lock(state.fence_lock);
     VkQueueData* source = state.fence_queue.load(std::memory_order_acquire);
-    if (!source && !state.signaled.load(std::memory_order_acquire)) nvn_unsupported(c, "nvnQueueWaitSync", "a wait on a sync that was never fenced: the queue would never go on");
+    // (ever_fenced: with the recording thread the sync may have been reset again by the game's thread, for a later fence, while this wait is still to run: it is then not signalled, but it was fenced)
+    if (!source && !state.signaled.load(std::memory_order_acquire) && !state.ever_fenced.load(std::memory_order_acquire)) nvn_unsupported(c, "nvnQueueWaitSync", "a wait on a sync that was never fenced: the queue would never go on");
     if (!source || source == &q || state.signaled.load(std::memory_order_acquire)) return;  // in order on the same queue, or done
     const u64 value = state.fence_value.load(std::memory_order_acquire);
     fence_lock.unlock();
@@ -1533,9 +1562,9 @@ void vk_queue_wait_sync(Context& c, NvnQueue& nq, NvnSync& sync) {
     vk_queue_cb(q);  // a command buffer to carry the wait, so a fence or a report right after it is ordered behind it too
 }
 
-void vk_window_acquire(NvnWindow& window, u32 index, NvnSync* available) {
+void vk_window_acquire(NvnWindow& window, u32 index, NvnSync* available, u64 epoch) {
     if (!available) return;
-    vk_sync_arm(*available, window.ready_queue[index], window.ready_value[index]);
+    vk_sync_arm(*available, window.ready_queue[index], window.ready_value[index], epoch, 2);
 }
 
 // Frame timing (the benchmark's numbers): the time between two presents, and the time from a present until the GPU work behind it has completed (the completion thread's clock: it
@@ -1585,14 +1614,14 @@ void vk_timing_report(JsonWriter& json) {
     json.end_object();
 }
 
-void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 frame) {
+void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 frame, const u32* crop) {
     VkQueueData& q = *nq.vk;
     vk_framecap_present(c, q, window, index, frame);  // the frame capture: ends the captured frame (its picture and sampled textures) or starts the next one
     vk_gpu_timing_present(frame);
     perf_present(frame);
     vk_dump_sampled_flush(q);     // run --dump-targets: the textures the dumped frame sampled, then the frame's work is behind us
     vk_dump_note_present(frame);
-    if (vk_survey_on()) vk_survey_note_present(frame, window.textures[index], window.crop);
+    if (vk_survey_on()) vk_survey_note_present(frame, window.textures[index], crop);
     // The work submitted so far is what draws this frame: the texture is free again when it completes.
     window.ready_queue[index] = &q;
     window.ready_value[index] = q.submitted.load();
@@ -1622,8 +1651,8 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     vk_texture_prepare(c, q, *texture, VkTexUse::Source, false);
     VkImageRec& img = vk_texture_image(*texture);
     // the crop is the game's (NVN texels); the window image is `img.scale` times larger (internal resolution)
-    const u32 x = std::min(img.scale.pixels(window.crop[0]), img.width), y = std::min(img.scale.pixels(window.crop[1]), img.height);
-    const u32 w = std::min(img.scale.span(window.crop[0], window.crop[2]), img.width - x), h = std::min(img.scale.span(window.crop[1], window.crop[3]), img.height - y);
+    const u32 x = std::min(img.scale.pixels(crop[0]), img.width), y = std::min(img.scale.pixels(crop[1]), img.height);
+    const u32 w = std::min(img.scale.span(crop[0], crop[2]), img.width - x), h = std::min(img.scale.span(crop[1], crop[3]), img.height - y);
     if (w == 0 || h == 0) return;
     VkCommandBuffer cb = vk_queue_cb(q);
     gpu_use_note(img.use, q, q.open_value);
@@ -1753,7 +1782,7 @@ bool vk_flip_ring_ensure(NvnWindow& window, u32 index, u32 images) {
     return replaced;
 }
 
-void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 flip) {
+void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 flip, const u32* crop) {
     VkQueueData& q = *nq.vk;
     VkFlipRing* ring = window.flip_ring;
     NvnTexture* texture = window.textures[index];
@@ -1761,7 +1790,7 @@ void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 fl
     end_rendering(q);
     vk_texture_prepare(c, q, *texture, VkTexUse::Source, false);  // (as the screenshot's: a texture nothing drew into is given its layout and zero contents)
     VkImageRec& img = vk_texture_image(*texture);
-    if (img.format != ring->format || img.width != ring->width || img.height != ring->height) vk_stop("flip ring", std::format("window texture {} is {}x{} (format {}), the ring's images {}x{} (format {})", index, img.width, img.height, static_cast<int>(img.format), ring->width, ring->height, static_cast<int>(ring->format)));
+    if (img.format != ring->format || img.width != ring->width || img.height != ring->height) vk_stop("flip ring", std::format("window texture {} is {}x{} (format {}), the ring's images {}x{} (format {}); with the recording thread the ring is made at the first present only (run --recording-thread off remakes it when the textures change)", index, img.width, img.height, static_cast<int>(img.format), ring->width, ring->height, static_cast<int>(ring->format)));
     VkCommandBuffer cb = vk_queue_cb(q);
     gpu_use_note(img.use, q, q.open_value);
     {
@@ -1790,8 +1819,8 @@ void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 fl
     }
     // Only the picture the game shows, its crop (the image is as wide as the widest picture of the aspect-ratio enhancement, wider than a 16:9 picture); the display reads the crop and nothing
     // else (display_frame), in the same texels. A crop the game left empty is the whole image.
-    const u32 x = std::min(img.scale.pixels(window.crop[0]), img.width), y = std::min(img.scale.pixels(window.crop[1]), img.height);
-    u32 w = std::min(img.scale.span(window.crop[0], window.crop[2]), img.width - x), h = std::min(img.scale.span(window.crop[1], window.crop[3]), img.height - y);
+    const u32 x = std::min(img.scale.pixels(crop[0]), img.width), y = std::min(img.scale.pixels(crop[1]), img.height);
+    u32 w = std::min(img.scale.span(crop[0], crop[2]), img.width - x), h = std::min(img.scale.span(crop[1], crop[3]), img.height - y);
     if (w == 0 || h == 0) w = img.width, h = img.height;
     VkImageCopy2 region{VK_STRUCTURE_TYPE_IMAGE_COPY_2};
     region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1815,6 +1844,7 @@ void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 fl
 
 void vk_drain() {
     if (vk_diag_gpu_hung()) return;  // --gpu-sync found a command that does not finish: nothing is waited for any more
+    vk_recorder_drain_for_end();     // the recording thread has run every item it was given (a report written from its own stop skips this: it cannot wait for itself)
     for (u32 i = 0; i < vk_queue_count(); ++i)
         if (VkQueueData* q = vk_queue_registry(i)) vk_queue_finish(*q, 5'000'000'000ull);
     vk_png_flush();

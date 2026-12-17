@@ -25,6 +25,7 @@
 #include "graphics/nvn.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_recorder.h"
 #include "system/movie.h"
 #include "system/text_speed.h"
 
@@ -85,6 +86,7 @@ u64 g_uniform_main = 0;  // installed before the guest threads start
 u64 g_palette_main = 0;
 thread_local u64 g_decal_owner = 0;  // carried from the buffer selection to both shader binds on this worker
 thread_local NvnBuffer* g_instance_buffer = nullptr;
+thread_local const FramePassView* t_view = nullptr;  // the recording thread's: the pass of the item it executes (frame_rate.h, FramePassView); null on every other thread
 std::atomic<u32> g_nominal_passes{1}, g_fixed_passes{1};
 std::atomic<double> g_step_slots{1.0};                // r
 std::atomic<u64> g_pass_number{0};                    // presents so far: the number of the pass being recorded until it presents
@@ -123,6 +125,7 @@ struct MovieStepClock {
 std::atomic<u64> g_movie_seen{0}, g_movie_player{0};
 std::atomic<u32> g_movie_game_interval{2};
 std::atomic<u64> g_movie_interpolation_epoch{0}, g_movie_interpolation_anchor{0}, g_movie_interpolation_period{0};
+std::atomic<u64> g_movie_drawn_pass{~u64{0}};  // the pass number of the last pass that drew a movie's picture in paced play (movie_reuse_picture)
 std::atomic<u64> g_step_number{1};                    // the step being run (1-based): what run --inputs scripts count
 u32 g_passes_in_step = 0;
 u32 g_presents_in_run = 0;                            // presents since the render task began its run
@@ -262,7 +265,12 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
     }
     if (task != g_render_task || (!presented && !frame_rate_on())) return;
     pass_finished();
-    if (!g_render_only.load(std::memory_order_relaxed)) apply_frame_settings();
+    if (!g_render_only.load(std::memory_order_relaxed)) {
+        // An update pass changes what the recording of the passes before it reads (skeleton palettes and poses, buffers, the objects the tasks initialize and finalize): the recording thread
+        // (vk_recorder.h) has run everything the passes before made before the update tasks run, and before the display is reconfigured.
+        vk_recorder_drain_update_pass();
+        apply_frame_settings();
+    }
 }
 
 // r, the step period in display periods, for the game's present interval n
@@ -276,6 +284,7 @@ double step_slots_for(u32 game_interval) {
 // For paced playback, follow the existing current-picture path on extra renders.
 // Unpaced playback can select a picture on any pass, once its PTS is due.
 void movie_reuse_picture(Context& c) {
+    g_movie_drawn_pass.store(g_pass_number.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (g_render_only.load(std::memory_order_relaxed)) c.x[8] = 1;
 }
 
@@ -544,52 +553,93 @@ u64 frame_rate_model_owner(const Context& c) {
 }
 
 bool frame_rate_on() { return g_hz.load(std::memory_order_relaxed) > static_cast<double>(kFrameRateBase); }
-bool frame_rate_paced() { return g_paced.load(std::memory_order_relaxed); }
+bool frame_rate_paced() { return t_view ? t_view->paced : g_paced.load(std::memory_order_relaxed); }
 double frame_rate_display_hz() { return g_hz.load(std::memory_order_relaxed); }
 u32 frame_rate_hz() { return static_cast<u32>(std::lround(g_hz.load(std::memory_order_relaxed))); }
 u32 frame_rate_passes() { return g_nominal_passes.load(std::memory_order_relaxed); }
-bool frame_rate_interpolating() { return g_interpolate.load(std::memory_order_relaxed); }
-u64 frame_rate_step_number() { return g_scheduled ? g_step_number.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed) + 1; }
-u64 frame_rate_pass_number() { return g_pass_number.load(std::memory_order_relaxed); }
-u32 frame_rate_pass_index() { return g_index.load(std::memory_order_relaxed); }
+bool frame_rate_interpolating() { return t_view ? t_view->interpolating : g_interpolate.load(std::memory_order_relaxed); }
+u64 frame_rate_step_number() {
+    if (t_view) return t_view->step_number;
+    return g_scheduled ? g_step_number.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed) + 1;
+}
+u64 frame_rate_pass_number() { return t_view ? t_view->pass_number : g_pass_number.load(std::memory_order_relaxed); }
+u32 frame_rate_pass_index() { return t_view ? t_view->pass_index : g_index.load(std::memory_order_relaxed); }
 u64 frame_rate_flip_slot_of(u64 pass) { return g_flip_log[pass % kFlipLog].load(std::memory_order_relaxed); }
 
 u64 frame_rate_pass_expected_slot() {
+    if (t_view) return t_view->expected_slot;
     const u64 planned = frame_rate_pass_slot();
     u64 now_slot = 0, last_slot = 0;
     if (!g_paced.load(std::memory_order_relaxed) || !nvn_display_clock(now_slot, last_slot)) return planned;
     return std::max({planned, now_slot + 1, last_slot + 1});
 }
 
-u64 frame_rate_pass_slot() { return g_paced.load(std::memory_order_relaxed) ? g_pass_slot.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed); }
-double frame_rate_pass_anchor() { return g_paced.load(std::memory_order_relaxed) ? g_pass_anchor.load(std::memory_order_relaxed) : static_cast<double>(g_pass_number.load(std::memory_order_relaxed)); }
-double frame_rate_step_slots() { return g_step_slots.load(std::memory_order_relaxed); }
-double frame_rate_display_period_ns() { return g_paced.load(std::memory_order_relaxed) && frame_rate_on() ? nvn_display_slot_seconds() * 1e9 : 1.0; }
+u64 frame_rate_pass_slot() {
+    if (t_view) return t_view->pass_slot;
+    return g_paced.load(std::memory_order_relaxed) ? g_pass_slot.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed);
+}
+double frame_rate_pass_anchor() {
+    if (t_view) return t_view->pass_anchor;
+    return g_paced.load(std::memory_order_relaxed) ? g_pass_anchor.load(std::memory_order_relaxed) : static_cast<double>(g_pass_number.load(std::memory_order_relaxed));
+}
+double frame_rate_step_slots() { return t_view ? t_view->step_slots : g_step_slots.load(std::memory_order_relaxed); }
+double frame_rate_display_period_ns() {
+    if (t_view) return t_view->display_period_ns;
+    return g_paced.load(std::memory_order_relaxed) && frame_rate_on() ? nvn_display_slot_seconds() * 1e9 : 1.0;
+}
 double frame_rate_step_period_ns() { return frame_rate_step_slots() * frame_rate_display_period_ns(); }
 
 double frame_rate_step_fraction_at(double sample, bool movie_clock) {
     if (movie_clock) {
-        const double elapsed = sample - double(g_movie_interpolation_anchor.load(std::memory_order_relaxed));
-        return std::clamp(elapsed / double(g_movie_interpolation_period.load(std::memory_order_relaxed)), 0.0, 1.0);
+        const double anchor = t_view ? double(t_view->movie_anchor) : double(g_movie_interpolation_anchor.load(std::memory_order_relaxed));
+        const double period = t_view ? double(t_view->movie_period) : double(g_movie_interpolation_period.load(std::memory_order_relaxed));
+        return std::clamp((sample - anchor) / period, 0.0, 1.0);
     }
-    const double elapsed = sample - g_update_anchor.load(std::memory_order_relaxed) + 1.0;
+    const double elapsed = sample - (t_view ? t_view->update_anchor : g_update_anchor.load(std::memory_order_relaxed)) + 1.0;
     return std::clamp(elapsed / frame_rate_step_slots(), 0.0, 1.0);
 }
 
 double frame_rate_step_fraction() {
     const bool movie = frame_rate_movie_interpolation_epoch() != 0;
-    return frame_rate_step_fraction_at(movie ? double(guest_cntpct()) : double(frame_rate_pass_expected_slot()), movie);
+    const double movie_sample = t_view ? double(t_view->movie_sample_tick) : double(guest_cntpct());
+    return frame_rate_step_fraction_at(movie ? movie_sample : double(frame_rate_pass_expected_slot()), movie);
 }
 
-u64 frame_rate_movie_interpolation_epoch() { return g_movie_interpolation_epoch.load(std::memory_order_acquire); }
+u64 frame_rate_movie_interpolation_epoch() { return t_view ? t_view->movie_epoch : g_movie_interpolation_epoch.load(std::memory_order_acquire); }
 
 static FrameMovieInterpolationTime movie_interpolation_time(u64 sampled, u64 scheduled, u64 period, bool update) {
     return {sampled, update ? std::min(sampled, scheduled) : sampled, period};
 }
 
 FrameMovieInterpolationTime frame_rate_movie_interpolation_time() {
+    if (t_view) return movie_interpolation_time(t_view->movie_sample_tick, t_view->movie_anchor, t_view->movie_period, t_view->pass_index == 0);
     return movie_interpolation_time(guest_cntpct(), g_movie_interpolation_anchor.load(std::memory_order_relaxed), g_movie_interpolation_period.load(std::memory_order_relaxed), frame_rate_pass_index() == 0);
 }
+
+FramePassView frame_rate_pass_view() {
+    FramePassView v;
+    v.pass_number = frame_rate_pass_number();
+    v.step_number = frame_rate_step_number();
+    v.pass_index = frame_rate_pass_index();
+    v.pass_slot = frame_rate_pass_slot();
+    v.expected_slot = frame_rate_pass_expected_slot();
+    v.pass_anchor = frame_rate_pass_anchor();
+    v.step_slots = frame_rate_step_slots();
+    v.update_anchor = g_update_anchor.load(std::memory_order_relaxed);
+    v.display_period_ns = frame_rate_display_period_ns();
+    v.interpolating = frame_rate_interpolating();
+    v.paced = frame_rate_paced();
+    v.movie_epoch = frame_rate_movie_interpolation_epoch();
+    v.movie_drawn = g_movie_drawn_pass.load(std::memory_order_relaxed) == v.pass_number;
+    if (v.movie_epoch) {  // (the sample is the guest clock now: what a movie pass reads when it begins)
+        v.movie_anchor = g_movie_interpolation_anchor.load(std::memory_order_relaxed);
+        v.movie_period = g_movie_interpolation_period.load(std::memory_order_relaxed);
+        v.movie_sample_tick = guest_cntpct();
+    }
+    return v;
+}
+
+void frame_rate_set_pass_view(const FramePassView* view) { t_view = view; }
 
 void frame_rate_note_present(u64 slot, u32 game_interval) {
     const u64 number = g_pass_number.fetch_add(1, std::memory_order_relaxed);

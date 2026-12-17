@@ -107,12 +107,14 @@ void vk_submit_end(Context& c, NvnQueue& queue);
 void vk_command(Context& c, NvnQueue& queue, u32 opcode, std::string_view name, const u32* at, u32 words);
 // run --check-recording: the texture views decoded from the command words and compared with what the driver's own getters say (the report counts them).
 extern u64 g_vk_view_checks;
-// nvnQueueFenceSync: the sync signals when everything submitted so far has completed.
-void vk_queue_fence_sync(NvnQueue& queue, NvnSync& sync);
+// nvnQueueFenceSync: the sync signals when everything submitted so far has completed. `epoch` 0: the sync is reset here too (the game's thread, or the recording thread off); else it was
+// reset by vk_sync_reset when the call was made, and this is the recording thread arming it (vk_recorder.h).
+void vk_queue_fence_sync(NvnQueue& queue, NvnSync& sync, u64 epoch = 0);
 void vk_queue_wait_sync(Context& c, NvnQueue& queue, NvnSync& sync);  // nvnQueueWaitSync
-// nvnQueuePresentTexture and nvnWindowAcquireTexture: the texture is ready for a new frame when the work that drew it has completed.
-void vk_present(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u64 frame);
-void vk_window_acquire(NvnWindow& window, u32 index, NvnSync* available);
+// nvnQueuePresentTexture and nvnWindowAcquireTexture: the texture is ready for a new frame when the work that drew it has completed. `crop` is the window's crop (x, y, width, height in the
+// game's texels) as it was when the present was made.
+void vk_present(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u64 frame, const u32* crop);
+void vk_window_acquire(NvnWindow& window, u32 index, NvnSync* available, u64 epoch = 0);  // `epoch` as above
 
 // ---- the flip ring (the frame-rate enhancement only: nothing below is called without it) --------------------------------------------------------
 // The game's window has two textures, so with the flips on the game's own textures a pass could not start drawing before the pass before it had flipped (a pass that overruns its slot
@@ -133,13 +135,18 @@ struct VkFlipRing {
 // whose textures changed gets a new ring: the old images go when no queue uses them and the display thread does not read them, else they are left to the end of the run). True when it
 // replaced a ring the window had (the window's queue of flips then names images that are gone: nvn_window_flip_reset).
 bool vk_flip_ring_ensure(NvnWindow& window, u32 index, u32 images);
-// The copy of texture `index` into ring image `flip`, recorded on the queue and submitted (the caller holds the submit lock); sets window.flip_queue/flip_value[flip].
-void vk_flip_copy(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u32 flip);
+// The copy of texture `index` into ring image `flip` (the picture inside `crop`: the window's crop, x, y, width, height in the game's texels), recorded on the queue and submitted (the caller
+// holds the submit lock); sets window.flip_queue/flip_value[flip].
+void vk_flip_copy(Context& c, NvnQueue& queue, NvnWindow& window, u32 index, u32 flip, const u32* crop);
 // The window is finalized: the ring is destroyed when nothing can read it (no display thread), after the queue's work on it completed.
 void vk_flip_ring_free(NvnWindow& window, bool display_released = false);
 
-// Signals a sync, now or when `queue`'s timeline reaches `value`; the sync counts as fenced there (a wait on it is a GPU wait).
-void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value);
+// Signals a sync, now or when `queue`'s timeline reaches `value`; the sync counts as fenced there (a wait on it is a GPU wait). `epoch` 0: the sync is reset here (epoch, signalled, event);
+// else vk_sync_reset made the reset when the game called, and this arms the fence it made (a signal of an epoch the sync has moved past is dropped). `kind`: what fenced it (nvn_objects.h
+// NvnSyncState::fenced_by, for the report of what a wait waited for).
+void vk_sync_arm(NvnSync& sync, VkQueueData* queue, u64 value, u64 epoch = 0, u8 kind = 3);
+// The game's thread, when the recording thread arms the sync later: the sync is unsignalled from this call on, as on the console. Returns the epoch to arm.
+u64 vk_sync_reset(NvnSync& sync, u8 kind);
 
 // The report section: counters of what the back end did.
 void vk_queue_report(JsonWriter& json);

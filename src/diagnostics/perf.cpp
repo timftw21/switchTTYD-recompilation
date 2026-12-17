@@ -89,6 +89,8 @@ constexpr ZoneDef kZoneDefs[kPerfZones] = {
     {"completion_action", "completion: signalling syncs, reports, read-backs", false},
     {"shader_compile", "shaders: making a shader object", false},
     {"capture_work", "the captures' own work", false},
+    {"recorder_idle", "recording thread: waiting for an item", true},
+    {"recorder_wait", "graphics: waiting for the recording thread (the pass before, a drain)", true},
 };
 
 constexpr const char* kCounterNames[kPerfCounters] = {"fs_opens", "fs_reads", "fs_read_bytes", "shader_objects_queued", "shader_objects_made", "shader_waits", "pools_created", "pool_bytes", "textures_created"};
@@ -1009,7 +1011,7 @@ void analyse(std::unique_ptr<Capture> owned) {
         j.key("gpu_ms_per_frame").begin_object().field("frames_timed", static_cast<u64>(gpu.size())).field("busy_median", gpu_median).field("busy_p95", gpu_p95).field("span_median", percentile(gpu_span, 0.5)).end_object();
         if (ready.flips || ready.pending) {  // the flips' GPU completion against the start of their slots (negative lag: ready early); frames[].ready_lag_ms has each present's
             j.key("ready_by_slot").begin_object().field("flips_measured", ready.flips).field("frames_ready_late", ready.late).field("share_ready_late", ready.flips ? static_cast<double>(ready.late) / static_cast<double>(ready.flips) : 0.0);
-            j.field("flips_pending", ready.pending).key("lag_ms").begin_object().field("min", ready.min_ms).field("median", ready.median_ms).field("p95", ready.p95_ms).field("p99", ready.p99_ms).field("max", ready.max_ms).end_object().end_object();
+            j.field("flips_pending", ready.pending).field("flips_waited_for_recording", ready.waited_for_recording).key("lag_ms").begin_object().field("min", ready.min_ms).field("median", ready.median_ms).field("p95", ready.p95_ms).field("p99", ready.p99_ms).field("max", ready.max_ms).end_object().end_object();
         }
         j.key("process").begin_object().field("cpu_cores_used", window_ms > 0 ? (cap.cpu1 - cap.cpu0) * 1000.0 / window_ms : 0.0).field("private_bytes_start", cap.mem0.private_bytes).field("private_bytes_end", cap.mem1.private_bytes);
         j.field("private_bytes_peak_sampled", cap.peak_private).field("vram_start", cap.vram0.used).field("vram_end", cap.vram1.used).field("vram_peak_sampled", cap.peak_vram).end_object();

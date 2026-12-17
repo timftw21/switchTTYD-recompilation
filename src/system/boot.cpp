@@ -44,6 +44,7 @@
 #include "graphics/vk_draw.h"
 #include "graphics/vk_framecap.h"
 #include "graphics/vk_png.h"
+#include "graphics/vk_recorder.h"
 #include "graphics/vk_resources.h"
 #include "graphics/vk_survey.h"
 #include "system/bindings.h"
@@ -599,7 +600,10 @@ void run_presented(u64 presents) {
         if (present == presents) aspect_ratio_set(ratio);
     // run --anisotropic-filtering-at: the level is set after the present, through the call ttyd's play host makes when the settings change (so the present's own work, and its screenshot, are at the old one)
     for (const auto& [present, level] : g_run.options.anisotropic_filtering_at)
-        if (present == presents) vk_set_anisotropic_filtering(level);
+        if (present == presents) {
+            vk_recorder_drain_other();  // (with the recording thread the present's items may still be recorded: they are at the old level)
+            vk_set_anisotropic_filtering(level);
+        }
 }
 
 // The game's step `step` (1 is the first, and its state was set before the guest started) is about to run: the controller takes the state the script has for it.
@@ -778,6 +782,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         nvn.lifetime_check = options.lifetime_check;
         nvn.nv_diagnostics = options.nv_diagnostics;
         nvn.robust_images = options.robust_images;
+        nvn.recording_thread = options.recording_thread && options.guest_probes.empty();  // (--guest-scan and --guest-peek read the guest's memory after a present: the recording stays on the game's thread)
         nvn.breadcrumbs = options.breadcrumbs;
         nvn.flip_queue = options.flip_queue;
         const RenderResolution& resolution = render_resolution(options.resolution_scale);

@@ -1225,6 +1225,46 @@ section stands).
   textures different remakes the ring (`nvn_window_flip_reset`, the old images left when the display thread runs): not exercised, the game never did it. (5) Both limits above (main thread and GPU at the slot in the heavy
   scene) remain.
 
+## The recording thread (P3, M2b, 2026-12-15)
+
+- **What it is.** With the frame-rate enhancement on, the NVN calls that reach the Vulkan back end are items of a FIFO (64 places, preallocated, `src/graphics/vk_recorder.{h,cpp}`) and a thread of its own ("vk recorder", registered with the
+  perf capture) runs them in order, each under the submit lock, as the game's thread did: submit (the walk of the streams and its translation), fence, wait, flush, the acquire's arm, the flip ring's copy and the present. The game's thread keeps
+  the window's slots and flips, the pass counts and the sync's reset. `run --recording-thread on|off` (default on; ttyd uses the default). It is off at 30 Hz and in a run that asks for a frame summary (`--capture summary|full`),
+  `--trace-commands`, `--trace-steps`, `--dump-targets`, `--texture-survey`, `--gpu-sync`, `--probe`, `--guest-scan` or `--guest-peek` (the report's `nvn.recording_thread.off_because` says which); `--screenshots`, `--screenshot-steps`,
+  `--frame-capture`, `--perf-capture`, `--check-recording`, `--lifetime-check`, `--vk-validation` and `--fake-display` work with it on. The 30 Hz game's boot presents 60, 100 and 243 are byte-identical to the old build's.
+- **Rules.** (1) Each item carries the registers of the guest thread that made the call (a stop on the recorder names that thread and the NVN function's caller: tested with a forced stop, exit 1 in 11 s) and a `FramePassView`
+  (frame_rate.h: pass number, index, slot, anchor, the slot the pass is expected to flip at, step number and period, the movie clock, the interpolating flag, taken when the item was enqueued); the recorder installs it for the item and the
+  frame-rate accessors the back end reads answer from it. (2) One pass in flight: a present waits until the recorder has run the present of the pass before. (3) The scheduler drains the recorder after choosing an update pass and before
+  the update tasks (and before `apply_frame_settings`): the update changes poses, palettes and buffers the recording of the passes before it reads. (4) The entries that call into the back end outside the items or change what it reads
+  (initialize and finalize of pools, buffers, textures, programs, syncs, queues, windows; texels; the descriptor pools; the program's shaders; QueueFinish) run on an idle recorder (`kDrainFirst`, nvn_proc_table.cpp: 63,685 calls
+  in the walk run, none blocked: the loads call them, a play pass does not); a thread that is not the game's main thread drains only what was enqueued before its call. (5) A sync is reset by the game's thread at the call (epoch,
+  unsignalled, event) and armed by the recorder (the queue's value after the flush; a signal of an older epoch is dropped); `NvnSyncState::fence_queue/fence_value` are the recorder's view (written only by an arm), which is what a
+  wait item must read: the game re-fences a sync after waiting on it, and a "pending" mark set at the call (the design's first idea) would have stopped the wait item of the pass before. The acquire's arm is done by the game's thread
+  when the present item that last drew into the texture has run (the usual case), else it is an item. (6) The ring image's `PresentedFrame` is published by the recorder after the copy is recorded (`nvn_window_flip_publish`); a
+  due flip whose frame is not published waits (`flips_waiting_for_recording`, the wait in ms), and the flip timer waits for the publication instead of the slot. The readiness measure's arm is made by the copy item, with the slot
+  start `nvn_window_present` returned. (7) A pass that draws a movie's picture, or any pass while the unpaced movie clock runs (epoch != 0: the epoch is only set without a display clock), is followed by a wait for each of its items.
+  (8) A window's crop is copied into the copy and present items. (9) The ring is made at the first present (after a drain); with the recorder a window whose textures change under an existing ring stops the run by name (the display
+  reset that a resolution change makes frees the ring, so the next present makes a new one: `--resolution-scale-at` ran).
+- **Report.** `nvn.recording_thread` (items by kind with their time and how long after the enqueue the recorder started them, the items pending at each enqueue, what the game's threads waited for: the pass bound, the update drain, the
+  NVN entries, a full FIFO, movies, the end; the entries that drained), `nvn.sync_waits` (the `nvnSyncWait` calls that blocked, by sync: count, time, how many passes before the wait the sync was fenced), `flip_ring.flips_waiting_for_recording`,
+  the capture's `ready_by_slot.flips_waited_for_recording`, and in `perf.json` the thread "vk recorder" with the zones `recorder_idle` and `recorder_wait`. bench.ps1 (scratchpad) takes `-Extra '--recording-thread off'`.
+- **Result (walking window of the benchmark, 600 presents at 144 Hz; the machine was quiet: 23:00 to 23:20; the pinned save, `--capture off --breadcrumbs --fake-display 1`).** Recorder on, 3 runs: 144.0 presents a second in each,
+  slots without a new frame 0.0 to 0.1 %, frames ready late 26.7, 25.7 and 26.0 %, lag p99 3.9, 3.5 and 3.6 ms, main thread CPU 6.9 to 7.0 ms in an update pass (10.0 without the recorder) and 0.95 ms in a render-only pass (4.1),
+  the recorder 4.1 and 3.15 ms (median of the median capture), GPU 4.1 ms. Idle window: 143.9, 0.1 %, 12.3 % late, p99 1.55 ms (the old build's 143.7, 0.2 %, 10.3 %). Recorder off, same binary: 144.0, 0.1 %, 26.0 %, p99 3.2 ms,
+  main thread 9.9 and 4.1 ms. **What the main thread no longer does is not what limits the frame**: the late frames are the same as before, because the flip's slot is assigned at the present and the work then needs the recording
+  (4.1 ms of an update pass, 3.15 of a render-only one) and the GPU (4.1 ms) one after the other, the GPU starting only when the whole command buffer is submitted. By pass kind (median capture): update passes are late in 98 % of
+  them (lag median 1.9, p99 4.1, max 4.2 ms: the queue of flips is empty when the update pass presents, so its slot is the next one), render-only passes in 7 % (lag median -2.9 ms, p99 1.3, max 1.9). The update pass's main thread:
+  7.0 ms of CPU, 2.6 blocked on the gfx workers (as before), 1.2 in the acquire's pacing and 2.1 ms waiting for the recorder (the drain before the update tasks: the recorder is still on the pass before); a render-only pass 0.75, 3.0,
+  1.3 and 0.4 ms. `nvnSyncWait` blocks in the loads (1,558 times in the 5,360-present run, 3.6 s, always the fence of 2 passes before, syncs 1 and 2, mean 2.3 ms) and not in the window (0.0005 ms a frame, at most 4 us).
+  Flips that waited for the recording: 37 in the run (the loads; 246 ms in all, 80 ms the longest), none in the window. The recorder starts a submit 0.07 ms after it is enqueued on average (the wake-up) and is never more than
+  7 ms behind; the FIFO is never full. **Measured again on 2026-12-16, with other programs running (a browser, an overlay app, Defender), the same binary was 15 to 25 % slower in CPU in both modes** (off: 122 to 129 presents a
+  second, 15 % of slots without a frame, 5.1 ms for a render-only pass; on: 138 to 142 presents a second, 1 to 4 %, 0.8 to 1.0 ms), and the frames ready late rose to 55 to 77 % with the recorder on and 46 to 54 % off: a slower recorder
+  puts the GPU's start later behind a slot that was fixed at the present. The comparison is only meaningful between runs of the same hour.
+- **Open.** (1) **Start the GPU earlier (M2c):** flush the command buffer at the end of a rendering scope once N draws are recorded, so the GPU runs while the rest is recorded (the bindless walk and the ring caches repeat with
+  each flush: measure that). Until then the frames are as late as before and the gain is the main thread's: 3.1 ms an update pass and 3.1 a render-only pass. (2) The drain before an update pass costs 2.1 ms of its main thread. (3)
+  Paced movie passes wait for each item (1,568 times, 1.1 ms in the run): correct, not tuned. (4) The census of the perf capture counts calls between the recorder's presents, so its per-present rows are up to a pass behind.
+  (5) A window whose textures change under a live ring is not remade with the recorder on. (6) The paced path of `Cmd::Fence` (a fence recorded in a stream) resets its sync on the recorder: the game never uses it.
+
 ## Text speed and patch points (2026-12-01)
 
 - **Patch points** (`src/cpu/patch_points.h`). A list of guest instructions where native code runs first, with the registers in the Context: the generator emits
