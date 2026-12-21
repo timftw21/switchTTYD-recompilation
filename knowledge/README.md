@@ -178,13 +178,26 @@ build, including a scene outside the training run.
 - **Input sampling:** the binary holds no input sampling period. The run
   assumes 5 ms, the SDK's vibration sample interval; the game never reads the
   sampling number.
-- **Controller rumble.** The SDK flushes vibration through `SendVibrationValues`.
-  Each handle identifies a controller and one of its two actuators (sdk
-  0x4a6e20). Each actuator supplies a low- and a high-frequency amplitude.
-  Play takes the stronger amplitude in each band across the two actuators
-  and sends the pair to SDL's gamepad motors. A headless gameplay run produced
-  nonzero values in both bands and explicit stops. An SDL virtual gamepad
-  received pulses, held effects and stops in both docked and handheld mode.
+- **Controller rumble.** The game's common BNVIB bank has 191 effects, 49
+  with one track and 142 with two. All 333 tracks use 200 Hz sampling.
+  The SDK decoder (sdk 0x49df20) reads an amplitude and frequency for each
+  of two bands per sample. The game plays, scales and mixes these tracks
+  before `SendVibrationValues` supplies the values for the left and right
+  actuators (handles at sdk 0x4a6e20).
+  [SDL](https://wiki.libsdl.org/SDL3/SDL_RumbleGamepad) accepts two motor
+  strengths for the whole pad. Play keeps the original peak per band for
+  devices SDL identifies as Switch Pro Controllers or Joy-Cons. For other
+  pads it averages squared amplitudes across both sides and all samples
+  since the last poll, then takes the square root in each band. To approximate
+  the [Joy-Con's 160 and 320 Hz resonances](https://www.andrews-cooper.com/tech-talks/ac-teardowns-inside-the-nintendo-switch-joy-con),
+  each octave away halves the amplitude before averaging. Both outputs are
+  divided by `1 + low + high` to soften strong effects while keeping their
+  balance. A boost of up to 15% for faint cues fades linearly to zero as
+  `low + high` reaches 0.15. These are tuning choices. In a replay of 349
+  active sample pairs from handheld play, the boost raised the number that
+  survived [SDL's 8-bit DS4 conversion](https://github.com/libsdl-org/SDL/blob/release-3.4.14/src/joystick/hidapi/SDL_hidapi_ps4.c#L823-L835)
+  from 272 to 285. All 25 stops and the virtual Switch Pro's original values
+  were preserved. Physical vibration strength was not measured.
 - **NVN function table:** the driver's lookup (sdk 0x455010, behind both
   `nvnBootstrapLoader` and `nvnDeviceGetProcAddress`) binary-searches a sorted
   table of 534 names (strings at sdk 0xb34373, offsets at 0xb37cdc, function

@@ -177,6 +177,17 @@ constexpr SDL_GamepadButton kPadButtons[] = {SDL_GAMEPAD_BUTTON_SOUTH,        SD
                                              SDL_GAMEPAD_BUTTON_DPAD_LEFT,    SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
 constexpr SDL_GamepadAxis kPadAxes[] = {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER};
 
+bool uses_hd_rumble(SDL_Gamepad* pad) {
+    // SDL exposes rumble support but no HD capability flag. Ignore controller type overrides from button mappings.
+    switch (SDL_GetRealGamepadType(pad)) {
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return true;
+        default: return false;
+    }
+}
+
 }  // namespace
 
 PlayHostImpl::PlayHostImpl(Settings settings, fs::path settings_path, u32 supported_languages, std::vector<SettingsNote> notes)
@@ -443,7 +454,8 @@ void SDLCALL PlayHostImpl::folder_chosen(void* userdata, const char* const* list
 void PlayHostImpl::send_rumble(NpadRumble rumble) {
     for (const auto& [id, pad] : pads_) {
         if (!SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)) continue;
-        if (!SDL_RumbleGamepad(pad, rumble.low, rumble.high, rumble == NpadRumble{} ? 0 : 250)) {
+        const auto motors = uses_hd_rumble(pad) ? rumble.hd : rumble.standard;
+        if (!SDL_RumbleGamepad(pad, motors.low, motors.high, motors == NpadRumble::Motors{} ? 0 : 250)) {
             const std::string error = std::format("rumble on {}: {}", SDL_GetGamepadName(pad), SDL_GetError());
             if (error != rumble_error_) std::println(stderr, "play: {}", error);
             rumble_error_ = error;

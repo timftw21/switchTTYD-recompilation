@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <mutex>
+#include <utility>
 
 #include "system/bindings.h"
 #include "system/native.h"
@@ -47,6 +49,51 @@ constexpr u32 kIdNo1 = 0, kIdHandheld = 0x20;
 constexpr u32 kStyleFullKey = 1u << 0, kStyleHandheld = 1u << 1, kStyleJoyDual = 1u << 2;
 constexpr u32 kAttrConnected = 1u << 0, kAttrHandheld = 0x3F;  // a handheld's Joy-Cons are attached to the console: connected and wired
 
+struct VibrationValue {
+    float amplitude_low, frequency_low, amplitude_high, frequency_high;
+};
+
+u16 motor_strength(float amplitude) {
+    if (!(amplitude > 0.0f)) return 0;
+    return static_cast<u16>(std::min(amplitude, 1.0f) * 65535.0f + 0.5f);
+}
+
+// A rotating motor cannot set pitch independently of strength. Approximate the loss of vibration away from each
+// Joy-Con resonance (160 and 320 Hz) with a factor of two per octave, then accumulate squared amplitudes.
+float band_power(float amplitude, float frequency, float resonance) {
+    if (!(amplitude > 0.0f && frequency > 0.0f)) return 0.0f;
+    const float weight = std::min(frequency, resonance) / std::max(frequency, resonance);
+    const float level = std::min(amplitude, 1.0f) * weight;
+    return level * level;
+}
+
+struct RumbleWindow {
+    NpadRumble::Motors peak;
+    float low_power = 0, high_power = 0;
+    u32 samples = 0;
+
+    void add(const VibrationValue& value) {
+        peak.low = std::max(peak.low, motor_strength(value.amplitude_low));
+        peak.high = std::max(peak.high, motor_strength(value.amplitude_high));
+        low_power += band_power(value.amplitude_low, value.frequency_low, 160.0f);
+        high_power += band_power(value.amplitude_high, value.frequency_high, 320.0f);
+        ++samples;
+    }
+
+    NpadRumble output() const {
+        // Keep the original peaks for Switch pads. For conventional motors take the RMS over both sides and all
+        // samples since the poll. A shared gain preserves the balance and softens strong hits more than quiet cues.
+        const float low = std::sqrt(low_power / samples);
+        const float high = std::sqrt(high_power / samples);
+        // Give faint cues up to 15% more drive before the pad rounds to motor steps. Fade the boost to zero
+        // at a combined level of 0.15 so hard hits keep the same strength and silence stays silent.
+        const float level = low + high;
+        const float boost = std::max(0.0f, 0.15f - level);
+        const float gain = (1.0f + boost) / (1.0f + level);
+        return {peak, {motor_strength(low * gain), motor_strength(high * gain)}};
+    }
+};
+
 struct Hid {
     std::mutex lock;
     bool npad_initialized = false;
@@ -58,16 +105,12 @@ struct Hid {
     u64 sample_number = 0;
     u64 start_tick = 0;  // CNTPCT when InitializeNpad ran
     std::atomic<u64> state_reads{0}, vibration_devices_initialized{0}, vibration_sends{0}, vibration_values{0};
-    NpadRumble vibration[2], peak_since_poll;
+    VibrationValue vibration[2]{};
+    RumbleWindow rumble;
 } g_hid;
 
-NpadRumble strongest(NpadRumble a, NpadRumble b) {
-    return {std::max(a.low, b.low), std::max(a.high, b.high)};
-}
-
-u16 motor_strength(float amplitude) {
-    if (!(amplitude > 0.0f)) return 0;
-    return static_cast<u16>(std::min(amplitude, 1.0f) * 65535.0f + 0.5f);
+void sample_rumble() {
+    for (const auto& value : g_hid.vibration) g_hid.rumble.add(value);
 }
 
 // The style of the controller connected as `id`, 0 when none is.
@@ -121,10 +164,8 @@ void hid_set_npad_values(const NpadValues& values) {
 
 NpadRumble hid_take_rumble() {
     std::lock_guard lock(g_hid.lock);
-    const auto current = strongest(g_hid.vibration[0], g_hid.vibration[1]);
-    const auto output = strongest(current, g_hid.peak_since_poll);
-    g_hid.peak_since_poll = {};
-    return output;
+    if (!g_hid.rumble.samples) sample_rumble();  // the last request stays in effect until the SDK changes it
+    return std::exchange(g_hid.rumble, {}).output();
 }
 
 void hid_report(JsonWriter& json) {
@@ -192,11 +233,10 @@ TTYD_NATIVE(_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_
 }
 
 // nn::hid::detail::SendVibrationValues(const VibrationDeviceHandle*, const VibrationValue*, int count): the SDK's vibration nodes
-// flush both frequency bands of each actuator. SDL exposes one pair of fixed-frequency motors for the whole controller.
+// flush both frequency bands of each actuator. Apply the whole batch before sampling the pair.
 TTYD_NATIVE(_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi) {
-    struct Value { float amplitude_low, frequency_low, amplitude_high, frequency_high; };
     const auto* handles = arg_ptr<const u32>(c, 0);
-    const auto* values = arg_ptr<const Value>(c, 1);
+    const auto* values = arg_ptr<const VibrationValue>(c, 1);
     const s32 count = static_cast<s32>(arg32(c, 2));
     ++g_hid.vibration_sends;
     if (count > 0) {
@@ -204,11 +244,13 @@ TTYD_NATIVE(_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandle
         std::lock_guard lock(g_hid.lock);
         // GetVibrationDeviceHandles (sdk 0x4a6e20) packs the device type, npad id and side in successive bytes.
         const u32 left = platform_config().docked ? 3u | (kIdNo1 << 8) : 4u | (kIdHandheld << 8);
+        bool updated = false;
         for (s32 i = 0; i < count; ++i) {
             if ((handles[i] & ~0x10000u) != left) continue;
-            g_hid.vibration[handles[i] >> 16] = {motor_strength(values[i].amplitude_low), motor_strength(values[i].amplitude_high)};
+            g_hid.vibration[handles[i] >> 16] = values[i];
+            updated = true;
         }
-        g_hid.peak_since_poll = strongest(g_hid.peak_since_poll, strongest(g_hid.vibration[0], g_hid.vibration[1]));
+        if (updated) sample_rumble();
     }
     set_result(c, 0);
 }

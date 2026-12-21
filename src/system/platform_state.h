@@ -27,7 +27,11 @@ struct NpadValues {
 void hid_set_npad_values(const NpadValues& values);
 
 struct NpadRumble {
-    u16 low = 0, high = 0;  // low- and high-frequency motor strengths
+    struct Motors {
+        u16 low = 0, high = 0;
+        bool operator==(const Motors&) const = default;
+    };
+    Motors hd, standard;  // the same effect for Switch actuators and conventional motors
     bool operator==(const NpadRumble&) const = default;
 };
 NpadRumble hid_take_rumble();  // current strength, including pulses since the last host poll
