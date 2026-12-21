@@ -1699,6 +1699,16 @@ Battle commands and Bingo use an orthographic canvas. A movement of 53.125 canva
 
 The audience disappearance also occurs without frame interpolation. In a 30 Hz replay of the encounter in `win_00`, the game submitted 29 audience draws before the zoom, one at present 4224 and none from 4225 through 4277. Fifteen returned at present 4278. In a 60 Hz battle close-up the same vertex program (`06afe152`) went from 29 draws to zero and returned to 29. The missing draws are upstream of Vulkan pose sampling. This comparison does not establish whether the Switch omits the same draws.
 
+### Landing dust and pipe animation timing (2026-12-21)
+
+The landing clouds in the Rogueport sewers use vertex program `fda945d844`. Compute program `30a79099f2` updates their positions and velocities in place on the game update. The CPU saw the old positions while recording the draw and the new ones on the next presentation of the same step. The emitter clock already advanced smoothly. The renderer now keeps the completed positions and velocities in the GPU history used for particle directions. The vertex shader checks the birth tick before blending the two samples.
+
+At 120 Hz, I measured the change in brightness between consecutive frames in a 220 × 68 area around Mario's feet. For each of ten complete updates during the landing, I calculated how much of the change occurred in the single frame with the most movement. The median fell from 51.4% to 26.2%. Evenly distributed changes would give 25%.
+
+The 40-pose pipe animation selected 1, 4, 4, 5 at startup and skipped another pose during the fold. The renderer previously snapped across the gaps and held the repeated pose. It now advances the animation by one pose per update and spreads any extra distance over the remaining updates. Each presentation samples the two whole poses on either side of that time. The material's original selector still determines the end of the animation.
+
+On round trips to Rogueport East at 60 Hz in 16:9 and 120 Hz in 21:9, the two draws agreed on animation time for all 330 and 535 presentations respectively. Each of the eight wipes advanced on every presentation until reaching pose 39.
+
 ## Aspect ratio (2026-12-05)
 
 - **Title scenery (2026-12-21).** In the 21:9 capture at present 2372, draws 429–435 placed the sky, ground and five hills of `Mobj_TitleBG` in the middle of a 2134×900 target. The sky reached columns 265–1868. The cast, logo, curtains and text use separate models. The vertex c10 bind now marks the backdrop for a uniform zoom at 21:9. The viewport grows equally in both directions around the crest of the hill, one third up from the bottom. The scissor crops sky and grass while keeping the stage beneath the cast. The viewport choice is part of the cached render state so the next model returns to its own framing.

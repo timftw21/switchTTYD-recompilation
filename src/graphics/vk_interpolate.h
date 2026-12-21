@@ -54,6 +54,7 @@ struct ParticleRewind {
 struct VertexAnimationBlend {
     float previous_phase = 0;
     float previous_weight = 0;
+    float frame = 0;
     ParticleRewind particle;
 };
 VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits);

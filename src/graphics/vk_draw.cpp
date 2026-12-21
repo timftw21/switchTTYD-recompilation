@@ -359,7 +359,7 @@ struct PaletteAnchor {
 struct ParticleHistory {
     struct Stream {
         u64 key, offset, bytes;
-        VkBufferRange velocities, deltas;
+        VkBufferRange velocities, motion;  // displacement or absolute position
     };
     static constexpr u64 kStepBytes = 1u << 20;
     VkOwnedBuffer storage;
@@ -1690,10 +1690,11 @@ void particle_history(VkQueueData& q, const DrawState& d, const VertexFormats& f
         return formats.format[location] == VK_FORMAT_R32G32B32A32_SFLOAT && !attr.offset && stream.stride == 16 &&
                stream.divisor == 1 && d.vertex_buffer[attr.stream].bound;
     };
-    if (inputs.velocity >= 32 || !packed(inputs.velocity) || !packed(inputs.delta)) return;
+    const u32 motion_location = inputs.snapshots() ? inputs.position : inputs.delta;
+    if (inputs.velocity >= 32 || motion_location >= 32 || !packed(inputs.velocity) || !packed(motion_location)) return;
     const auto& velocity = d.vertex_buffer[d.attrib[inputs.velocity].stream];
-    const auto& delta = d.vertex_buffer[d.attrib[inputs.delta].stream];
-    const u64 bytes = std::min(velocity.size, delta.size) & ~u64{15};
+    const auto& motion = d.vertex_buffer[d.attrib[motion_location].stream];
+    const u64 bytes = std::min(velocity.size, motion.size) & ~u64{15};
     if (!bytes || bytes > ParticleHistory::kStepBytes / 2) return;
     ParticleHistory& h = queue_draw(q).particles;
     const u64 step = frame_rate_step_number();
@@ -1717,7 +1718,7 @@ void particle_history(VkQueueData& q, const DrawState& d, const VertexFormats& f
     // already retain both pools through this submission.
     const u64 offset = (step & 1) * ParticleHistory::kStepBytes + h.used;
     h.current.push_back({key, offset, bytes, vk_resolve(velocity.address, bytes, "particle velocities"),
-                         vk_resolve(delta.address, bytes, "particle directions")});
+                         vk_resolve(motion.address, bytes, "particle motion")});
     h.used += 2 * bytes;
 }
 
@@ -1955,7 +1956,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                         emitter.add(resource.address);
                         animation->particle = vk_interp_particle_rewind(emitter.value, address, source[kParticleTimeWord], source[kParticleStepWord]);
                         producer.emitter = animation->particle.key;
-                        if (vertex && !row.particle.snapshots()) particle_history(q, d, *vertex, row.particle, animation->particle.key, animation->particle);
+                        if (vertex) particle_history(q, d, *vertex, row.particle, animation->particle.key, animation->particle);
                     }
                 }
                 constexpr u32 vat_slots = (1u << kVatPositionSlot) | (1u << kVatRotationSlot);
@@ -2111,6 +2112,9 @@ InterpBank sample_stream(VkQueueData& q, const DrawState& d, const DrawInfo& dra
     if (instances) {
         if (inputs.velocity >= 32) return {};
         const auto& velocity = d.attrib[inputs.velocity];
+        // Compute updates these two streams in place before vertex fetch.
+        // Leave them bound so the shader sees the completed GPU writes.
+        if (emitter.previous_count && (binding == velocity.stream || binding == d.attrib[inputs.position].stream)) return {};
         const auto& source = d.vertex_buffer[velocity.stream];
         if (!source.bound || source.address % 4 || velocity.offset || d.stream[velocity.stream].stride != 16 || d.stream[velocity.stream].divisor != 1 ||
             vin.formats.format[inputs.velocity] != VK_FORMAT_R32G32B32A32_SFLOAT || end * 16 > source.size) return {};
@@ -2787,7 +2791,8 @@ void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, 
     push[10] = sub_offset;
     push[kVatPhasePush] = std::bit_cast<u32>(animation.previous_phase);
     push[kVatWeightPush] = std::bit_cast<u32>(animation.previous_weight);
-    push[kParticlePositionRewindPush] = std::bit_cast<u32>(animation.particle.position);
+    if (animation.previous_weight > 0) push[kVatFramePush] = std::bit_cast<u32>(animation.frame);
+    else push[kParticlePositionRewindPush] = std::bit_cast<u32>(animation.particle.position);
     push[kParticleClockRewindPush] = std::bit_cast<u32>(animation.particle.clock);
     push[kParticleWeightPush] = std::bit_cast<u32>(animation.particle.previous_weight);
     push[kParticleHistoryPush] = static_cast<u32>(animation.particle.previous_address);
@@ -3626,9 +3631,9 @@ void vk_draw_save_particles(VkQueueData& q) {
     for (; h.copied < h.current.size(); ++h.copied) {
         const auto& s = h.current[h.copied];
         const VkBufferCopy velocities{s.velocities.offset, s.offset, s.bytes};
-        const VkBufferCopy deltas{s.deltas.offset, s.offset + s.bytes, s.bytes};
+        const VkBufferCopy motion{s.motion.offset, s.offset + s.bytes, s.bytes};
         vkCmdCopyBuffer(q.cb, s.velocities.buffer, h.storage.buffer, 1, &velocities);
-        vkCmdCopyBuffer(q.cb, s.deltas.buffer, h.storage.buffer, 1, &deltas);
+        vkCmdCopyBuffer(q.cb, s.motion.buffer, h.storage.buffer, 1, &motion);
     }
     vk_barrier_all(q.cb);
 }

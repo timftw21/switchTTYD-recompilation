@@ -204,6 +204,8 @@ u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
         c2_static_ids.insert(word);  // a handle the runtime wrote at this offset and checked (the bounds hardening trusts it)
         c2_static_offsets[word] = byte_offset;  // where it was read (TranslateOptions::unsigned_textures names slots by offset)
     }
+    if (options.vertex_animation && bank == kVatBank && byte_offset == 4 * kVatFrameWord)
+        return sel(ine(render_param(kVatWeightPush), c0), render_param(kVatFramePush), word);
     if (options.particle.bank && bank == options.particle.bank && byte_offset == 4 * kParticleTimeWord) {
         const u32 rewind = render_param(kParticleClockRewindPush);
         return sel(ine(rewind, c0), f_to_bits(fsub(bits_to_f(word), bits_to_f(rewind))), word);
@@ -332,10 +334,9 @@ u32 Tx::io_var(std::map<u32, Io>& table, u32 location, bool input, bool flat, bo
     return var;
 }
 
-// Direct reads of the displacement turn a particle to face its direction of
-// travel. Interpolate those reads separately from the displacement used to
-// reconstruct the position, which always describes the whole current step.
-u32 Tx::particle_direction(u32 current, u32 component) {
+// GPU history stores velocities (including birth ticks), then either
+// displacements or positions, according to the emitter's reflected inputs.
+u32 Tx::particle_sample(u32 current, u32 component, bool velocity) {
     const u32 instance = native_input_component(0x2f8);
     const u32 count = render_param(kParticleCountPush);
     const u32 value = m.local_variable(p_func_u32, c0);
@@ -357,9 +358,9 @@ u32 Tx::particle_direction(u32 current, u32 component) {
         return m.op(spv::Op::OpLoad, t_u32, {pointer, static_cast<u32>(spv::MemoryAccessMask::Aligned), 4});
     };
     // The velocity stream's fourth word is the birth tick. A particle
-    // reusing a slot must not inherit its former occupant's direction.
+    // reusing a slot must not inherit its former occupant's motion.
     const u32 birth = native_input_component(0x80 + 16 * options.particle.velocity + 12);
-    const u32 previous = load(iadd(count, instance), component);
+    const u32 previous = load(velocity ? instance : iadd(count, instance), component);
     const u32 weight = bits_to_f(render_param(kParticleWeightPush));
     const u32 sampled = fadd(bits_to_f(current), fmul(fsub(bits_to_f(previous), bits_to_f(current)), weight));
     m.op_void(spv::Op::OpStore, {value, sel(ieq(birth, load(instance, 3)), f_to_bits(sampled), current)});
@@ -373,7 +374,10 @@ u32 Tx::input_component(u32 address) {
     const u32 current = native_input_component(address);
     const auto& particle = options.particle;
     const u32 position = 0x80 + 16 * particle.position;
-    if (particle.bank && particle.delta < 32 && address >= position && address < position + 12) {
+    if (particle.bank && particle.position < 32 && address >= position && address < position + 12) {
+        if (particle.snapshots()) return particle_sample(current, (address - position) / 4, false);
+        // Reconstruct positions with the full displacement. Direct reads
+        // below use the interpolated displacement to orient the particle.
         const u32 delta = native_input_component(0x80 + 16 * particle.delta + address - position);
         const u32 rewind = render_param(kParticlePositionRewindPush);
         const u32 sampled = fsub(bits_to_f(current), fmul(bits_to_f(delta), bits_to_f(rewind)));
@@ -381,7 +385,10 @@ u32 Tx::input_component(u32 address) {
     }
     const u32 direction = 0x80 + 16 * particle.delta;
     if (particle.bank && particle.delta < 32 && particle.velocity < 32 && address >= direction && address < direction + 12)
-        return particle_direction(current, (address - direction) / 4);
+        return particle_sample(current, (address - direction) / 4, false);
+    const u32 velocity = 0x80 + 16 * particle.velocity;
+    if (particle.snapshots() && particle.velocity < 32 && address >= velocity && address < velocity + 12)
+        return particle_sample(current, (address - velocity) / 4, true);
     return current;
 }
 
@@ -661,7 +668,7 @@ u32 Tx::render_param(u32 index) {
     if (!render_params) {
         // Every stage declares the common parameters through word 10. Vertex
         // animation and particle inputs also use the per-draw sampling parameters.
-        const u32 words = options.particle.bank ? kParticleCountPush + 1 : options.vertex_animation ? kVatWeightPush + 1 : 11;
+        const u32 words = options.particle.bank ? kParticleCountPush + 1 : options.vertex_animation ? kVatFramePush + 1 : 11;
         const u32 block = m.type_struct(std::vector<u32>(words, t_u32));
         m.decorate(block, spv::Decoration::Block);
         for (u32 i = 0; i < words; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});

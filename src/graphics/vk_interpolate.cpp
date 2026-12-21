@@ -1185,8 +1185,7 @@ bool continuous_affine(const u32* previous, const u32* current, const u32* earli
 
 // Sample one producer's observations of successive game steps. Subsequent
 // draws of this step can bind the other ring slot. Keep the selected endpoint.
-Entry& pose_endpoints(State& s, u64 key, const u32* raw, u32 count, u32 stride, const u32* uploaded_previous, bool affine) {
-    Entry& e = s.history.get(key);
+void pose_endpoints(State& s, Entry& e, const u32* raw, u32 count, u32 stride, const u32* uploaded_previous, bool affine) {
     e.source_pass = s.pass;
     if (e.pose_step != s.step || e.words != count) {
         const bool adjacent = !e.ambiguous && e.words == count && e.pose_step + 1 == s.step;
@@ -1209,12 +1208,12 @@ Entry& pose_endpoints(State& s, u64 key, const u32* raw, u32 count, u32 stride, 
         // view. Keep them distinct until a subsequent step has one endpoint.
         e.ambiguous = true;
     }
-    return e;
 }
 
 void sample_records(State& s, u64 key, const u32* raw, u32 count, u32 stride, const u32* uploaded_previous,
                     u32 lanes, bool affine, u32* out) {
-    Entry& e = pose_endpoints(s, key, raw, count, stride, uploaded_previous, affine);
+    Entry& e = s.history.get(key);
+    pose_endpoints(s, e, raw, count, stride, uploaded_previous, affine);
     if (e.ambiguous) {
         std::copy_n(raw, count, out);
         return;
@@ -1363,19 +1362,39 @@ void sample_producer(State& s, const InterpProducer& producer, u32 bank, u64 key
 
 VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits) {
     State& s = state();
-    const u32 raw[] = {count_bits, frame_bits};
-    Entry& e = pose_endpoints(s, mix(s.draw_key, 0x766174), raw, 2, 2, nullptr, false);
-    if (e.ambiguous || e.from()[0] != count_bits || !std::equal(std::begin(raw), std::end(raw), e.cur()) || s.fraction >= 1.f) return {};
-    const float count = as_float(count_bits), frame = as_float(frame_bits), previous = as_float(e.from()[1]);
+    const float count = as_float(count_bits), frame = as_float(frame_bits);
     if (!std::isfinite(count) || count < 2 || count != std::floor(count) ||
-        !std::isfinite(frame) || frame != std::floor(frame) || !std::isfinite(previous) || previous != std::floor(previous)) return {};
-    // Only successive poses (in either direction, including a loop). A gap,
-    // changed atlas, or seek presents the game's exact sample.
-    if (frame < 0 || frame >= count || previous < 0 || previous >= count) return {};
+        !std::isfinite(frame) || frame < 0 || frame >= count || frame != std::floor(frame)) return {};
+    Entry& e = s.history.get(mix(s.draw_key, 0x766174));
+    // The material selector can skip two poses on start-up, then repeat,
+    // or skip one during playback. Advance one pose per tick and distribute
+    // any excess over the remaining ticks so the animation ends on time.
+    constexpr float max_advance = 3.f;
+    float target = frame;
+    if (e.pose_step == s.step && e.words == 3) {
+        target = as_float(e.cur()[2]);
+    } else if (e.pose_step + 1 == s.step && !e.ambiguous && e.words == 3 && e.cur()[0] == count_bits) {
+        const float advance = frame - as_float(e.cur()[1]);
+        const float last = as_float(e.cur()[2]);
+        const float delta = frame - last;
+        if (std::abs(advance) <= max_advance && std::abs(advance) != count - 1 && std::abs(delta) > 1) {
+            const float remaining = delta > 0 ? count - 1 - frame : frame;
+            target = last + std::copysign(1 + (std::abs(delta) - 1) / (remaining + 1), delta);
+        }
+    }
+    const u32 raw[] = {count_bits, frame_bits, as_bits(target)};
+    pose_endpoints(s, e, raw, 3, 3, nullptr, false);
+    if (e.ambiguous || e.from()[0] != count_bits || e.cur()[1] != frame_bits) return {};
+    const float previous = as_float(e.from()[1]);
     const float distance = std::abs(frame - previous);
-    if (distance != 1.f && distance != count - 1.f) return {};
-    const float phase = previous * (1.f / count);
-    return {phase - std::floor(phase), 1.f - s.fraction, {}};
+    if (distance == count - 1) return {previous / count, 1.f - s.fraction, frame, {}};
+    if (distance > max_advance) return {};
+    // Always fetch whole poses. A fractional texture row belongs to a
+    // different vertex. Blend the decoded position and rotation instead.
+    const float pose = std::lerp(as_float(e.from()[2]), target, s.fraction);
+    if (pose == frame) return {};
+    const float lower = std::floor(pose);
+    return {lower / count, 1.f - (pose - lower), std::ceil(pose), {}};
 }
 
 ParticleRewind vk_interp_particle_rewind(u64 emitter_key, u64 dynamic_address, u32 clock_bits, u32 step_bits) {
