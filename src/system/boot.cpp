@@ -63,6 +63,10 @@
 
 namespace ttyd {
 
+#ifdef TTYD_PROFILE_GENERATE
+extern "C" int __llvm_profile_write_file();
+#endif
+
 #ifndef TTYD_HAVE_GUEST
 
 int command_run(const InstallPaths&, const RunOptions&, JsonWriter& result) {
@@ -490,6 +494,9 @@ std::string screenshot_error(const RunOptions& options) {
     report_watchdog_phase("standard output");
     std::print("{}", text);
     std::fflush(stdout);
+#ifdef TTYD_PROFILE_GENERATE
+    __llvm_profile_write_file();
+#endif
     if (g_run.options.host) {
         report_watchdog_phase("the play host's exit (a restart starts the game again)");
         g_run.options.host->exiting();
@@ -803,7 +810,7 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
         // Live settings use the step boundary even if the game starts at its native rate.
         const bool live_display = options.host || !options.frame_rate_at.empty() || !options.resolution_scale_at.empty();
         const double hz = options.frame_rate_exact > 0 ? options.frame_rate_exact : options.frame_rate == 0 ? frame_rate_match_display(0.0) : static_cast<double>(options.frame_rate);
-        frame_rate_install(hz, options.frame_interpolation, !options.unpaced, live_display);
+        frame_rate_install(hz, options.frame_interpolation, !options.unpaced, live_display, options.benchmark_updates);
         text_speed_set(options.text_speed);
         opening_skip_install(options.skippable_opening);  // the skip prompt and button of the opening movie after a new file (system/opening_skip.h); off: no handler is installed
         aspect_ratio_install(options.aspect_ratio);  // the aspect-ratio enhancement's patch points (system/aspect_ratio.h), with the ratio the game starts in; at 16:9 they change nothing
@@ -850,7 +857,10 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             request.root = paths.local / "debug";
             request.start_present = options.perf_capture;
             request.frames = options.perf_capture_frames;
-            request.trigger = std::format("run --perf-capture {}:{}", options.perf_capture, options.perf_capture_frames);
+            request.complete_updates = options.benchmark_updates;
+            request.profile = !options.benchmark_updates || options.benchmark_profile;
+            request.trigger = options.benchmark_updates ? std::format("ttyd --benchmark-updates {} {} {}", options.frame_rate, options.perf_capture, options.perf_capture_frames)
+                                                        : std::format("run --perf-capture {}:{}", options.perf_capture, options.perf_capture_frames);
             if (!perf_request(request, why)) std::println(stderr, "run: no performance capture: {}", why);
         }
     }

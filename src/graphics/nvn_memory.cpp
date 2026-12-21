@@ -193,6 +193,8 @@ void nvn_address_space_report(JsonWriter& json) {
     json.field("note", "a pool's GPU address is the device address of the buffer that holds it; a finalized pool's addresses resolve for 3,600 more presents (the game reads finalized pools)").end_object();
 }
 
+u64 nvn_pool_generation() { return g_pool_generation.load(std::memory_order_acquire); }
+
 void nvn_pools_for_each(const std::function<void(const NvnPool&)>& visit) {
     std::lock_guard lock(g_space.lock);
     for (const auto& [base, pool] : g_space.pools) visit(*pool);
@@ -320,7 +322,7 @@ NVN_FN(BufferFinalize) {
 }
 
 // NVNbufferAddress nvnBufferGetAddress(const NVNbuffer*)
-NVN_FN(BufferGetAddress) {
+NVN_BITS(BufferGetAddress) {
     const NvnBuffer* buffer = nvn_object_at<NvnBuffer>(arg(c, 0));
     set_result(c, buffer->pool->gpu_base + buffer->offset);
 }

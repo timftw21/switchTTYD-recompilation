@@ -180,6 +180,7 @@ enum class State : u8 { Idle, Armed, Recording, Analysing };
 
 struct FrameRec {
     u64 present = 0, tsc = 0;
+    u64 game_step = 0;
     u32 pass_index = 0;  // the frame-rate enhancement's pass: 0 for a step's update pass, 1 and up for the render-only passes (always 0 with the enhancement off)
     double ms_since_start = 0;
     u32 zone_first = 0, zone_count = 0, cycle_first = 0, cycle_count = 0;
@@ -208,7 +209,7 @@ struct SampleRec {
 struct Capture {
     PerfRequest request;
     fs::path dir;
-    u64 first_present = 0;
+    u64 first_present = 0, first_step = 0;
     std::string started_at;
     u64 tsc0 = 0, tsc1 = 0;
     Clock::time_point t0{}, t1{}, requested{};
@@ -414,6 +415,7 @@ void snapshot_zones(Capture& cap, bool emit) {
 
 void begin_window(Capture& cap, u64 frame) {
     cap.first_present = frame + 1;
+    cap.first_step = frame_rate_on() ? frame_rate_step_number() + 1 : cap.first_present;
     cap.t0 = Clock::now();
     cap.tsc0 = ticks_now();
     const double ms = std::chrono::duration<double, std::milli>(cap.t0 - cap.requested).count();
@@ -433,6 +435,12 @@ void begin_window(Capture& cap, u64 frame) {
     snapshot_zones(cap, false);
     for (u32 id = 0; id < kVcCount; ++id) cap.last_vk[id] = vk_counter(static_cast<VkCounterId>(id));
     for (u32 c = 0; c < kPerfCounters; ++c) cap.last_perf[c] = g_counters[c].load(std::memory_order_relaxed);
+    if (!cap.request.profile) {
+        vk_gpu_frame_timing_enable(true);
+        cap.t0 = Clock::now();
+        cap.tsc0 = ticks_now();
+        return;
+    }
     nvn_census_begin(cap.first_present, cap.request.frames);  // the NVN calls of each present of the window, by thread (before the zones are on: the threads count while they are)
     g_perf_zones_on.store(true, std::memory_order_release);
     vk_gpu_timing_enable(true);
@@ -445,6 +453,7 @@ void begin_window(Capture& cap, u64 frame) {
 void record_frame(Capture& cap, u64 frame) {
     FrameRec f;
     f.present = frame;
+    f.game_step = frame_rate_on() ? frame_rate_step_number() : frame;
     f.pass_index = frame_rate_on() ? frame_rate_pass_index() : 0;  // perf_present runs inside the present, before the render task returns and the next pass is chosen
     f.tsc = ticks_now();
     f.ms_since_start = std::chrono::duration<double, std::milli>(Clock::now() - cap.t0).count();
@@ -470,7 +479,7 @@ void record_frame(Capture& cap, u64 frame) {
         cap.peak_vram = std::max(cap.peak_vram, f.vram);
     }
     cap.frames.push_back(f);
-    nvn_census_present(frame, f.pass_index);
+    if (cap.request.profile) nvn_census_present(frame, f.pass_index);
 }
 
 void analyse(std::unique_ptr<Capture> cap);
@@ -478,8 +487,12 @@ void analyse(std::unique_ptr<Capture> cap);
 void end_window() {
     Capture& cap = *g_cap;
     g_perf_zones_on.store(false, std::memory_order_release);
-    nvn_census_end();
-    vk_gpu_timing_enable(false);
+    if (cap.request.profile) {
+        nvn_census_end();
+        vk_gpu_timing_enable(false);
+    } else {
+        vk_gpu_frame_timing_enable(false);
+    }
     cap.sampling = false;
     if (cap.sampler.joinable()) cap.sampler.join();
     cap.t1 = Clock::now();
@@ -748,6 +761,14 @@ void analyse(std::unique_ptr<Capture> owned) {
         const u32 nthreads = std::min<u32>(cap.threads_at_end, kMaxThreads);
         const u32 nframes = static_cast<u32>(cap.frames.size());
         if (!nframes) fail("performance capture ended before a frame was recorded");
+        if (cap.request.complete_updates) {
+            if (nframes != cap.request.frames || cap.first_present != cap.request.start_present) fail("incomplete benchmark window");
+            for (u32 f = 0; f < nframes; ++f) {
+                const auto& frame = cap.frames[f];
+                if (frame.pass_index || frame.present != cap.first_present + f || frame.game_step != cap.first_step + f)
+                    fail("benchmark requires consecutive full updates, interrupted at present {}", frame.present);
+            }
+        }
         const double window_ms = std::chrono::duration<double, std::milli>(cap.t1 - cap.t0).count();
 
         // threads: names
@@ -791,7 +812,7 @@ void analyse(std::unique_ptr<Capture> owned) {
         const double target = perf_cadence_ms(cap.present_interval, median_interval, time_scale_milli(), cap.display_hz);  // the game's own cadence (perf.h)
         // GPU
         std::map<u64, VkGpuFrameTime> gpu;
-        for (const VkGpuFrameTime& g : vk_gpu_timing_frames())
+        for (const VkGpuFrameTime& g : cap.request.profile ? vk_gpu_timing_frames() : vk_gpu_buffer_times())
             if (g.frame >= cap.first_present && g.frame < cap.first_present + nframes) gpu[g.frame] = g;
         std::vector<double> gpu_busy, gpu_span;
         for (const auto& [frame, g] : gpu) {
@@ -921,7 +942,10 @@ void analyse(std::unique_ptr<Capture> owned) {
         if (paced) verdict.push_back(std::format("The configured presentation rate is {:.2f} Hz ({:.2f} ms per frame).", 1000.0 / target, target));
         else verdict.push_back("The benchmark runs without waiting for a display slot.");
         if (cap.enhanced) verdict.push_back(std::format("The capture included {} game updates ({:.2f} updates per second) and {} render-only frames.", updates, steps_per_second, nframes - updates));
-        if (!paced) {
+        if (cap.request.complete_updates) {
+            verdict.push_back(std::format("The {:.0f} FPS preset has {:.3f} ms per frame. The busiest CPU thread took {:.2f} ms and the GPU {:.2f} ms (medians).", cap.display_hz, 1000.0 / cap.display_hz, cpu_median, gpu_median));
+            if (cap.request.profile) verdict.push_back("Profiling includes CPU sampling and a GPU barrier around every command. Use a separate run without --profile to measure throughput.");
+        } else if (!paced) {
             verdict.push_back(std::format("The measured throughput was {:.2f} fps against the 360 fps benchmark target. Median work per frame was {:.2f} ms on the busiest CPU thread and {:.2f} ms on the GPU.", fps, cpu_median, gpu_median));
         } else if (perf_below_cadence(median_interval, target)) {
             std::string why;
@@ -1089,7 +1113,7 @@ void analyse(std::unique_ptr<Capture> owned) {
             j.end_object();
         }
         j.end_array();
-        vk_gpu_timing_report(j, nframes, 40);
+        if (cap.request.profile) vk_gpu_timing_report(j, nframes, 40);
         j.key("hitches").begin_array();
         for (const Hitch& h : hitches) {
             j.begin_object().field("present", cap.frames[h.frame].present).field("ms", h.ms).field("gpu_ms", gpu.count(cap.frames[h.frame].present) ? gpu[cap.frames[h.frame].present].busy_ms : 0.0);
@@ -1149,8 +1173,8 @@ void analyse(std::unique_ptr<Capture> owned) {
         for (u32 f = 0; f < nframes; ++f) {
             const FrameRec& fr = cap.frames[f];
             j.begin_object().field("present", fr.present).field("ms", intervals[f]);
-            if (cap.enhanced) j.field("pass_index", fr.pass_index);
-            if (const auto g = gpu.find(fr.present); g != gpu.end()) j.field("gpu_ms", g->second.busy_ms).field("gpu_commands", g->second.commands);
+            if (cap.enhanced) j.field("pass_index", fr.pass_index).field("game_step", fr.game_step);
+            if (const auto g = gpu.find(fr.present); g != gpu.end()) j.field("gpu_ms", g->second.busy_ms).field(cap.request.profile ? "gpu_commands" : "gpu_buffers", g->second.commands);
             if (f < ready_lag.size() && !std::isnan(ready_lag[f])) j.field("ready_lag_ms", ready_lag[f]);
             if (PresentTimeline t; cap.enhanced && nvn_present_timeline(fr.present, t))
                 j.field("queued_at_present", t.queued).field("acquire_to_present_ms", t.acquire_to_present_ms).field("present_to_slot_ms", t.present_to_slot_ms);
@@ -1181,13 +1205,12 @@ void analyse(std::unique_ptr<Capture> owned) {
                 if (perf_total[c]) j.field(kCounterNames[c], perf_total[c]);
         }
         j.end_object();
-        nvn_census_report(j);  // "call_census": the NVN calls of each present of the window (graphics/nvn_census.h)
+        if (cap.request.profile) nvn_census_report(j);
         j.field("analysis_seconds", std::chrono::duration<double>(Clock::now() - analysis_start).count());
         j.end_object();
         write_text(cap.dir / "perf.json", j.text());
 
-        // stacks.folded
-        {
+        if (cap.request.profile) {
             std::string out;
             for (const auto& [line, n] : folded) out += std::format("{} {}\n", line, n);
             write_text(cap.dir / "stacks.folded", out);
@@ -1248,8 +1271,8 @@ void analyse(std::unique_ptr<Capture> owned) {
                 t += std::format("  {:7.2f} ms/frame  {}{}\n", per_frame(static_cast<double>(rows[n].second.self) * sample_ms), fns[rows[n].first].name, caller);
             }
         }
-        t += "\nGPU PROGRAMS (time per frame)\n";
-        {
+        if (cap.request.profile) {
+            t += "\nGPU PROGRAMS (time per frame)\n";
             const std::vector<VkGpuProgramTime> programs = vk_gpu_timing_programs();
             for (size_t n = 0; n < programs.size() && n < 15; ++n)
                 t += std::format("  {:7.3f} ms/frame  {:<10} {} ({} commands, max {:.0f} us)\n", programs[n].total_ms / std::max<u32>(nframes, 1), programs[n].kind, programs[n].program, programs[n].count, programs[n].max_us);
@@ -1271,8 +1294,9 @@ void analyse(std::unique_ptr<Capture> owned) {
                 t += "\n";
             }
         }
-        t += std::format("\nThe capture's cost: {} suspensions, {:.1f} us each on average. perf.json has every number; stacks.folded the stacks (flame graph format).\n", cap.suspends,
-                         cap.suspends ? static_cast<double>(cap.suspend_ticks) / tpm * 1000.0 / static_cast<double>(cap.suspends) : 0.0);
+        if (cap.request.profile)
+            t += std::format("\nThe capture's cost: {} suspensions, {:.1f} us each on average. perf.json has every number; stacks.folded the stacks (flame graph format).\n", cap.suspends,
+                             cap.suspends ? static_cast<double>(cap.suspend_ticks) / tpm * 1000.0 / static_cast<double>(cap.suspends) : 0.0);
         write_text(cap.dir / "summary.txt", t);
         {
             std::lock_guard lock(g_lock);
@@ -1392,9 +1416,11 @@ bool perf_request(const PerfRequest& request, std::string& why) {
     cap->requested = Clock::now();
     cap->tsc_requested = ticks_now();
     // the sampler never allocates while a thread is suspended: room for 1 kHz on 24 threads, and 48 frames for each sample of 8 of them, over the window
-    const u64 seconds = static_cast<u64>(cap->request.frames) / 30 + 2;
-    cap->samples.reserve(seconds * 1000 * 24);
-    cap->ips.reserve(seconds * 1000 * 8 * 32);
+    if (request.profile) {
+        const u64 seconds = static_cast<u64>(cap->request.frames) / 30 + 2;
+        cap->samples.reserve(seconds * 1000 * 24);
+        cap->ips.reserve(seconds * 1000 * 8 * 32);
+    }
     cap->frames.reserve(cap->request.frames + 8);
     cap->zones.reserve((cap->request.frames + 8) * 64);
     cap->cycles.reserve((cap->request.frames + 8) * 32);

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "cpu/stop.h"
 #include "diagnostics/perf.h"
@@ -109,6 +110,41 @@ std::once_flag g_once;
 thread_local bool t_recorder = false;
 alignas(16) u8 g_guest_stack[1 << 16];
 
+#ifdef _WIN32
+// Avoid migrations and sharing an SMT core between the two serial parts
+// of a frame. Leave placement to Windows on small or constrained machines.
+struct FrameCores {
+    DWORD_PTR update = 0, record = 0;
+};
+FrameCores frame_cores() {
+    DWORD_PTR allowed, system;
+    if (GetActiveProcessorGroupCount() != 1 || !GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) || allowed != system) return {};
+    DWORD size = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size);
+    if (!size) return {};
+    std::vector<u8> data(size);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(data.data()), &size)) return {};
+    FrameCores pair;
+    unsigned best = 0, cores = 0;
+    for (DWORD offset = 0; offset < size;) {
+        const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(data.data() + offset);
+        offset += info->Size;
+        const auto& core = info->Processor;
+        if (core.EfficiencyClass < best) continue;
+        if (core.EfficiencyClass > best) {
+            best = core.EfficiencyClass;
+            cores = 0;
+        }
+        const DWORD_PTR mask = core.GroupMask[0].Mask;
+        pair = {pair.record, mask & (~mask + 1)};
+        ++cores;
+    }
+    return cores >= 6 ? pair : FrameCores{};
+}
+FrameCores g_cores;
+thread_local DWORD_PTR t_original_mask = 0;
+#endif
+
 u64 ns_since(Clock::time_point t) { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
 
 void run(Recorder& r, Item& it) {
@@ -159,6 +195,7 @@ void recorder_main() {
     perf_thread_register("vk recorder");
 #ifdef _WIN32
     if (g_priority_above.load(std::memory_order_relaxed)) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    if (g_cores.record) SetThreadAffinityMask(GetCurrentThread(), g_cores.record);
 #endif
     t_recorder = true;
     Recorder& r = R();
@@ -290,6 +327,9 @@ void vk_recorder_configure(const NvnOptions& o) {
     else if (o.gpu_sync != NvnOptions::GpuSync::Off) why = "--gpu-sync";
     else if (!o.probe_stage.empty()) why = "--probe";
     g_why_not = why;
+#ifdef _WIN32
+    if (why.empty()) g_cores = frame_cores();
+#endif
     g_priority_above.store(o.recorder_priority_above);
     g_wanted.store(why.empty(), std::memory_order_release);
 }
@@ -375,7 +415,30 @@ void vk_recorder_bound_pass(u64 present_item) {
     wait_or_stop(previous, r.pass_bound, "the pass before this one has not been recorded");
 }
 
-void vk_recorder_drain_update_pass() { drain_with(R().drain_update, "an update pass is about to run"); }
+namespace {
+std::atomic<u64> g_upload_barrier{0};
+}
+void vk_recorder_begin_update() {
+#ifdef _WIN32
+    if (g_cores.update) {
+        if (!t_original_mask && vk_recorder_active())
+            t_original_mask = SetThreadAffinityMask(GetCurrentThread(), g_cores.update);
+        else if (t_original_mask && !vk_recorder_active()) {
+            SetThreadAffinityMask(GetCurrentThread(), t_original_mask);
+            t_original_mask = 0;
+        }
+    }
+#endif
+    if (g_started.load(std::memory_order_acquire))
+        g_upload_barrier.store(R().tail_a.load(std::memory_order_acquire), std::memory_order_release);
+}
+bool vk_recorder_update_pending() { return !vk_recorder_done(g_upload_barrier.load(std::memory_order_acquire)); }
+void vk_recorder_wait_previous_pass() {
+    u64 target = g_upload_barrier.load(std::memory_order_acquire);
+    if (!target) return;
+    wait_or_stop(target, R().drain_update, "the update needs the preceding pass's buffers");
+    g_upload_barrier.compare_exchange_strong(target, 0, std::memory_order_release);
+}
 void vk_recorder_drain_entry(u32 nvn_index) { drain_with(R().drain_entry, "an NVN entry point that needs the recorder idle", nvn_index); }
 void vk_recorder_drain_other() { drain_with(R().drain_other, "a drain"); }
 
@@ -431,9 +494,9 @@ void vk_recorder_report(JsonWriter& json) {
         for (const auto& d : r.depth) json.value(d.load());
         json.end_array();
         json.key("game_thread_waits").begin_object();
-        json.field("what", "the game's threads waiting for the recorder: before an update pass (frame_rate.cpp), at an NVN entry point that needs it idle, for the pass before at a present, for a free place in the FIFO, after every item while a movie plays, and at the end of the run");
+        json.field("what", "the game's threads waiting for the recorder at buffer reuse or the render task, an NVN entry that needs it idle, a present, a full FIFO, a movie item or shutdown");
         write_wait(json, "pass_bound_at_present", r.pass_bound);
-        write_wait(json, "drain_before_update_pass", r.drain_update);
+        write_wait(json, "wait_during_update", r.drain_update);
         write_wait(json, "drain_at_nvn_entry", r.drain_entry);
         write_wait(json, "drain_other", r.drain_other);
         write_wait(json, "movie_item", r.movie);

@@ -636,8 +636,45 @@ const char* order_rmw(bool acquire, bool release) {
 
 }  // namespace
 
+// A counter update that retries unconditionally on exclusive-store failure
+// can use the same atomic fetch-add as LDADD. No reservation or failed
+// attempt is observable outside this block. Still emit the arithmetic on
+// the old value for its register result and flags, and a successful status.
+bool FunctionEmitter::emit_exclusive_add() {
+    if (test_mode_ || cur_index_ + 3 >= insts_.size()) return false;
+    const Inst* p = &insts_[cur_index_];
+    const Insn& load = p[0].insn;
+    const Insn& add = p[1].insn;
+    const Insn& store = p[2].insn;
+    const Insn& retry = p[3].insn;
+    if ((add.op != Op::Add && add.op != Op::Sub) || add.form != Form::Imm ||
+        store.op != Op::Stxr || retry.op != Op::Cbnz || retry.imm != -12 || retry.rt != store.rs ||
+        store.rs.is_zero() || load.access != store.access || load.rn != store.rn || load.rt.is_zero() ||
+        load.rt.num != add.rn.num || load.rt.wide() != add.rn.wide() || add.rd.num != store.rt.num || store.rt.is_zero() ||
+        load.rt.num == load.rn.num || add.rd.num == load.rn.num ||
+        store.rs.num == load.rn.num || store.rs.num == store.rt.num) return false;
+    // No branch or mod can enter or inspect the middle of the sequence.
+    for (size_t n = 0; n < 4; ++n) {
+        const Inst& step = p[n];
+        if (step.off != p->off + 4 * n || step.patch >= 0 || step.trap_word || inline_hooks_.contains(step.off) ||
+            (n && is_block_start(step.off))) return false;
+    }
+    const u32 bits = load.access * 8;
+    const u64 delta = static_cast<u64>(add.op == Op::Sub ? -add.imm : add.imm);
+    wr_gpr(load.rt, std::format("atomic_rmw<u{}, Rmw::Add>({}, (u{}){}, {})", bits, rd_gpr64(load.rn), bits,
+                                imm_lit(delta, load.rt.wide()), order_rmw(load.acquire, store.release)));
+    folded_store_ = &p[2];
+    return true;
+}
+
 void FunctionEmitter::emit_exclusive(const Inst& in) {
     const Insn& i = in.insn;
+    if (i.op == Op::Ldxr && emit_exclusive_add()) return;
+    if (&in == folded_store_) {
+        line("clrex(c);");
+        wr_gpr(i.rs, "0u");
+        return;
+    }
     const std::string ea = std::format("{}", rd_gpr64(i.rn));
     const u32 bits = (i.op == Op::Ldxp || i.op == Op::Stxp) ? (i.rt.wide() ? 64 : 32) : i.access * 8;
     switch (i.op) {

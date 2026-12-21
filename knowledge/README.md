@@ -1709,6 +1709,42 @@ The 40-pose pipe animation selected 1, 4, 4, 5 at startup and skipped another po
 
 On round trips to Rogueport East at 60 Hz in 16:9 and 120 Hz in 21:9, the two draws agreed on animation time for all 330 and 535 presentations respectively. Each of the eight wipes advanced on every presentation until reaching pose 39.
 
+### Flurrie's wall flap (2026-12-21)
+
+Draw 304 at present 9317 uses a 56-joint palette. The skin matrices include a rotating joint's distance from its pivot. In the perspective canvas, a change of 303.7 canvas units was being treated as a teleport by the eight-unit world-space check. The camera at c5 places the canvas one focal length away. Dividing the view depth by the vertical lens scale recovers the canvas half-height of 540. Use that distance on all three axes for these palettes, including the shadow pass. Checks for a collapsed axis, a reflection, an invalid matrix or a reused slot still apply.
+
+In the 21:9 replay, only 27 of 192 intermediate samples originally moved every changing joint. After the change, all 223 did. The passes for the shadow, depth and colour agreed. At the start of the interaction, part zero of `Capt_CLDA` displayed the full 2134×900 room capture in the centre 1600×900 for two updates. It now uses the full capture area. The flap itself keeps the projected outline of the wall.
+
+### Measuring complete updates (2026-12-21)
+
+`ttyd --benchmark-updates 240 4000 1200 --inputs <route>` selects the 240 FPS preset through the settings UI for this run, applies the rest of the user's settings and loads a scratch copy of the save. Each ordinary pass advances the game and submits a full render. The benchmark removes display pacing and the extra renders between updates. Normal play keeps the game's own timing. The input script addresses game steps, so the movie before file select can shift the first gameplay step relative to the present number.
+
+The measurement covers 1,200 intervals beginning at present 4,000. It rejects any skipped, repeated or render-only step, including at the start of the window. Check the update count and GPU times in `summary.txt` and the individual steps in `perf.json` in the performance bundle. The GPU timestamps surround command buffers. Adding `--profile` records the more expensive F10 traces and is for locating bottlenecks.
+
+On the Ryzen 5 5600X and RTX 5060 Ti, these were the results for Rogueport Sublevel One at 21:9, docked 1×, game FXAA. The route pressed A for eight steps every 20 steps starting at step 300. The stationary route ended those presses at 3640. The movement route ended them at 3540, then alternated full right and left on the stick every 50 steps starting at 3800. The first stationary measurement before optimization took 7.59 ms per frame at the median and 9.43 ms at p99 over 420 full updates (131.1/s).
+
+| Release with local profile | Complete updates/s in three runs | Frame median / p99 | Busiest CPU thread / GPU median |
+| --- | --- | --- | --- |
+| Standing still | 247.47, 249.95, 247.50 | 3.96 / 5.42 ms | 2.72 / 3.63 ms |
+| Running back and forth | 227.52, 221.74, 226.50 | 4.18 / 6.82 ms | 2.75 / 3.68 ms |
+
+Each timing column shows the median of the three measurements. All 7,200 steps passed the consecutive-update check. Field entry took about 1.05 s and peak working set was about 2.9 GiB. The moving route still exceeds the 4.167 ms budget. These are uncapped throughput measurements and exclude display presentation latency.
+
+The game can start the next update while the previous submission is being recorded. The palette writer at `main+0x1fc27c` saves both endpoints before overwriting a slot that the previous pass may still read. A single-slot shape, the scratch arena rotation at `0x1e73c4` and the next render task wait for the preceding submission. The graphics workers also use exclusive load/add/store retry loops for shared counters. A straight-line loop with an immediate increment or decrement, no other entry and no intervening hooks can use the existing atomic fetch-add helper. The emitted code still calculates the arithmetic result and flags and clears the exclusive monitor.
+
+For a Windows Release build, regenerate the translated code after changing `hints/hot_functions.txt`. The optional LLVM profile also trains the optimized guest functions and the busiest host sources. In a shell with the build toolchain loaded, use the following commands from the project root with a local input route. Keep the merged profile for as long as the build uses it. Reconfigure with `-DTTYD_PGO=` to switch back to a build without a profile.
+
+```powershell
+cmake --preset windows-release -DTTYD_PGO=generate
+cmake --build --preset windows-release --target ttyd --parallel 3
+$env:LLVM_PROFILE_FILE = "$PWD/data/local/ttyd.profraw"
+& "$PWD/build/release/ttyd.exe" --benchmark-updates 240 5500 2600 --inputs "$PWD/data/local/route.md"
+llvm-profdata merge -j 2 -o "$PWD/data/local/ttyd.profdata" $env:LLVM_PROFILE_FILE
+Remove-Item Env:LLVM_PROFILE_FILE
+cmake --preset windows-release "-DTTYD_PGO=$PWD/data/local/ttyd.profdata"
+cmake --build --preset windows-release --parallel 3
+```
+
 ## Aspect ratio (2026-12-05)
 
 - **Title scenery (2026-12-21).** In the 21:9 capture at present 2372, draws 429–435 placed the sky, ground and five hills of `Mobj_TitleBG` in the middle of a 2134×900 target. The sky reached columns 265–1868. The cast, logo, curtains and text use separate models. The vertex c10 bind now marks the backdrop for a uniform zoom at 21:9. The viewport grows equally in both directions around the crest of the hill, one third up from the bottom. The scissor crops sky and grass while keeping the stage beneath the cast. The viewport choice is part of the cached render state so the next model returns to its own framing.

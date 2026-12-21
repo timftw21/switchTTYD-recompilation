@@ -719,7 +719,18 @@ template <class F> G_INLINE V128 vfmaxnm(Context& c, V128 a, V128 b) { return fl
 template <class F> G_INLINE V128 vfminnm(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return fpminnm(c, p, q); }); }
 template <class F> G_INLINE V128 vfmulx(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return fmulx(c, p, q); }); }
 template <class F> G_INLINE V128 vfrecps(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return frecps(c, p, q); }); }
-template <class F> G_INLINE V128 vfrsqrts(Context& c, V128 a, V128 b) { return flane2<F>(a, b, [&](F p, F q) { return frsqrts(c, p, q); }); }
+template <class F> G_INLINE V128 vfrsqrts(Context& c, V128 a, V128 b) {
+    // The normal Newton step is one packed FMA and an exact halving.
+    // Bound both exponents before doing any arithmetic. This excludes
+    // infinities, NaNs and products that need the scaled FMA in frsqrts.
+    using U = FBits<F>;
+    constexpr U limit = sizeof(F) == 4 ? U{190} << 23 : static_cast<U>(1534ull << 52);
+    const Vec<U> x = as<U>(a) & (~U{0} >> 1), y = as<U>(b) & (~U{0} >> 1);
+    if (__builtin_expect(any_set(__builtin_bit_cast(V128, (x >= limit) | (y >= limit))), 0))
+        return flane2<F>(a, b, [&](F p, F q) { return frsqrts(c, p, q); });
+    const Vec<F> three = Vec<F>{} + F{3};
+    return fr<F>(__builtin_elementwise_fma(-as<F>(a), as<F>(b), three) * F{0.5});
+}
 template <class F, int N = Lanes<F>> G_INLINE V128 vfrecpe(Context& c, V128 a) { return flane1<F, N>(a, [&](F p) { return frecpe(c, p); }); }
 template <class F, int N = Lanes<F>> G_INLINE V128 vfrsqrte(Context& c, V128 a) { return flane1<F, N>(a, [&](F p) { return frsqrte(c, p); }); }
 template <int Mode, class F> G_INLINE V128 vfrint(Context& c, V128 a) { return flane1<F>(a, [&](F p) { return frint<Mode>(c, p); }); }

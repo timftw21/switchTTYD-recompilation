@@ -590,6 +590,10 @@ AspectFit aspect_ratio_shape_fit(const Context& c) {
     // The pipe draws the captured room and its black backing from the first frame, before the fade's node update takes effect.
     // Scaling the node moves the paper's base vertices without scaling their baked displacements.
     if (model == "Capt_DokanMove") return AspectFit::Capture;
+    // The wind interaction first displays a full-screen copy of the room.
+    // Only part zero covers the canvas. The peeled paper uses the projected
+    // outline of the original wall and must keep its position and width.
+    if (model == "Capt_CLDA" && static_cast<u32>(c.x[19]) == 0) return AspectFit::Capture;
     if (model == "Movie") return AspectFit::ExtendSides;
     if (model != "Nin_Logo" && model != "IS_Logo") return AspectFit::Original;
     // The logo itself is a separate shape drawn over this solid plate.

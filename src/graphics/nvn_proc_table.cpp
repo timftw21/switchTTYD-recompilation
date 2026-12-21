@@ -32,6 +32,7 @@ namespace {
 
 struct Registration {
     NvnImpl native = nullptr;
+    FpDomain domain = FpDomain::Host;
     bool driver_original = false;
 };
 
@@ -41,11 +42,11 @@ std::map<std::string, Registration, std::less<>>& registrations() {
     return map;
 }
 
-// One slot per name: what to run, and how often it ran.
+// One slot per name. Keep the read-only dispatch table separate from the counters.
 struct Slot {
     NvnImpl native = nullptr;
     GuestFn driver = nullptr;
-    std::atomic<u64> calls{0};
+    FpDomain domain = FpDomain::Host;
     bool drain = false;  // the entry runs after the recording thread has run every item enqueued before the call (vk_recorder.h)
 };
 
@@ -84,13 +85,12 @@ u64 sdk_base() {
 // ---- the call census (nvn_census.h): the performance capture's window, per present and per guest thread ----
 
 constexpr u32 kCensusThreads = 32;
-struct CensusThread {
+struct alignas(64) CensusThread {
     std::atomic<u64> guest_id{0};
-    std::atomic<u32> calls[kNvnFunctionCount];  // one thread's: a plain read and store (counted only while a window records)
+    std::atomic<u64> calls[kNvnFunctionCount];
 };
 CensusThread g_census_threads[kCensusThreads];
 std::atomic<u32> g_census_threads_used{0};
-thread_local u32 t_census_slot = ~0u;
 
 struct Census {
     std::mutex lock;
@@ -101,33 +101,35 @@ struct Census {
     std::vector<u32> pass;        // each frame's pass index
     std::vector<u64> previous;    // the table's counters at the last present
     u32 threads = 0;
-    std::vector<u32> thread_base;   // [thread * kNvnFunctionCount + entry] at the window's start
+    std::vector<u64> thread_base;   // [thread * kNvnFunctionCount + entry] at the window's start
     std::vector<u32> thread_calls;  // the window's calls by thread
     std::vector<std::string> thread_names;
     std::vector<u64> thread_ids;
 } g_census;
 
-// Counts a call of entry `index` for the calling thread (the first time a thread calls while a window records it takes the next slot: a guest thread's id names it).
-[[gnu::noinline]] void census_note(u32 index) {
-    u32 slot = t_census_slot;
-    if (slot == ~0u) {
-        slot = std::min(g_census_threads_used.fetch_add(1), kCensusThreads - 1);  // (the last slot is shared if there are more threads than slots: its counts may lose a call or two)
-        const KThread* thread = current_thread();
-        g_census_threads[slot].guest_id.store(thread ? thread->id : 0, std::memory_order_relaxed);
-        t_census_slot = slot;
-    }
-    std::atomic<u32>& count = g_census_threads[slot].calls[index];
-    count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+// Recording workers often make the same calls at the same time. Each
+// thread writes its own row. Only the overflow row has multiple writers.
+CensusThread* census_row() {
+    const u32 slot = g_census_threads_used.fetch_add(1);
+    if (slot >= kCensusThreads - 1) return &g_census_threads[kCensusThreads - 1];
+    const KThread* thread = current_thread();
+    g_census_threads[slot].guest_id.store(thread ? thread->id : 0, std::memory_order_relaxed);
+    return &g_census_threads[slot];
+}
+inline void census_note(u32 index) {
+    thread_local CensusThread* row = census_row();
+    auto& count = row->calls[index];
+    if (row == &g_census_threads[kCensusThreads - 1]) [[unlikely]] count.fetch_add(1, std::memory_order_relaxed);
+    else count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
 template <size_t I>
 void entry(Context& c) {
     Slot& slot = g_slots[I];
-    slot.calls.fetch_add(1, std::memory_order_relaxed);
-    if (g_perf_zones_on.load(std::memory_order_relaxed)) census_note(static_cast<u32>(I));
+    census_note(static_cast<u32>(I));
     if (slot.native) {
         if (slot.drain && vk_recorder_started()) vk_recorder_drain_entry(static_cast<u32>(I));
-        FpScope fp(c, FpDomain::Host);
+        FpScope fp(c, slot.domain);
         return slot.native(c);
     }
     if (slot.driver) {
@@ -145,7 +147,11 @@ const std::array<GuestFn, kNvnFunctionCount> kEntries = make_entries(std::make_i
 
 }  // namespace
 
-NvnRegistrar::NvnRegistrar(const char* name, NvnImpl fn) { registrations()[name].native = fn; }
+NvnRegistrar::NvnRegistrar(const char* name, NvnImpl fn, FpDomain domain) {
+    auto& entry = registrations()[name];
+    entry.native = fn;
+    entry.domain = domain;
+}
 NvnDriverRegistrar::NvnDriverRegistrar(std::initializer_list<const char*> names) {
     for (const char* name : names) registrations()[name].driver_original = true;
 }
@@ -245,6 +251,7 @@ void nvn_install_entries() {
         slot.native = nullptr;
         slot.driver = nullptr;
         if (found == registrations().end()) continue;
+        slot.domain = found->second.domain;
         if (found->second.native) slot.native = found->second.native;
         else if (found->second.driver_original) slot.driver = dispatch_find(nvn_driver_address(i));
     }
@@ -262,7 +269,7 @@ NvnTableStats nvn_table_stats() {
     for (u32 i = 0; i < kNvnFunctionCount; ++i) {
         const Slot& slot = g_slots[i];
         const bool implemented = slot.native || slot.driver;
-        const bool called = slot.calls.load(std::memory_order_relaxed) != 0;
+        const bool called = nvn_function_calls(i) != 0;
         stats.native += slot.native != nullptr;
         stats.driver_original += slot.driver != nullptr;
         stats.called += called;
@@ -283,7 +290,7 @@ void nvn_table_report(JsonWriter& json) {
     json.key("called_list").begin_array();
     for (u32 i = 0; i < kNvnFunctionCount; ++i) {
         const Slot& slot = g_slots[i];
-        const u64 calls = slot.calls.load(std::memory_order_relaxed);
+        const u64 calls = nvn_function_calls(i);
         if (calls == 0) continue;
         json.begin_object().field("name", std::string("nvn") + kNvnFunctionNames[i].name).field("calls", calls);
         json.field("served_by", slot.native ? "native" : slot.driver ? "driver original" : "missing").end_object();
@@ -291,7 +298,12 @@ void nvn_table_report(JsonWriter& json) {
     json.end_array().end_object();
 }
 
-u64 nvn_function_calls(u32 index) { return g_slots[index].calls.load(std::memory_order_relaxed); }
+u64 nvn_function_calls(u32 index) {
+    u64 total = 0;
+    const u32 rows = std::min(g_census_threads_used.load(std::memory_order_relaxed), kCensusThreads);
+    for (u32 t = 0; t < rows; ++t) total += g_census_threads[t].calls[index].load(std::memory_order_relaxed);
+    return total;
+}
 
 // ---- the call census (nvn_census.h) ----
 
@@ -305,7 +317,7 @@ void nvn_census_begin(u64 first_present, u32 frames) {
     g_census.pass.clear();
     g_census.pass.reserve(frames);
     g_census.previous.assign(kNvnFunctionCount, 0);
-    for (u32 i = 0; i < kNvnFunctionCount; ++i) g_census.previous[i] = g_slots[i].calls.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < kNvnFunctionCount; ++i) g_census.previous[i] = nvn_function_calls(i);
     g_census.threads = std::min(g_census_threads_used.load(), kCensusThreads);
     g_census.thread_base.assign(static_cast<size_t>(kCensusThreads) * kNvnFunctionCount, 0);
     for (u32 t = 0; t < g_census.threads; ++t)
@@ -321,7 +333,7 @@ void nvn_census_present(u64, u32 pass_index) {
     const size_t at = g_census.deltas.size();
     g_census.deltas.resize(at + kNvnFunctionCount);
     for (u32 i = 0; i < kNvnFunctionCount; ++i) {
-        const u64 now = g_slots[i].calls.load(std::memory_order_relaxed);
+        const u64 now = nvn_function_calls(i);
         g_census.deltas[at + i] = static_cast<u32>(now - g_census.previous[i]);
         g_census.previous[i] = now;
     }
@@ -339,8 +351,8 @@ void nvn_census_end() {
     for (u32 t = 0; t < threads; ++t) {
         const size_t row = static_cast<size_t>(t) * kNvnFunctionCount;
         for (u32 i = 0; i < kNvnFunctionCount; ++i) {
-            const u32 base = row + i < g_census.thread_base.size() ? g_census.thread_base[row + i] : 0;
-            g_census.thread_calls[row + i] = g_census_threads[t].calls[i].load(std::memory_order_relaxed) - base;
+            const u64 base = row + i < g_census.thread_base.size() ? g_census.thread_base[row + i] : 0;
+            g_census.thread_calls[row + i] = static_cast<u32>(g_census_threads[t].calls[i].load(std::memory_order_relaxed) - base);
         }
         const u64 id = g_census_threads[t].guest_id.load(std::memory_order_relaxed);
         g_census.thread_ids[t] = id;

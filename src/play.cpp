@@ -17,6 +17,8 @@
 #include <SDL3/SDL_filesystem.h>
 #include <imgui.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +44,7 @@
 #include "ui/audio_game_test.h"
 #include "ui/audio_selftest.h"
 #include "ui/play_host.h"
+#include "ui/settings_ui.h"
 #include "ui/ui_selftest.h"
 
 using namespace ttyd;
@@ -52,6 +55,9 @@ constexpr const char* kUsage = R"(usage: ttyd [--settings <file>] [--game <dir>]
        ttyd --selftest-audio [--wav <file>]
        ttyd --selftest-audio-game
        ttyd --selftest-ui
+       ttyd --benchmark-updates <fps> <first> <count> [--inputs <file>] [--profile]
+The benchmark selects a frame rate from Enhancements for this run only. It runs headless with a copy of the save,
+without frame pacing or extra renders, and times complete updates. Add --profile for F10 tracing with additional overhead.
 Play the game (needs ttyd-tool extract and recompile first). F1 or the gamepad's Guide button opens the settings; closing the window ends the run.
 Debugging: F9 captures the next frame whole (the pixel under the mouse is traced through it; Shift+F9 also keeps each command's changes), F10 records
 5 seconds of performance (F10 again ends it early). Both write to data/local/debug; ttyd-tool frame and ttyd-tool perf read them.
@@ -144,6 +150,9 @@ int main(int argc, char** argv) {
     const fs::path reports = paths.local / "reports";
     leave_own_console(reports);
     bool selftest_audio = false, selftest_audio_game = false, selftest_ui = false, no_mods = false;
+    u32 benchmark_rate = 0, first = 0, count = 0;
+    bool profile = false;
+    std::string inputs;
     fs::path wav, settings_path = root / "data/user/settings.json", game_override, keys_override, script_path;  // --script: a test aid, not in the usage (play_host.h)
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -151,6 +160,20 @@ int main(int argc, char** argv) {
         else if (arg == "--selftest-audio-game") selftest_audio_game = true;
         else if (arg == "--selftest-ui") selftest_ui = true;
         else if (arg == "--no-mods") no_mods = true;
+        else if (arg == "--inputs" && i + 1 < argc) inputs = argv[++i];
+        else if (arg == "--profile") profile = true;
+        else if (arg == "--benchmark-updates" && i + 3 < argc) {
+            const auto read = [&](u32& value) {
+                const std::string_view word = argv[++i];
+                const auto [end, error] = std::from_chars(word.data(), word.data() + word.size(), value);
+                return error == std::errc{} && end == word.data() + word.size() && value;
+            };
+            if (!read(benchmark_rate) || !read(first) || !read(count) || first < 2 || count < 2 || count > 3600 || first > UINT32_MAX - count - 30 ||
+                !std::ranges::contains(enhancement_frame_rates(), benchmark_rate)) {
+                std::print(stderr, "Choose a fixed frame rate from Enhancements, a start frame of at least 2 and 2 to 3600 frames.\n");
+                return 2;
+            }
+        }
         else if (arg == "--help" || arg == "-h") {
             std::print("{}", kUsage);
             return 0;
@@ -165,6 +188,10 @@ int main(int argc, char** argv) {
             std::print(stderr, "unknown option {}\n{}", arg, kUsage);
             return 2;
         }
+    }
+    if (((!inputs.empty() || profile) && !benchmark_rate) || (benchmark_rate && !script_path.empty())) {
+        std::print(stderr, "Use --inputs and --profile only with --benchmark-updates. Window scripts are separate.\n");
+        return 2;
     }
     if (selftest_audio) return run_audio_selftest(wav, reports);
     if (selftest_ui) {
@@ -219,12 +246,33 @@ int main(int argc, char** argv) {
             }
         }
         for (const SettingsNote& n : notes) std::println(stderr, "settings: {}: {}", n.field, n.message);
+        if (benchmark_rate) {
+            SettingsUi ui(settings, control.supported_languages, {}, notes);
+            ui.script_edit([&](Settings& s) {
+                s.enhancements.original = false;
+                s.enhancements.frame_rate = benchmark_rate;
+            });
+            ui.take_changes(settings);
+        }
         settings_apply(settings, paths, options);
         paths.game = root / paths.game;
         paths.keys = root / paths.keys;
         if (!game_override.empty()) paths.game = game_override;
         if (!keys_override.empty()) paths.keys = keys_override;
         else if (!game_override.empty()) paths.keys = game_override / "Keys";
+        if (benchmark_rate) {
+            options.headless = options.capture_off = options.unpaced = options.benchmark_updates = true;
+            options.benchmark_profile = profile;
+            options.breadcrumbs = true;
+            options.save = display(root / "data/user/save");
+            options.inputs = inputs;
+            options.frames = first + count + 30;
+            options.perf_capture = first;
+            options.perf_capture_frames = count;
+            options.seconds = 180;
+            std::println(stderr, "Benchmarking complete updates with {}", frame_rate_label(options.frame_rate));
+            return command_run(paths, options, result);
+        }
         PlayHostImpl host(settings, settings_path, control.supported_languages, notes);
         host.set_debug_root(paths.local / "debug");
         host.set_romfs_root(paths.local / "romfs");

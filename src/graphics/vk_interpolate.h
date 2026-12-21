@@ -97,6 +97,7 @@ struct InterpProducer {
     u64 view = 0, mesh = 0, emitter = 0;
     const ShapePose* shape = nullptr;
     const u32* previous_palette = nullptr;  // same native upload sequence and size as the selected endpoint
+    const u32* palette_camera = nullptr;    // the model's camera, even for a caster that projects through the light instead
     std::span<const u32> instances;
     bool batch_palette = false;
     bool stencil_volume = false;

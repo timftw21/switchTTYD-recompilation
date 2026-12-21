@@ -25,7 +25,7 @@ namespace ttyd {
 // The opcode is given out when the program starts (static initialisation is single-threaded), so recording never touches the table.
 #define NVN_COMMAND(name, spec)                                              \
     static const u32 nvn_opcode_##name = nvn_command_register(#name, spec);  \
-    NVN_FN(CommandBuffer##name) { record_command(c, nvn_opcode_##name, spec); }
+    NVN_BITS(CommandBuffer##name) { record_command(c, nvn_opcode_##name, spec); }
 
 }  // namespace ttyd
 
@@ -55,7 +55,7 @@ NVN_COMMAND(BindStorageBuffers, "iiia4")
 NVN_COMMAND(BindTexture, "iiq")
 NVN_COMMAND(BindTextures, "iiia2")
 static const u32 nvn_opcode_BindUniformBuffer = nvn_command_register("BindUniformBuffer", "iiqq");
-NVN_FN(CommandBufferBindUniformBuffer) {
+NVN_BITS(CommandBufferBindUniformBuffer) {
     u64 owner = 0;
     if (arg32(c, 1) <= 1 && arg32(c, 2) == 7) owner = frame_rate_model_owner(c);
     std::span<const std::byte> extra;
@@ -70,7 +70,7 @@ NVN_FN(CommandBufferBindUniformBuffer) {
     record_command(c, nvn_opcode_BindUniformBuffer, "iiqq", owner, extra);
 }
 static const u32 nvn_opcode_BindUniformBuffers = nvn_command_register("BindUniformBuffers", "iiia4");
-NVN_FN(CommandBufferBindUniformBuffers) {
+NVN_BITS(CommandBufferBindUniformBuffers) {
     const u32 first = arg32(c, 2);
     const bool binds_model = arg32(c, 1) <= 1 && first <= 7 && arg32(c, 3) > 7 - first;
     record_command(c, nvn_opcode_BindUniformBuffers, "iiia4", binds_model ? frame_rate_model_owner(c) : 0);

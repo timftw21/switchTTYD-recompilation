@@ -12,8 +12,9 @@
 //    the caller of the NVN function). The recorder installs the view for the item, so the accessors the back end reads answer for that pass.
 //  - One pass in flight: the present of a pass waits until the recorder has run the previous pass's Present (vk_recorder_bound_pass). The game's per-pass ring buffers have two slots and its
 //    palette and pose logic assumes one pass of overlap at most.
-//  - An update pass changes what the recording of the passes before it reads (skeleton palettes and poses, buffers): the scheduler drains the recorder before the update tasks run
-//    (frame_rate.cpp). Every other NVN entry point that calls into the back end outside the items, or changes a host object the recorder reads (object initialize and finalize, texels, the
+//  - An update can run while the preceding pass is recorded. Shape binds carry their poses and a skeleton slot about to be overwritten retains the old palette pair under the pool lock.
+//    A single-slot shape, a scratch buffer rotation and the render task wait for that preceding pass (frame_rate.cpp). Display changes drain the recorder first.
+//    Every other NVN entry point that calls into the back end outside the items, or changes a host object the recorder reads (object initialize and finalize, texels, the
 //    descriptor pools, program shaders, a queue's finish, a window's finalize) is a drain too (nvn_proc_table.cpp: the entry runs after the recorder has run every item enqueued before it).
 //    A drain waits for the items enqueued before the call (any thread's), and never while holding the submit lock, the display lock or a lock the recorder takes.
 //  - A sync is reset by the game's thread at the call (epoch, unsignalled), so a wait on it sees "not signalled" from then on, as on the console, and armed by the recorder when the item
@@ -72,8 +73,12 @@ u64 vk_recorder_present(Context& c, const FramePassView& view, NvnQueue& queue, 
 bool vk_recorder_done(u64 item);  // the item has run (0 is always done)
 // One pass in flight: called after a pass's Present item is enqueued: waits until the Present item of the pass before has run, and remembers this one.
 void vk_recorder_bound_pass(u64 present_item);
-// The recorder has run every item enqueued before the call. Each is counted by what asked for it. They do nothing when the recorder has not started or when called on the recorder.
-void vk_recorder_drain_update_pass();     // frame_rate.cpp: the next pass is an update pass
+// Snapshot the last submitted item at the step boundary. Workers only
+// wait for that item, never for commands from their own update.
+void vk_recorder_begin_update();
+bool vk_recorder_update_pending();
+void vk_recorder_wait_previous_pass();
+// Drain every item enqueued before the call.
 void vk_recorder_drain_entry(u32 nvn_index);  // an NVN entry point that must see the recorder idle (nvn_proc_table.cpp)
 void vk_recorder_drain_other();           // a place in the front end that needs it (the first present, a submit too large for an item)
 // The run is ending: waits up to ten seconds (a report written by a stop must not hang on a recorder that is the reason for it) and says nothing if it could not.

@@ -83,6 +83,9 @@ struct NvnBuffer : NvnHeader {
     u32 palette_owner = 0;  // creation ID of this skeleton's first buffer
     u64 palette_bytes = 0, palette_step = 0;
     std::vector<u32> previous_palette;
+    u64 saved_step = 0;
+    u32 saved_owner = 0;
+    std::vector<u32> saved_palette, saved_previous;
     std::vector<u32> visible_instances;  // source ordinals in this compacted batch
     u64 sprite_owner = 0;  // source array shared by the sprite's animation batches
 };
@@ -297,6 +300,7 @@ void* nvn_gpu_to_host(u64 gpu_address, u64 size);  // the guest memory behind [a
 // The same for the host's own use (hashing shader code, capturing memory): any non-virtual pool, whatever its CPU access flags say (they bind the game, not us).
 void* nvn_gpu_memory(u64 gpu_address, u64 size);
 void nvn_pools_for_each(const std::function<void(const NvnPool&)>& visit);
+u64 nvn_pool_generation();
 
 // ---- the registry the report reads -----------------------------------------------------------------------------------------------
 

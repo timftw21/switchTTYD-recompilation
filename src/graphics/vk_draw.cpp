@@ -197,8 +197,7 @@ struct SlotData {
     struct SetMemo {
         u64 value = 0;
         VkDescriptorSet set = VK_NULL_HANDLE;
-        u32 n = 0;
-        u32 banks[17] = {};
+        u32 banks = 0;
         VkDescriptorBufferInfo infos[17] = {};
     } set_memo[kShaderKindCount];
 };
@@ -1514,6 +1513,7 @@ const VertexInputEntry& vertex_input(QueueDraw& qd, const DrawState& d, const Sh
 // counts, a base instance) and the two ABI words of c2 the module reads on its own (the texture type masks, and for a vertex stage the formats of its attributes). The rest of the 3 KiB
 // was zeroed at every draw (and for the stages that read nothing of c0, 2 KiB of it never read) and is left as it was.
 struct StagePlan {
+    VkDescriptorUpdateTemplate update = VK_NULL_HANDLE;
     u32 storage_slots[16], storage_offsets[16];  // graphics: the storage buffer slots whose descriptor the stage reads, and the first c0 offset that names each
     u32 storage_count = 0;
     u32 uniform_slots[16], uniform_offsets[16];  // compute: the uniform buffers it reads through c0
@@ -1591,6 +1591,19 @@ const StagePlan& stage_plan(const ShaderRow& row, u32 nvn_stage, bool compute, c
         }
         ++plan->bank_count;
     }
+    // The list of uniform banks is fixed by the shader. Let Vulkan
+    // prepare the scatter from our packed buffer infos just once.
+    std::array<VkDescriptorUpdateTemplateEntry, 17> entries;
+    for (u32 i = 0; i < plan->bank_count + 2; ++i) {
+        const u32 bank = i < 2 ? 2 * i : plan->banks[i - 2];
+        entries[i] = {bank, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, i * sizeof(VkDescriptorBufferInfo), sizeof(VkDescriptorBufferInfo)};
+    }
+    VkDescriptorUpdateTemplateCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+    info.descriptorUpdateEntryCount = plan->bank_count + 2;
+    info.pDescriptorUpdateEntries = entries.data();
+    info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+    info.descriptorSetLayout = globals().creator->bank_layout(static_cast<u32>(row.kind));
+    vk_check(vkCreateDescriptorUpdateTemplate(vk().device, &info, nullptr, &plan->update), "vkCreateDescriptorUpdateTemplate");
     row.draw_plan = plan;
     return *plan;
 }
@@ -1620,12 +1633,15 @@ PaletteAnchor* select_palette_anchor(VkQueueData& q, const StageBinding& binding
     if (!range.pool->host_visible || !pool || uses_rigid_shape(binding)) return nullptr;
     const std::lock_guard lock(pool->pose_lock);
     const auto upload = pool->pose_buffers.find(range.offset);
-    if (upload == pool->pose_buffers.end() || upload->second->palette_bytes != bytes) return nullptr;
+    if (upload == pool->pose_buffers.end()) return nullptr;
     const NvnBuffer& buffer = *upload->second;
-    InterpHash consumer{view_key};
-    consumer.add(buffer.palette_owner);
-    QueueDraw& queue = queue_draw(q);
     const u64 step = frame_rate_step_number();
+    const bool saved = step < buffer.palette_step;
+    if ((saved ? buffer.saved_palette.size() * sizeof(u32) : buffer.palette_bytes) != bytes) return nullptr;
+    const auto& previous = saved ? buffer.saved_previous : buffer.previous_palette;
+    InterpHash consumer{view_key};
+    consumer.add(saved ? buffer.saved_owner : buffer.palette_owner);
+    QueueDraw& queue = queue_draw(q);
     if (queue.palette_step != step) {
         queue.palette_step = step;
         queue.palette_anchors.clear();
@@ -1633,7 +1649,7 @@ PaletteAnchor* select_palette_anchor(VkQueueData& q, const StageBinding& binding
     }
     auto first = std::find_if(queue.palette_anchors.begin(), queue.palette_anchors.end(), [&](const PaletteAnchor& a) { return a.owner == consumer.value; });
     const size_t words = bytes / sizeof(u32);
-    const auto* source = reinterpret_cast<const u32*>(pool->memory + range.offset);
+    const auto* source = saved ? buffer.saved_palette.data() : reinterpret_cast<const u32*>(pool->memory + range.offset);
     if (first != queue.palette_anchors.end()) {
         if (frame_rate_pass_index() && !first->ambiguous && first->word_count == words) return &*first;
         const auto match = std::find_if(first, queue.palette_anchors.end(), [&](const PaletteAnchor& a) {
@@ -1643,10 +1659,10 @@ PaletteAnchor* select_palette_anchor(VkQueueData& q, const StageBinding& binding
         if (match != queue.palette_anchors.end()) return &*match;
         first->ambiguous = true;
     }
-    const bool has_previous = step - buffer.palette_step <= 1 && buffer.previous_palette.size() == words;
+    const bool has_previous = step - (saved ? buffer.saved_step : buffer.palette_step) <= 1 && previous.size() == words;
     queue.palette_anchors.push_back({consumer.value, address, queue.palette_words.size(), words, has_previous});
     queue.palette_words.insert(queue.palette_words.end(), source, source + words);
-    if (has_previous) queue.palette_words.insert(queue.palette_words.end(), buffer.previous_palette.begin(), buffer.previous_palette.end());
+    if (has_previous) queue.palette_words.insert(queue.palette_words.end(), previous.begin(), previous.end());
     return &queue.palette_anchors.back();
 }
 
@@ -1874,21 +1890,10 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     // taken: a draw whose banks are the ones the last set of its kind was written from needs no new set.
     const u32 kind = static_cast<u32>(row.kind);
     std::array<VkDescriptorBufferInfo, 17> infos;
-    std::array<VkWriteDescriptorSet, 17> writes;
-    u32 n = 0;
-    const auto add = [&](u32 bank, const VkDescriptorBufferInfo& info) {
-        infos[n] = info;
-        VkWriteDescriptorSet& w = writes[n];
-        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstBinding = bank;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w.pBufferInfo = &infos[n];
-        ++n;
-    };
+    const u32 n = plan.bank_count + 2;
     const VkBuffer ring = slot.ring;
-    add(0, {ring, c0_offset, kC0Bytes});
-    add(2, {ring, c2_offset, kC2Bytes});
+    infos[0] = {ring, c0_offset, kC0Bytes};
+    infos[1] = {ring, c2_offset, kC2Bytes};
     const bool interpolating = vk_interp_on();
     const u64 palette_space = interpolating && nvn_stage == 0 ? palette_reserve(binding, g) : 0;
     for (u32 k = 0; k < plan.bank_count; ++k) {
@@ -1918,6 +1923,11 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
                 InterpProducer producer;
                 producer.owner = bank == 10 ? binding.shape.owner : palette_owner;
                 if (anchor && anchor->has_previous) producer.previous_palette = anchor_words + anchor->word_count;
+                if (anchor) {
+                    const auto& camera = binding.uniform[kInterpCameraBank - 3];
+                    if (camera.bound && camera.size == kInterpCameraBytes)
+                        producer.palette_camera = static_cast<const u32*>(nvn_gpu_to_host(camera.address, camera.size));
+                }
                 if (bank == 10 && binding.shape.has_pose) {
                     InterpHash shape{view_key};
                     shape.add(binding.shape.owner);
@@ -1974,16 +1984,10 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
             if (anchor && info.buffer != ring && !copy_palette_anchor(*anchor, anchor_words, slot, g.min_uniform_alignment, info)) address = u.address;
             if (palette_owner && palette_address) *palette_address = address;
         }
-        add(bank, info);
+        infos[k + 2] = info;
     }
     SlotData::SetMemo& memo = slot.set_memo[kind];
-    const auto same_as_memo = [&] {
-        if (memo.value != value || memo.n != n) return false;
-        for (u32 i = 0; i < n; ++i)
-            if (memo.banks[i] != writes[i].dstBinding) return false;
-        return std::memcmp(memo.infos, infos.data(), n * sizeof(VkDescriptorBufferInfo)) == 0;
-    };
-    if (bound && same_as_memo()) {
+    if (bound && memo.value == value && memo.banks == row.banks && !std::memcmp(memo.infos, infos.data(), n * sizeof(VkDescriptorBufferInfo))) {
         bump(stats().stage_sets_reused);
         *bound = true;
         return memo.set;
@@ -2003,13 +2007,11 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     const VkDescriptorSet set = slot.sets[kind][slot.set_next[kind]++];
     ++slot.sets_used;
     bump(stats().set_allocations);
-    for (u32 i = 0; i < n; ++i) writes[i].dstSet = set;
-    vkUpdateDescriptorSets(vk().device, n, writes.data(), 0, nullptr);
+    vkUpdateDescriptorSetWithTemplate(vk().device, set, plan.update, infos.data());
     if (bound) {  // the caller binds it now: the memo is what the kind has bound in this command buffer
         memo.value = value;
         memo.set = set;
-        memo.n = n;
-        for (u32 i = 0; i < n; ++i) memo.banks[i] = writes[i].dstBinding;
+        memo.banks = row.banks;
         std::memcpy(memo.infos, infos.data(), n * sizeof(VkDescriptorBufferInfo));
     }
     return set;

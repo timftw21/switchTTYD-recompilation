@@ -338,6 +338,7 @@ if(WIN32)
     set_property(SOURCE resources/setup.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ttyd.ico")
 endif()
 
+set(TTYD_PGO "" CACHE STRING "Windows Release profile-guided optimization (generate, absolute .profdata path, or empty to disable)")
 # Batch related host sources in the Windows release build. Keep the runtime's
 # busiest helpers at full optimization and give them separate translation units
 # because Clang requires the PCH to match the optimization level.
@@ -351,8 +352,13 @@ if(WIN32 AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" AND CMAKE_BUILD
             target_compile_options(${target} PRIVATE /clang:-fpch-debuginfo)
         endif()
     endforeach()
-    set_source_files_properties(src/common/sha256.cpp src/cpu/dispatch.cpp src/cpu/runtime.cpp
-        PROPERTIES COMPILE_OPTIONS /clang:-O3 SKIP_PRECOMPILE_HEADERS ON)
+    set(hot_sources src/common/sha256.cpp src/cpu/dispatch.cpp src/cpu/runtime.cpp src/cpu/runtime_fp.cpp
+        src/graphics/frame_rate.cpp src/graphics/nvn_commands.cpp src/graphics/nvn_command_defs.cpp
+        src/graphics/nvn_memory.cpp src/graphics/nvn_proc_table.cpp src/graphics/vk_diag.cpp
+        src/graphics/vk_draw.cpp src/graphics/vk_interpolate.cpp src/graphics/vk_queue.cpp
+        src/graphics/vk_resources.cpp src/graphics/vk_texture.cpp src/system/sync.cpp)
+    set_property(SOURCE ${hot_sources} APPEND PROPERTY COMPILE_OPTIONS /clang:-O3)
+    set_source_files_properties(${hot_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
     set_target_properties(ttyd PROPERTIES UNITY_BUILD ON)
     set_target_properties(ttyd_core PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
@@ -432,6 +438,25 @@ if(EXISTS "${TTYD_GUEST_SOURCES_FILE}")
     endif()
     target_precompile_headers(ttyd_guest PRIVATE src/cpu/guest.h)
     ttyd_generated_code_options(ttyd_guest)
+    if(TTYD_FAST_RELEASE AND TTYD_PGO)
+        # Train the optimized shards and the hot host code with the same
+        # gameplay workload. Leave compact code and the accuracy checks alone.
+        execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
+            OUTPUT_VARIABLE clang_dir OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+        target_link_libraries(ttyd_core PUBLIC "${clang_dir}/lib/windows/clang_rt.builtins-x86_64.lib")
+        if(TTYD_PGO STREQUAL "generate")
+            set(pgo_option "/clang:-fprofile-generate=${CMAKE_CURRENT_BINARY_DIR}/profiles")
+            target_link_libraries(ttyd_core PUBLIC "${clang_dir}/lib/windows/clang_rt.profile-x86_64.lib")
+            set_property(SOURCE src/system/boot.cpp APPEND PROPERTY COMPILE_DEFINITIONS TTYD_PROFILE_GENERATE)
+            set_property(SOURCE src/system/boot.cpp PROPERTY SKIP_PRECOMPILE_HEADERS ON)
+        elseif(IS_ABSOLUTE "${TTYD_PGO}" AND EXISTS "${TTYD_PGO}")
+            set(pgo_option "/clang:-fprofile-use=${TTYD_PGO}")
+        else()
+            message(FATAL_ERROR "Set TTYD_PGO to generate, an existing absolute .profdata path, or an empty string.")
+        endif()
+        target_compile_options(ttyd_guest PRIVATE ${pgo_option})
+        set_property(SOURCE ${hot_sources} APPEND PROPERTY COMPILE_OPTIONS ${pgo_option})
+    endif()
     target_link_libraries(ttyd_core PUBLIC ttyd_guest)
     set(TTYD_HAVE_GUEST ON)
 endif()

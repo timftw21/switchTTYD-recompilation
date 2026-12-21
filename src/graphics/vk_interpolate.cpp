@@ -152,104 +152,79 @@ inline u64 table_hash(u64 a, u64 b) {
     return h ^ (h >> 29);
 }
 
-// The history: draw key -> Entry (a stable address: the pass's cache and memos hold it). A key of 0 is the empty slot (a drawn key of 0 is stored as another number).
-struct HistoryTable {
-    struct Slot {
-        u64 key = 0;
-        std::unique_ptr<Entry> entry;
-    };
-    std::vector<Slot> slots = std::vector<Slot>(1u << 13);
-    std::vector<Slot> rehash_slots;  // keep the storage for the next eviction
-    size_t count = 0;
-    static u64 fix(u64 key) { return key ? key : 0x9E3779B97F4A7C15ull; }
-    Entry& get(u64 key) {
-        key = fix(key);
-        for (size_t at = table_hash(key, 1) & (slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
-            Slot& slot = slots[at];
-            if (slot.key == key) return *slot.entry;
-            if (slot.key == 0) {
-                if ((count + 1) * 2 > slots.size()) {
-                    grow();
-                    return get(key);
-                }
-                slot.key = key;
-                slot.entry = std::make_unique<Entry>();
-                ++count;
-                return *slot.entry;
-            }
-        }
-    }
-    void grow() { rebuild(slots.size() * 2, [](const Entry&) { return true; }); }
-    // Keeps the entries `keep` says (the others are destroyed), in a table of `size` slots.
-    template <class Keep>
-    size_t rebuild(size_t size, Keep&& keep) {
-        rehash_slots.resize(size);
-        rehash_slots.swap(slots);
-        count = 0;
-        size_t dropped = 0;
-        for (Slot& s : rehash_slots) {
-            if (!s.key) continue;
-            if (!keep(*s.entry)) {
-                ++dropped;
-                continue;
-            }
-            for (size_t at = table_hash(s.key, 1) & (size - 1);; at = (at + 1) & (size - 1))
-                if (!slots[at].key) {
-                    slots[at] = std::move(s);
-                    ++count;
-                    break;
-                }
-        }
-        rehash_slots.clear();
-        return dropped;
-    }
-};
-
 // The source addresses can rotate at a game step. Within a pass they distinguish draws of the same geometry and material with different uniform data.
 struct DrawSeries {
     u64 pass = ~u64{0}, previous_pass = ~u64{0};
     u64 sources = 0;
     bool ambiguous = false;
 };
-struct DrawTable {
+
+template<class Value, u64 Salt>
+struct History {
     struct Slot {
         u64 key = 0;
-        DrawSeries draw;
+        Value value{};
     };
-    std::vector<Slot> slots = std::vector<Slot>(1u << 12);
-    std::vector<Slot> rehash_slots;
+    explicit History(size_t size) : slots(size) {}
+    std::vector<Slot> slots;
     size_t count = 0;
-    DrawSeries& get(u64 key) {
-        key = HistoryTable::fix(key);
-        for (size_t at = table_hash(key, 2) & (slots.size() - 1);; at = (at + 1) & (slots.size() - 1)) {
-            Slot& slot = slots[at];
-            if (slot.key == key) return slot.draw;
-            if (slot.key == 0) {
-                if ((count + 1) * 2 > slots.size()) {
-                    rebuild(slots.size() * 2, [](const DrawSeries&) { return true; });
-                    return get(key);
-                }
-                slot.key = key;
-                ++count;
-                return slot.draw;
-            }
-        }
+
+    Slot& find(u64 key) {
+        const size_t mask = slots.size() - 1;
+        size_t at = table_hash(key, Salt) & mask;
+        while (slots[at].key && slots[at].key != key) at = (at + 1) & mask;
+        return slots[at];
     }
-    template <class Keep>
-    void rebuild(size_t size, Keep&& keep) {
-        rehash_slots.resize(size);
-        rehash_slots.swap(slots);
-        count = 0;
-        for (Slot& s : rehash_slots) {
-            if (!s.key || !keep(s.draw)) continue;
-            for (size_t at = table_hash(s.key, 2) & (size - 1);; at = (at + 1) & (size - 1))
-                if (!slots[at].key) {
-                    slots[at] = s;
-                    ++count;
-                    break;
-                }
+
+    Value& get(u64 key) {
+        if (!key) key = 0x9E3779B97F4A7C15ull;
+        Slot& slot = find(key);
+        if (!slot.key) {
+            if ((count + 1) * 2 > slots.size()) {
+                std::vector<Slot> old(slots.size() * 2);
+                old.swap(slots);
+                for (Slot& s : old)
+                    if (s.key) find(s.key) = std::move(s);
+                return get(key);
+            }
+            slot.key = key;
+            ++count;
         }
-        rehash_slots.clear();
+        return slot.value;
+    }
+
+    // Repair only probe chains crossing a removed entry. Test the hole
+    // again because another expired record may have moved into it.
+    template<class Expired>
+    size_t evict(Expired expired) {
+        const size_t before = count, mask = slots.size() - 1;
+        for (size_t i = 0; i < slots.size();) {
+            if (!slots[i].key || !expired(slots[i].value)) {
+                ++i;
+                continue;
+            }
+            size_t hole = i;
+            for (size_t j = (i + 1) & mask; slots[j].key; j = (j + 1) & mask) {
+                const size_t home = table_hash(slots[j].key, Salt) & mask;
+                if (((hole - home) & mask) < ((j - home) & mask)) {
+                    slots[hole] = std::move(slots[j]);
+                    hole = j;
+                }
+            }
+            slots[hole] = {};
+            --count;
+        }
+        return before - count;
+    }
+};
+
+// The pass's cache and memos need a stable address even when the table grows.
+struct HistoryTable : History<std::unique_ptr<Entry>, 1> {
+    HistoryTable() : History(1u << 13) {}
+    Entry& get(u64 key) {
+        auto& entry = History::get(key);
+        if (!entry) entry = std::make_unique<Entry>();
+        return *entry;
     }
 };
 
@@ -383,7 +358,7 @@ struct State {
     HistoryTable history;
     CacheTable cache;
     Memo memo[kStageCount][kBankCount];
-    DrawTable draws;
+    History<DrawSeries, 2> draws{1u << 12};
     // the draw begun last
     u64 draw_key = 0, geometry_key = 0;
     float planar_snap = kSnapThreshold;
@@ -398,6 +373,7 @@ struct State {
     u64 next_emitter = 0;
     std::vector<std::array<u32, 12>> stencil_views;
     std::vector<u8> blendable;                 // scratch: per word of the buffer being processed, whether its change may be blended
+    u64 pool_generation = 0;
     std::vector<std::pair<u64, u64>> pools;    // the live memory pools' GPU address ranges [base, end), sorted: a word pair that is an address into one is a pointer
     Counters counters;
     // the clock the layer measures itself with: the processor's time stamp counter, against the steady clock at the start and at the report
@@ -443,14 +419,12 @@ inline bool motion_over(const State& s, u64 since, double& x) {
 
 void evict(State& s) {
     const double limit = kEvictSteps * s.step_span + s.sample_lead * 0.5;
-    s.counters.evictions += s.history.rebuild(s.history.slots.size(), [&](const Entry& e) {
-        const double ago = time_since(s, e.source_pass);
-        return !(ago < 0.0 || ago > limit);
-    });
-    s.draws.rebuild(s.draws.slots.size(), [&](const DrawSeries& draw) {
-        const double ago = time_since(s, draw.pass);
-        return !(ago < 0.0 || ago > limit);
-    });
+    const auto expired = [&](u64 pass) {
+        const double ago = time_since(s, pass);
+        return ago < 0.0 || ago > limit;
+    };
+    s.counters.evictions += s.history.evict([&](const auto& entry) { return expired(entry->source_pass); });
+    s.draws.evict([&](const DrawSeries& draw) { return expired(draw.pass); });
 }
 
 void begin_pass(State& s, u64 pass, u64 movie_epoch) {
@@ -508,11 +482,14 @@ void begin_pass(State& s, u64 pass, u64 movie_epoch) {
     if (basis_changed) s.previous_cameras.clear();
     s.camera_ring.clear();
     s.stencil_views.clear();
-    s.pools.clear();
-    nvn_pools_for_each([&](const NvnPool& pool) {
-        if (!pool.virtual_pool) s.pools.emplace_back(pool.gpu_base, pool.gpu_base + pool.size);
-    });
-    std::sort(s.pools.begin(), s.pools.end());
+    if (const u64 generation = nvn_pool_generation(); generation != s.pool_generation) {
+        s.pools.clear();
+        nvn_pools_for_each([&](const NvnPool& pool) {
+            if (!pool.virtual_pool) s.pools.emplace_back(pool.gpu_base, pool.gpu_base + pool.size);
+        });
+        std::sort(s.pools.begin(), s.pools.end());
+        s.pool_generation = generation;
+    }
     if (s.pass_index == 0 && !basis_changed) evict(s);
     s.counters.entries_peak = std::max<u64>(s.counters.entries_peak, s.history.count);
     s.history_size.store(s.history.count, std::memory_order_relaxed);
@@ -1147,7 +1124,7 @@ void vk_interp_draw_begin(u64 key, u64 geometry, u64 sources, u64 key_ticks) {
 
 namespace {
 
-bool continuous_affine(const u32* previous, const u32* current, const u32* earlier, float planar_snap) {
+bool continuous_affine(const u32* previous, const u32* current, const u32* earlier, float planar_snap, float depth_snap) {
     for (u32 i = 0; i < 12; ++i)
         if (!std::isfinite(as_float(previous[i])) || !std::isfinite(as_float(current[i]))) return false;
     for (u32 axis = 0; axis < 3; ++axis) {
@@ -1162,7 +1139,7 @@ bool continuous_affine(const u32* previous, const u32* current, const u32* earli
         if (std::min(before, after) < 1e-12f && std::max(before, after) > 1e-8f) return false;
         const u32 translation = 4 * axis + 3;
         const float delta = as_float(current[translation]) - as_float(previous[translation]);
-        if (std::abs(delta) > (axis < 2 ? planar_snap : kSnapThreshold)) {
+        if (std::abs(delta) > (axis < 2 ? planar_snap : depth_snap)) {
             const float prior_delta = earlier ? as_float(previous[translation]) - as_float(earlier[translation]) : 0.f;
             if (delta * prior_delta <= 0 || std::abs(delta) > kTrendRatio * std::abs(prior_delta)) return false;
         }
@@ -1185,7 +1162,7 @@ bool continuous_affine(const u32* previous, const u32* current, const u32* earli
 
 // Sample one producer's observations of successive game steps. Subsequent
 // draws of this step can bind the other ring slot. Keep the selected endpoint.
-void pose_endpoints(State& s, Entry& e, const u32* raw, u32 count, u32 stride, const u32* uploaded_previous, bool affine) {
+void pose_endpoints(State& s, Entry& e, const u32* raw, u32 count, u32 stride, const u32* uploaded_previous, bool affine, float snap = kSnapThreshold) {
     e.source_pass = s.pass;
     if (e.pose_step != s.step || e.words != count) {
         const bool adjacent = !e.ambiguous && e.words == count && e.pose_step + 1 == s.step;
@@ -1197,7 +1174,7 @@ void pose_endpoints(State& s, Entry& e, const u32* raw, u32 count, u32 stride, c
             e.wild.resize(count / stride);
             for (u32 i = 0; i < count; i += stride)
                 e.wild[i / stride] = std::memcmp(prior + i, raw + i, stride * sizeof(u32)) &&
-                                     !continuous_affine(prior + i, raw + i, adjacent ? e.from() + i : nullptr, s.planar_snap);
+                                     !continuous_affine(prior + i, raw + i, adjacent ? e.from() + i : nullptr, std::max(s.planar_snap, snap), snap);
         }
         std::copy_n(prior, count, e.from());
         std::copy_n(raw, count, e.cur());
@@ -1211,9 +1188,9 @@ void pose_endpoints(State& s, Entry& e, const u32* raw, u32 count, u32 stride, c
 }
 
 void sample_records(State& s, u64 key, const u32* raw, u32 count, u32 stride, const u32* uploaded_previous,
-                    u32 lanes, bool affine, u32* out) {
+                    u32 lanes, bool affine, u32* out, float snap = kSnapThreshold) {
     Entry& e = s.history.get(key);
-    pose_endpoints(s, e, raw, count, stride, uploaded_previous, affine);
+    pose_endpoints(s, e, raw, count, stride, uploaded_previous, affine, snap);
     if (e.ambiguous) {
         std::copy_n(raw, count, out);
         return;
@@ -1328,8 +1305,20 @@ void sample_producer(State& s, const InterpProducer& producer, u32 bank, u64 key
         sample_records(s, key, raw, 12, 12, previous, 0xfff, true, s.scratch.data());
         if (s.planar_snap > kSnapThreshold) sample_canvas_cell(s, producer, raw, s.scratch.data());
     } else if (bank == 8) {
+        // The perspective canvas puts its origin one focal length from
+        // the camera. At z=0 one unit is one of the canvas's 1080 pixels.
+        // Skin matrices include the offset from a rotating joint's pivot,
+        // which can travel hundreds of these units, including in depth.
+        // Use the same scale for the visible mesh and its shadow.
+        const u32* camera = producer.palette_camera;
+        float snap = kSnapThreshold;
+        if (camera && camera[0] == as_bits(1.f) && camera[5] == as_bits(1.f) && camera[10] == as_bits(1.f) &&
+            camera[kLens + 14] == as_bits(-1.f) && camera[kLens + 15] == 0 && as_float(camera[kLens + 5]) > 0.f) {
+            const float half_height = -as_float(camera[11]) / as_float(camera[kLens + 5]);
+            if (std::abs(half_height - 540.f) < 0.01f) snap = half_height;
+        }
         const u32 stride = producer.batch_palette ? 16 : 12;
-        sample_records(s, key, raw, n, stride, producer.previous_palette, 0xffff, true, s.scratch.data());
+        sample_records(s, key, raw, n, stride, producer.previous_palette, 0xffff, true, s.scratch.data(), snap);
     } else if (bank == 12 && n == kSpriteBankWords) {
         // A sprite can move between animation batches and between the two
         // visibility lists. The source index is shared by all those draws.

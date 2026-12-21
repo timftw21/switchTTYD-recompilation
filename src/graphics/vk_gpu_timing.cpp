@@ -304,6 +304,14 @@ void vk_gpu_frame_timing_enable(bool on) {
     g_frame_on.store(on, std::memory_order_release);
 }
 
+std::vector<VkGpuFrameTime> vk_gpu_buffer_times() {
+    std::vector<VkGpuFrameTime> out;
+    std::lock_guard lock(g_frame_lock);
+    for (const auto& [frame, f] : g_frame_sums)
+        out.push_back({frame, static_cast<u32>(f.buffers), ms_of(f.busy), f.last >= f.first ? ms_of(f.last - f.first) : 0.0});
+    return out;
+}
+
 void vk_gpu_frame_begin(VkQueueData& q) {
     if (!g_frame_on.load(std::memory_order_relaxed)) return;
     const VkContext& v = vk();
@@ -337,7 +345,11 @@ void vk_gpu_frame_end(VkQueueData& q) {
     const u32 pair = std::exchange(open.pair, ~0u);
     const u64 frame = open.frame;
     vkCmdWriteTimestamp2(q.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_frame_pool, pair * 2 + 1);
-    vk_queue_after(q, q.open_value, [pair, frame] { frame_settle(pair, frame); });
+    g_pending.fetch_add(1, std::memory_order_relaxed);
+    vk_queue_after(q, q.open_value, [pair, frame] {
+        frame_settle(pair, frame);
+        g_pending.fetch_sub(1, std::memory_order_release);
+    });
 }
 
 void vk_gpu_frame_report(JsonWriter& json) {

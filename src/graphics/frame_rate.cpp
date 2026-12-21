@@ -79,7 +79,7 @@ using Clock = std::chrono::steady_clock;
 
 std::atomic<double> g_hz{static_cast<double>(kFrameRateBase)};
 std::atomic<bool> g_interpolate{false}, g_paced{true};
-bool g_scheduled = false, g_allow_interpolation = false;
+bool g_scheduled = false, g_allow_interpolation = false, g_benchmark_updates = false;
 std::atomic<double> g_requested_hz{0};
 std::atomic<RenderScale> g_requested_scale{RenderScale{0}};
 u64 g_uniform_main = 0;  // installed before the guest threads start
@@ -256,6 +256,7 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
         }
         set_pass(true, 0, g_pass_slot.load(std::memory_order_relaxed), static_cast<double>(g_pass_slot.load(std::memory_order_relaxed)));
     }
+    if (task == g_render_task && !g_render_only.load(std::memory_order_relaxed)) vk_recorder_wait_previous_pass();
     const u64 before = g_pass_number.load(std::memory_order_relaxed);
     fn(c);
     const bool presented = g_pass_number.load(std::memory_order_relaxed) != before;
@@ -266,10 +267,10 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
     if (task != g_render_task || (!presented && !frame_rate_on())) return;
     pass_finished();
     if (!g_render_only.load(std::memory_order_relaxed)) {
-        // An update pass changes what the recording of the passes before it reads (skeleton palettes and poses, buffers, the objects the tasks initialize and finalize): the recording thread
-        // (vk_recorder.h) has run everything the passes before made before the update tasks run, and before the display is reconfigured.
-        vk_recorder_drain_update_pass();
         apply_frame_settings();
+        // The next update can overlap the last recording. Bound the
+        // overlap at reuse of shared storage or the next render task.
+        vk_recorder_begin_update();
     }
 }
 
@@ -351,7 +352,9 @@ void configure_rate(double hz) {
     const bool enhanced = hz > kFrameRateBase, paced = frame_rate_paced();
     g_hz.store(hz);
     g_nominal_passes.store(frame_rate_fixed_passes(hz));
-    g_fixed_passes.store(frame_rate_fixed_passes(hz));
+    // In the throughput benchmark each presentation includes a complete
+    // game update. Keep the selected display preset and its renderer.
+    g_fixed_passes.store(g_benchmark_updates ? 1u : frame_rate_fixed_passes(hz));
     g_interpolate.store(g_allow_interpolation && enhanced);
     g_step_slots.store(enhanced ? step_slots_for(2) : 1.0);
     g_movie_clock.period = 0;
@@ -377,6 +380,7 @@ void configure_rate(double hz) {
 
 void apply_frame_settings() {
     if (!g_requested_hz.load() && !g_requested_scale.load().sixths) return;
+    vk_recorder_drain_other();
     const double hz = g_requested_hz.exchange(0);
     const RenderScale scale = g_requested_scale.exchange(RenderScale{0});
     const bool rate_changed = hz && hz != frame_rate_display_hz();
@@ -393,8 +397,9 @@ void apply_frame_settings() {
 
 }  // namespace
 
-void frame_rate_install(double hz, bool interpolate, bool paced, bool live) {
+void frame_rate_install(double hz, bool interpolate, bool paced, bool live, bool benchmark_updates) {
     g_scheduled = live || hz > kFrameRateBase;
+    g_benchmark_updates = benchmark_updates;
     g_allow_interpolation = g_scheduled && interpolate;
     g_paced.store(paced);
     const u64 base = guest_module_base("main");
@@ -416,6 +421,9 @@ u64 frame_rate_decal_upload_owner(const Context& c) {
 }
 
 void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer) {
+    // The scratch allocator at 0x1e7350 rotates and resets a whole arena.
+    // It can contain c8 bindings from the preceding submission.
+    if (g_palette_main && c.x[30] - g_palette_main == 0x1e73c4) vk_recorder_wait_previous_pass();
     // The skeleton writer at main 0x1fc244 maps its selected slot before
     // writing the new matrices. This is also the last chance to read a pose
     // the game is about to replace in-place.
@@ -434,6 +442,15 @@ void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer) {
         const u64 step = frame_rate_step_number();
         const std::lock_guard lock(buffer.pool->pose_lock);
         if (buffer.palette_step != step || buffer.palette_owner != first->id || buffer.palette_bytes != bytes) {
+            // The previous pass can still be selecting either palette
+            // slot. Preserve its two endpoints before the native write.
+            if (buffer.palette_bytes && vk_recorder_update_pending()) {
+                buffer.saved_step = buffer.palette_step;
+                buffer.saved_owner = buffer.palette_owner;
+                const auto* words = reinterpret_cast<const u32*>(buffer.pool->memory + buffer.offset);
+                buffer.saved_palette.assign(words, words + buffer.palette_bytes / sizeof(u32));
+                buffer.saved_previous.swap(buffer.previous_palette);
+            }
             const bool reused = buffer.palette_owner == first->id && buffer.palette_step + 1 == step;
             const auto* previous = reused ? &buffer : slot_at(selected ? selected - 1 : slots - 1);
             buffer.previous_palette.clear();
@@ -458,6 +475,7 @@ void frame_rate_buffer_upload(const Context& c, NvnBuffer& buffer) {
         return;
     }
     if (!g_palette_main || c.x[30] - g_palette_main != 0x1f5d10) return;
+    if (ld<u8>(c.x[19] + 0xf) == 1) vk_recorder_wait_previous_pass();
     if (!buffer.shape_uniform && buffer.size >= 0x100) {
         const std::lock_guard lock(buffer.pool->pose_lock);
         buffer.shape_uniform = true;
@@ -673,6 +691,7 @@ void frame_rate_report(JsonWriter& json) {
     const u64 presents = g_pass_number.load(), steps = g_steps.load();
     json.key("frame_rate").begin_object();
     json.field("hz", frame_rate_display_hz()).field("paced", g_paced.load()).field("interpolation", frame_rate_interpolating()).field("nominal_passes_per_step", frame_rate_passes());
+    json.field("benchmark_updates", g_benchmark_updates);
     json.field("display_period_ms", display_ms).field("step_period_ms", step_ms).field("step_slots", frame_rate_step_slots());
     json.field("presents", presents).field("steps", steps).field("render_only_passes", g_render_only_passes.load()).field("seconds_first_to_last_present", seconds);
     json.field("steps_per_second", seconds > 0 ? static_cast<double>(steps) / seconds : 0.0).field("presents_per_second", seconds > 0 ? static_cast<double>(presents) / seconds : 0.0);

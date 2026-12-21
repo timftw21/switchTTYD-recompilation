@@ -104,6 +104,8 @@ struct PerfRequest {
     u64 start_present = 0;    // 0: the next present; otherwise the first present the window starts at (run --perf-capture)
     std::string trigger;      // "F10", "run --perf-capture", "script"
     std::string context;      // what the player's side knows (the window, the display, the settings), as text lines for the report
+    bool complete_updates = false;
+    bool profile = true;       // sample stacks and time individual commands. Throughput runs time whole GPU buffers instead.
 };
 // Asks for a capture (any thread). While one is recording, a second request ends it early (F10 again). False with the reason when one is still being written.
 bool perf_request(const PerfRequest& request, std::string& why);

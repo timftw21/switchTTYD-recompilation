@@ -404,10 +404,9 @@ u32 guest_fpsr_read(Context& c) {
     return r;
 }
 
-void guest_fpsr_write(Context& c, u64 value) {
-    const u32 v = static_cast<u32>(value);
+namespace {
+void write_status(Context& c, u32 v, u32 m) {
     c.fpsr = v & (kFpsrQc | 0x80u);  // QC and IDC stay in the context; the other flags go to the host
-    u32 m = _mm_getcsr() & ~0x3Fu;
     m |= (v & 0x1u);                 // IOC -> IE
     m |= ((v >> 1) & 1u) << 2;       // DZC -> ZE
     m |= ((v >> 2) & 1u) << 3;       // OFC -> OE
@@ -416,9 +415,19 @@ void guest_fpsr_write(Context& c, u64 value) {
     _mm_setcsr(m);
 }
 
-namespace {
+// At a native call boundary both control and status come from the guest.
+// Restore them with one MXCSR write, without reading the host's flags.
+void restore_guest_fp(Context& c) {
+    c.fpcr &= kFpcrMask;
+    write_status(c, c.fpsr, mxcsr_from_fpcr(c.fpcr, 0x1F80u));
+}
+
 thread_local FpDomain current_domain = FpDomain::Guest;
 }
+void guest_fpsr_write(Context& c, u64 value) {
+    write_status(c, static_cast<u32>(value), _mm_getcsr() & ~0x3Fu);
+}
+
 FpScope::FpScope(Context& context, FpDomain domain) : c(context), target(domain), changed(current_domain != domain) {
     if (!changed) return;
     current_domain = target;
@@ -427,8 +436,7 @@ FpScope::FpScope(Context& context, FpDomain domain) : c(context), target(domain)
         _mm_setcsr(0x1f80);
     } else {
         saved = _mm_getcsr();
-        cpu_thread_init(c);
-        guest_fpsr_write(c, c.fpsr);
+        restore_guest_fp(c);
     }
 }
 FpScope::~FpScope() {
@@ -438,8 +446,7 @@ FpScope::~FpScope() {
         _mm_setcsr(saved);
         current_domain = FpDomain::Host;
     } else {
-        cpu_thread_init(c);
-        guest_fpsr_write(c, c.fpsr);
+        restore_guest_fp(c);
         current_domain = FpDomain::Guest;
     }
 }

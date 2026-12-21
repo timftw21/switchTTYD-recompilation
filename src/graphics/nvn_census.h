@@ -1,8 +1,7 @@
 #pragma once
 // The NVN call census (nvn_proc_table.cpp): how often the game calls each NVN entry point, per present, in the performance capture's window (diagnostics/perf.h; F10 in ttyd,
-// `run --perf-capture` headless). The table counts every call of every entry point all the time (nvn_function_calls); the census adds, while a window records, the calls of each
-// entry point between one present and the next (the presenting thread reads the table's counters at each present) and which guest thread made them (one array of counters per thread,
-// written by its own thread only, and only while the window records). Nothing runs outside a window beyond one relaxed load per call.
+// `run --perf-capture` headless). Each thread counts calls in its own row. While recording, the presenting thread takes differences of the totals at each present.
+// The capture also reports the difference for each guest thread between the start and the end of the window.
 // The run report's nvn.call_census and the capture's perf.json (call_census) hold the last window's numbers.
 
 #include "common/bytes.h"

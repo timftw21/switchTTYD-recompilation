@@ -95,6 +95,8 @@ struct RunOptions {
     bool gpu_frame_timing = false;  // --gpu-frame-timing
     bool check_recording = false;   // --check-recording
     bool unpaced = false;       // --unpaced: the window does not wait for the 60 Hz virtual vblank (a benchmark: the game runs as fast as it renders; never in accuracy runs)
+    bool benchmark_updates = false;  // time complete game updates, with no extra presentations
+    bool benchmark_profile = false;  // also sample stacks and time individual GPU commands
     u32 shader_guard = 0;       // --shader-guard <blocks>: the stages translated with a hang guard, a diagnostic (nvn.h)
     std::vector<u32> screenshots;  // --screenshots 1,60,246: presents whose window texture is written to data/local/runs/latest/frames
     u32 screenshot_every = 0;   // --screenshot-every <k>: every k-th present too

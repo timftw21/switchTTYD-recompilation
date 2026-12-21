@@ -89,7 +89,7 @@ void nvn_objects_report(JsonWriter& json);
 // "DeviceInitialize" before main. Each nvn_*.cpp has a link function (nvn_link_<file>) that nvn_start calls, so the static library
 // keeps the file and its registrars.
 struct NvnRegistrar {
-    NvnRegistrar(const char* name, NvnImpl fn);
+    NvnRegistrar(const char* name, NvnImpl fn, FpDomain domain);
 };
 // The names the driver's own translated function serves (see nvn_proc_table.cpp): pure state that reads and writes only the object
 // it is given. One registrar lists a family.
@@ -97,9 +97,13 @@ struct NvnDriverRegistrar {
     NvnDriverRegistrar(std::initializer_list<const char*> names);
 };
 
-#define NVN_FN(name)                                                       \
+// An entry that only copies bits can keep the guest's FP environment.
+// Arithmetic and calls into the host graphics API need the host domain.
+#define NVN_FN(name) NVN_ENTRY(name, Host)
+#define NVN_BITS(name) NVN_ENTRY(name, Guest)
+#define NVN_ENTRY(name, domain)                                            \
     static void nvn_##name(::ttyd::Context& c);                            \
-    static const ::ttyd::NvnRegistrar nvn_registrar_##name(#name, &nvn_##name); \
+    static const ::ttyd::NvnRegistrar nvn_registrar_##name(#name, &nvn_##name, ::ttyd::FpDomain::domain); \
     static void nvn_##name([[maybe_unused]] ::ttyd::Context& c)
 
 

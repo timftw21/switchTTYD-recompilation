@@ -68,7 +68,7 @@ u64 frame_schedule_dropped(u64 previous_slot, u64 slot, double due);
 // ---- the installation -----------------------------------------------------------------------------------------------------------------------------------------------------------
 // Before guest code runs. hz is H (30 or less disables the enhancement). Without interpolation
 // the extra passes draw the game's current values.
-void frame_rate_install(double hz, bool interpolate, bool paced, bool live);
+void frame_rate_install(double hz, bool interpolate, bool paced, bool live, bool benchmark_updates);
 bool frame_rate_scheduled();  // the main loop counts steps, including across live changes
 bool frame_rate_supports_interpolation();  // prepare shader metadata and queue resources even when play starts at 30
 // The window thread requests changes. The render task takes the latest values together before the next game step.

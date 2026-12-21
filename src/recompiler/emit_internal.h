@@ -200,6 +200,7 @@ private:
     void emit_pair(const Inst& in);
     void emit_ldst_simd_struct(const Inst& in);
     void emit_exclusive(const Inst& in);
+    bool emit_exclusive_add();
     void emit_lse(const Inst& in);
     void emit_system(const Inst& in);
     void emit_unsupported(const Inst& in, const std::string& why);
@@ -262,6 +263,7 @@ private:
     bool has_flag_defs_ = false;
     const Inst* cur_ = nullptr;
     size_t cur_index_ = 0;
+    const Inst* folded_store_ = nullptr;
     bool ends_flow_ = false;   // the instruction just emitted does not fall through
     bool test_mode_ = false;   // emitting one instruction as a test function (branches only set the next pc)
     bool keeps_entry_x30_ = false;  // a `br x30` that returns when x30 is what it was at entry: the function keeps that value in x30_entry
