@@ -10,6 +10,8 @@ endif()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# All translation units use headers. Skip the C++ module scan before each compile.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
@@ -28,7 +30,7 @@ endif()
 
 # Debug info for the host side only (D1 item 6): a crash or a stack in the run's forensics can be symbolized (README.md, "Symbolizing a stack"). The runtime, the translator, the
 # system layer and the two executables' own sources (ttyd_core, ttyd-tool, ttyd) are compiled with CodeView debug info in their objects (/Z7, with type hashes for a fast link) and
-# the executables link a PDB. The optimization flags are untouched, and the ~100 MB of generated guest code (ttyd_guest, ttyd_guest_tests), the third-party libraries and the
+# the executables link a PDB. The generated guest code (ttyd_guest, ttyd_guest_tests), the third-party libraries and the
 # vendored sources get none: their symbols are in the PDB as names only, as the linker finds them. TTYD_DEBUG_INFO=OFF (cmake -DTTYD_DEBUG_INFO=OFF) turns it off.
 option(TTYD_DEBUG_INFO "debug info (CodeView and a PDB) for the host-side objects" ON)
 set(TTYD_HOST_DEBUG "")
@@ -229,6 +231,7 @@ add_library(ttyd_core STATIC
     src/system/bind_settings.cpp
     src/system/bind_time.cpp
     src/system/bind_vi.cpp
+    src/system/boot.cpp
     src/system/boot_plan.cpp
     src/system/host.cpp
     src/system/input.cpp
@@ -248,12 +251,16 @@ add_library(ttyd_core STATIC
     src/system/sync.cpp
     src/system/threads.cpp
 )
-target_include_directories(ttyd_core PUBLIC src)
+target_include_directories(ttyd_core PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(ttyd_core SYSTEM PUBLIC third_party/vma third_party/stb third_party/spirv)
 target_include_directories(ttyd_core SYSTEM PRIVATE third_party/smaa)  # AreaTex.h and SearchTex.h (src/graphics/vk_smaa.cpp)
 target_include_directories(ttyd_core PRIVATE "${TTYD_SHADER_DIR}")
 target_compile_definitions(ttyd_core PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_compile_options(ttyd_core PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
+# Only standard headers go into the shared host PCH.
+target_precompile_headers(ttyd_core PRIVATE
+    <algorithm> <array> <atomic> <chrono> <filesystem> <format> <functional> <map> <memory>
+    <mutex> <print> <set> <span> <string> <thread> <unordered_map> <vector>)
 target_link_libraries(ttyd_core PRIVATE zstd_decompress capture_deflate)
 if(TARGET ffmpeg)
     target_link_libraries(ttyd_core PUBLIC ffmpeg)
@@ -293,11 +300,12 @@ if(WIN32)
         third_party/imgui/backends/imgui_impl_vulkan.cpp)
     target_include_directories(imgui SYSTEM PUBLIC third_party/imgui third_party/imgui/backends third_party/sdl3/include)
     target_link_libraries(imgui PUBLIC volk)
-    target_compile_definitions(imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
+    target_compile_definitions(imgui PRIVATE IMGUI_IMPL_VULKAN_USE_VOLK)
     target_compile_options(imgui PRIVATE ${TTYD_THIRD_PARTY_WARNINGS})
     # The play executable carries the same start of the game as ttyd-tool run (src/system/boot.cpp and the generated code, linked below) with a window around it (src/ui).
-    add_executable(ttyd src/play.cpp src/system/boot.cpp src/ui/audio_game_test.cpp src/ui/audio_output.cpp src/ui/audio_selftest.cpp src/ui/display.cpp src/ui/game_font.cpp src/ui/play_host.cpp src/ui/settings_theme.cpp src/ui/settings_ui.cpp src/ui/ui_selftest.cpp)
-    set_source_files_properties(src/ui/display.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}")  # Vulkan's C structs, as in the files of src/graphics
+    add_executable(ttyd src/play.cpp src/ui/audio_game_test.cpp src/ui/audio_output.cpp src/ui/audio_selftest.cpp src/ui/display.cpp src/ui/game_font.cpp src/ui/play_host.cpp src/ui/settings_theme.cpp src/ui/settings_ui.cpp src/ui/ui_selftest.cpp)
+    set_source_files_properties(src/ui/display.cpp PROPERTIES COMPILE_OPTIONS "${TTYD_VULKAN_STRUCT_WARNINGS}"
+        COMPILE_DEFINITIONS IMGUI_IMPL_VULKAN_USE_VOLK SKIP_PRECOMPILE_HEADERS ON)
     target_link_libraries(ttyd PRIVATE ttyd_core imgui zstd_decompress "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib")  # zstd: the game's font (src/ui/game_font.cpp)
     target_include_directories(ttyd PRIVATE "${TTYD_SHADER_DIR}")  # display_blit.comp.spv.inc
     # Keep the restart helper in the executable. Quote its text for the single Windows PowerShell -Command argument.
@@ -305,7 +313,7 @@ if(WIN32)
     file(READ src/ui/mod_build.ps1 MOD_BUILD_SCRIPT)
     string(REPLACE "\"" "\\\"" MOD_BUILD_SCRIPT "${MOD_BUILD_SCRIPT}")
     file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/mod_build.inc" CONTENT [=[LR"ps(@MOD_BUILD_SCRIPT@)ps"]=] @ONLY)
-    set_property(SOURCE src/ui/play_host.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set_source_files_properties(src/ui/play_host.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     add_dependencies(ttyd ttyd_shaders)
     target_compile_options(ttyd PRIVATE ${TTYD_WARNINGS} ${TTYD_HOST_DEBUG})
     target_link_options(ttyd PRIVATE /HIGHENTROPYVA:NO ${TTYD_HOST_DEBUG_LINK})
@@ -330,6 +338,43 @@ if(WIN32)
     set_property(SOURCE resources/setup.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ttyd.ico")
 endif()
 
+# Batch related host sources in the Windows release build. Keep the runtime's
+# busiest helpers at full optimization and give them separate translation units
+# because Clang requires the PCH to match the optimization level.
+if(WIN32 AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(TTYD_FAST_RELEASE ON)
+    target_precompile_headers(ttyd-tool REUSE_FROM ttyd_core)
+    target_precompile_headers(ttyd REUSE_FROM ttyd_core)
+    foreach(target ttyd_core ttyd ttyd-tool)
+        target_compile_options(${target} PRIVATE /clang:-O1 /clang:-fpch-codegen)
+        if(TTYD_DEBUG_INFO)
+            target_compile_options(${target} PRIVATE /clang:-fpch-debuginfo)
+        endif()
+    endforeach()
+    set_source_files_properties(src/common/sha256.cpp src/cpu/dispatch.cpp src/cpu/runtime.cpp
+        PROPERTIES COMPILE_OPTIONS /clang:-O3 SKIP_PRECOMPILE_HEADERS ON)
+
+    set_target_properties(ttyd PROPERTIES UNITY_BUILD ON)
+    set_target_properties(ttyd_core PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
+    get_target_property(host_sources ttyd_core SOURCES)
+    foreach(source IN LISTS host_sources)
+        get_filename_component(group "${source}" DIRECTORY)
+        get_filename_component(stem "${source}" NAME_WE)
+        if(stem MATCHES "^(vk_|nvn_|bind_|shader_)")
+            set(group "${CMAKE_MATCH_1}")
+        endif()
+        set_source_files_properties("${source}" PROPERTIES UNITY_GROUP "${group}")
+    endforeach()
+    # Keep conflicting file-local names and the guest-dependent boot code out of the groups.
+    set_source_files_properties(
+        src/common/memory.cpp src/cpu/arena.cpp src/cpu/runtime_fp.cpp
+        src/graphics/shader_translate_alu.cpp src/graphics/shader_translate_mem.cpp src/graphics/shader_translate_tex.cpp
+        src/recompiler/emit_tests.cpp src/recompiler/inspect.cpp
+        src/system/aspect_ratio.cpp src/system/bind_movie.cpp src/system/boot.cpp src/system/log.cpp
+        src/system/memory.cpp src/system/opening_skip.cpp src/system/selftest.cpp
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
+
 # The generated guest code (DESIGN.txt section 2): ttyd-tool recompile --stage generate writes the shards, the
 # dispatch tables and the binding stubs to data/local/generated/ and lists them in sources.cmake. Without that file
 # ttyd-tool still builds (without guest code), so generation can bootstrap.
@@ -337,8 +382,7 @@ set(TTYD_GUEST_SOURCES_FILE "${CMAKE_SOURCE_DIR}/data/local/generated/sources.cm
 # The CPU checks (cpu --smoke, --unicorn, --unicorn-functions). Unicorn itself is never linked: src/cpu/unicorn_oracle.cpp
 # loads data/local/unicorn/unicorn.dll at run time (third_party/unicorn/build.cmd builds it).
 target_sources(ttyd-tool PRIVATE src/cpu/cpu_command.cpp src/cpu/cpu_cases.cpp src/cpu/cpu_function_checks.cpp
-    src/cpu/cpu_insn_checks.cpp src/cpu/unicorn_oracle.cpp
-    src/system/boot.cpp)
+    src/cpu/cpu_insn_checks.cpp src/cpu/unicorn_oracle.cpp)
 
 # Generated code is built with plain host memory accesses and exact arithmetic: wrapping signed overflow, no type-based
 # aliasing, no contraction of a*b+c into a fused multiply-add (FMADD is explicit), no errno from math builtins, no
@@ -359,15 +403,37 @@ endfunction()
 if(EXISTS "${TTYD_GUEST_SOURCES_FILE}")
     include("${TTYD_GUEST_SOURCES_FILE}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TTYD_GUEST_SOURCES_FILE}")
+    if(TTYD_FAST_RELEASE)
+        # Compile every function ahead of time. Only the profiled shards need
+        # the expensive optimizer. Keep one PCH per set of compilation flags.
+        set(compact_sources ${TTYD_GUEST_SOURCES})
+        list(FILTER compact_sources INCLUDE REGEX "/compact_[^/]+[.]cpp$")
+        list(FILTER TTYD_GUEST_SOURCES EXCLUDE REGEX "/compact_[^/]+[.]cpp$")
+        if(compact_sources)
+            add_library(ttyd_compact OBJECT ${compact_sources})
+            ttyd_generated_code_options(ttyd_compact)
+            target_precompile_headers(ttyd_compact PRIVATE src/cpu/guest.h)
+            target_compile_definitions(ttyd_compact PRIVATE TTYD_COMPACT)
+            target_compile_options(ttyd_compact PRIVATE /clang:-O0 /Gy-)
+        endif()
+    endif()
     add_library(ttyd_guest STATIC ${TTYD_GUEST_SOURCES})
+    if(TARGET ttyd_compact)
+        target_sources(ttyd_guest PRIVATE $<TARGET_OBJECTS:ttyd_compact>)
+    endif()
+    if(TTYD_FAST_RELEASE)
+        # Combine only the dispatch tables. Address shards stay independently rebuildable.
+        set_target_properties(ttyd_guest PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
+        foreach(source IN LISTS TTYD_GUEST_SOURCES)
+            if(source MATCHES "/dispatch_[^/]+[.]cpp$")
+                set_source_files_properties("${source}" PROPERTIES UNITY_GROUP dispatch)
+            endif()
+        endforeach()
+    endif()
     target_precompile_headers(ttyd_guest PRIVATE src/cpu/guest.h)
     ttyd_generated_code_options(ttyd_guest)
-    target_link_libraries(ttyd-tool PRIVATE ttyd_guest)
-    target_compile_definitions(ttyd-tool PRIVATE TTYD_HAVE_GUEST=1)
-    if(TARGET ttyd)
-        target_link_libraries(ttyd PRIVATE ttyd_guest)
-        target_compile_definitions(ttyd PRIVATE TTYD_HAVE_GUEST=1)
-    endif()
+    target_link_libraries(ttyd_core PUBLIC ttyd_guest)
+    set(TTYD_HAVE_GUEST ON)
 endif()
 
 # The CPU test functions (ttyd-tool recompile --stage tests writes them to data/local/generated_tests/): one function
@@ -378,8 +444,19 @@ if(EXISTS "${TTYD_TEST_SOURCES_FILE}" AND EXISTS "${TTYD_GUEST_SOURCES_FILE}")
     include("${TTYD_TEST_SOURCES_FILE}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TTYD_TEST_SOURCES_FILE}")
     add_library(ttyd_guest_tests STATIC ${TTYD_TEST_SOURCES})
+    if(TTYD_FAST_RELEASE)
+        set_target_properties(ttyd_guest_tests PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 24)
+    endif()
     target_precompile_headers(ttyd_guest_tests REUSE_FROM ttyd_guest)
     ttyd_generated_code_options(ttyd_guest_tests)
     target_link_libraries(ttyd-tool PRIVATE ttyd_guest_tests)
-    target_compile_definitions(ttyd-tool PRIVATE TTYD_HAVE_GUEST_TESTS=1)
+    set(TTYD_HAVE_GUEST_TESTS ON)
 endif()
+
+# Only the users of these switches need to rebuild after generating code.
+# Keeping them out of the compiler flags lets both executables reuse the core PCH.
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/guest_config.h" CONTENT [=[
+#pragma once
+#cmakedefine TTYD_HAVE_GUEST 1
+#cmakedefine TTYD_HAVE_GUEST_TESTS 1
+]=])

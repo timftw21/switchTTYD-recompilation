@@ -29,37 +29,32 @@ std::string FunctionEmitter::imm_lit(u64 v, bool wide) const {
 
 std::string FunctionEmitter::pc_lit(const Inst& in, s64 delta) const { return std::format("0x{:x}ull", static_cast<u64>(static_cast<s64>(abs(in.off)) + delta)); }
 
+std::string FunctionEmitter::xreg(u32 n) const {
+    if (n == 31) return compact_ ? "c.sp" : "sp";
+    return compact_ ? std::format("c.x[{}]", n) : std::format("x{}", n);
+}
+
 std::string FunctionEmitter::rd_gpr(const Reg& r) {
     if (r.num == 31 && (r.kind == RegKind::W || r.kind == RegKind::X)) return r.wide() ? "0ull" : "0u";
-    if (r.num == 31) {
-        sp_read_ = true;
-        return r.wide() ? "sp" : "(u32)sp";
-    }
-    x_read_ |= 1u << r.num;
-    return r.wide() ? std::format("x{}", r.num) : std::format("(u32)x{}", r.num);
+    if (r.num == 31) sp_read_ = true;
+    else x_read_ |= 1u << r.num;
+    return r.wide() ? xreg(r.num) : "(u32)" + xreg(r.num);
 }
 
 std::string FunctionEmitter::rd_gpr64(const Reg& r) {
     if (r.num == 31 && (r.kind == RegKind::W || r.kind == RegKind::X)) return "0ull";
-    if (r.num == 31) {
-        sp_read_ = true;
-        return r.wide() ? "sp" : "(u64)(u32)sp";
-    }
-    x_read_ |= 1u << r.num;
-    return r.wide() ? std::format("x{}", r.num) : std::format("(u64)(u32)x{}", r.num);
+    if (r.num == 31) sp_read_ = true;
+    else x_read_ |= 1u << r.num;
+    return r.wide() ? xreg(r.num) : "(u64)(u32)" + xreg(r.num);
 }
 
 void FunctionEmitter::wr_gpr(const Reg& r, const std::string& expr) {
     if (r.num == 31 && (r.kind == RegKind::W || r.kind == RegKind::X)) return;  // the zero register discards writes
-    if (r.num == 31) {
-        if (r.wide() && expr == "sp") return;
-        sp_written_ = true;
-        line(r.wide() ? std::format("sp = {};", expr) : std::format("sp = (u32)({});", expr));
-        return;
-    }
-    if (r.wide() && expr == std::format("x{}", r.num)) return;  // x = x (an ADD of zero)
-    x_written_ |= 1u << r.num;
-    line(r.wide() ? std::format("x{} = {};", r.num, expr) : std::format("x{} = (u32)({});", r.num, expr));
+    const auto dest = xreg(r.num);
+    if (r.wide() && expr == dest) return;  // x = x (an ADD of zero)
+    if (r.num == 31) sp_written_ = true;
+    else x_written_ |= 1u << r.num;
+    line(r.wide() ? std::format("{} = {};", dest, expr) : std::format("{} = (u32)({});", dest, expr));
 }
 
 void FunctionEmitter::wr_effect(const Reg& r, const std::string& expr) {
@@ -70,7 +65,7 @@ void FunctionEmitter::wr_effect(const Reg& r, const std::string& expr) {
 std::string FunctionEmitter::vreg(u32 n, bool read, bool write) {
     if (read) v_read_ |= 1u << n;
     if (write) v_written_ |= 1u << n;
-    return std::format("v{}", n);
+    return compact_ ? std::format("c.v[{}]", n) : std::format("v{}", n);
 }
 
 std::string FunctionEmitter::rd_vec(const Reg& r) {
@@ -193,12 +188,9 @@ std::string FunctionEmitter::addr_of(const Inst& in, std::string& post) {
     const Insn& i = in.insn;
     const std::string base = rd_gpr64(i.rn);
     auto add_to_base = [&](const std::string& amount, bool minus) {
-        if (i.rn.is_sp()) {
-            sp_written_ = true;
-            return std::format("sp {}= {};", minus ? "-" : "+", amount);
-        }
-        x_written_ |= 1u << i.rn.num;
-        return std::format("x{} {}= {};", i.rn.num, minus ? "-" : "+", amount);
+        if (i.rn.is_sp()) sp_written_ = true;
+        else x_written_ |= 1u << i.rn.num;
+        return std::format("{} {}= {};", xreg(i.rn.num), minus ? "-" : "+", amount);
     };
     switch (i.addr) {
         case AddrMode::PreIndex:
@@ -606,20 +598,24 @@ void FunctionEmitter::emit_pair(const Inst& in) {
     const u32 bits = bytes * 8;
     std::string post;
     const std::string ea = addr_of(in, post);
+    if (!load) {
+        const std::string type = bytes == 16 ? "V128" : std::format("u{}", bits);
+        auto value = [&](const Reg& r) {
+            if (gpr) return rd_gpr64(r);
+            return vreg(r.num, true, false) + (bytes == 16 ? "" : "[0]");
+        };
+        line(std::format("stp<{}>({}, {}, {});", type, ea, value(i.rt), value(i.rt2)));
+        if (!post.empty()) line(post);
+        return;
+    }
     line(std::format("{{ u64 a = {};", ea));
     auto one = [&](const Reg& r, u32 index) {
         const std::string at = index == 0 ? "a" : std::format("a + {}", bytes);
-        if (load) {
-            if (gpr) {
-                if (i.sign_extend) wr_effect(r, std::format("(u64)(s64)ld<s32>({})", at));
-                else wr_effect(r, std::format("ld<u{}>({})", bits, at));
-            } else {
-                wr_fp(r, bytes == 16 ? std::format("ld<V128>({})", at) : std::format("ld<u{}>({})", bits, at));
-            }
+        if (gpr) {
+            if (i.sign_extend) wr_effect(r, std::format("(u64)(s64)ld<s32>({})", at));
+            else wr_effect(r, std::format("ld<u{}>({})", bits, at));
         } else {
-            if (gpr) line(std::format("st<u{}>({}, (u{}){});", bits, at, bits, rd_gpr64(r)));
-            else if (bytes == 16) line(std::format("st<V128>({}, {});", at, vreg(r.num, true, false)));
-            else line(std::format("st<u{}>({}, (u{}){}[0]);", bits, at, bits, vreg(r.num, true, false)));
+            wr_fp(r, bytes == 16 ? std::format("ld<V128>({})", at) : std::format("ld<u{}>({})", bits, at));
         }
     };
     one(i.rt, 0);

@@ -168,8 +168,8 @@ Target Program::resolve(u64 address) const {
 // FunctionEmitter: frame
 // ---------------------------------------------------------------------------------------------------------
 
-FunctionEmitter::FunctionEmitter(const Program& program, size_t module, const Function& function, Stats& stats)
-    : program_(program), module_(module), function_(function), stats_(stats), base_(program.base(module)), name_(program.fn_name(module, function.start)) {}
+FunctionEmitter::FunctionEmitter(const Program& program, size_t module, const Function& function, Stats& stats, bool compact)
+    : program_(program), module_(module), function_(function), stats_(stats), compact_(compact), base_(program.base(module)), name_(program.fn_name(module, function.start)) {}
 
 void FunctionEmitter::line(const std::string& text) {
     body_ += "    ";
@@ -531,16 +531,16 @@ void FunctionEmitter::emit_call(const Inst& in, const Target& t) {
         case Target::Kind::Binding:
             externs_.insert(t.name);
             x_read_ |= 1u << 30;  // loaded on entry like every register that is written
-            line(std::format("x30 = {}; G_SAVE; {}{}(c); G_LOAD;", ret, stub_marks(t), t.name));
+            line(std::format("{} = {}; G_SAVE; {}{}(c); G_LOAD;", xreg(30), ret, stub_marks(t), t.name));
             if (t.kind == Target::Kind::Function) ++stats_.direct_calls;
             else ++stats_.binding_calls;
             break;
         case Target::Kind::Null:
-            line(std::format("x30 = {}; G_SAVE; {}", ret, stub_marks(t)));
+            line(std::format("{} = {}; G_SAVE; {}", xreg(30), ret, stub_marks(t)));
             emit_stop(in, "NullCall", pc_lit(in), "0", t.text, false);
             break;
         case Target::Kind::NotAnEntry:
-            line(std::format("x30 = {}; G_SAVE; {}", ret, stub_marks(t)));
+            line(std::format("{} = {}; G_SAVE; {}", xreg(30), ret, stub_marks(t)));
             emit_stop(in, "NotAnEntry", pc_lit(in), std::format("0x{:x}ull", t.address), t.text, false);
             break;
     }
@@ -628,7 +628,7 @@ void FunctionEmitter::emit_branch(const Inst& in) {
             if (is_getpc(in)) {
                 x_written_ |= 1u << 30;
                 x_read_ |= 1u << 30;
-                line(std::format("x30 = {};", pc_lit(in, 4)));
+                line(std::format("{} = {};", xreg(30), pc_lit(in, 4)));
                 emit_goto(in, in.off + 8, "");
                 ends_flow_ = true;
                 ++stats_.getpc_idioms;
@@ -641,7 +641,7 @@ void FunctionEmitter::emit_branch(const Inst& in) {
             x_written_ |= 1u << 30;
             x_read_ |= 1u << 30;
             const std::string t = rd_gpr64(i.rn);
-            line(std::format("{{ u64 t = {}; x30 = {}; G_SAVE; dispatch_call(c, t, {}); G_LOAD; }}", t, pc_lit(in, 4), pc_lit(in)));
+            line(std::format("{{ u64 t = {}; {} = {}; G_SAVE; dispatch_call(c, t, {}); G_LOAD; }}", t, xreg(30), pc_lit(in, 4), pc_lit(in)));
             ++stats_.indirect_calls;
             break;
         }
@@ -661,7 +661,7 @@ void FunctionEmitter::emit_test_branch(const Inst& in) {
     auto set_x30 = [&] {
         x_written_ |= 1u << 30;
         x_read_ |= 1u << 30;
-        line(std::format("x30 = {};", pc_lit(in, 4)));
+        line(std::format("{} = {};", xreg(30), pc_lit(in, 4)));
     };
     switch (i.op) {
         case Op::B: line(std::format("c.jump_target = {};", target)); break;
@@ -707,6 +707,13 @@ std::string FunctionEmitter::assemble() {
     const std::string& sym = program_.symbol(module_, function_.start);
     out += std::format("// {} 0x{:08x}{}{}\n", program_.module_name(module_), function_.start, sym.empty() ? "" : " ", sym);
     out += std::format("void {}([[maybe_unused]] Context& c) {{\n", name_);
+    if (compact_) {
+        if (keeps_entry_x30_) out += "    const u64 x30_entry = c.x[30];\n";
+        if (flags_used) out += "    auto& [nf, zf, cf, vf] = c.nzcv;\n";
+        out += body_;
+        out += "}\n\n";
+        return out;
+    }
     auto declare = [&](const char* type, const std::vector<std::string>& items) {
         for (size_t k = 0; k < items.size(); k += 6) {
             out += std::format("    {} ", type);
@@ -724,7 +731,7 @@ std::string FunctionEmitter::assemble() {
     for (u32 n = 0; n < 32; ++n)
         if ((v_used >> n) & 1) items.push_back(std::format("v{} = c.v[{}]", n, n));
     declare("V128", items);
-    if (flags_used) out += "    bool nf = (c.nzcv >> 31) & 1, zf = (c.nzcv >> 30) & 1, cf = (c.nzcv >> 29) & 1, vf = (c.nzcv >> 28) & 1;\n";
+    if (flags_used) out += "    auto [nf, zf, cf, vf] = c.nzcv;\n";
 
     std::string save = "#define G_SAVE ", load = "#define G_LOAD ";
     for (u32 n = 0; n < 31; ++n) {
@@ -737,8 +744,8 @@ std::string FunctionEmitter::assemble() {
         if ((v_written_ >> n) & 1) save += std::format("c.v[{}] = v{}; ", n, n);
         if ((v_used >> n) & 1) load += std::format("v{} = c.v[{}]; ", n, n);
     }
-    if (has_flag_defs_) save += "c.nzcv = nzcv_pack(nf, zf, cf, vf); ";
-    if (flags_used) load += "nf = (c.nzcv >> 31) & 1; zf = (c.nzcv >> 30) & 1; cf = (c.nzcv >> 29) & 1; vf = (c.nzcv >> 28) & 1; ";
+    if (has_flag_defs_) save += "c.nzcv = {nf, zf, cf, vf}; ";
+    if (flags_used) load += "nf = c.nzcv.n; zf = c.nzcv.z; cf = c.nzcv.c; vf = c.nzcv.v; ";
     out += save + "\n" + load + "\n";
     out += body_;
     out += "#undef G_SAVE\n#undef G_LOAD\n}\n\n";
@@ -778,10 +785,6 @@ FunctionOut FunctionEmitter::run_test(const std::string& name) {
     out.instructions = 1;
     ++stats_.functions;
     return out;
-}
-
-FunctionOut emit_function(const Program& program, size_t module, const Function& function, Stats& stats) {
-    return FunctionEmitter(program, module, function, stats).run();
 }
 
 FunctionOut emit_insn_test(const Program& program, size_t module, u64 offset, const std::string& name, Stats& stats) {

@@ -15,6 +15,7 @@
 
 #include "audio/audio_ring.h"
 #include "common/aes.h"
+#include "guest_config.h"
 #include "common/cpu.h"
 #include "common/file.h"
 #include "common/json.h"
@@ -62,7 +63,7 @@ commands:
   recompile  link main and sdk, then find and analyse every function
                --stage link | analysis | generate | tests | all   (default: analysis; all = link, analysis, generate;
                                 tests = the CPU test sources in data/local/generated_tests)
-               --shard-kib <n>  generate: kibibytes of module text per generated shard (default: 32)
+               --shard-kib <n>  generate: kibibytes of module text per generated shard (default: 256)
                --annotate 1     generate: comment every instruction with its address and disassembly
   cpu        checks of the translated CPU code (the options combine)
                --smoke          call translated sdk C-library exports and compare them with the host C library

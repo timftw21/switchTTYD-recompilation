@@ -27,7 +27,13 @@
 
 namespace ttyd {
 
+// With optimizations off, forcing inlining duplicates the helpers' temporaries
+// at every use. Let the compact shards share the out-of-line definitions.
+#ifdef TTYD_COMPACT
+#define G_INLINE inline
+#else
 #define G_INLINE inline __attribute__((always_inline))
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // Memory
@@ -38,7 +44,7 @@ namespace ttyd {
 struct alignas(64) ReservationSlot {
     std::atomic_flag busy{};
     u64 generation{};
-    void lock() { while (busy.test_and_set(std::memory_order_acquire)) _mm_pause(); }
+    void lock() { while (__builtin_expect(busy.test_and_set(std::memory_order_acquire), 0)) _mm_pause(); }
     void unlock() { busy.clear(std::memory_order_release); }
 };
 constexpr u64 kReservationSlots = 4096;
@@ -62,10 +68,24 @@ G_INLINE T ld(u64 address) {
     return *reinterpret_cast<const volatile Unaligned*>(address);
 }
 
+// Keep vector values in registers across the call on Windows. Only the
+// uncommon two-slot path needs an address for the value.
+#ifdef _WIN32
+#define G_STORE [[gnu::noinline, clang::vectorcall]]
+#else
+#define G_STORE [[gnu::noinline]]
+#endif
+
 template <class T>
-G_INLINE void st(u64 a, T v) {
+G_STORE void guest_store_crossing(u64 a, T v) {
+    guest_store_crossing(a, &v, sizeof(T));
+}
+
+// Share the reservation check and lock loop instead of expanding them at every guest store.
+template <class T>
+G_STORE void st(u64 a, T v) {
     static_assert(sizeof(T) <= 16);
-    if (__builtin_expect((a & 63) + sizeof(T) > 64, 0)) return guest_store_crossing(a, &v, sizeof(T));
+    if (__builtin_expect((a & 63) + sizeof(T) > 64, 0)) return guest_store_crossing(a, v);
     ReservationGuard guard(a);
     __builtin_memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
     ++guard.slot.generation;
@@ -73,6 +93,36 @@ G_INLINE void st(u64 a, T v) {
 
 // Loop back-edges carry this, so that polling loops keep their loads.
 G_INLINE void cbar() { __asm__ volatile("" ::: "memory"); }
+
+// Keep the second value live across the first store only on the slow path.
+template <class T>
+G_STORE void guest_store_pair_crossing(u64 a, T first, T second) {
+    st(a, first);
+    st(a + sizeof(T), second);
+}
+
+// STP has two ordered stores. Both invalidate the same reservation when
+// the pair fits in one granule, so acquire it once for the pair.
+template <class T>
+G_STORE void stp(u64 a, T first, T second) {
+    if (__builtin_expect((a & 63) + 2 * sizeof(T) > 64, 0)) return guest_store_pair_crossing(a, first, second);
+    ReservationGuard guard(a);
+    __builtin_memcpy(reinterpret_cast<void*>(a), &first, sizeof(T));
+    cbar();
+    __builtin_memcpy(reinterpret_cast<void*>(a + sizeof(T)), &second, sizeof(T));
+    guard.slot.generation += 2;
+}
+
+#undef G_STORE
+
+extern template void st(u64, u8);
+extern template void st(u64, u16);
+extern template void st(u64, u32);
+extern template void st(u64, u64);
+extern template void st(u64, V128);
+extern template void stp(u64, u32, u32);
+extern template void stp(u64, u64, u64);
+extern template void stp(u64, V128, V128);
 
 // ---------------------------------------------------------------------------------------------
 // Integer

@@ -48,6 +48,7 @@ audio shutdown, movie playback and thread scheduling.
 | `shader_instructions.tsv` | Maxwell instructions in the distinct shader stages, by opcode and operand form: class, count, stages using it |
 | `texture_formats.tsv` | texture formats in every BNTX container (standalone and inside models): block shape, count, dimensions, largest size |
 | `hints/recompiler_hints.tsv` | hand-written: trap words and data inside `.text`, with evidence |
+| `hints/hot_functions.txt` | Windows optimization profile for 1.0.1, one translated function name per line |
 | `platform-bindings.tsv` | hand-written: native bindings that do nothing on purpose, with evidence |
 
 ## Findings from step 1 (2026-11-26)
@@ -83,6 +84,37 @@ audio shutdown, movie playback and thread scheduling.
 - **Movies:** 7 WebM files with VP9 video and Opus (6) or Vorbis (1) audio.
 - **Control data:** 13 supported languages; a 4 MiB user save with a 4 MiB
   journal.
+
+## Windows build profile
+
+The recompiler groups functions by their start address in 256 KiB windows.
+Each window has separate sources for frequently used functions and the rest.
+Both sets compile ahead of time. The Windows release build spends most of
+its optimization time on the first set. Functions with code mods also use
+full optimization. A missing or empty profile selects full optimization
+for every function the next time code is generated.
+
+The profile comes from CPU stack samples during startup, title and file
+selection, loading and scripted movement. The regular `run --perf-capture`
+window starts at a present. A separate measurement began before the main
+thread started to cover sound setup and other work before the first frame.
+Samples came from both fully optimized and split builds, so code that became
+expensive in the compact build could be promoted.
+
+To refresh the list, count active samples in `stacks.folded` by the innermost
+`main_XXXXXXXX` or `sdk_XXXXXXXX` function. Include time in guest memory,
+rotation and floating-point helpers. Exclude waits, drivers and native
+services. Use the sizes and call counts in the analysis report's
+`functions.tsv` to estimate compilation cost. Calls matter because each
+one can require saving and reloading a large set of registers.
+
+The first pass selected 993 functions by samples per byte. A follow-up
+capture of that build exposed smaller functions whose combined cost was
+still significant. Giving that capture extra weight and accounting for
+call counts brought the list to 1,795 functions. The list only affects
+compilation. Run `ttyd-tool recompile --stage all` after edits, then rebuild
+and compare time to first frame, CPU use and frame times with the previous
+build, including a scene outside the training run.
 
 ## Findings from step 2 so far (2026-11-26)
 

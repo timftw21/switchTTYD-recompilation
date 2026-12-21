@@ -14,6 +14,8 @@
 //       G_SAVE; x30 = ...; callee(c); G_LOAD;
 //       G_SAVE; [[clang::musttail]] return target(c);
 //   }
+// Compact functions reference the register bank in place. They emit the same
+// operations and control flow, with no save/reload lists around calls.
 
 #include <array>
 #include <map>
@@ -116,7 +118,6 @@ struct FunctionOut {
     u64 instructions = 0;
 };
 
-FunctionOut emit_function(const Program& program, size_t module, const Function& function, Stats& stats);
 FunctionOut emit_plt_stub(const Program& program, size_t module, const Function& function, const PltStub& stub, Stats& stats);
 // The test form of the single instruction at module offset `offset` (ttyd-tool recompile --stage tests): a function
 // `void <name>(Context& c)` that runs just that instruction on the context, with every flag computed, and leaves the
@@ -137,7 +138,7 @@ constexpr u16 sysreg(u32 op0, u32 op1, u32 crn, u32 crm, u32 op2) {
 
 class FunctionEmitter {
 public:
-    FunctionEmitter(const Program& program, size_t module, const Function& function, Stats& stats);
+    FunctionEmitter(const Program& program, size_t module, const Function& function, Stats& stats, bool compact = false);
     FunctionOut run(std::string_view suffix = {}, std::string_view entry = {});
     void inline_hook(u64 offset, const std::string& callback, bool floats) { inline_hooks_.emplace(offset, InlineHook{callback, floats}); }
     FunctionOut run_test(const std::string& name);  // see emit_insn_test
@@ -213,6 +214,7 @@ private:
     void emit_crypto(const Inst& in);
 
     // --- operands and registers (emit_int.cpp)
+    std::string xreg(u32 n) const;
     std::string rd_gpr(const Reg& r);                           // read; u32 for W, u64 for X
     std::string rd_gpr64(const Reg& r);                         // read as u64 whatever the kind
     void wr_gpr(const Reg& r, const std::string& expr);         // write (u32 expr zero-extends for W)
@@ -238,6 +240,7 @@ private:
     size_t module_;
     const Function& function_;
     Stats& stats_;
+    bool compact_;
     u64 base_ = 0;
     std::string name_;
 

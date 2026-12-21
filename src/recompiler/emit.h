@@ -2,8 +2,8 @@
 // ttyd-tool recompile --stage generate: the C++ for main and sdk (DESIGN.txt sections 2 and 9).
 //
 // Writes data/local/generated/:
-//   <module>_<window>.cpp   address-ordered shards: every function whose start lies in one aligned window of the
-//                           module's text, in address order (a stable key: a change rebuilds one shard)
+//   <module>_<window>.cpp   functions in one aligned address window, in address order
+//   compact_<module>_<window>.cpp   same windows for functions outside the optimization profile
 //   dispatch_<n>.cpp        the address -> function table, in address order, in parts
 //   bindings.cpp            one stub per bound import, and the binding table
 //   tables.cpp              module layout, symbol names and the GuestTables that tie it together
@@ -20,8 +20,9 @@ namespace ttyd {
 
 struct GenerateOptions {
     std::vector<fs::path> mods;
+    std::set<std::string> hot;  // translated function names to optimize fully (empty: optimize everything)
     fs::path out_dir;
-    u64 shard_window = 0x8000;  // bytes of module text per shard (by function start address)
+    u64 shard_window = 256 * 1024;  // bytes of module text per shard (by function start address)
     bool annotate = false;      // add the address and disassembly of every instruction as a comment (debugging)
     // Exported functions that native code replaces (the registry of src/system/bindings.h): no body is generated for them, and
     // every call, PLT stub and dispatch entry that reaches one goes to its native function (bind_<symbol>).

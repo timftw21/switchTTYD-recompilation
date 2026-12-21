@@ -103,7 +103,7 @@ std::string stop_report_json(const Context& c, StopReason reason, u64 address, u
     json.key("x").begin_array();
     for (const u64 r : c.x) json.value(hex(r));
     json.end_array();
-    json.field("sp", hex(c.sp)).field("nzcv", std::format("0x{:08x}", c.nzcv));
+    json.field("sp", hex(c.sp)).field("nzcv", std::format("0x{:08x}", u32(c.nzcv)));
     json.field("note", "registers are as of the last call boundary of the stopping function (promoted registers are written back before a stop)");
     json.end_object().end_object();
     return json.text();

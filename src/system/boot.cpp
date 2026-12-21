@@ -18,6 +18,7 @@
 // native functions below, so guest code can call them like any function pointer.
 
 #include "system/boot.h"
+#include "guest_config.h"
 #include "system/exlaunch.h"
 
 #include <algorithm>

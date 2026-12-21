@@ -1,11 +1,10 @@
 #pragma once
 // The guest CPU context (DESIGN.txt section 2): everything guest code can observe about one thread.
 //
-// Generated functions have the shape `void f(Context& c)`. Each one promotes the registers it uses to
-// local variables, loads them from the context on entry and stores the registers it modified back before
-// every call, indirect branch, tail call, SVC, stop and return (and reloads after every call). The
-// context is therefore the only place registers live between functions, and the only thing a call
-// passes. Guest pointers are host pointers, so this header has no dependency on anything else.
+// Generated functions have the shape `void f(Context& c)`. Hot functions promote registers to locals,
+// writing changes back before calls and exits and reloading after calls. Compact functions work in
+// the context directly. Either way the context is the only place registers live between functions,
+// and the only thing a call passes. Guest pointers are host pointers.
 
 #include <cstddef>
 #include <cstdint>
@@ -38,10 +37,27 @@ inline constexpr u32 kFpcrAhp = 1u << 26;
 inline constexpr u32 kFpcrFz = 1u << 24;  // FPCR.FZ: flush denormal inputs and results to zero
 inline constexpr u32 kFpcrRMode = 3u << 22;  // FPCR.RMode: 0 to nearest, 1 towards +inf, 2 towards -inf, 3 towards zero
 
+// Keep each flag directly addressable across calls. Convert only at the
+// boundary with code that needs AArch64's packed register representation.
+struct ConditionFlags {
+    bool n, z, c, v;
+    constexpr operator u32() const {
+        return (u32(n) << 31) | (u32(z) << 30) | (u32(c) << 29) | (u32(v) << 28);
+    }
+    constexpr ConditionFlags& operator=(u32 word) {
+        n = (word >> 31) & 1;
+        z = (word >> 30) & 1;
+        c = (word >> 29) & 1;
+        v = (word >> 28) & 1;
+        return *this;
+    }
+};
+static_assert(sizeof(ConditionFlags) == sizeof(u32));
+
 struct alignas(16) Context {
     u64 x[31];  // x0..x30
     u64 sp;
-    u32 nzcv;   // N Z C V in bits 31..28; the rest is zero
+    ConditionFlags nzcv;
     u32 fpcr;   // as written; only the architected bits (AHP, DN, FZ, RMode, ...) are kept
     u32 fpsr;   // QC (bit 27) and the exception flags the helpers raised themselves (see kFpsrQc)
     u32 reserved0;

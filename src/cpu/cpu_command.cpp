@@ -1,4 +1,5 @@
 #include "cpu/cpu_command.h"
+#include "guest_config.h"
 
 #include <cmath>
 #include <complex>

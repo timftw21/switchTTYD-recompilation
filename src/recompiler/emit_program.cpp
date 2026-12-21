@@ -254,33 +254,44 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
     }
     u32 patch_points_emitted[kPatchPointCount] = {};  // by point: how many times the text calls it (exactly once each, checked below)
 
+    // Keep separate address windows so switching optimization for one
+    // function only invalidates the two shards containing its address.
+    struct Shard {
+        bool compact;
+        std::string text{};
+        std::set<std::string> externs{};
+        u64 key = ~u64{0};
+        bool patch_points = false;
+    };
     for (size_t m = 0; m < analysis.modules.size(); ++m) {
         const ModuleAnalysis& ma = analysis.modules[m];
         const std::string& mname = program.module_name(m);
-        std::string text;
-        std::set<std::string> externs;
-        u64 window_key = ~u64{0};
-        bool shard_patch_points = false;  // a function of the shard calls guest_patch_point (cpu/patch_points.h): the shard declares it
-        auto flush = [&] {
-            if (text.empty()) return;
+        Shard hot{.compact = false}, compact{.compact = true};
+        auto flush = [&](Shard& shard) {
+            if (shard.text.empty()) return;
             std::string file = kHeader;
-            for (const std::string& name : externs) file += std::format("void {}(Context& c);\n", name);
-            if (shard_patch_points) file += "void guest_patch_point(Context& c, u32 index);\nbool guest_try_patch_point(Context& c, u32 index);\n";
-            file += "\n" + text;
-            const std::string name = std::format("{}_{:04x}.cpp", mname, window_key);
+            for (const std::string& name : shard.externs) file += std::format("void {}(Context& c);\n", name);
+            if (shard.patch_points) file += "void guest_patch_point(Context& c, u32 index);\nbool guest_try_patch_point(Context& c, u32 index);\n";
+            if (shard.compact) file += "#define G_SAVE\n#define G_LOAD\n";
+            file += "\n" + shard.text;
+            if (shard.compact) file += "#undef G_SAVE\n#undef G_LOAD\n";
+            const std::string name = std::format("{}{}_{:04x}.cpp", shard.compact ? "compact_" : "", mname, shard.key);
             out.put(name, file);
             shard_files.push_back(name);
             ++counts[m].shards;
             counts[m].bytes += file.size();
-            text.clear();
-            externs.clear();
-            shard_patch_points = false;
+            shard.text.clear();
+            shard.externs.clear();
+            shard.patch_points = false;
         };
         for (const Function& f : ma.functions) {
+            const bool optimize = options.hot.empty() || options.hot.contains(program.fn_name(m, f.start)) ||
+                                  (mname == "main" && variants.bodies.contains(f.start));
+            Shard& shard = optimize ? hot : compact;
             const u64 key = f.start / options.shard_window;
-            if (key != window_key) {
-                flush();
-                window_key = key;
+            if (key != shard.key) {
+                flush(shard);
+                shard.key = key;
             }
             // A function that native code replaces gets no body: its dispatch entry names the native function, and the
             // symbol stays in the table so reports still name it. A wrapper keeps its body too, under the alias address.
@@ -301,19 +312,19 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
             } else if (auto it = variants.bodies.find(f.start); mname == "main" && it != variants.bodies.end()) {
                 std::string entry;
                 for (const auto& [flag, body] : it->second) {
-                    text += "extern bool " + flag + ";\n" + body.text;
-                    externs.insert(body.externs.begin(), body.externs.end());
-                    shard_patch_points |= !body.patch_points.empty();
+                    shard.text += "extern bool " + flag + ";\n" + body.text;
+                    shard.externs.insert(body.externs.begin(), body.externs.end());
+                    shard.patch_points |= !body.patch_points.empty();
                     entry += std::format("    if ({}) return {}_{}(c);\n", flag, program.fn_name(m, f.start), flag);
                 }
                 fo = emit::FunctionEmitter(program, m, f, stats).run({}, entry);
             } else {
-                fo = emit::emit_function(program, m, f, stats);
+                fo = emit::FunctionEmitter(program, m, f, stats, shard.compact).run();
             }
-            text += fo.text;
-            externs.insert(fo.externs.begin(), fo.externs.end());
+            shard.text += fo.text;
+            shard.externs.insert(fo.externs.begin(), fo.externs.end());
             for (const u32 point : fo.patch_points) {
-                shard_patch_points = true;
+                shard.patch_points = true;
                 ++patch_points_emitted[point];
             }
             counts[m].instructions += fo.instructions;
@@ -326,7 +337,8 @@ bool generate_program(const ProgramAnalysis& analysis, const Hints& hints, const
             dispatch.push_back({program.base(m) + f.start, program.fn_name(m, f.start)});
             for (const std::string& sym : program.symbol_names(m, f.start)) symbols.push_back({program.base(m) + f.start, sym});
         }
-        flush();
+        flush(compact);
+        flush(hot);
     }
     // Every patch point is an instruction of exactly one generated function (a point that matched nothing would leave its enhancement without effect, silently).
     for (u32 i = 0; i < kPatchPointCount; ++i)

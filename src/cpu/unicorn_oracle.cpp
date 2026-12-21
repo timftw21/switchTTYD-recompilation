@@ -132,7 +132,8 @@ void Oracle::write_state(const Context& c) {
     size_t k = 0;
     for (int n = 0; n < 31; ++n) values[k++] = const_cast<u64*>(&c.x[n]);
     values[k++] = const_cast<u64*>(&c.sp);
-    values[k++] = const_cast<u32*>(&c.nzcv);
+    u32 nzcv = c.nzcv;
+    values[k++] = &nzcv;
     values[k++] = const_cast<u32*>(&c.fpcr);
     values[k++] = const_cast<u32*>(&c.fpsr);
     values[k++] = const_cast<u64*>(&c.tpidr_el0);
@@ -147,7 +148,8 @@ void Oracle::read_state(Context& c) {
     size_t k = 0;
     for (int n = 0; n < 31; ++n) values[k++] = &c.x[n];
     values[k++] = &c.sp;
-    values[k++] = &c.nzcv;
+    u32 nzcv = 0;
+    values[k++] = &nzcv;
     values[k++] = &c.fpcr;
     values[k++] = &c.fpsr;
     values[k++] = &c.tpidr_el0;
@@ -155,6 +157,7 @@ void Oracle::read_state(Context& c) {
     for (int n = 0; n < 32; ++n) values[k++] = &c.v[n];
     int error = api_.reg_read_batch(engine_, ids_.data(), values.data(), static_cast<int>(kRegisters));
     if (error != uc::kErrOk) fail("Unicorn: cannot read the register state: {}", api_.strerror(error));
+    c.nzcv = nzcv;
     int pc_id = uc::kRegPc;
     void* pc = &c.jump_target;
     error = api_.reg_read_batch(engine_, &pc_id, &pc, 1);

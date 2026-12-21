@@ -1,6 +1,7 @@
 #include "recompiler/recompile.h"
 
 #include <chrono>
+#include <fstream>
 #include <print>
 
 #include "common/memory.h"
@@ -98,6 +99,8 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         options.annotate = settings.annotate;
         options.native = native_binding_symbols();
         options.native_wrapping = native_binding_wrappers();
+        std::ifstream profile(paths.knowledge / "hints" / "hot_functions.txt");
+        for (std::string name; profile >> name;) options.hot.insert(name);
         generated_ok = generate_program(analysis, hints, options, result);
         std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
     }

@@ -274,6 +274,7 @@ G_INLINE F pow2(int n) {
 // x * 2^n for finite x without the host raising overflow: a result too large for a double becomes an infinity (the
 // conversion below saturates it anyway). The multiplication otherwise is exact.
 G_INLINE f64 scale_pow2(f64 x, u32 n) {
+#pragma clang fp exceptions(strict)
     const u64 bits = fb(x);
     const u32 exponent = static_cast<u32>(bits >> 52) & 0x7FF;
     if (exponent != 0 && exponent + n >= 0x7FF) return fv((bits & kF64Sign) | kF64Exponent);

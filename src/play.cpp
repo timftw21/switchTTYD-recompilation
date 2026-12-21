@@ -34,6 +34,7 @@
 #include "common/json.h"
 #include "graphics/frame_rate.h"
 #include "install/install.h"
+#include "guest_config.h"
 #include "system/boot.h"
 #include "system/platform_config.h"
 #include "system/settings.h"

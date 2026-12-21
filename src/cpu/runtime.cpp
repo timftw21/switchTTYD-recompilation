@@ -9,6 +9,15 @@ namespace ttyd {
 
 ReservationSlot reservation_slots[kReservationSlots];
 
+template void st(u64, u8);
+template void st(u64, u16);
+template void st(u64, u32);
+template void st(u64, u64);
+template void st(u64, V128);
+template void stp(u64, u32, u32);
+template void stp(u64, u64, u64);
+template void stp(u64, V128, V128);
+
 void guest_store_crossing(u64 a, const void* value, u32 size) {
     auto& first = reservation_slot(a);
     auto& last = reservation_slot(a + size - 1);
