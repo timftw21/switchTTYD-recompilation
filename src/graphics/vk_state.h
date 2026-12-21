@@ -10,6 +10,7 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/shader_translate.h"
 #include "graphics/vk_texture.h"
+#include "system/aspect_ratio.h"
 
 namespace ttyd {
 
@@ -37,7 +38,8 @@ struct BufferRange {
 // after the game has released the model, so it only consumes copied values.
 struct ShapeBinding {
     u64 owner = 0;
-    u32 has_pose = 0, extend_sides = 0;
+    u32 has_pose = 0;
+    AspectFit fit = AspectFit::Original;
     ShapePose pose{};
 };
 
@@ -93,6 +95,7 @@ struct DrawState {
     float depth_range[16][2] = {};  // near, far
     s32 scissor[16][4] = {};
     u32 viewport_count = 1;
+    AspectFit viewport_fit = AspectFit::Original;  // included in the render block so a change of shape restores the normal viewport
     // the rest of the dynamic state
     float blend_color[4] = {};
     float line_width = 1.0f;

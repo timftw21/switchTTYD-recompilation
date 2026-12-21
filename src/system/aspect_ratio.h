@@ -4,7 +4,7 @@
 // of menus, text and the status bar centred in it (knowledge/README.md, "Aspect ratio"). Native patch points (cpu/patch_points.h) widen the render sizes, the output set and the window crop,
 // and the 3D and the UI cameras' lenses; what the game places by a world position (balloons, message windows, the battle display) follows the wide canvas, and the UI models that cover the 16:9
 // canvas or hide just outside it are widened or moved (the menu dim, the cutscene bars and the curtain wipes, the pause menu's parked pages), the HUD the game anchors to a screen edge (the map name, the button hints) moves to the same edge of the wider picture, and a scroll list's clip follows the canvas.
-// The back end keeps the window's textures wide enough for either picture and extends the sides of splash backgrounds and movies. The ratio changes at once, both ways:
+// The back end keeps the window's textures wide enough for either picture, fits the title scenery and extends the sides of splash backgrounds and movies. The ratio changes at once, both ways:
 // the game's per-frame apply task (main 0x30e3a0) takes a requested ratio, makes the game re-create its screen targets at the new size, and has every camera lens built again.
 
 #include <string_view>
@@ -29,8 +29,9 @@ void aspect_ratio_install(AspectRatio initial);
 void aspect_ratio_set(AspectRatio ratio);
 // The ratio the game is drawing at (the last one it applied).
 AspectRatio aspect_ratio_get();
-// Called when the game binds a model part's vertex c10, while its layout is still available.
-bool aspect_ratio_extend_sides(const struct Context& c);
+// Choose the treatment of a screen-sized model at the vertex c10 bind, while the model is still available.
+enum class AspectFit : u32 { Original, ExtendSides, Cover, Capture };
+AspectFit aspect_ratio_shape_fit(const struct Context& c);
 // The run report's aspect_ratio object: the ratio in effect, the live changes applied, the camera lenses known and built again, and each patch point's hits and changes.
 void aspect_ratio_report(JsonWriter& json);
 

@@ -2311,7 +2311,20 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
     const float pass_f = pass.factor();
     for (u32 i = 0; i < count && i < 16; ++i) {
         const float near_depth = d.depth_range[i][0], far_depth = d.depth_range[i][1];
-        viewports[i] = {d.viewport[i][0] * pass_f, d.viewport[i][1] * pass_f, d.viewport[i][2] * pass_f, d.viewport[i][3] * pass_f, near_depth, far_depth};
+        auto& vp = viewports[i];
+        vp = {d.viewport[i][0] * pass_f, d.viewport[i][1] * pass_f, d.viewport[i][2] * pass_f, d.viewport[i][3] * pass_f, near_depth, far_depth};
+        if ((d.viewport_fit == AspectFit::Cover || d.viewport_fit == AspectFit::Capture) && vp.height > 0 && vp.width * 9 > vp.height * 16) {
+            // Fit the projected sheet and its backing after the fold. The captured picture is already wide.
+            // Keep the original scissor and leave square shadow passes alone.
+            const float scale = vp.width * 9.0f / (vp.height * 16.0f);
+            vp.x -= vp.width * (scale - 1.0f) * 0.5f;
+            vp.width *= scale;
+            if (d.viewport_fit == AspectFit::Cover) {
+                // Zoom the title scenery uniformly about the crest of the hill, one third up from the bottom.
+                vp.y -= vp.height * (scale - 1.0f) / 3.0f;
+                vp.height *= scale;
+            }
+        }
         const s32 x = std::max(d.scissor[i][0], 0), y = std::max(d.scissor[i][1], 0);
         const u32 w = static_cast<u32>(std::max(d.scissor[i][2] - (x - d.scissor[i][0]), 0)), h = static_cast<u32>(std::max(d.scissor[i][3] - (y - d.scissor[i][1]), 0));
         if (!pass.scaled()) {
@@ -3302,6 +3315,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         if (!bound) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 1 + static_cast<u32>(rows[s]->kind), 1, &set, 0, nullptr);
     }
     push_parameters(cb, q, shadow, d, draw.base_vertex, draw.base_instance, true, q.record->pass_scale, 0, animation);
+    const AspectFit fit = (vertex.banks & (1u << 10)) ? d.stage[0].shape.fit : AspectFit::Original;
+    d.viewport_fit = fit;
     emit_state(c, q, cb, shadow, tally, d, draw, vin, animation.particle);
     if (tess_eval) {
         set_if_changed(tally, shadow.patch_control_points, d.patch_size, [&] { vkCmdSetPatchControlPointsEXT(cb, d.patch_size); });
@@ -3350,7 +3365,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vkCmdDraw(cb, draw.count, draw.instance_count, draw.first, draw.base_instance);
     }
     vk_framecap_query_end(cb);
-    if (d.stage[0].shape.extend_sides && (vertex.banks & (1u << 10))) vk_extend_sides(q);
+    if (fit == AspectFit::ExtendSides) vk_extend_sides(q);
     vk_count(kVcDraws);
     (void)r;
 }

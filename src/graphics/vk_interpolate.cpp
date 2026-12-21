@@ -65,23 +65,22 @@ constexpr auto kCameraMatrixWords = [] {
     for (u32 i = 0; i < kMatrixWords; ++i) words[kViewPairWords + i] = bank + kViewProjection + i;
     return words;
 }();
-// The other matrices and the eye position in the full camera layout are
-// derived from these two independent inputs.
+// Interpolate the view and the lens's X and Y rows. Keep clip Z and W
+// together at the game's current depth range. A near-plane switch can make
+// only one depth coefficient trip the jump check, clipping distant scenery
+// if the other coefficient is still moving.
+constexpr u32 kFramingWords = 2 * 4;
 constexpr auto kCameraInputs = [] {
-    std::array<u32, kViewWords + kMatrixWords> words{};
+    std::array<u32, kViewWords + kFramingWords> words{};
     constexpr u32 bank = kInterpCameraBank << 14;
     for (u32 i = 0; i < kViewWords; ++i) words[i] = bank + i;
-    for (u32 i = 0; i < kMatrixWords; ++i) words[kViewWords + i] = bank + kLens + i;
+    for (u32 i = 0; i < kFramingWords; ++i) words[kViewWords + i] = bank + kLens + i;
     return words;
 }();
 constexpr auto kRigidCameraInputs = [] {
-    std::array<u32, kViewWords + kMatrixWords> words{};
-    constexpr u32 bank = kInterpCameraBank << 14;
-    u32 at = 0;
-    for (u32 i = 0; i < kViewWords; ++i)
-        if (i % 4 != 3) words[at++] = bank + i;
-    for (u32 i = 0; i < kMatrixWords; ++i) words[at++] = bank + kLens + i;
-    for (u32 i = 0; i < 3; ++i) words[at++] = bank + kEye + i;
+    // Rigid views derive the translation column from the world-space eye.
+    auto words = kCameraInputs;
+    for (u32 i = 0; i < 3; ++i) words[4 * i + 3] = (kInterpCameraBank << 14) + kEye + i;
     return words;
 }();
 constexpr u64 kHistoryHistogramMax = 1u << 20;  // passes whose cost is kept for the percentiles (the totals go on)

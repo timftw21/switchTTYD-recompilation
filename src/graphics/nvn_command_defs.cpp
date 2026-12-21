@@ -61,9 +61,9 @@ NVN_FN(CommandBufferBindUniformBuffer) {
     std::span<const std::byte> extra;
     if (arg32(c, 1) == 0 && arg32(c, 2) == 7) {
         ShapeBinding shape{owner};
-        shape.extend_sides = aspect_ratio_extend_sides(c);
+        shape.fit = aspect_ratio_shape_fit(c);
         shape.has_pose = owner && frame_rate_shape_binding(c, shape.owner, shape.pose);
-        if (shape.has_pose || shape.extend_sides)
+        if (shape.has_pose || shape.fit != AspectFit::Original)
             return record_command(c, nvn_opcode_BindUniformBuffer, "iiqq", 0, std::as_bytes(std::span(&shape, 1)));
     }
     if (arg32(c, 2) == 9 || arg32(c, 2) == 10) extra = std::as_bytes(frame_rate_instance_binding(c, owner));

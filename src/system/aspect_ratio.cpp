@@ -508,8 +508,7 @@ void scissor_nodes(Context& c) {
 // 2368-byte object like a UI's root model, the pointer at +168) places it by three properties of the model's, the translation (+1720, "SetTranslateVec3": 0x231e7c sets it every tick),
 // the rotation (+1712) and the node matrix (+1704, "SetMtx43", which a ui::UI writes every frame and nothing writes for a fade: the model's own default). The bars and the curtain are drawn
 // for the 16:9 canvas, +-960 wide, from the centre: at 21:9 the world shows beside them. Both are flat, so the node matrix's x axis is made 4/3 as long (the same as the menu dim) and
-// they cover the wide canvas. Capt_DokanMove also spans the original canvas. Its backing quad and animated sheet must share the expansion so the captured picture fills the viewport
-// throughout the fold. The fade that follows Mario (the iris: a circle must stay one) is not scaled.
+// they cover the wide canvas. The pipe's animated vertices need the original model transform (aspect_ratio_shape_fit below). The circular iris stays at its original scale.
 std::atomic<bool> g_fade_widened{false};  // a fade model's matrix was widened (a switch back to 16:9 puts the ones still alive back)
 // The names of the fades that ran at 21:9 (the report's fade_names_seen: which of the game's fades a run met, the iris among them), kept without allocating on the game thread.
 constexpr u32 kFadeNamesKept = 24, kFadeNameLength = 32;
@@ -526,7 +525,7 @@ void note_fade(const char* name) {
 bool fade_covers_screen(const char* name) {
     if (!name) return false;
     const std::string_view text(name);
-    return text.starts_with("cinema_") || text.starts_with("OFF_d_maku") || text.starts_with("OFF_dokan_");
+    return text.starts_with("cinema_") || text.starts_with("OFF_d_maku");
 }
 // At main 0x2321d0, in 0x231e7c (FadeSubModel's placement, run when the fade starts and on each tick): x19 the fade, the end of the function, whichever way the translation was set.
 void fade_model(Context& c) {
@@ -574,23 +573,29 @@ void output_clear(Context& c) {
 
 }  // namespace
 
-bool aspect_ratio_extend_sides(const Context& c) {
-    if (!wide()) return false;
+AspectFit aspect_ratio_shape_fit(const Context& c) {
+    if (!wide()) return AspectFit::Original;
     // At the shape bind in 0x2665c8, x23 holds the model and w19 the part.
     // Both BFRES resources (FMDL and FSHP) point at a length-prefixed name at +8.
     static const u64 main_base = guest_module_base("main");
-    if (c.x[30] - main_base != 0x26672c) return false;
+    if (c.x[30] - main_base != 0x26672c) return AspectFit::Original;
     const auto resource_name = [](u64 resource) -> std::string_view {
         if (!resource) return {};
         const auto* name = *reinterpret_cast<const u16* const*>(resource + 8);
         return name ? std::string_view(reinterpret_cast<const char*>(name + 1), *name) : std::string_view{};
     };
     const auto model = resource_name(*reinterpret_cast<const u64*>(c.x[23] + 0x600));
-    if (model == "Movie") return true;
-    if (model != "Nin_Logo" && model != "IS_Logo") return false;
+    // The sky, ground and five hills share a stage. The cast, curtains, logo and lettering are separate models.
+    if (model == "Mobj_TitleBG") return AspectFit::Cover;
+    // The pipe draws the captured room and its black backing from the first frame, before the fade's node update takes effect.
+    // Scaling the node moves the paper's base vertices without scaling their baked displacements.
+    if (model == "Capt_DokanMove") return AspectFit::Capture;
+    if (model == "Movie") return AspectFit::ExtendSides;
+    if (model != "Nin_Logo" && model != "IS_Logo") return AspectFit::Original;
     // The logo itself is a separate shape drawn over this solid plate.
     const u64 shapes = *reinterpret_cast<const u64*>(c.x[23] + 0x640);
-    return resource_name(*reinterpret_cast<const u64*>(shapes + 0x70 * u64{static_cast<u32>(c.x[19])})) == "BG__Mt_BG";
+    const auto part = resource_name(*reinterpret_cast<const u64*>(shapes + 0x70 * u64{static_cast<u32>(c.x[19])}));
+    return part == "BG__Mt_BG" ? AspectFit::ExtendSides : AspectFit::Original;
 }
 
 std::string_view aspect_ratio_name(AspectRatio ratio) { return ratio == AspectRatio::Ratio21x9 ? "21:9" : "16:9"; }
