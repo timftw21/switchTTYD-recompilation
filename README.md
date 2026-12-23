@@ -18,16 +18,21 @@ Paper Mache is an unofficial native version of the Nintendo Switch game *Paper M
 
 **Early development.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
-**[Download Paper Mache Setup 0.4.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.4.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
+**[Download Paper Mache Setup 0.5.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.5.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
 
-## What's new in 0.4.0
+## What's new in 0.5.0
 
-- **Performance.** Reduced repeated rendering work and let the graphics card start drawing each frame sooner at higher frame rates. More optimizations are on the way.
-- **Timing.** Fixed jitter when scrolling through the Badge List and Song Gallery at higher frame rates. Floating flowers, Flurrie's wind and the dust from Mario's footsteps also move more smoothly.
-- **Ultrawide.** Fixed the background shift when pausing and the brief squish during pipe travel. Splash screens and movies now fill the sides of a 21:9 display without stretching or cropping the picture.
-- **[Switch save imports](#import-a-switch-save).** Open **F1 → Game Files → Import Switch save** to bring your progress into Paper Mache. The game backs up your local save before replacing it.
+- **Saves.** A save is no longer lost when another program has the save folder open. If a save still cannot be written, the game tells you. Closing the window now lets a running save finish.
+- **Sound.** Stereo speakers and headphones now play at full volume. They were about 11 dB too quiet before, so check your volume before you play.
+- **Controller rumble.** Rumble now suits the motors in Xbox and other conventional controllers, and strong hits are softer. Switch controllers work as before.
+- **Higher frame rates.** The game no longer runs too fast at some display rates, such as 70 Hz. Cameras and models move together, and pipe transitions, landing dust and Flurrie's paper animation are smoother. The sky no longer flashes when Mario enters certain background pipes.
+- **Ultrawide.** The title screen's scenery, pipe transitions and Flurrie's wall effect now fill a 21:9 display.
+- **Graphics.** Fixed ambient occlusion and the detail of particles seen up close.
+- **Performance.** Game updates now overlap with rendering work, and the busiest thread does less for each frame. The game's code also compiles faster during installation.
 
-See the [release notes](https://github.com/timftw21/switchTTYD-recompilation/releases/tag/v0.4.0) or [update your existing installation](#updating-an-existing-installation).
+These fixes include the results of a [second correctness audit](knowledge/source-correctness-audit-2026-12-22.md) of all the source code.
+
+See the [release notes](https://github.com/timftw21/switchTTYD-recompilation/releases/tag/v0.5.0) or [update your existing installation](#updating-an-existing-installation).
 
 ## AI disclosure
 
