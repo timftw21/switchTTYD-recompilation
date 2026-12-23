@@ -55,9 +55,11 @@ constexpr u32 kStageCount = 6, kBankCount = 18;
 constexpr u32 kComputeStage = 5;
 constexpr u32 kViewProjection = kInterpViewProjectionOffset / 4, kMatrixWords = kInterpMatrixBytes / 4;
 constexpr u32 kViewWords = 12, kViewPairWords = 2 * kViewWords;
-constexpr u32 kDuplicateView = 24, kLens = 36, kInverseLens = 52, kInverseViewProjection = 84, kPreviousViewProjection = 100, kEye = 116;
+constexpr u32 kDuplicateView = 24, kLens = 36, kInverseLens = 52, kInverseViewProjection = 84, kPreviousViewProjection = 100, kEye = 116, kNear = 120, kFar = 121;
 constexpr u32 kRingProjection = 0x40 / 4, kRingViewProjection = 0x80 / 4, kRingInverseRotation = 0xc0 / 4;
 constexpr u32 kRingCameraAxis = 0x100 / 4, kRingCameraPosition = 0x110 / 4;
+constexpr u32 kRingDepthRange = 0x120 / 4;                      // near, far, near * far, far - near
+constexpr u32 kOcclusionWords = 12, kOcclusionDepthScale = 2;  // c7 of the ambient-occlusion stages: 1 / near - 1 / far, then -1 / near
 constexpr auto kCameraMatrixWords = [] {
     std::array<u32, kViewPairWords + kMatrixWords> words{};
     constexpr u32 bank = kInterpCameraBank << 14;
@@ -68,7 +70,13 @@ constexpr auto kCameraMatrixWords = [] {
 // Interpolate the view and the lens's X and Y rows. Keep clip Z and W
 // together at the game's current depth range. A near-plane switch can make
 // only one depth coefficient trip the jump check, clipping distant scenery
-// if the other coefficient is still moving.
+// if the other coefficient is still moving. The depth buffer of every pass is
+// therefore drawn with the current range, and whatever turns its values back
+// into distances has to use that range too: near and far in this block
+// (shared_camera_word), their copies in the c8 ring (camera_ring_source) and
+// the ambient-occlusion scale in c7 (occlusion_depth_scale). While the near
+// plane follows a camera move, a blended copy puts every depth off by a few
+// percent in the passes between two steps, and reflections hit and miss.
 constexpr u32 kFramingWords = 2 * 4;
 constexpr auto kCameraInputs = [] {
     std::array<u32, kViewWords + kFramingWords> words{};
@@ -870,7 +878,8 @@ void derive_camera(CameraSource& source) {
 
 bool shared_camera_word(CameraLayout layout, u32 word) {
     if (layout == CameraLayout::ViewPair) return word < kViewPairWords || (word >= kViewProjection && word < kViewProjection + kMatrixWords);
-    return word < kInverseViewProjection + kMatrixWords || (word >= kEye && word < kEye + 3);
+    // Past the eye are near and far, which the samples keep at the game's current values.
+    return word < kInverseViewProjection + kMatrixWords || (word >= kEye && word < kEye + 3) || word == kNear || word == kFar;
 }
 
 bool same_camera_pose(const u32* prior, const u32* now) {
@@ -1021,6 +1030,42 @@ bool camera_ring_matches(const u32* ring, const u32* camera) {
     return true;
 }
 
+struct DepthRange {
+    float near_plane, far_plane;
+    explicit DepthRange(const u32* camera) : near_plane(as_float(camera[kNear])), far_plane(as_float(camera[kFar])) {}
+    bool valid() const { return near_plane > 0.f && far_plane > near_plane; }
+    std::array<float, 4> ring() const { return {near_plane, far_plane, near_plane * far_plane, far_plane - near_plane}; }
+    std::array<float, 2> occlusion() const { return {1.f / near_plane - 1.f / far_plane, -1.f / near_plane}; }
+};
+
+template <size_t N>
+bool depth_values_match(const u32* words, const std::array<float, N>& values) {
+    for (size_t i = 0; i < N; ++i)
+        if (!near_camera_value(as_float(words[i]), values[i])) return false;
+    return true;
+}
+
+// The two depth coefficients of an ambient-occlusion block, for the depth range
+// this pass is drawn with: the game's own when they are of it, or made again when
+// the block still has the previous range. False when the block belongs to neither.
+bool occlusion_depth_scale(const State& s, const u32* words, std::array<u32, 2>& shown) {
+    for (const CameraSource& camera : s.graphics_cameras) {
+        if (camera.layout == CameraLayout::ViewPair) continue;
+        const DepthRange now(camera.raw.data()), before(camera.previous.data());
+        if (!now.valid()) continue;
+        if (depth_values_match(words, now.occlusion())) {
+            std::copy_n(words, 2, shown.begin());
+            return true;
+        }
+        if (camera.has_previous && before.valid() && depth_values_match(words, before.occlusion())) {
+            const auto values = now.occlusion();
+            shown = {as_bits(values[0]), as_bits(values[1])};
+            return true;
+        }
+    }
+    return false;
+}
+
 const CameraRingSource& camera_ring_source(State& s, u64 address, const u32* words) {
     auto it = std::find_if(s.camera_ring.begin(), s.camera_ring.end(), [&](const CameraRingSource& source) {
         return source.address == address && std::memcmp(words, source.raw.data(), sizeof source.raw) == 0;
@@ -1060,6 +1105,14 @@ const CameraRingSource& camera_ring_source(State& s, u64 address, const u32* wor
                 std::copy_n(camera.sampled.begin() + kViewWords + row, 3, sample.begin() + kRingInverseRotation + row);
                 sample[kRingCameraAxis + i] = camera.sampled[8 + i];
                 if (shares_eye) sample[kRingCameraPosition + i] = camera.sampled[kViewWords + row + 3];
+            }
+        }
+        // A ring one pass behind also has the depth range of the step before.
+        if (previous && camera.layout != CameraLayout::ViewPair) {
+            const DepthRange before(camera.previous.data()), now(camera.raw.data());
+            if (now.valid() && depth_values_match(words + kRingDepthRange, before.ring())) {
+                const auto values = now.ring();
+                for (u32 i = 0; i < values.size(); ++i) sample[kRingDepthRange + i] = as_bits(values[i]);
             }
         }
         if (source.matched && source.sampled != sample) {
@@ -1636,6 +1689,12 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layou
             }
         }
         differs = std::memcmp(s.scratch.data(), host, size_t{n} * 4) != 0;
+    } else if (bank == 7 && nvn_stage == 1 && n == kOcclusionWords) {
+        if (std::array<u32, 2> scale; occlusion_depth_scale(s, host + kOcclusionDepthScale, scale)) {
+            if (!differs) std::memcpy(s.scratch.data(), host, size_t{n} * 4);
+            std::copy(scale.begin(), scale.end(), s.scratch.begin() + kOcclusionDepthScale);
+            differs = std::memcmp(s.scratch.data(), host, size_t{n} * 4) != 0;
+        }
     }
     CacheValue value;
     value.entry = &entry;
@@ -1739,6 +1798,128 @@ bool vk_interp_selftest(std::string& detail) {
                 ok = false;
                 detail += std::format(" {} Hz{}: up to {:.3f} of a step between them, {:.3f} from the motion;", hz, stalls ? " with stalls" : "", apart, off);
             }
+        }
+    }
+    frame_rate_set_pass_view(nullptr);
+    vk_interp_reset_clock();
+    return ok;
+}
+
+bool vk_interp_depth_selftest(std::string& detail) {
+    // A camera that pans and tilts while its near plane follows the move, as on the way to a background pipe. The depth of a point is what the lens this pass shows makes of it: every copy of the
+    // depth range a stage can read must turn it back into the point's distance, in every pass.
+    std::vector<u8> memory(16384);
+    u64 used = 0;
+    InterpRing ring{memory.data(), &used, memory.size(), 256, nullptr, memory.data(), 0};
+    InterpBankLayout layout;
+    layout.indirect = true;
+    layout.indexed_lanes = 15;
+    layout.key = 2;
+    FramePassView view;
+    view.interpolating = true;
+    view.step_number = 1;
+    using Camera = std::array<u32, kInterpCameraBytes / 4>;
+    const auto camera_of = [](u64 step) {
+        Camera words{};
+        const double at = static_cast<double>(step), angle = 0.17 + 0.01 * std::sin(0.3 * at), near_plane = 3.5 + std::sin(0.4 * at), far_plane = 1000.0;
+        const double eye[3] = {43.5 + 0.4 * at, 9.6 + 0.1 * at, 54.0};
+        Matrix pose{}, lens{}, inverse_pose{}, inverse_lens{};
+        pose[0] = {1, 0, 0, 0};
+        pose[1] = {0, std::cos(angle), -std::sin(angle), 0};
+        pose[2] = {0, std::sin(angle), std::cos(angle), 0};
+        pose[3] = {0, 0, 0, 1};
+        for (u32 r = 0; r < 3; ++r)
+            for (u32 c = 0; c < 3; ++c) pose[r][3] -= pose[r][c] * eye[c];
+        lens[0][0] = 2.53727;
+        lens[1][1] = 4.51071;
+        lens[2][2] = -far_plane / (far_plane - near_plane);
+        lens[2][3] = -near_plane * far_plane / (far_plane - near_plane);
+        lens[3][2] = -1;
+        invert(pose, inverse_pose);
+        invert(lens, inverse_lens);
+        write_matrix(words.data(), pose, 3);
+        write_matrix(words.data() + kViewWords, inverse_pose, 3);
+        write_matrix(words.data() + kDuplicateView, pose, 3);
+        write_matrix(words.data() + kLens, lens);
+        write_matrix(words.data() + kInverseLens, inverse_lens);
+        write_matrix(words.data() + kViewProjection, multiply(lens, pose));
+        write_matrix(words.data() + kInverseViewProjection, multiply(inverse_pose, inverse_lens));
+        for (u32 r = 0; r < 3; ++r) words[kEye + r] = words[kViewWords + 4 * r + 3];
+        words[kNear] = as_bits(static_cast<float>(near_plane));
+        words[kFar] = as_bits(static_cast<float>(far_plane));
+        return words;
+    };
+    bool ok = true;
+    for (const double hz : {60.0, 120.0, 144.0, 165.0}) {
+        FrameStepClock clock;
+        double shift = 0.0, reflection = 0.0, soft = 0.0, occlusion = 0.0;
+        u32 between = 0;
+        vk_interp_reset_clock();
+        const u64 first = ++view.step_number;
+        view.pass_index = 0;
+        view.expected_slot = view.pass_slot = 1;
+        view.pass_anchor = view.update_anchor = 1.0;
+        view.step_slots = 2.0 * hz / 60.0;
+        Camera last_pass = camera_of(view.step_number);
+        for (u32 i = 0; i < 300; ++i) {
+            frame_rate_set_pass_view(&view);
+            alignas(16) Camera camera = camera_of(view.step_number);
+            const Camera before = camera_of(view.step_number - 1);
+            std::copy_n(before.begin() + kViewProjection, kMatrixWords, camera.begin() + kPreviousViewProjection);
+            // the game writes the c8 ring one pass ahead: what a pass reads is the camera of the pass before it
+            alignas(16) std::array<u32, kInterpCameraRingBytes / 4> effects{};
+            std::copy_n(last_pass.begin(), kViewWords, effects.begin());
+            std::copy_n(last_pass.begin() + kLens, kMatrixWords, effects.begin() + kRingProjection);
+            std::copy_n(last_pass.begin() + kViewProjection, kMatrixWords, effects.begin() + kRingViewProjection);
+            for (u32 r = 0; r < 3; ++r) {
+                std::copy_n(last_pass.begin() + kViewWords + 4 * r, 3, effects.begin() + kRingInverseRotation + 4 * r);
+                effects[kRingCameraAxis + r] = last_pass[8 + r];
+                effects[kRingCameraPosition + r] = last_pass[kEye + r];
+            }
+            effects[kViewWords + 3] = effects[kRingInverseRotation + 15] = as_bits(1.f);
+            const auto range = DepthRange(last_pass.data()).ring();
+            for (u32 k = 0; k < range.size(); ++k) effects[kRingDepthRange + k] = as_bits(range[k]);
+            const auto scale = DepthRange(camera.data()).occlusion();
+            alignas(16) std::array<u32, kOcclusionWords> shading{as_bits(1600.f), as_bits(900.f), as_bits(scale[0]), as_bits(scale[1]), as_bits(-0.788f), as_bits(-0.443f)};
+            last_pass = camera;
+
+            ++ring.generation;
+            used = 0;
+            vk_interp_draw_begin(11, 12, 13, 0);
+            const auto shown = [&](u32 stage, u32 bank, u64 address, const auto& words) {
+                const InterpBank result = vk_interp_bank(stage, bank, layout, address, words.data(), sizeof words, ring, {});
+                return result.blended ? reinterpret_cast<const u32*>(memory.data() + result.offset) : words.data();
+            };
+            const u32* scene = shown(0, kInterpCameraBank, 0x2000, camera);
+            const u32* effect = shown(0, kInterpCameraRingBank, 0x3000 + 0x200 * (i & 1), effects);
+            const u32* occluded = shown(1, 7, 0x4000, shading);
+            between += scene[kEye] != camera[kEye];
+            if (view.step_number - first >= 2) {
+                const auto value = [](const u32* words, u32 word) { return static_cast<double>(as_float(words[word])); };
+                const double distance = 60.0, depth = -value(scene, kLens + 10) + value(scene, kLens + 11) / distance;
+                const double near_plane = value(scene, kNear), far_plane = value(scene, kFar);
+                const auto off = [&](double got) { return std::fabs(got / distance - 1.0); };
+                reflection = std::max(reflection, off(near_plane * far_plane / (far_plane - depth * (far_plane - near_plane))));
+                soft = std::max(soft, off(value(effect, kRingDepthRange + 2) / (value(effect, kRingDepthRange + 1) - depth * value(effect, kRingDepthRange + 3))));
+                occlusion = std::max(occlusion, off(-1.0 / (depth * value(occluded, kOcclusionDepthScale) + value(occluded, kOcclusionDepthScale + 1))));
+            }
+            const u64 last = view.expected_slot;
+            const FrameDecision d = frame_schedule_next(clock, last, last, view.step_slots);
+            ++view.pass_number;
+            view.expected_slot = view.pass_slot = d.slot;
+            if (d.update) {
+                ++view.step_number;
+                view.pass_index = 0;
+                shift = static_cast<double>(d.slot) - d.anchor;
+                view.pass_anchor = view.update_anchor = d.anchor;
+            } else {
+                ++view.pass_index;
+                view.pass_anchor = static_cast<double>(d.slot) - shift;
+            }
+        }
+        if (reflection > 1e-3 || soft > 1e-3 || occlusion > 1e-3 || between < 100) {
+            ok = false;
+            detail += std::format(" {} Hz: distances off by {:.2f}% in c5, {:.2f}% in c8 and {:.2f}% in c7, {} passes between two steps;", hz, 100 * reflection, 100 * soft, 100 * occlusion, between);
         }
     }
     frame_rate_set_pass_view(nullptr);

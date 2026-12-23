@@ -122,5 +122,6 @@ double vk_interp_pass_slot();  // display slot in paced mode, pass number when u
 void vk_interp_report(JsonWriter& json);
 // A uniform and a model's pose that make the same motion are shown at the same point of it in every pass, at whole and broken rates and through stalls. No device; false with what differed.
 bool vk_interp_selftest(std::string& detail);
+bool vk_interp_depth_selftest(std::string& detail);  // while the near plane moves, every copy of near and far reads the depth buffer of its pass rightly
 
 }  // namespace ttyd

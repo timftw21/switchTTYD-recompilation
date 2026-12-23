@@ -1574,6 +1574,16 @@ The 0x1f0-byte camera block stores the view at word 0, inverse view at 12, anoth
 
 **Pipe entry and camera depth (2026-12-21).** Entering the background pipe outside Flurrie's house (`win_03`) switches the near plane from 10 to 1 while the far plane stays at 1,000. The repeated jump check took the new depth offset immediately but blended the depth scale. In a 120 Hz replay at 16:9, the four frames of that update had effective far planes of 128, 180, 306 and 1,000. The first frame clipped the sky. The renderer now takes both Z and W rows from the current projection. In 120 Hz replays at 16:9 and 21:9 the far plane stayed at 1,000 and the sky remained visible in all four frames.
 
+**Ground reflections during a pipe move (2026-12-22).** In present 192182 the grass mirrors the plants and rocks (`reflection.bfsha`, pixel stage `fec1404f7c4e`, draw 123). The patches flickered while the camera moved from the front pipe to the back one. The game moves the near plane with the camera there: 3.67 in one capture and 3.25 in another, with the far plane at 1,000. Since the change above, every pass draws its depth with the current near plane. The stage turns that depth into distance with near and far at c5 bytes `0x1e0` and `0x1e4`, which were still blended between steps, so in the passes between two updates the rays hit and missed at the wrong places.
+
+Three places hold values made from near and far, and all now follow the depth buffer:
+
+- c5 `0x1e0` and `0x1e4`: near and far, read by 102 pixel stages.
+- c8 `0x120` to `0x12c`: near, far, near × far and far − near. 196 pixel stages use them for soft edges. The ring can be a pass behind, and then also had the range of the step before.
+- c7 `0x8` and `0xc` of the two ambient-occlusion stages (`8952d4ea99ee`, `10e409cdd981`): 1/near − 1/far and −1/near.
+
+A scan of all 7,219 pixel stages for a sampled depth that is scaled, offset and inverted found no other copy. The self-test moves the near plane by up to 0.4 a step and reads back a point 60 units away. At 120 Hz the old rules were off by 8.8% in c5, 11.8% in c8 and 8.6% in c7. All three are now right in every pass. At 30 Hz none of this runs.
+
 In a 144 Hz replay through step 1,535, independent interpolation of the view and its inverse produced 323 moving camera samples outside tolerance. The worst translation error in the product was 8.60 world units, against 0.0000061 for the corresponding native camera. Deriving the inverse removed those mismatches. Directly blending the rotation axes still distorted the basis in 237 of 5,239 moving samples, with a worst dot-product error of 0.244. In the rigid-camera retest, all 5,202 moving samples passed both checks. The worst translation and orthogonality errors were 0.000011 and 0.00000020.
 
 In the moving harbor, the lighting dispatch `3b07dd70f145` and the reflection draws supplied 188 pairs with the same raw camera across 47 presentations. Reconstructing the inverse view-projection from the reflection's displayed eye, rotation and lens disagreed with the native lighting input on all 164 moving pairs. The largest relative coefficient error was 0.01286. The lighting input actually bound after the fix matched in every pair, with a worst relative error of 0.0000035. The prior projection and trailing controls stayed byte-identical.

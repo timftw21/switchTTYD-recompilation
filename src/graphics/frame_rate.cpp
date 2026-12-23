@@ -956,6 +956,11 @@ void frame_rate_selftest(const std::function<void(std::string_view, bool)>& chec
         const bool together = vk_interp_selftest(apart);
         check(std::format("frame interpolation: a uniform and a model's pose follow one motion together from 50 to 240 Hz, stalls included{}", apart), together);
     }
+    {
+        std::string wrong;
+        const bool right = vk_interp_depth_selftest(wrong);
+        check(std::format("frame interpolation: depth reads back as the right distance in every pass while the near plane moves{}", wrong), right);
+    }
     {  // the game's own time step: 2 at every rate while the machine keeps up, and the time the game counts stays the measured time
         const u64 step = guest_cntfrq() / 30;
         std::string failures;
