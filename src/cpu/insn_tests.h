@@ -23,6 +23,8 @@ struct GuestTestTables {
     size_t form_count;
     const u64* functions;            // guest addresses of the functions fit for function-level runs, ascending
     size_t function_count;
+    const u64* folded_functions;     // those whose translation folds an instruction sequence, which no instruction test can show; every run includes them
+    size_t folded_function_count;
 };
 
 // Defined by the generated tables.cpp (the ttyd_guest_tests library).

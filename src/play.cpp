@@ -59,6 +59,7 @@ constexpr const char* kUsage = R"(usage: ttyd [--settings <file>] [--game <dir>]
 The benchmark selects a frame rate from Enhancements for this run only. It runs headless with a copy of the save,
 without frame pacing or extra renders, and times complete updates. Add --profile for F10 tracing with additional overhead.
 Play the game (needs ttyd-tool extract and recompile first). F1 or the gamepad's Guide button opens the settings; closing the window ends the run.
+--no-mods starts without your mods this once. They stay on in the settings, so the next start, or Restart game, loads them again.
 Debugging: F9 captures the next frame whole (the pixel under the mouse is traced through it; Shift+F9 also keeps each command's changes), F10 records
 5 seconds of performance (F10 again ends it early). Both write to data/local/debug; ttyd-tool frame and ttyd-tool perf read them.
 )";
@@ -220,6 +221,7 @@ int main(int argc, char** argv) {
     result.begin_object().field("command", "ttyd");
     int code = 0;
     try {
+        require_whole_extraction(paths);
         const fs::path nacp = paths.local / "control" / "control.nacp";
         if (!fs::is_regular_file(nacp)) fail("{} is missing: run Install.cmd (ttyd-tool extract) first", display(nacp));
         const ApplicationControl control = read_application_control(nacp);
@@ -233,18 +235,10 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         SetEnvironmentVariableW(L"TTYD_MOD_BUILD_FAILED", nullptr);
 #endif
-        for (auto& mod : settings.mods) {
-            if (no_mods) mod.enabled = false;
-            try {
-                mod.inspect(mod.enabled ? &platform_config().mods : nullptr);
-                if (mod.enabled && mod.needs_build && build_failed)
-                    mod.description = "Build failed. This mod is inactive. Disable it or retry. See data/local/reports/mod-build.log.";
-            } catch (const std::exception& e) {
-                if (mod.enabled) notes.push_back({"mods", mod.folder + " disabled. " + e.what()});
-                mod.description = e.what();
-                mod.enabled = false;
-            }
-        }
+        for (std::string& failed : mount_mods(settings.mods, platform_config().mods, no_mods)) notes.push_back({"mods", std::move(failed)});
+        for (auto& mod : settings.mods)
+            if (mod.enabled && mod.needs_build && build_failed)
+                mod.description = "Build failed. This mod is inactive. Disable it or retry. See data/local/reports/mod-build.log.";
         for (const SettingsNote& n : notes) std::println(stderr, "settings: {}: {}", n.field, n.message);
         if (benchmark_rate) {
             SettingsUi ui(settings, control.supported_languages, {}, notes);

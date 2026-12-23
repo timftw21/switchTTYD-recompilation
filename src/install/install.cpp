@@ -101,6 +101,9 @@ Package open_package(const fs::path& nsp, const KeySet& keys) {
     p.meta_nca_name = meta->name;
 
     const Nca meta_nca(p.file, meta->offset, meta->size, meta->name, keys, p.ticket_keys);
+    if (const std::string problem = meta_nca.has_key() ? meta_nca.key_problem() : ""; !problem.empty())
+        fail("{}: {} of the content meta {} does not decrypt with its key ({}): the key is wrong, or the file is damaged", display(nsp.filename()), problem, meta->name,
+             meta_nca.key_description());
     const NcaSection& section = meta_nca.section(0);
     const StoragePtr partition = verify_pfs0_region(meta_nca.section_storage(section), section);
     for (const auto& e : read_pfs0(*partition))
@@ -239,11 +242,17 @@ void check_supported(const Packages& p) {
         fail("update 1.0.1's program differs from the supported build (SHA-256 {})", program_hash(*p.update));
 }
 
+// Every content has its key, and the key is the right one: a wrong value would otherwise show only when the extraction reads the content, after the files of the
+// extraction before are gone. (The contents' own bytes have passed their SHA-256 by now, so what does not decrypt is the key's fault.)
 void check_keys(const Package& p) {
-    for (const auto& c : p.contents)
+    for (const auto& c : p.contents) {
         if (!c.nca->has_key())
             fail("{}: {} content {} cannot be decrypted: {}. Dump the keys again from a console that has run update 1.0.1.",
                  display(p.path.filename()), record_type_name(c.record.type), c.nca_name, c.nca->key_description());
+        if (const std::string problem = c.nca->key_problem(); !problem.empty())
+            fail("{}: {} of {} content {} does not decrypt with its key ({}): the key is wrong. Dump the keys again from a console that has run update 1.0.1.",
+                 display(p.path.filename()), problem, record_type_name(c.record.type), c.nca_name, c.nca->key_description());
+    }
 }
 
 struct Session {
@@ -273,6 +282,8 @@ void write_keys_json(JsonWriter& j, const KeySet& keys) {
 
 // ---------------------------------------------------------------------------
 // Extraction
+
+fs::path incomplete_marker(const InstallPaths& paths) { return paths.local / "extract-incomplete.txt"; }
 
 struct ExtractedEntry {
     std::string name;
@@ -357,6 +368,10 @@ void write_module_json(JsonWriter& j, const NsoModule& m, const ModuleInfo& info
 
 }  // namespace
 
+void require_whole_extraction(const InstallPaths& paths) {
+    if (fs::exists(incomplete_marker(paths))) fail("the last extraction of the game files did not finish: run Install.cmd (ttyd-tool extract) again");
+}
+
 int command_verify(const InstallPaths& paths, JsonWriter& result) {
     Session s = open_and_verify(paths);
     result.field("ok", true);
@@ -380,6 +395,7 @@ int command_extract(const InstallPaths& paths, JsonWriter& result) {
     const Nca& update_program = *update.content(1).nca;
     const Nca& update_control = *update.content(3).nca;
 
+    write_text(incomplete_marker(paths), "ttyd-tool extract is unpacking the game, or stopped before it was done. It deletes this file as its last step.\n");
     for (const char* dir : {"exefs", "romfs", "control", "logo"}) fs::remove_all(paths.local / dir);
     fs::create_directories(paths.knowledge);
 
@@ -553,6 +569,7 @@ int command_extract(const InstallPaths& paths, JsonWriter& result) {
     k.end_object();
     k.end_object();
     write_text(paths.knowledge / "supported_target.json", k.text());
+    fs::remove(incomplete_marker(paths));  // everything the game and the other commands read is in place
 
     result.field("ok", true);
     write_keys_json(result, s.keys);

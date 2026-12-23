@@ -4,7 +4,7 @@
 // again here from the analysis) gets up to eight real encodings, spread over the form's sorted distinct words. Each
 // becomes a test function made by the real emitter. Function level: the functions whose static call closure runs
 // without SVC, binding, indirect call or system register access (other than TPIDR_EL0, FPCR, FPSR and the flags) are
-// listed for the run-time sampling.
+// listed for the run-time sampling, and those whose exclusive loops the emitter folds into one atomic operation once more.
 
 #include <algorithm>
 #include <chrono>
@@ -74,6 +74,7 @@ struct Node {
     const Function* function = nullptr;
     std::string reason;          // why the function itself cannot be tested ("" when it can)
     std::vector<u32> callees;    // functions it calls or branches to
+    bool exclusive = false;      // has a load-exclusive
     bool dead = false;
 };
 
@@ -126,8 +127,11 @@ void scan_function(const emit::Program& program, Node& node, const std::unordere
                 case Op::Sys: case Op::Sysl: reject("system operation (cache maintenance)"); break;
                 case Op::Mrs: case Op::Msr:
                     if (!allowed_sysreg(i.sysreg)) reject("system register");
+                    // The translation stops at a mode it does not reproduce, and random memory or arguments select one.
+                    if (i.op == Op::Msr && i.sysreg == emit::sysreg(3, 3, 4, 4, 0)) reject("sets the floating-point mode");
                     break;
                 case Op::Blr: reject("indirect call"); break;
+                case Op::Ldxr: node.exclusive = true; break;
                 case Op::Bl:
                     if (i.imm == 8 && starts.contains(off + 8) && !a64::decode(program.word(m, off + 4)).valid()) break;  // the get-pc idiom
                     add_target(target, true);
@@ -136,7 +140,10 @@ void scan_function(const emit::Program& program, Node& node, const std::unordere
                 case Op::Br: {
                     const IndirectSite* s = program.site(m, off);
                     if (s && s->cls == static_cast<u8>(BrClass::JumpTable) && s->table >= 0) {
-                        for (const u64 t : program.analysis.modules[m].jump_tables[static_cast<size_t>(s->table)].targets) add_target(base + t);
+                        const JumpTable& table = program.analysis.modules[m].jump_tables[static_cast<size_t>(s->table)];
+                        // The callers keep the index in range, and random arguments do not: the original would jump anywhere and the translation stops.
+                        if (table.inferred_extent) reject("jump table without a bounds check");
+                        for (const u64 t : table.targets) add_target(base + t);
                     } else if (s && s->target != 0 &&
                                (s->cls == static_cast<u8>(BrClass::TailCall) || s->cls == static_cast<u8>(BrClass::TailCallGot) || s->cls == static_cast<u8>(BrClass::PltStub))) {
                         add_target(s->target);
@@ -155,8 +162,9 @@ void scan_function(const emit::Program& program, Node& node, const std::unordere
 }
 
 // Function-level candidates: every function whose static call closure passes the scan. Fills `qualified` (guest addresses,
-// ascending) and counts the reasons the others fail.
-void qualify_functions(const emit::Program& program, std::vector<u64>& qualified, std::map<std::string, u64>& reasons, u64& total) {
+// ascending), and `folded` with those among them whose exclusive loops become one atomic operation (FunctionEmitter::emit_exclusive_add:
+// a test function is one instruction, so only whole functions run that), and counts the reasons the others fail.
+void qualify_functions(const emit::Program& program, std::vector<u64>& qualified, std::vector<u64>& folded, std::map<std::string, u64>& reasons, u64& total) {
     const ProgramAnalysis& analysis = program.analysis;
     std::vector<Node> nodes;
     std::unordered_map<std::string, u32> index_of;
@@ -191,11 +199,19 @@ void qualify_functions(const emit::Program& program, std::vector<u64>& qualified
             }
     }
     total = nodes.size();
+    emit::Stats stats;
     for (const Node& node : nodes) {
-        if (node.dead) ++reasons[node.reason];
-        else qualified.push_back(program.base(node.module) + node.function->start);
+        if (node.dead) {
+            ++reasons[node.reason];
+            continue;
+        }
+        const u64 address = program.base(node.module) + node.function->start;
+        qualified.push_back(address);
+        // No qualified function has an LSE instruction, so the operation can only come from a fold.
+        if (node.exclusive && emit::FunctionEmitter(program, node.module, *node.function, stats).run().text.contains("atomic_rmw<")) folded.push_back(address);
     }
     std::sort(qualified.begin(), qualified.end());
+    std::sort(folded.begin(), folded.end());
 }
 
 }  // namespace
@@ -304,10 +320,10 @@ bool generate_tests(const ProgramAnalysis& analysis, const Hints& hints, const G
     std::println(stderr, "tests: {} forms, {} test functions in {} files; qualifying functions", form_names.size(), tests.size(), shard_files.size());
 
     // ---- functions for the function-level runs ---------------------------------------------------------------------------------
-    std::vector<u64> qualified;
+    std::vector<u64> qualified, folded;
     std::map<std::string, u64> reasons;
     u64 function_total = 0;
-    qualify_functions(program, qualified, reasons, function_total);
+    qualify_functions(program, qualified, folded, reasons, function_total);
 
     // ---- the tables -------------------------------------------------------------------------------------------------------------------
     {
@@ -326,8 +342,10 @@ bool generate_tests(const ProgramAnalysis& analysis, const Hints& hints, const G
         }
         text += "};\n\nstatic const u64 kFunctions[] = {\n";
         for (const u64 a : qualified) text += std::format("    0x{:x}ull,\n", a);
-        text += "};\n\nnamespace ttyd {\nconst GuestTestTables& guest_test_tables() {\n";
-        text += std::format("    static const GuestTestTables tables = {{kInsns, {}, kForms, {}, kFunctions, {}}};\n    return tables;\n}}\n}}  // namespace ttyd\n", tests.size(), form_names.size(), qualified.size());
+        text += "};\n\nstatic const u64 kFoldedFunctions[] = {\n";
+        for (const u64 a : folded) text += std::format("    0x{:x}ull,\n", a);
+        text += "    0,\n};\n\nnamespace ttyd {\nconst GuestTestTables& guest_test_tables() {\n";
+        text += std::format("    static const GuestTestTables tables = {{kInsns, {}, kForms, {}, kFunctions, {}, kFoldedFunctions, {}}};\n    return tables;\n}}\n}}  // namespace ttyd\n", tests.size(), form_names.size(), qualified.size(), folded.size());
         put("tables.cpp", text);
     }
     {
@@ -349,7 +367,7 @@ bool generate_tests(const ProgramAnalysis& analysis, const Hints& hints, const G
     for (const auto& [form, why] : untestable) result.begin_object().field("form", form).field("reason", why).end_object();
     result.end_array();
     result.key("functions").begin_object();
-    result.field("analysed", function_total).field("qualified", qualified.size());
+    result.field("analysed", function_total).field("qualified", qualified.size()).field("folded", folded.size());
     result.key("disqualified_by").begin_object();
     for (const auto& [why, n] : reasons) result.field(why, n);
     result.end_object().end_object();

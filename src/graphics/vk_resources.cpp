@@ -350,6 +350,28 @@ VkBufferRange vk_resolve(u64 gpu_address, u64 size, const char* what) {
     return range;
 }
 
+void vk_pool_sync_selftest(const std::function<void(std::string_view, bool)>& check) {
+    alignas(kPage) static u8 memory[2 * kPage];
+    NvnPool pool;
+    pool.memory = reinterpret_cast<u64>(memory);
+    pool.size = sizeof memory;
+    VkPoolData d;  // write_watch stays false, as for the guest heap's section mappings
+    d.pool = &pool;
+    d.size = pool.size;
+    d.host_visible = true;
+    d.page_version.assign(2, 0);
+    vk_pool_sync_writes(d, 0, kPage);
+    const u64 before = vk_pool_sync_writes(d, kPage, kPage);
+    memory[kPage] = 1;
+    {
+        const VkPoolSyncCoalesce coalesce;
+        vk_pool_sync_writes(d, 0, kPage);
+        vk_pool_sync_writes(d, kPage, kPage);
+    }
+    check("memory pools: inside one coalesced refresh a CPU write to the second texture of a pool without an OS write watch is seen, and the first texture is still clean",
+          vk_pool_written_since(d, kPage, kPage, before) && !vk_pool_written_since(d, 0, kPage, before));
+}
+
 u64 vk_write_version() { return g_write_version.load(std::memory_order_acquire); }
 
 u64 vk_write_watch_ns() { return g_write_watch_ns.load(std::memory_order_relaxed); }
@@ -422,7 +444,12 @@ VkPoolSyncCoalesce::~VkPoolSyncCoalesce() { --t_coalesce.depth; }
 
 u64 vk_pool_sync_writes(VkPoolData& d, u64 offset, u64 size) {
     if (!d.host_visible) return vk_write_version();
-    if (t_coalesce.depth == 0) return sync_writes(d, offset, size);
+#ifdef _WIN32
+    const bool whole_pool = d.write_watch;  // one GetWriteWatch covers the pool; without it only the pages asked about are compared, so every ask must be made
+#else
+    const bool whole_pool = false;
+#endif
+    if (t_coalesce.depth == 0 || !whole_pool) return sync_writes(d, offset, size);
     for (u32 i = 0; i < t_coalesce.count; ++i)
         if (t_coalesce.done[i].first == &d) return t_coalesce.done[i].second;
     const u64 version = sync_writes(d, offset, size);

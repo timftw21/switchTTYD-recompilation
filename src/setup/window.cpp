@@ -218,6 +218,20 @@ void restyle() {
 
 // ---- layout and painting
 
+// A window's rectangle, made to fit the work area of the monitor it is on: at 1920x1080 and 150% the whole window is taller than what the taskbar leaves.
+RECT fit_to_work_area(RECT rect) {
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof monitor;
+    if (!GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &monitor)) return rect;
+    const RECT& work = monitor.rcWork;
+    const LONG w = std::min(rect.right - rect.left, work.right - work.left), h = std::min(rect.bottom - rect.top, work.bottom - work.top);
+    rect.left = std::clamp(rect.left, work.left, work.right - w);
+    rect.top = std::clamp(rect.top, work.top, work.bottom - h);
+    rect.right = rect.left + w;
+    rect.bottom = rect.top + h;
+    return rect;
+}
+
 void layout() {
     RECT client;
     GetClientRect(g_app->hwnd, &client);
@@ -232,7 +246,8 @@ void layout() {
     MoveWindow(g_app->close, width - margin - scale(104), button_y, scale(104), button_h, TRUE);
     MoveWindow(g_app->install, width - margin - scale(104) - scale(10) - scale(128), button_y, scale(128), button_h, TRUE);
 
-    const int log_h = scale(88);
+    // On a short screen the log gives up its lines before the list does: 556 is the height of everything with the whole log and the list at its smallest.
+    const int log_h = std::clamp(scale(88) + height - scale(556), scale(40), scale(88));
     g_app->log_card = {margin, button_y - scale(16) - log_h, width - margin, button_y - scale(16)};
     MoveWindow(g_app->log, g_app->log_card.left + scale(12), g_app->log_card.top + scale(8), g_app->log_card.right - g_app->log_card.left - scale(14),
                log_h - scale(14), TRUE);
@@ -990,15 +1005,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         make_brushes();
         style_list();
         style_title_bar();
-        // 820 x 684 at 100%, centred on the monitor's work area.
+        // 820 x 684 at 100%, centred on the monitor's work area, and no larger than it.
         RECT rect{0, 0, scale(820), scale(684)};
         AdjustWindowRectExForDpi(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0, g_app->dpi);
         MONITORINFO monitor{};
         monitor.cbSize = sizeof monitor;
         GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &monitor);
         const int w = rect.right - rect.left, h = rect.bottom - rect.top;
-        SetWindowPos(hwnd, nullptr, (monitor.rcWork.left + monitor.rcWork.right - w) / 2, (monitor.rcWork.top + monitor.rcWork.bottom - h) / 2, w, h,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        const LONG x = (monitor.rcWork.left + monitor.rcWork.right - w) / 2, y = (monitor.rcWork.top + monitor.rcWork.bottom - h) / 2;
+        const RECT place = fit_to_work_area({x, y, x + w, y + h});
+        SetWindowPos(hwnd, nullptr, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
         layout();
         start_detection();
         return 0;
@@ -1007,15 +1023,21 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_GETMINMAXINFO: {
         if (!g_app->hwnd) break;
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-        info->ptMinTrackSize = {scale(720), scale(640)};
+        RECT window;
+        GetWindowRect(hwnd, &window);
+        const RECT smallest = fit_to_work_area({window.left, window.top, window.left + scale(720), window.top + scale(640)});
+        info->ptMinTrackSize = {smallest.right - smallest.left, smallest.bottom - smallest.top};
         return 0;
     }
     case WM_DPICHANGED: {
         g_app->dpi = HIWORD(wparam);
         make_fonts();
         style_list();
-        const auto* suggested = reinterpret_cast<RECT*>(lparam);
-        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        // The place Windows suggests, unless the window at its new size does not fit there.
+        const RECT suggested = *reinterpret_cast<const RECT*>(lparam), fitted = fit_to_work_area(suggested);
+        const bool fits = fitted.right - fitted.left == suggested.right - suggested.left && fitted.bottom - fitted.top == suggested.bottom - suggested.top;
+        const RECT place = fits ? suggested : fitted;
+        SetWindowPos(hwnd, nullptr, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
         layout();
         return 0;
     }

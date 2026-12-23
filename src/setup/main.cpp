@@ -227,6 +227,51 @@ int selftest_command() {
                instances[1].name == L"Visual Studio Build Tools 2022" && parse_version(instances[1].version) == Version{17, 14, 1},
            "vswhere text");
 
+    {
+        // A tool that was just installed counts only when the check after it finds it usable.
+        Report report;
+        report.checks = {Check{L"llvm", L"Clang", State::Problem}, Check{L"vulkan", L"Vulkan", State::Incomplete}, Check{L"git", L"Git"}, Check{L"cpu", L"Processor", State::Problem}};
+        report.checks[1].fix = Fix::VulkanEnv;
+        expect(unusable_tools(report, {L"git"}).empty() && unusable_tools(report, {L"llvm", L"vulkan", L"git", L"vs"}) == std::vector<std::wstring>{L"Clang", L"Vulkan", L"vs"}, "unusable tools");
+    }
+    {
+        // A folder of this test's own, with a file, and a second folder with a read-only file and a junction to the first.
+        wchar_t temp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring root = join(temp, L"PaperMacheSetup-selftest-" + std::to_wstring(GetCurrentProcessId())), kept = join(root, L"kept"), cleared = join(root, L"cleared");
+        const std::wstring link = join(cleared, L"link"), output = join(root, L"output.txt");
+        const auto make_file = [](const std::wstring& path, DWORD attributes) {
+            const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, attributes, nullptr);
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            return file != INVALID_HANDLE_VALUE;
+        };
+        const bool made = create_directories(kept) && create_directories(cleared) && make_file(join(kept, L"file.txt"), FILE_ATTRIBUTE_NORMAL) &&
+                          make_file(join(cleared, L"file.txt"), FILE_ATTRIBUTE_READONLY) && run(L"cmd.exe /d /c mklink /J " + quote(link) + L" " + quote(kept), 10000).exit_code == 0;
+
+        const auto open = [](const std::wstring& path) { return CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); };
+        const HANDLE linked = open(join(link, L"file.txt")), direct = open(join(kept, L"file.txt"));
+        const std::wstring place = path_of(linked);
+        expect(made && !place.empty() && place == path_of(direct) && place.find(L"\\cleared\\") == std::wstring::npos, "an open file's own place");
+        CloseHandle(linked);
+        CloseHandle(direct);
+        expect(made && remove_contents(cleared) && directory_empty(cleared) && file_exists(join(kept, L"file.txt")), "clearing a folder");
+
+        // Stopping a command stops what it started: here a ping of a minute, whose output file cannot be deleted while it runs.
+        std::atomic<bool> cancel{false};
+        const ProcessResult stopped = run(L"cmd.exe /d /s /c \"echo started& ping -n 60 127.0.0.1 > " + quote(output) + L"\"", 0, [&](std::string_view) {
+            for (int i = 0; i < 100 && !file_exists(output); ++i) Sleep(50);
+            cancel = true;
+        }, {}, &cancel);
+        bool gone = false;
+        for (int i = 0; i < 20 && !gone; ++i) {
+            gone = file_exists(output) && DeleteFileW(output.c_str());
+            if (!gone) Sleep(100);
+        }
+        expect(stopped.started && !stopped.error.empty() && gone, "stopping a command and what it started");
+        remove_contents(root);
+        RemoveDirectoryW(root.c_str());
+    }
+
     bool pins_ok = !pins().empty();
     for (const Pin& pin : pins()) {
         pins_ok = pins_ok && std::wstring_view(pin.url).starts_with(L"https://") && std::wstring_view(pin.license_url).starts_with(L"https://");

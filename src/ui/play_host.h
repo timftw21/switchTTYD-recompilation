@@ -43,7 +43,7 @@ public:
     // A scripted session (`ttyd --script <file>`, a test aid, not in the usage text): lines "<seconds> <command> ..." from the first pump on, run on the main thread:
     //   set display.fullscreen|display.vsync|audio.mute true|false      set display.scaling fit|integer|stretch      set display.filter linear|nearest
     //   set enhancements.original true|false      set enhancements.anti_aliasing off|fxaa|smaa_low|smaa_medium|smaa_high|smaa_ultra
-    //   set display.window <w>x<h>      set audio.volume <0 to 1>      ui open|close      ui page <0 to 6>      capture keyboard|gamepad <target>      mark <label>      note <text>      quit
+    //   set display.window <w>x<h>      set audio.volume <0 to 1>      ui open|close      ui page <0 to 7>      capture keyboard|gamepad <target>      mark <label>      note <text>      quit
     //   debug frame [deep] [<u>,<v>]   a frame capture (as F9; the probe at that fraction of the picture)      debug perf [<frames>]   a performance capture (as F10)
     //   ui restart   the settings window asks Restart the game? (as choosing Restart game)      restart   restarts at once (as answering yes); a restarted process skips it, so a session restarts once
     //   ui folder game|keys   chooses the Game files or Keys row (the system's folder dialog opens)      folder <path>|cancel   answers the open choice as the dialog would
@@ -61,14 +61,18 @@ public:
     bool shader_progress(u32 done, u32 total) override;
     void game_starting() override;
     bool pump() override;
+    bool pump_closing() override;
     void stopping(JsonWriter& report) override;
     bool restarting() const override { return restart_.load(std::memory_order_acquire); }
     // Restart game: the settings window's Restart game (or the script's `restart`) ends the run as closing the window does, the settings saved, and here, once the run report is written,
-    // ttyd starts again with its command line and working folder. On Windows a pending code mod runs the build between the two processes.
+    // ttyd starts again with its command line (without --no-mods) and working folder. On Windows a pending code mod runs the build between the two processes.
     void exiting() override;
 
 private:
     std::atomic<bool> restart_{false};
+    bool save_imported_ = false;  // a Switch save has replaced the committed one: nothing of this session's save may follow
+    bool closing_ = false;        // pump_closing: a save is finishing before the run ends
+    bool size_pending_ = false;   // a window size was chosen in fullscreen: applied on leaving it
     void poll_events(bool& keep_running);
     void open_gamepad(SDL_JoystickID id);
     void update_controller();
@@ -83,6 +87,10 @@ private:
     std::string request_perf_capture(u32 frames, const char* trigger);
     std::string capture_context() const;
     void update_toasts();
+    // The commits of the game's save that have failed so far. A new one raises a toast: the game itself shows the save as done.
+    void note_save_failures(u64 failures);
+    u64 save_failures_ = 0;
+    std::chrono::steady_clock::time_point save_failure_until_{};
     fs::path debug_root_ = "data/local/debug";
     fs::path romfs_root_ = "data/local/romfs";
     fs::path install_root_;
@@ -144,5 +152,10 @@ private:
     u64 pumps_ = 0, events_ = 0;
     bool stopped_ = false;
 };
+
+#ifdef _WIN32
+// A command line without its --no-mods: what Restart game starts ttyd with (the player has seen the Mods page, so what is on there loads).
+std::wstring without_no_mods(std::wstring line);
+#endif
 
 }  // namespace ttyd

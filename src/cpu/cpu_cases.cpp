@@ -143,6 +143,35 @@ u64 random_float(Rng& rng, int bits) {
     }
 }
 
+// The hard values of the source format are no harder than any other for the narrower one: a conversion rounds, underflows and overflows at the
+// destination's boundaries. So take a value of the destination (often one of its limits), widen it, which is exact, and move it by nothing, by the
+// smallest step of the source, or by half a step of the destination (the tie) and the source's smallest step around that.
+u64 random_narrowing(Rng& rng, int from, int to) {
+    const FloatFormat f = format_of(from), t = format_of(to);
+    const u64 max_exp = (1ull << t.exp_bits) - 1;
+    const u64 limits[] = {1ull << t.man_bits, (max_exp << t.man_bits) - 1, mask_of(t.man_bits), 1};  // smallest normal, largest finite, largest and smallest denormal
+    u64 value = rng.chance(50) ? limits[rng.below(4)] : random_float(rng, to) & mask_of(to - 1);
+    if (value == 0 || value >= max_exp << t.man_bits) value = limits[0];
+    // As an integer times a power of two, then normalized for the source format, which has a wider exponent range and more fraction bits.
+    const u64 exp = value >> t.man_bits, man = value & mask_of(t.man_bits);
+    const u64 significand = exp ? man | (1ull << t.man_bits) : man;
+    const int scale = static_cast<int>(exp ? exp : 1) - t.bias - t.man_bits;
+    u64 wide = from_integer(f, from, significand, scale, 0);
+    // Half a step of the destination in the source's last places: the lowest set place of the destination's step at this magnitude.
+    const int top = 63 - std::countl_zero(significand);
+    const int step = f.man_bits - top;  // the destination's step is bit `step` of the source's fraction
+    const u64 half = 1ull << (step - 1);
+    switch (rng.below(5)) {
+        case 0: break;
+        case 1: wide += 1; break;
+        case 2: wide -= 1; break;
+        case 3: wide += half; break;
+        default: wide += half + (rng.chance(50) ? 1 : ~0ull); break;
+    }
+    if (rng.chance(25)) wide -= half;  // the same places below the value
+    return wide | (rng.next() & 1) << (from - 1);
+}
+
 // Only the modes translated code can run in: an MSR that selects flush-to-zero or a directed rounding mode stops
 // (UnsupportedFpMode), so DN and AHP are the bits that vary.
 u32 random_fpcr(Rng& rng) { return rng.chance(40) ? 0 : static_cast<u32>(rng.next()) & kFpcrImplemented & ~(kFpcrFz | kFpcrRMode); }
@@ -212,6 +241,10 @@ CaseProfile profile_of(const a64::Insn& i) {
         p.fp_bits = lane_bits(i.rn) ? lane_bits(i.rn) : lane_bits(i.rd) ? lane_bits(i.rd) : lane_bits(i.rm) ? lane_bits(i.rm) : (i.size == 16 || i.size == 64 ? i.size : 32);
         p.cases = 400;
     }
+    if (i.op == Op::Fcvt || i.op == Op::Fcvtn || i.op == Op::Fcvtxn) {
+        const int from = lane_bits(i.rn), to = lane_bits(i.rd);
+        if (from > to && to != 0) p.narrow_from = from, p.narrow_to = to, p.narrow_reg = i.rn.num;
+    }
     return p;
 }
 
@@ -225,6 +258,14 @@ void make_input(Rng& rng, const CaseProfile& p, u64 window, u64 window_size, Con
     c.tpidr_el0 = random_integer(rng);
     c.tpidrro_el0 = random_integer(rng);
     for (V128& v : c.v) v = random_vector(rng, p.fp_bits);
+    if (p.narrow_reg >= 0 && rng.chance(50)) {
+        u8 lanes[16];
+        for (int at = 0; at < 16; at += p.narrow_from / 8) {
+            const u64 lane = random_narrowing(rng, p.narrow_from, p.narrow_to);
+            std::memcpy(lanes + at, &lane, static_cast<size_t>(p.narrow_from / 8));
+        }
+        std::memcpy(&c.v[p.narrow_reg], lanes, 16);
+    }
     if (p.msr_reg >= 0) c.x[p.msr_reg] = p.msr_kind == 1 ? random_fpcr(rng) : random_fpsr(rng);
     if (!p.memory) return;
     // The address goes near the middle of the window, aligned as the instruction needs (mostly to 16 bytes otherwise).

@@ -25,7 +25,11 @@ void main() {
     const ivec2 inside = xy - p.picture_position;
     if (inside.x >= 0 && inside.y >= 0 && inside.x < p.picture_size.x && inside.y < p.picture_size.y) {
         const vec2 uv = (vec2(inside) + vec2(0.5)) / vec2(p.picture_size);
-        color = vec4(textureLod(source, mix(p.source_from, p.source_to, uv), 0.0).rgb, 1.0);
+        // No nearer to the picture's edge than the centre of its last texel: the window's texture is larger than the picture (2560 texels wide for a 1920 one), and the linear filter of an
+        // enlarged picture otherwise mixes in what lies beside it.
+        const vec2 half_texel = vec2(0.5) / vec2(textureSize(source, 0));
+        const vec2 low = min(p.source_from, p.source_to) + half_texel, high = max(p.source_from, p.source_to) - half_texel;
+        color = vec4(textureLod(source, clamp(mix(p.source_from, p.source_to, uv), low, high), 0.0).rgb, 1.0);
     }
     imageStore(target, xy, color);
 }

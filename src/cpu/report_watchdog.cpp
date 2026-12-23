@@ -47,8 +47,12 @@ const fs::path::value_type* g_native_path = nullptr;
 char g_reason[96] = "";
 char g_detail[512] = "";
 std::atomic<unsigned> g_limit_ms{kDefaultLimitMs};
+const char* g_command = "run";
+#ifdef _WIN32
+HANDLE g_file = INVALID_HANDLE_VALUE;  // opened by report_watchdog_configure: opening a file allocates, and the heap's lock may be lost
+#endif
 std::atomic<const char*> g_phase{"not started"};
-std::atomic<bool> g_started{false}, g_published{false}, g_failing{false};
+std::atomic<bool> g_watching{false}, g_started{false}, g_published{false}, g_failing{false};
 
 // `from` copied into `to` (at most `size - 1` characters) with what would break a JSON string made printable.
 void copy_safe(char* to, size_t size, const char* from) {
@@ -73,11 +77,12 @@ void write_standard_error(const char* text, size_t length) {
 void write_report_file(const fs::path::value_type* path, const char* text, size_t length) {
     if (!path || !path[0]) return;
 #ifdef _WIN32
-    const HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
+    if (g_file == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER start{};
     DWORD written = 0;
-    WriteFile(file, text, static_cast<DWORD>(length), &written, nullptr);
-    CloseHandle(file);
+    SetFilePointerEx(g_file, start, nullptr, FILE_BEGIN);
+    WriteFile(g_file, text, static_cast<DWORD>(length), &written, nullptr);
+    SetEndOfFile(g_file);
 #else
     const int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (file < 0) return;
@@ -88,6 +93,9 @@ void write_report_file(const fs::path::value_type* path, const char* text, size_
 }
 
 void watchdog_main() {
+    g_watching.store(true);
+    g_watching.notify_all();
+    g_started.wait(false);  // parked until a report begins
     const auto started = std::chrono::steady_clock::now();
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -102,17 +110,27 @@ void watchdog_main() {
 
 }  // namespace
 
-void report_watchdog_configure(const char* path, unsigned limit_ms, bool unattended) {
+void report_watchdog_configure(const char* path, unsigned limit_ms, bool unattended, const char* command) {
     g_path = utf8_path(path ? path : "");
     std::error_code ec;
     if (g_path.has_parent_path()) fs::create_directories(g_path.parent_path(), ec);
     g_native_path = g_path.c_str();
+    g_command = command;
     g_limit_ms.store(limit_ms ? limit_ms : kDefaultLimitMs);
 #ifdef _WIN32
+    // An earlier report stays as it is until this process writes its own, by this handle or by opening the path again (all sharing is allowed).
+    if (g_file != INVALID_HANDLE_VALUE) CloseHandle(g_file);
+    g_file = g_path.empty() ? INVALID_HANDLE_VALUE
+                            : CreateFileW(g_native_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (unattended) SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #else
     (void)unattended;
 #endif
+    // The thread exists and runs before anything can go wrong: starting one allocates and takes the loader's lock.
+    if (!g_watching.load()) {
+        std::thread(watchdog_main).detach();
+        g_watching.wait(false);
+    }
 }
 
 void report_watchdog_start(const char* reason, const char* detail) {
@@ -121,7 +139,8 @@ void report_watchdog_start(const char* reason, const char* detail) {
     copy_safe(g_detail, sizeof g_detail, detail);
     g_phase.store("starting the report");
     g_published.store(true, std::memory_order_release);
-    std::thread(watchdog_main).detach();
+    g_started.notify_all();
+    if (!g_watching.load()) std::thread(watchdog_main).detach();  // a program that never configured the reports
 }
 
 void report_watchdog_phase(const char* phase) { g_phase.store(phase); }
@@ -139,10 +158,14 @@ void report_fail_exit(const char* what, int code) {
     if (n > 0) write_standard_error(line, std::min<size_t>(static_cast<size_t>(n), sizeof line - 1));
     static char file[2048];
     n = std::snprintf(file, sizeof file,
-                      "{\"command\": \"run\", \"ok\": false, \"end\": {\"reason\": \"%s\", \"message\": \"the end of the run could not be reported in full: %s\", \"expected\": false, \"degraded\": true}, "
+                      "{\"command\": \"%s\", \"ok\": false, \"end\": {\"reason\": \"%s\", \"message\": \"the end of the run could not be reported in full: %s\", \"expected\": false, \"degraded\": true}, "
                       "\"report_failure\": {\"what\": \"%s\", \"phase\": \"%s\", \"reason\": \"%s\", \"text\": \"%s\"}}\n",
-                      g_reason[0] ? g_reason : "unknown", what_safe, what_safe, g_phase.load(), g_reason, g_detail);
+                      g_command, g_reason[0] ? g_reason : "unknown", what_safe, what_safe, g_phase.load(), g_reason, g_detail);
     if (n > 0) write_report_file(g_native_path, file, std::min<size_t>(static_cast<size_t>(n), sizeof file - 1));
+#ifdef _WIN32
+    // The C library's and Windows' ordinary exits take the exit lock and the loader lock, and then run every DLL's exit code.
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
     std::_Exit(code);
 }
 
@@ -244,6 +267,35 @@ void hook_hang(const std::string&) {
 
 void hook_slow(const std::string&) { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }
 
+#ifdef _WIN32
+// Another thread takes one of the process's own locks and never gives it back, and the hook never returns: only report_fail_exit can end this.
+void block_behind(DWORD(WINAPI* holder)(void*)) {
+    const HANDLE held = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CreateThread(nullptr, 0, holder, held, 0, nullptr);
+    WaitForSingleObject(held, INFINITE);
+    Sleep(INFINITE);
+}
+void hook_heap_lock(const std::string&) {
+    block_behind([](void* held) -> DWORD {
+        HeapLock(GetProcessHeap());
+        SetEvent(held);
+        Sleep(INFINITE);
+        return 0;
+    });
+}
+void hook_loader_lock(const std::string&) {
+    block_behind([](void* held) -> DWORD {
+        using LockLoader = LONG(NTAPI*)(ULONG, ULONG*, ULONG_PTR*);
+        ULONG state = 0;
+        ULONG_PTR cookie = 0;
+        reinterpret_cast<LockLoader>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrLockLoaderLock")))(0, &state, &cookie);
+        SetEvent(held);
+        Sleep(INFINITE);
+        return 0;
+    });
+}
+#endif
+
 }  // namespace
 
 [[noreturn]] void stop_test_child(std::string_view mode, const fs::path& directory) {
@@ -268,6 +320,16 @@ void hook_slow(const std::string&) { std::this_thread::sleep_for(std::chrono::mi
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         stop_set_hook(hook_hang);
         guest_stop(context, StopReason::Trap, 0x4000, 7, "the hook never returns");
+#ifdef _WIN32
+    } else if (mode == "heap-lock" || mode == "loader-lock") {
+        stop_set_hook(mode == "heap-lock" ? hook_heap_lock : hook_loader_lock);
+        guest_stop(context, StopReason::Trap, 0x4000, 7, "the hook blocks behind a lost process lock");
+#endif
+    } else if (mode == "runtime-copy") {
+        stop_set_current_context(&context);
+        volatile size_t size = 2;  // a size known at run time only, so that the C runtime's memcpy makes the access
+        const u16 value = 7;
+        std::memcpy(reinterpret_cast<void*>(0x3f), &value, size);
     } else if (mode == "two-threads") {
         stop_set_hook(hook_slow);
         std::thread other([] {
@@ -304,7 +366,8 @@ int run_report_test_child(const char* test, const char* mode, const fs::path& ar
     if (!launched) return -1;
     CloseHandle(process.hThread);
     DWORD code = 0;
-    const bool exited = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code);
+    const bool exited = WaitForSingleObject(process.hProcess, 30'000) == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code);
+    if (!exited) TerminateProcess(process.hProcess, 1);  // a child that cannot end is a failed test, not a hanging one
     CloseHandle(process.hProcess);
     return exited ? static_cast<int>(code) : -1;
 #else
@@ -371,6 +434,17 @@ void stop_recovery_selftest(const fs::path& directory, const std::function<void(
         const Result r = run_child("hook-hang");
         check("stop: a hook that blocks for ever is ended by the watchdog (within 5 s) with the minimal report naming the phase",
               r.code == kStopExitCode && r.seconds < 5.0 && has(r.error_text, "did not finish") && has(r.file_text, "\"degraded\": true") && has(r.file_text, "\"phase\": \"the hook\""));
+    }
+#ifdef _WIN32
+    for (const char* mode : {"heap-lock", "loader-lock"}) {
+        const Result r = run_child(mode);
+        check(std::format("stop: a report blocked while another thread holds the process's {} for ever is still ended (within 5 s) with the minimal report", mode[0] == 'h' ? "heap lock" : "loader lock"),
+              r.code == kStopExitCode && r.seconds < 5.0 && has(r.error_text, "did not finish") && has(r.file_text, "\"degraded\": true"));
+    }
+#endif
+    {
+        const Result r = run_child("runtime-copy");
+        check("stop: a copy to a bad guest address inside the C runtime is a memory fault stop", r.code == kStopExitCode && has(r.error_text, "\"reason\": \"memory_fault\""));
     }
     {
         const Result r = run_child("two-threads");

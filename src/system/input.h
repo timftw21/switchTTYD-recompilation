@@ -48,7 +48,8 @@ inline constexpr u32 FullKey = 1u << 0, Handheld = 1u << 1, JoyDual = 1u << 2, J
 }
 
 // ASSUMPTION: the service sets the virtual stick-direction buttons (StickLLeft ... StickRDown) when an axis passes half of its range. No threshold is in the binary (the SDK
-// reads the states from the service's shared memory page); the game reads the physical bits only, so nothing depends on this value.
+// reads the states from the service's shared memory page). The game does read these bits (main 0x311c8c to 0x311cac copies them into its pad flags) and its menus test them together with the D-pad
+// (main 0x9ae804, 0x9af128, 0x4b354c), so this value decides how far a stick must be tilted to move a menu cursor. The console's own threshold is unknown.
 inline constexpr s32 kStickMax = 32767, kStickButtonThreshold = 16384;
 
 struct HostTouch {

@@ -58,7 +58,7 @@ MovieSetup g_movie;
 struct DecoderRecord {
     int type = 0;
     bool video = false;
-    u64 packets = 0, frames = 0, frames_taken = 0, bytes_taken = 0;
+    u64 packets = 0, end_inputs = 0, frames = 0, frames_taken = 0, bytes_taken = 0;  // end_inputs: the inputs sent with the end-of-stream flag
     double decode_seconds = 0;
     u32 max_backlog = 0;
     bool configured = false, ended = false;
@@ -72,7 +72,8 @@ struct MovieStats {
     std::vector<struct DecoderState*> live;  // decoders that exist now (their records are read for the report)
     // Audio and video, as the game consumed them: when a video frame is taken, how much audio the game has already taken (in seconds of sound) against the frame's time.
     u64 audio_samples_taken = 0;
-    s32 audio_rate = 0;
+    u64 sync_samples = 0;  // of them, those of the movie that plays now; sync_rate is 0 until it has given sound (most movies have none here)
+    s32 sync_rate = 0;
     std::vector<float> sync_ms;  // (frame time - audio taken) in milliseconds, one per video frame taken
     double first_cpu = -1, last_cpu = 0;
     double first_wall = -1, last_wall = 0;
@@ -585,6 +586,7 @@ void dec_start(Context& c) {
     {
         std::lock_guard lock(g_stats.lock);
         note_activity();
+        if (d.video) g_stats.sync_samples = 0, g_stats.sync_rate = 0;  // a movie starts, or starts again: its times count from 0 (the game starts the picture before the sound, main 0x95432c)
     }
     signal(c, d, kInputAvailable);
     set_status(c, kOk);
@@ -707,13 +709,17 @@ void dec_send_input(Context& c) {  // (int index, int offset, int size, long pts
         s.acquired = false;
         if (eos) d.eos_emitted = true;
         ++d.record.packets;
+        d.record.end_inputs += eos;
         output = !frames.empty();
         if (output && !d.format_signalled) {
             d.format_signalled = true;
             format = true;
         }
         queue_frames(c, d, frames);
-        if (d.backlog() < d.backlog_limit) {
+        // An input sent with the end of the stream is not given out again before Start, Flush or Reset lists them all: the game answers every free input with another end of stream (main 0x954ec4), and its
+        // three movie threads would go round without a pause until the movie is destroyed.
+        if (eos) {
+        } else if (d.backlog() < d.backlog_limit) {
             d.free_inputs.push_back(index);
             input = true;
         } else {
@@ -773,10 +779,12 @@ void dec_get_output_buffer(Context& c) {  // (int index, Buffer*): the decoded b
         d.published = d.record;
         note_activity();
         if (!d.video) {
-            g_stats.audio_rate = d.track.sample_rate;
-            g_stats.audio_samples_taken += frame.data.size() / (2ull * static_cast<u64>(std::max(d.track.channels, 1)));
-        } else if (g_stats.audio_rate > 0 && g_stats.sync_ms.size() < 20000) {
-            const double audio_ms = 1000.0 * static_cast<double>(g_stats.audio_samples_taken) / g_stats.audio_rate;
+            const u64 samples = frame.data.size() / (2ull * static_cast<u64>(std::max(d.track.channels, 1)));
+            g_stats.sync_rate = d.track.sample_rate;
+            g_stats.sync_samples += samples;
+            g_stats.audio_samples_taken += samples;
+        } else if (g_stats.sync_rate > 0 && g_stats.sync_ms.size() < 20000) {
+            const double audio_ms = 1000.0 * static_cast<double>(g_stats.sync_samples) / g_stats.sync_rate;
             g_stats.sync_ms.push_back(static_cast<float>(static_cast<double>(frame.pts_us) / 1000.0 - audio_ms));
         }
     }
@@ -944,14 +952,14 @@ void movie_report(JsonWriter& json) {
     json.field("extractors", g_stats.extractors).field("extractors_destroyed", g_stats.extractors_destroyed).field("decoders", g_stats.decoders).field("decoders_destroyed", static_cast<u64>(g_stats.finished.size()));
     json.key("decoder_runs").begin_array();
     for (const DecoderRecord& r : g_stats.finished) {
-        json.begin_object().field("kind", r.video ? "video" : "audio").field("type", r.type).field("packets_sent", r.packets).field("frames_decoded", r.frames).field("buffers_taken", r.frames_taken);
+        json.begin_object().field("kind", r.video ? "video" : "audio").field("type", r.type).field("packets_sent", r.packets).field("end_of_stream_inputs", r.end_inputs).field("frames_decoded", r.frames).field("buffers_taken", r.frames_taken);
         json.field("bytes_taken", r.bytes_taken).field("decode_seconds", r.decode_seconds).field("max_backlog", r.max_backlog).field("ended", r.ended);
         if (!r.error.empty()) json.field("error", r.error);
         json.end_object();
     }
     for (const DecoderState* d : g_stats.live) {
         const DecoderRecord& r = d->published;
-        json.begin_object().field("kind", r.video ? "video" : "audio").field("live", true).field("type", r.type).field("packets_sent", r.packets).field("frames_decoded", r.frames).field("buffers_taken", r.frames_taken);
+        json.begin_object().field("kind", r.video ? "video" : "audio").field("live", true).field("type", r.type).field("packets_sent", r.packets).field("end_of_stream_inputs", r.end_inputs).field("frames_decoded", r.frames).field("buffers_taken", r.frames_taken);
         json.field("bytes_taken", r.bytes_taken).field("decode_seconds", r.decode_seconds).field("max_backlog", r.max_backlog).field("ended", r.ended).end_object();
     }
     json.end_array();

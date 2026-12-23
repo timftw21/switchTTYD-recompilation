@@ -17,7 +17,7 @@
 // the game uses in one setting only (HADD2's operand codes, HSETP2's H_AND bit, SHF's flags, LOP's predicate result modes, FMUL's negation) are the reason the check exists.
 //
 // Besides the GPU cases: the decoder's opcode patterns against envytools' rows (every form the game uses), words the translator must decline (a bit it does not model must not be
-// translated as if it were clear), and the barrier programs: invocations that leave a workgroup through a conditional EXIT before one to three BAR.SYNCs while the others write
+// translated as if it were clear), what a pixel stage's outputs and IPA's sample modes become (read from the module, without the GPU), and the barrier programs: invocations that leave a workgroup through a conditional EXIT before one to three BAR.SYNCs while the others write
 // shared memory, wait at the barriers and read each other's words. They run as a real compute stage (8 by 8 invocations: two warps of 32), so that whole warps can leave as well as
 // some lanes of each warp.
 
@@ -40,6 +40,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <spirv.hpp11>
 
 #include "graphics/shader_translate.h"
 
@@ -607,7 +609,8 @@ Case gen_fcmp(Rng& r, u32 k, Form f) {
 }
 
 // MUFU and RRO. The sine and cosine go through RRO.SINCOS (the translator and the game do): the pair has to give sin(x) and cos(x) for x in radians, whatever the unit between them.
-Case gen_mufu(Rng& r, u32 k) {
+// `rro_imm`: only those that take an RRO, with its operand an immediate (L2120: F20_20, the top 20 bits of a float).
+Case gen_mufu(Rng& r, u32 k, bool rro_imm) {
     struct Fn {
         const char* name;
         u32 code;
@@ -616,13 +619,14 @@ Case gen_mufu(Rng& r, u32 k) {
     };
     static const Fn fns[] = {{"COS", 0, true, false}, {"SIN", 1, true, false}, {"EX2", 2, true, true}, {"LG2", 3, false, false}, {"RCP", 4, false, false}, {"RSQ", 5, false, false}, {"SQRT", 8, false, false},
                              {"EX2.direct", 2, false, false}};
-    const Fn& fn = fns[k % 8];
+    const Fn& fn = fns[k % (rro_imm ? 3 : 8)];
     Case c;
-    c.family = std::format("MUFU.{}", fn.name);
+    c.family = std::format("MUFU.{}{}", fn.name, rro_imm ? ".imm" : "");
     c.floats = true;
     c.cmp = Cmp::Approx;
     c.ulps = 8;
     const Guard g = pick_guard(r);
+    const u32 imm = U(static_cast<float>((r.chance(50) ? -1.0 : 1.0) * (0.25 + r.below(10000) / 2000.0))) & 0xFFFFF000u;
     const u32 rd = r.below(6), rb = r.below(6), tmp = rd;  // RRO writes the destination, MUFU reads and rewrites it: only that register is left to compare
     const bool abs_ = r.chance(40), neg = (fn.code == 4 || fn.code <= 2) && r.chance(40), sat = r.chance(15);
     c.abs_tol = (fn.code == 0 || fn.code == 1) ? 2e-4f : (fn.code == 3 ? 5e-7f : 0.0f);
@@ -632,8 +636,10 @@ Case gen_mufu(Rng& r, u32 k) {
     enc::W mufu(0x5080);
     mufu.guard(g.pred, g.neg).rd(rd).f(20, 4, fn.code).b(50, sat);
     if (fn.via_rro) {
-        enc::W rro(0x5c90);
-        rro.guard(g.pred, g.neg).rd(tmp).rb(rb).b(39, fn.rro_ex2).b(45, neg).b(49, abs_);
+        enc::W rro(rro_imm ? 0x3890 : 0x5c90);
+        rro.guard(g.pred, g.neg).rd(tmp).b(39, fn.rro_ex2).b(45, neg).b(49, abs_);
+        if (rro_imm) rro.imm20(imm >> 12);
+        else rro.rb(rb);
         mufu.ra(tmp);
         c.words = {rro.v, mufu.v};
     } else {
@@ -649,7 +655,7 @@ Case gen_mufu(Rng& r, u32 k) {
     };
     c.model = [=](St& s) {
         if (!g.holds(s)) return;
-        double x = F(gets(s, rb));
+        double x = F(rro_imm ? imm : gets(s, rb));
         if (abs_) x = std::fabs(x);
         if (neg) x = -x;
         double y;
@@ -837,8 +843,10 @@ Case gen_iadd(Rng& r, u32 k, Form f) {
     const Guard g = pick_guard(r);
     const u32 rd = rreg(r), ra = rreg(r);
     const Bsrc b = pick_b(r, f, false);
-    const bool na = (k & 1) != 0, nb = !wide && ((k >> 1) & 1), x = ((k >> 2) & 1) && !na && !nb, cc = (k >> 3) & 1;  // an extend with a negation: not asserted (see the report)
-    const bool sat = !na && !nb && !x && !cc && r.chance(20);
+    // Both negation bits are one mode, "plus one" (.PO: the row does not name it; the row of IADD32I, L2161, does, and Mesa NAK's sm50.rs says of this one "encodes as iadd.po"). What it does
+    // with the extend, the saturation or the flags is written nowhere: those words are among the declined ones.
+    const bool na = (k & 1) != 0, nb = !wide && ((k >> 1) & 1), po = na && nb, sat = k >= 16 && !po;
+    const bool x = !sat && !po && ((k >> 2) & 1), cc = !sat && !po && ((k >> 3) & 1);
     enc::W w(opc[static_cast<u32>(f)]);
     w.guard(g.pred, g.neg).rd(rd).ra(ra);
     put_b(w, b, false);
@@ -849,12 +857,14 @@ Case gen_iadd(Rng& r, u32 k, Form f) {
     c.model = [=](St& s) {
         if (!g.holds(s)) return;
         const u32 a = gets(s, ra), bv = bval(s, b);
-        const u32 aa = na ? ~a : a, bb = nb ? ~bv : bv;  // a negation is an inversion with a carry in of one
-        const u32 cin = (na ? 1u : 0u) + (nb ? 1u : 0u) + ((x && s.cc[2]) ? 1u : 0u);
+        // A negation is an inversion and one more. In the upper half of a wide subtraction (the extend) the one is the lower half's carry, so there it is the inversion alone (NAK's
+        // OpIAdd2X takes these bits as a bitwise NOT, and its hw_tests.rs compares that with the hardware).
+        const u32 aa = na && !po ? ~a : a, bb = nb && !po ? ~bv : bv;
+        const u32 cin = x ? (s.cc[2] ? 1u : 0u) : (na || nb ? 1u : 0u);
         const u64 sum = static_cast<u64>(aa) + bb + cin;
         u32 res = static_cast<u32>(sum);
         if (sat) {
-            const s64 t = static_cast<s64>(static_cast<s32>(a)) + static_cast<s64>(static_cast<s32>(bv));
+            const s64 ta = static_cast<s32>(a), tb = static_cast<s32>(bv), t = (na ? -ta : ta) + (nb ? -tb : tb);
             res = static_cast<u32>(static_cast<s32>(t > 2147483647ll ? 2147483647ll : (t < -2147483648ll ? -2147483648ll : t)));
         }
         puts(s, rd, res);
@@ -891,7 +901,7 @@ Case gen_iscadd(Rng& r, u32 k, Form f) {
     const u32 rd = rreg(r), ra = rreg(r);
     const Bsrc b = pick_b(r, f, false);
     const u32 shift = r.below(32);
-    const bool na = k & 1, nb = (k >> 1) & 1, cc = (k >> 2) & 1;
+    const bool na = k & 1, nb = (k >> 1) & 1, po = na && nb, cc = !po && ((k >> 2) & 1);  // both negation bits: .PO, as in IADD (its flags are declined)
     enc::W w(opc[static_cast<u32>(f)]);
     w.guard(g.pred, g.neg).rd(rd).ra(ra).b(49, na).b(48, nb).f(39, 5, shift).b(47, cc);  // L2014: neg A 49, neg B 48, shift 39 (U05_39), cc 47
     put_b(w, b, false);
@@ -900,7 +910,7 @@ Case gen_iscadd(Rng& r, u32 k, Form f) {
     c.model = [=](St& s) {
         if (!g.holds(s)) return;
         const u32 x = gets(s, ra) << shift, bv = bval(s, b);
-        const u32 xx = na ? 0u - x : x, bb = nb ? 0u - bv : bv;
+        const u32 xx = na && !po ? 0u - x : x, bb = po ? bv + 1 : (nb ? 0u - bv : bv);
         const u32 res = xx + bb;
         puts(s, rd, res);
         if (cc) set_flags(s, res, (static_cast<u64>(xx) + bb) >> 32 != 0, ((~(xx ^ bb) & (xx ^ res)) >> 31) != 0);
@@ -1062,7 +1072,7 @@ Case gen_lop(Rng& r, u32 k, Form f) {
     const Bsrc b = pick_b(r, f, false);
     const u32 op = k & 3, mode_index = (k >> 2) & 3, mode = mode_index == 1 ? 2 : (mode_index == 2 ? 3 : 0);  // 0, 2, 3, 0
     const bool inva = (k >> 4) & 1, invb = (k >> 5) & 1;
-    const u32 pd = mode == 0 ? 7 : (r.chance(15) ? 7 : r.below(7));
+    const u32 pd = mode_index == 0 ? 7 : (r.chance(15) ? 7 : r.below(7));  // mode_index 3: mode 0 with a destination
     const bool cc = r.chance(15);
     enc::W w(opc[static_cast<u32>(f)]);
     // L2009: op 41, inv A 39, inv B 40, x 43, predicate result 44, Pd 48, cc 47
@@ -1075,8 +1085,8 @@ Case gen_lop(Rng& r, u32 k, Form f) {
         const u32 a = gets(s, ra), bv = bval(s, b);
         const u32 res = logic_op(op, inva ? ~a : a, invb ? ~bv : bv);
         puts(s, rd, res);
-        if (mode == 2) pput(s, pd, res == 0);
-        if (mode == 3) pput(s, pd, res != 0);
+        // The row (tab5c40_1, L1357) names t, z and nz and leaves mode 0 blank: false (Ryujinx's PredicateOp.F, yuzu's False).
+        pput(s, pd, mode == 2 ? res == 0 : (mode == 3 && res != 0));
         if (cc) set_flags(s, res, false, false);
     };
     return c;
@@ -1187,7 +1197,8 @@ Case gen_bfe(Rng& r, u32 k, Form f) {
     Bsrc b = pick_b(r, f, false);
     if (f == Form::Reg) b.reg = rreg_not(r, ra);
     const bool is_signed = k & 1;
-    const u32 pos = r.below(32), len = r.below(33 - pos);
+    const bool past = (k >> 1) & 1;  // a field that starts past bit 31
+    const u32 pos = past ? 32 + r.below(32) : r.below(32), len = past ? 1 + r.below(32) : r.below(33);
     if (f == Form::Imm20) b.value = pos | (len << 8);
     enc::W w(opc[static_cast<u32>(f)]);
     w.guard(g.pred, g.neg).rd(rd).ra(ra).b(48, is_signed);  // L2017: signed 48 (tab5c30_0), brev 40, cc 47
@@ -1195,20 +1206,21 @@ Case gen_bfe(Rng& r, u32 k, Form f) {
     c.words = {w.v};
     const u32 breg = b.reg;
     c.inputs = [=](Rng& rr, St& s) {
-        if (f == Form::Reg) s.r[breg] = (static_cast<u32>(rr.below(32)) | 0u) | (rr.below(33) << 8);
-        if (f == Form::Cbuf) for (u32 i = 0; i < kBankWords; ++i) s.cb[i] = static_cast<u32>(rr.below(32)) | (rr.below(33) << 8);
+        if (f == Form::Reg) s.r[breg] = rr.below(64) | (rr.below(33) << 8);
+        if (f == Form::Cbuf) for (u32 i = 0; i < kBankWords; ++i) s.cb[i] = (past ? 32 + rr.below(32) : rr.below(64)) | ((1 + rr.below(32)) << 8);
     };
     c.model = [=](St& s) {
         if (!g.holds(s)) return;
         const u32 bv = bval(s, b);
         const u32 p = bv & 0xFF, l = (bv >> 8) & 0xFF;  // the position is B's low byte, the length its second byte
+        // A without end: its sign (or zeros) above bit 31, which is what a field that reaches or starts past the top takes (PTX's bfe: the sign is the field's last bit or, past the top,
+        // A's own, and "if the start position is beyond the msb of the input, the destination d is filled with the replicated sign bit"). An empty field is zero.
         const u32 a = gets(s, ra);
+        const s64 endless = is_signed ? static_cast<s64>(static_cast<s32>(a)) : static_cast<s64>(a);
+        const s64 from = endless >> std::min<u32>(p, 63);
         u32 res = 0;
-        if (p < 32 && l > 0) {
-            const u32 take = std::min(l, 32 - p);
-            const u32 field = take >= 32 ? (a >> p) : ((a >> p) & ((1u << take) - 1));
-            res = is_signed ? static_cast<u32>((static_cast<s32>(field << (32 - take))) >> (32 - take)) : field;
-        }
+        if (l >= 32) res = static_cast<u32>(from);
+        else if (l > 0) res = is_signed ? static_cast<u32>(static_cast<s32>(static_cast<u32>(from) << (32 - l)) >> (32 - l)) : static_cast<u32>(from) & ((1u << l) - 1);
         puts(s, rd, res);
     };
     return c;
@@ -1259,7 +1271,7 @@ Case gen_shf(Rng& r, u32 k, bool left, Form f) {
     enc::W w(left ? opc_left[static_cast<u32>(f)] : opc_right[static_cast<u32>(f)]);
     w.guard(g.pred, g.neg).rd(rd).ra(ra).rc(rcv).b(48, hi).b(50, wrap);
     if (f == Form::Reg) w.rb(b.reg);
-    else w.imm20(amount);
+    else w.f(20, 6, amount);  // L2110: U06_20
     c.words = {w.v};
     c.inputs = [=](Rng&, St& s) {
         if (f == Form::Reg && b.reg < kRegs) s.r[b.reg] = amount;
@@ -1553,13 +1565,14 @@ std::vector<Family> make_families() {
     each_form("FSET", 16, gen_fset);
     each_form("FSETP", 16, gen_fsetp);
     each_form("FCMP", 16, gen_fcmp);
-    add("MUFU", 16, gen_mufu);
+    add("MUFU", 16, [](Rng& r, u32 k) { return gen_mufu(r, k, false); });
+    add("RRO.imm", 9, [](Rng& r, u32 k) { return gen_mufu(r, k, true); });
     each_form("F2I", 16, gen_f2i);
     each_form("I2F", 12, gen_i2f);
     each_form("I2I", 12, gen_i2i);
     each_form("F2F", 8, gen_f2f);
-    each_form("IADD", 16, gen_iadd);
-    add("IADD.imm32", 16, [](Rng& r, u32 k) { return gen_iadd(r, k, Form::Imm32); });
+    each_form("IADD", 20, gen_iadd);
+    add("IADD.imm32", 20, [](Rng& r, u32 k) { return gen_iadd(r, k, Form::Imm32); });
     for (Form f : {Form::Reg, Form::Imm20}) add(std::format("IADD3.{}", form_name(f)), 8, [f](Rng& r, u32 k) { return gen_iadd3(r, k, f); });  // the translator builds no constant form
     each_form("ISCADD", 8, gen_iscadd);
     each_form("IMNMX", 4, gen_imnmx);
@@ -1765,7 +1778,17 @@ u64 check_declines(JsonWriter& result) {
         {"SHF.R.U64 (type bit 38)", W(0x5cf8).guard(pt, false).rd(0).ra(1).rb(2).rc(3).b(38, true).v, true},
         {"SHF.R.S64 (type bits 37 and 38)", W(0x5cf8).guard(pt, false).rd(0).ra(1).rb(2).rc(3).f(37, 2, 3).v, true},
         {"SHF.L.W with the X bit (49)", W(0x5bf8).guard(pt, false).rd(0).ra(1).rb(2).rc(3).b(49, true).v, true},
+        {"SHF.R.U64 with an immediate (L2110: the type is above the 6-bit amount)", W(0x38f8).guard(pt, false).rd(0).ra(1).f(20, 6, 4).rc(3).f(37, 2, 2).v, true},
+        {"SHF.L.S64 with an immediate", W(0x36f8).guard(pt, false).rd(0).ra(1).f(20, 6, 4).rc(3).f(37, 2, 3).v, true},
+        {"SHF.R with the flags (bit 47)", W(0x5cf8).guard(pt, false).rd(0).ra(1).rb(2).rc(3).b(47, true).v, true},
+        {"SHF.L with an immediate and the flags", W(0x36f8).guard(pt, false).rd(0).ra(1).f(20, 6, 4).rc(3).b(47, true).v, true},
         {"SHF.L with HI (bit 48): illegal on a left shift (Mesa NAK sm50.rs)", W(0x5bf8).guard(pt, false).rd(0).ra(1).rb(2).rc(3).b(48, true).v, true},
+        // IADD (L2015) and ISCADD (L2014): .PO (both negations) with the extend, the saturation or the flags, and the extend with the saturation: no public description says what they do
+        {"IADD.PO.X", W(0x5c10).guard(pt, false).rd(0).ra(1).rb(2).f(48, 2, 3).b(43, true).v, true},
+        {"IADD.PO.SAT", W(0x5c10).guard(pt, false).rd(0).ra(1).rb(2).f(48, 2, 3).b(50, true).v, true},
+        {"IADD.PO.CC", W(0x5c10).guard(pt, false).rd(0).ra(1).rb(2).f(48, 2, 3).b(47, true).v, true},
+        {"IADD.X.SAT", W(0x5c10).guard(pt, false).rd(0).ra(1).rb(2).b(43, true).b(50, true).v, true},
+        {"ISCADD.PO.CC", W(0x5c18).guard(pt, false).rd(0).ra(1).rb(2).f(48, 2, 3).b(47, true).v, true},
         // LOP (L2009) and IADD3 (L1994): X, and the shift and half selects of IADD3
         {"LOP.X (bit 43)", W(0x5c40).guard(pt, false).rd(0).ra(1).rb(2).b(43, true).f(48, 3, 7).v, true},
         {"IADD3.RS (shift right, bit 37)", W(0x5cc0).guard(pt, false).rd(0).ra(1).rb(2).rc(3).b(37, true).v, true},
@@ -1800,6 +1823,104 @@ u64 check_declines(JsonWriter& result) {
         if (!ok) ++bad;
         result.begin_object().field("case", d.what).field("word", std::format("0x{:016x}", d.word)).field("translated", tr.ok).field("expected", d.must_decline ? "declined" : "translated").field("ok", ok);
         if (!tr.ok && !tr.iface.unsupported.empty()) result.field("declined_because", tr.iface.unsupported[0].what);
+        result.end_object();
+    }
+    result.end_array();
+    return bad;
+}
+
+// ---- pixel stages: the sample modes of IPA and the registers of the outputs -------------------------------------------------------------------------------------------
+
+// Which registers a pixel stage's outputs come from, as text ("RT1.r=R4 depth=R5"). The stage is MOV32I Rn, kMark + n for every register and an EXIT, so the module is one run of stores
+// (the alpha test comes after them) and a linear walk that carries each constant through the stores, loads and bitcasts names the register behind every output word.
+std::string pixel_output_registers(u32 omap, bool sample_mask, bool depth) {
+    constexpr u32 kMark = 0x1000, kRegisters = 36;
+    ShaderStage stage;
+    stage.kind = ShaderKind::Pixel;
+    stage.has_sph = true;
+    stage.sph.type = 2;
+    stage.sph.ps_omap_targets = omap;
+    stage.sph.ps_sample_mask = sample_mask;
+    stage.sph.ps_depth = depth;
+    for (u32 n = 0; n < kRegisters; ++n) stage.code.insts.push_back(mx_decode(enc::W(0x0100).guard(7, false).rd(n).f(12, 4, 0xF).imm32(kMark + n).v, inst_offset(n)));  // L2170
+    stage.code.insts.push_back(mx_decode(kExitWord, inst_offset(kRegisters)));
+    const TranslateResult tr = translate_shader(stage);
+    if (!tr.ok) return "declined: " + (tr.iface.unsupported.empty() ? tr.error : tr.iface.unsupported[0].what);
+    std::map<u32, u32> value, held, location, builtin;               // the known constant of an id and of a variable; the decorations of a variable
+    std::map<u32, std::pair<u32, u32>> element;                      // an access chain: its variable and its last index
+    std::map<std::pair<u32, u32>, u32> out;                          // (target, component), then (8, 0) the sample mask and (9, 0) depth -> the register
+    const std::vector<u32>& w = tr.spirv;
+    for (size_t at = 5; at < w.size() && (w[at] >> 16) != 0; at += w[at] >> 16) {
+        const u32* a = &w[at + 1];
+        switch (static_cast<spv::Op>(w[at] & 0xFFFF)) {
+            case spv::Op::OpDecorate:
+                if (a[1] == static_cast<u32>(spv::Decoration::Location)) location[a[0]] = a[2];
+                if (a[1] == static_cast<u32>(spv::Decoration::BuiltIn)) builtin[a[0]] = a[2];
+                break;
+            case spv::Op::OpConstant: value[a[1]] = a[2]; break;
+            case spv::Op::OpAccessChain: element[a[1]] = {a[2], value.contains(w[at + (w[at] >> 16) - 1]) ? value[w[at + (w[at] >> 16) - 1]] : ~0u}; break;
+            case spv::Op::OpBitcast:
+                if (value.contains(a[2])) value[a[1]] = value[a[2]];
+                break;
+            case spv::Op::OpLoad:
+                if (held.contains(a[2])) value[a[1]] = held[a[2]];
+                break;
+            case spv::Op::OpStore: {
+                if (!value.contains(a[1])) break;
+                const u32 v = value[a[1]], reg = v - kMark;
+                held[a[0]] = v;
+                const auto [variable, index] = element.contains(a[0]) ? element[a[0]] : std::pair<u32, u32>{a[0], 0};
+                if (location.contains(variable)) out[{location[variable], index}] = reg;
+                else if (builtin.contains(variable)) out[{builtin[variable] == static_cast<u32>(spv::BuiltIn::SampleMask) ? 8u : 9u, 0}] = reg;
+                break;
+            }
+            default: break;
+        }
+    }
+    std::string text;
+    for (const auto& [where, reg] : out)
+        text += std::format("{}{}=R{}", text.empty() ? "" : " ", where.first == 8 ? "mask" : where.first == 9 ? "depth" : std::format("RT{}.{}", where.first, "rgba"[where.second & 3]), reg);
+    return text;
+}
+
+u64 check_pixel(JsonWriter& result) {
+    u64 bad = 0;
+    result.key("pixel").begin_array();
+    // The output map (SPH words 18 and 19) and the registers it means: four for each target the map names, whether or not it enables all four components, then the sample mask and depth.
+    // From Mesa NAK (from_nir.rs: "even though the mask is per-component, the actual output space is per-output vec4s", "these always come together for some reason"), and yuzu's and
+    // Ryujinx's EXIT. The game has only whole targets (the first, third and fifth rows).
+    struct Outputs {
+        u32 omap;
+        bool sample_mask, depth;
+        const char* registers;
+    };
+    static const Outputs outputs[] = {{0xF, false, false, "RT0.r=R0 RT0.g=R1 RT0.b=R2 RT0.a=R3"},
+                                      {0x17, false, false, "RT0.r=R0 RT0.g=R1 RT0.b=R2 RT1.r=R4"},
+                                      {0xF0F, false, true, "RT0.r=R0 RT0.g=R1 RT0.b=R2 RT0.a=R3 RT2.r=R4 RT2.g=R5 RT2.b=R6 RT2.a=R7 depth=R9"},
+                                      {0x81, true, true, "RT0.r=R0 RT1.a=R7 mask=R8 depth=R9"},
+                                      {0, false, true, "depth=R1"}};
+    for (const Outputs& o : outputs) {
+        const std::string got = pixel_output_registers(o.omap, o.sample_mask, o.depth);
+        const bool ok = got == o.registers;
+        bad += !ok;
+        result.begin_object().field("case", std::format("outputs of the map 0x{:x}{}{}", o.omap, o.sample_mask ? ", sample mask" : "", o.depth ? ", depth" : "")).field("got", got).field("expected", o.registers).field("ok", ok).end_object();
+    }
+    // IPA (L1953): the sample mode at 52 (tabe000_1, L867: 0 none, 1 centroid, 2 offset; 3 is not in the table). The offset register is not read, so 2 has to be declined.
+    for (u32 mode = 0; mode < 4; ++mode) {
+        ShaderStage stage;
+        stage.kind = ShaderKind::Pixel;
+        stage.has_sph = true;
+        stage.sph.type = 2;
+        stage.sph.ps_omap_targets = 0xF;
+        stage.sph.words[6] = 2;  // the input map: location 0's x is a perspective input
+        const u64 word = enc::W(0xe000).guard(7, false).rd(0).ra(255).rb(255).f(28, 10, 0x80).rc(255).f(47, 3, 7).f(52, 2, mode).v;
+        stage.code.insts.push_back(mx_decode(word, inst_offset(0)));
+        stage.code.insts.push_back(mx_decode(kExitWord, inst_offset(1)));
+        const TranslateResult tr = translate_shader(stage);
+        const bool expected = mode < 2, ok = tr.ok == expected;
+        bad += !ok;
+        result.begin_object().field("case", std::format("IPA with the sample mode {}", mode)).field("word", std::format("0x{:016x}", word)).field("translated", tr.ok).field("expected", expected ? "translated" : "declined").field("ok", ok);
+        if (!tr.ok) result.field("declined_because", tr.iface.unsupported.empty() ? tr.error : tr.iface.unsupported[0].what);
         result.end_object();
     }
     result.end_array();
@@ -1995,8 +2116,9 @@ u64 shader_check_enc(CheckGpu& gpu, const ShaderOptions& options, JsonWriter& re
     result.key("check_enc").begin_object();
     if (wanted("opcodes")) failures += check_opcodes(rng, result);
     if (wanted("declines")) failures += check_declines(result);
+    if (wanted("pixel")) failures += check_pixel(result);
     u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0, families_run = 0;
-    if (everything || (options.only != "opcodes" && options.only != "declines" && !barrier_only)) {
+    if (everything || (options.only != "opcodes" && options.only != "declines" && options.only != "pixel" && !barrier_only)) {
         std::map<std::string, Tally> by_family;
         for (const Family& fam : make_families()) {
             if (!options.only.empty() && fam.name.find(options.only) == std::string::npos) continue;

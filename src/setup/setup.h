@@ -41,6 +41,7 @@ bool file_exists(const std::wstring& path);
 bool directory_exists(const std::wstring& path);
 bool directory_empty(const std::wstring& path);
 bool create_directories(const std::wstring& path);
+bool remove_contents(const std::wstring& path);  // everything inside a folder, read-only files included; links inside it are removed, not followed
 std::wstring parent_path(const std::wstring& path);
 std::wstring join(const std::wstring& a, const std::wstring& b);
 std::wstring program_files();
@@ -71,8 +72,8 @@ struct ProcessResult {
     std::string output;  // standard output and standard error together
     std::wstring error;  // why it did not start, or that it timed out
 };
-// Runs a command line with no window, collecting its output. on_output (optional) gets each chunk as it arrives. timeout_ms 0: no limit. A set cancel flag
-// ends the process.
+// Runs a command line with no window, collecting its output. on_output (optional) gets each chunk as it arrives. timeout_ms 0: no limit. A set cancel flag, or
+// the time running out, ends the process and every process it started.
 ProcessResult run(const std::wstring& command_line, DWORD timeout_ms, const std::function<void(std::string_view)>& on_output = {},
                   const std::wstring& directory = {}, const std::atomic<bool>* cancel = nullptr);
 
@@ -82,6 +83,7 @@ ProcessResult run(const std::wstring& command_line, DWORD timeout_ms, const std:
 using Progress = std::function<bool(uint64_t done, uint64_t total)>;
 bool download(const std::wstring& url, const std::wstring& file, const Progress& progress, std::wstring& error, std::string* sha256 = nullptr);
 bool sha256_handle(HANDLE file, std::string& hex);
+std::wstring path_of(HANDLE file);  // where an open file really is, with every link on the way resolved; empty if unknown
 bool sha256_bytes(std::string_view bytes, std::string& hex);
 // Authenticode: a valid signature whose signer's name is publisher and whose chain ends at a Microsoft root when microsoft_root.
 bool signed_by(HANDLE file, const std::wstring& path, const wchar_t* publisher, bool microsoft_root, std::wstring& error);
@@ -134,6 +136,8 @@ struct Report {
 };
 
 Report detect(const std::wstring& source_dir);
+// The names of the tools among `keys` that the build cannot use as the report found them (not there, not found first, or not pointed at).
+std::vector<std::wstring> unusable_tools(const Report& report, const std::vector<std::wstring>& keys);
 void update_disk_check(Report& report, const std::wstring& source_dir, const std::vector<std::wstring>& selected);
 
 // Where the source goes by default: the checkout this exe sits in, if any, else C:\switchTTYD-recompilation.

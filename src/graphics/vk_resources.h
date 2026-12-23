@@ -86,9 +86,10 @@ void vk_pool_gpu_write(const VkBufferRange& range, u64 size);
 // changes only with one) and every change vk_texture_prepare makes to an image's state (vk_texture.cpp) counts one. A verdict taken at one epoch holds while the epoch is the same.
 extern std::atomic<u64> g_vk_texture_state_epoch;
 inline u64 vk_texture_state_epoch() { return g_vk_texture_state_epoch.load(std::memory_order_acquire); }
-// While one is alive, the second vk_pool_sync_writes of a pool that this thread synced since the scope began answers with the first one's version and asks the operating system nothing:
-// the walk over every registered texture (vk_draw.cpp bind_pools) asks about the 18 textures in CPU-visible pools one by one, and each ask is a GetWriteWatch over its whole pool (8.6 us).
-// A write the game makes between the two asks is seen by the next one (a draw that binds the texture, or the next command buffer).
+// While one is alive, the second vk_pool_sync_writes of a pool with an OS write watch that this thread synced since the scope began answers with the first one's version and asks nothing:
+// the walk over every registered texture (vk_draw.cpp bind_pools) asks about the 18 textures in CPU-visible pools one by one, and each such ask is a GetWriteWatch over its whole pool (8.6 us).
+// A write the game makes between the two asks is seen by the next one (a draw that binds the texture, or the next command buffer). A pool without the watch (the guest heap's section
+// mappings, Linux) compares only the pages asked about, so there every ask is made.
 class VkPoolSyncCoalesce {
 public:
     VkPoolSyncCoalesce();
@@ -96,6 +97,7 @@ public:
     VkPoolSyncCoalesce(const VkPoolSyncCoalesce&) = delete;
     VkPoolSyncCoalesce& operator=(const VkPoolSyncCoalesce&) = delete;
 };
+void vk_pool_sync_selftest(const std::function<void(std::string_view, bool)>& check);  // the above, on made-up memory (no device)
 // True when any page of [offset, offset + size) of the pool was written after `version`.
 bool vk_pool_written_since(const VkPoolData& data, u64 offset, u64 size, u64 version);
 u64 vk_write_version();

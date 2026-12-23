@@ -86,7 +86,11 @@ u32 get_info(u64 type, u32 handle, u64 subtype, u64& out) {
         case 2: case 3: case 4: case 5: case 6: case 7: case 12: case 13: case 14: case 15: case 20: case 21: case 22:
             if (!process) return result::kInvalidHandle;
             return memory_get_info(type, subtype, out) ? result::kSuccess : result::kInvalidEnumValue;
-        case 8: if (!process) return result::kInvalidHandle; out = 0; return result::kSuccess;                      // DebuggerAttached
+        case 8:  // DebuggerAttached, about the caller itself: the call takes no handle and no subtype (nn::diag::IsDebuggerAttached, sdk 0x915e0, aborts on an error)
+            if (handle != 0) return result::kInvalidHandle;
+            if (subtype != 0) return result::kInvalidCombination;
+            out = 0;
+            return result::kSuccess;
         case 11: {  // RandomEntropy: four 64-bit values per process. A fixed seed keeps headless runs repeatable.
             if (handle != 0) return result::kInvalidHandle;  // the call takes no handle
             if (subtype > 3) return result::kInvalidCombination;

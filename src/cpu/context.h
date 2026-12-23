@@ -29,9 +29,9 @@ using V128 = unsigned long long __attribute__((vector_size(16)));
 // FPSR bit assignments. Guest floating point runs on the host's SSE unit, so most cumulative exception flags (IOC,
 // DZC, OFC, UFC, IXC, IDC) are read from the host MXCSR when the guest reads FPSR (guest_fpsr_read in runtime_fp.cpp).
 // Context::fpsr holds QC and the flags the helpers detect themselves where SSE has no equivalent (the inexact and
-// invalid results of float-to-integer conversions, the signalling compares); a read ORs the two sources.
+// invalid results of float-to-integer conversions, the signalling compares, underflow judged before rounding); a read ORs the two sources.
 inline constexpr u32 kFpsrQc = 1u << 27;
-inline constexpr u32 kFpsrIoc = 1u << 0, kFpsrIxc = 1u << 4;
+inline constexpr u32 kFpsrIoc = 1u << 0, kFpsrUfc = 1u << 3, kFpsrIxc = 1u << 4;
 inline constexpr u32 kFpsrFlags = 0x9F;  // IOC DZC OFC UFC IXC IDC
 inline constexpr u32 kFpcrAhp = 1u << 26;
 inline constexpr u32 kFpcrFz = 1u << 24;  // FPCR.FZ: flush denormal inputs and results to zero
@@ -103,5 +103,9 @@ private:
 
 // A translated function, a binding stub or any other guest-callable entry.
 using GuestFn = void (*)(Context&);
+
+// The host stack reserved for every guest thread and fiber: translated code keeps its call frames there
+// (system/threads.cpp has the sizing).
+inline constexpr u64 kHostStackBytes = u64{64} << 20;
 
 }  // namespace ttyd

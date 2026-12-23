@@ -612,14 +612,28 @@ void vk_init(const NvnOptions& options) {
         }
     }
     for (const char* e : extensions) v.extensions.emplace_back(e);
-    for (const char* f : {"timelineSemaphore", "bufferDeviceAddress", "descriptorIndexing", "runtimeDescriptorArray", "descriptorBindingPartiallyBound", "descriptorBindingSampledImageUpdateAfterBind",
-                          "descriptorBindingStorageImageUpdateAfterBind", "shaderSampledImageArrayNonUniformIndexing", "shaderStorageImageArrayNonUniformIndexing", "dynamicRendering", "synchronization2",
-                          "shaderObject", "extendedDynamicState3 (11 listed)", "vertexInputDynamicState", "customBorderColors", "depthClipControl", "depthClipEnable", "provokingVertexLast", "maintenance5",
-                          "textureCompressionBC", "samplerAnisotropy", "independentBlend", "depthClamp", "geometryShader", "tessellationShader", "shaderInt64", "shaderStorageImageWriteWithoutFormat",
-                          "robustBufferAccess", "robustBufferAccess2 (VK_EXT_robustness2)", "nullDescriptor (VK_EXT_robustness2)", "scalarBlockLayout", "shaderSignedZeroInfNanPreserveFloat32 (property)",
-                          "subgroup basic, vote, arithmetic, ballot, shuffle in compute and fragment (property)", "subgroupSizeControl with size 32", "shaderImageGatherExtended", "sampled and storage image array dynamic indexing"})
-        v.features.emplace_back(f);
-    v.features.emplace_back("shaderMaximalReconvergence (VK_KHR_shader_maximal_reconvergence)");
+    // From the structs the device was made with, not from what was asked of it.
+    const VkPhysicalDeviceFeatures& core = chain->core.features;
+    const auto &v12 = chain->v12;
+    const auto &v13 = chain->v13;
+    const std::pair<const char*, VkBool32> enabled[] = {
+        {"timelineSemaphore", v12.timelineSemaphore}, {"bufferDeviceAddress", v12.bufferDeviceAddress}, {"descriptorIndexing", v12.descriptorIndexing}, {"runtimeDescriptorArray", v12.runtimeDescriptorArray},
+        {"descriptorBindingPartiallyBound", v12.descriptorBindingPartiallyBound}, {"descriptorBindingSampledImageUpdateAfterBind", v12.descriptorBindingSampledImageUpdateAfterBind},
+        {"descriptorBindingStorageImageUpdateAfterBind", v12.descriptorBindingStorageImageUpdateAfterBind}, {"shaderSampledImageArrayNonUniformIndexing", v12.shaderSampledImageArrayNonUniformIndexing},
+        {"shaderStorageImageArrayNonUniformIndexing", v12.shaderStorageImageArrayNonUniformIndexing}, {"dynamicRendering", v13.dynamicRendering}, {"synchronization2", v13.synchronization2},
+        {"shaderObject", chain->shader_object.shaderObject}, {"extendedDynamicState3 (polygon mode and blend equation; check_device has all 11)", chain->eds3.extendedDynamicState3PolygonMode && chain->eds3.extendedDynamicState3ColorBlendEquation},
+        {"vertexInputDynamicState", chain->vertex_input.vertexInputDynamicState}, {"customBorderColors", chain->border.customBorderColors}, {"depthClipControl", chain->clip_control.depthClipControl},
+        {"depthClipEnable", chain->clip_enable.depthClipEnable}, {"provokingVertexLast", chain->provoking.provokingVertexLast}, {"maintenance5", chain->maintenance5.maintenance5},
+        {"textureCompressionBC", core.textureCompressionBC}, {"samplerAnisotropy", core.samplerAnisotropy}, {"independentBlend", core.independentBlend}, {"depthClamp", core.depthClamp},
+        {"geometryShader", core.geometryShader}, {"tessellationShader", core.tessellationShader}, {"shaderInt64", core.shaderInt64},
+        {"shaderStorageImageWriteWithoutFormat", core.shaderStorageImageWriteWithoutFormat}, {"robustBufferAccess", core.robustBufferAccess},
+        {"robustBufferAccess2 (VK_EXT_robustness2)", chain->robustness2.robustBufferAccess2}, {"nullDescriptor (VK_EXT_robustness2)", chain->robustness2.nullDescriptor},
+        {"scalarBlockLayout", v12.scalarBlockLayout}, {"subgroupSizeControl", v13.subgroupSizeControl}, {"shaderImageGatherExtended", core.shaderImageGatherExtended},
+        {"sampled and storage image array dynamic indexing", core.shaderSampledImageArrayDynamicIndexing && core.shaderStorageImageArrayDynamicIndexing},
+        {"shaderMaximalReconvergence (VK_KHR_shader_maximal_reconvergence)", chain->maximal.shaderMaximalReconvergence}};
+    for (const auto& [name, on] : enabled) (on ? v.features : v.features_missing).emplace_back(name);
+    for (const char* property : {"shaderSignedZeroInfNanPreserveFloat32 (property)", "subgroup basic, vote, arithmetic, ballot, shuffle in compute and fragment (property)", "subgroup size 32 (property)"})
+        v.features.emplace_back(property);  // properties, not switches: check_device refuses a device without them
     if (v.subgroup_uniform_control_flow) v.features.emplace_back("shaderSubgroupUniformControlFlow (optional)");
     if (v.robust_images) v.features.emplace_back("robustImageAccess2 and robustImageAccess (optional, on by default)");
     if (v.occlusion_precise) v.features.emplace_back("occlusionQueryPrecise (optional: the samples-passed counter)");

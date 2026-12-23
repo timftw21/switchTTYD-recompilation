@@ -7,7 +7,8 @@
 //   analysis  link, then discover functions and write data/local/recompiler/analysis/*.tsv and a JSON
 //             result (stdout and data/local/reports/recompile.json)
 //   generate  link, analyse, then write the C++ of main and sdk to data/local/generated (all = link, analysis, generate)
-//   tests     link, analyse, then write the CPU test sources to data/local/generated_tests (for ttyd-tool cpu --unicorn)
+//   tests     link, analyse, then write the CPU test sources to data/local/generated_tests (for ttyd-tool cpu --unicorn). Once they exist,
+//             stage all without mods writes them again, so that the checks never run an older emitter's code
 
 #include "install/install.h"
 #include "recompiler/hints.h"

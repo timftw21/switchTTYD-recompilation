@@ -888,10 +888,16 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
     double cpu_before = host_process_cpu_seconds();
     auto cpu_before_time = g_run.started;
     int busy_windows = 0;
+    auto last_loop = g_run.started;
+    constexpr auto kSaveWait = std::chrono::seconds(5);  // the longest a close or restart waits for a save (the console gives an application 15 s)
+    bool closing = false, restart = false;               // the player closed the window or asked for a restart, and the game is still writing a save
+    std::chrono::steady_clock::time_point closed_at{};
     perf_thread_register(options.host ? "main (window events, coordinator)" : "main (coordinator)");
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(closing ? 1 : 5));
         const auto now = std::chrono::steady_clock::now();
+        if (now - last_loop > std::chrono::seconds(1)) last_progress_time += now - last_loop;  // this loop did not run either (the PC slept, the process was suspended): the guest is not to blame
+        last_loop = now;
         Ending end;
         if (process_exit_state().requested.load(std::memory_order_acquire)) {
             end.reason = "process_exit";
@@ -899,12 +905,26 @@ int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter
             end.expected = process_exit_state().code.load() == 0;
             finish(end);
         }
-        if (options.host && !options.host->pump()) {
-            const bool restart = options.host->restarting();
-            end.reason = restart ? "restart" : "window_closed";
-            end.message = restart ? "the player restarted the game (Restart game): ttyd starts again" : "the player closed the window";
-            end.expected = true;
-            finish(end);
+        if (options.host && (closing || !options.host->pump())) {
+            // A save that is being written is finished first, as on the console. The other checks of this loop still end the run meanwhile.
+            const bool saved = oe_exit_allowed();
+            bool wait = !saved;
+            if (!closing) {
+                closing = true;
+                closed_at = now;
+                restart = options.host->restarting();
+            } else if (wait) {
+                wait = options.host->pump_closing() && now - closed_at < kSaveWait;
+            }
+            if (!wait) {
+                const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - closed_at).count();
+                end.reason = restart ? "restart" : "window_closed";
+                end.message = restart ? "the player restarted the game (Restart game): ttyd starts again" : "the player closed the window";
+                if (!saved) end.message += std::format(" (a save the game was writing was cut off after {} ms)", waited);
+                else if (waited) end.message += std::format(" (the game finished writing its save first, {} ms)", waited);
+                end.expected = saved || now - closed_at < kSaveWait;  // a save that never ends is a fault; a second close or a save import is not
+                finish(end);
+            }
         }
         if (options.seconds != 0 && now - g_run.started > std::chrono::seconds(options.seconds)) {
             end.reason = "timeout";

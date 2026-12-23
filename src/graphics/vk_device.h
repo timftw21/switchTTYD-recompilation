@@ -65,6 +65,7 @@ struct VkContext {
     u32 shader_binary_version = 0;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     std::vector<std::string> extensions, features;  // what was enabled, for the report
+    std::vector<std::string> features_missing;      // required features the device was made without (none: check_device refuses such a device, so one here is a slip after it)
 };
 
 VkContext& vk();  // valid after vk_init

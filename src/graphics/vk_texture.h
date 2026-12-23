@@ -5,18 +5,18 @@
 // texture is first used (a game makes thousands of textures and the first scenes use a few of them) in VK_IMAGE_LAYOUT_GENERAL for good.
 //
 //  - Textures at the same GPU address with the same shape share one VkImage, so a render target that is later sampled through another texture
-//    object sees what was rendered (the registry is keyed by pool, offset, target, size, levels and samples). Views with another format of the
-//    same size class work through the image's mutable format. Anything the registry cannot serve (the same address with another shape, or a
-//    format of another class) is counted and reported as aliasing_not_served and gets an image of its own.
+//    object sees what was rendered (the registry is keyed by pool, offset, target, size, levels, samples and block shape). Views with another format of the
+//    same size class work through the image's mutable format. Anything the registry cannot serve gets an image of its own, and what the GPU writes into the one is not seen through the
+//    other: an image made over memory that a live image of another shape or class of format holds is counted once and reported as aliasing_not_served.
 //  - The contents come from the pool's memory on first use and whenever the memory changed since: a deswizzle compute shader reads the block-linear
 //    storage through the pool's buffer address into a device-local linear buffer, and vkCmdCopyBufferToImage moves that into the image, every
 //    level, layer and 3D slice. Linear textures copy straight from the pool's buffer. CPU writes to a CPU-visible pool are found with the OS's write
 //    watch (vk_resources.h); GPU buffer writes mark the pages they change. A texture that was
-//    rendered into or copied into takes no upload from memory unless the CPU wrote that memory.
-//  - ASTC (a block that is not 4x4 BC, ids above the BC range in the driver's format table) is decoded: the GPU has no ASTC, so the image is RGBA8 (sRGB or
+//    rendered into or copied into takes no upload from memory unless the CPU wrote that memory; one in a CPU-visible pool takes its memory's contents before the first rendering into it.
+//  - ASTC (ids 121 to 148 of the driver's format table) is decoded: the GPU has no ASTC, so the image is RGBA8 (sRGB or
 //    UNORM) and the upload runs a second compute pass (src/graphics/shaders/astc.comp) from the deswizzled blocks to texels, exact to the specification (the CPU
 //    reference is astc.h). The image holds texels, so a copy to or from an ASTC texture's blocks stops the run by name.
-//  - Render targets with the compressible flag and depth-only or stencil-only textures take no upload from memory. A new image that nothing uploaded is cleared to
+//  - Render targets with the compressible flag, multisampled textures and depth-only or stencil-only textures take no upload from memory. A new image that nothing uploaded is cleared to
 //    zero once, so what a first read shows is defined.
 //
 // The NVN format to VkFormat table is built from the NVN enum as the driver's format table orders it, and every entry is checked against the driver's
@@ -70,10 +70,10 @@ struct VkTextureLayout {
     u64 source_bytes = 0;  // layers * layer_stride
     u64 staging_bytes = 0;
 };
-// Computes the layout of a texture's storage; false (with a reason) for a format without a size in the driver's table.
-bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels, VkTextureLayout& out, std::string& why);
-// How many array layers a target has (cube maps have 6; arrays use the builder's depth).
-u32 vk_target_layers(u32 target, u32 depth);
+// Computes the layout of a texture's storage; false (with a reason) for a format without a size in the driver's table. `shape`: NvnTexture::block_shape.
+bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels, VkTextureLayout& out, std::string& why, u32 shape = 0);
+// How many array layers a target has (cube maps have 6; arrays use the builder's depth, except a 1D array, whose layers are the builder's height: sdk 0x45edd4 to 0x45edf8).
+u32 vk_target_layers(u32 target, u32 height, u32 depth);
 
 // A view of part of a texture. Zero counts mean "all".
 struct VkViewInfo {
@@ -95,6 +95,7 @@ struct VkImageRec {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkFormatInfo info;
     VkImageUsageFlags usage = 0;
+    bool extended_usage = false;  // `usage` has the storage use of the UNORM form of an sRGB format that has none itself
     u32 nvn_format = 0;
     VkImageType type = VK_IMAGE_TYPE_2D;
     // The size of the VkImage: with the internal-resolution enhancement (vk_resolution_scale) a texture the game uses as a screen-sized render target is `scale` times its NVN size in each
@@ -176,6 +177,8 @@ VkImageRec& vk_texture_image(NvnTexture& texture);
 // nvnTextureReadTexels of a texture the GPU rendered or copied into: copies the region (texels x, y, z, w, h, d of level 0) from the image after all work submitted so far, into
 // `out` with the given row and slice strides. False with the reason when the image's texel size is not the NVN format's (a decoded ASTC image) or the image has no contents.
 bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, u32 block_bytes, u8* out, s64 row_stride, s64 image_stride, std::string& why);
+// Whether the texture's newest contents are its image's: the GPU wrote the image, and nothing has written the texture's memory in a CPU-visible pool since.
+bool vk_texture_image_is_newest(const NvnTexture& texture);
 // Records into the queue's open command buffer (rendering must not be active): the layout, the zero fill and the upload the use needs. `overwrites_all`
 // says the use replaces the whole image, so nothing needs to be uploaded first.
 void vk_texture_prepare(Context& c, VkQueueData& queue, NvnTexture& texture, VkTexUse use, bool overwrites_all);

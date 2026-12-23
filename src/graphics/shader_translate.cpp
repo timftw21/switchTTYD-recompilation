@@ -602,6 +602,11 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
         note_unsupported("IPA outside a pixel stage");
         return c0;
     }
+    // Mode 1 is the centroid, 2 the pixel centre moved by the offset register (which this translation does not take), 3 no mode. The game's words all have 0.
+    if (sample_mode > 1) {
+        note_unsupported(std::format("IPA sample mode {}{}", sample_mode, sample_mode == 2 ? " (an offset)" : ""));
+        return c0;
+    }
     if (a.kind == Attr::Position) return f_to_bits(frag_coord_component(a.component));
     if (a.kind == Attr::FrontFacing) {
         iface.reads_front_facing = true;
@@ -637,7 +642,7 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
     }
     const u32 klass = imap == 1 ? 2u : (imap == 2 ? 0u : 1u);
     u32& seen = pixel_in_decoration[a.location];
-    if (!(seen & 0x80)) seen = 0x80 | klass | (sample_mode == 1 ? 0x10u : 0u) | (sample_mode == 2 ? 0x20u : 0u);
+    if (!(seen & 0x80)) seen = 0x80 | klass | (sample_mode == 1 ? 0x10u : 0u);
     auto it = std::find_if(iface.inputs.begin(), iface.inputs.end(), [&](const ShaderAttribute& x) { return x.location == a.location; });
     if (it == iface.inputs.end()) {
         iface.inputs.push_back({a.location, 0, 0});
@@ -678,8 +683,9 @@ u32 Tx::render_param(u32 index) {
     return m.op(spv::Op::OpLoad, t_u32, {ptr});
 }
 
-// At EXIT of a pixel stage: the colour registers as the SPH's output map lays them out (R0 on, one register per enabled component of each target in
-// order), the sample mask and depth, then the alpha test.
+// At EXIT of a pixel stage: the colour registers as the SPH's output map lays them out (from R0, four registers for each target the map names, one per component whether or not
+// the map enables it: Mesa NAK's from_nir.rs "the actual output space is per-output vec4s", Ryujinx's and yuzu's exits; every target of the game's stages has all four enabled),
+// the sample mask in the register after them and depth in the one after that, then the alpha test.
 void Tx::emit_pixel_epilogue() {
     if (options.alu_test) {
         alu_test_epilogue();
@@ -687,7 +693,7 @@ void Tx::emit_pixel_epilogue() {
     }
     if (!pixel_stage()) return;
     const MxSph& sph = stage.sph;
-    u32 src = 0;
+    u32 src = 0;  // the first register of the target, then of what follows the targets
     u32 alpha_value = 0;
     for (u32 target = 0; target < 8; ++target) {
         const u32 mask = (sph.ps_omap_targets >> (4 * target)) & 0xF;
@@ -703,12 +709,12 @@ void Tx::emit_pixel_epilogue() {
         for (u32 component = 0; component < 4; ++component) {
             if (!(mask & (1u << component))) continue;
             const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Output, t_f32), {it->second, cu(component)});
-            u32 value = ld_reg_f(src);
+            u32 value = ld_reg_f(src + component);
             if (target == 0 && probe_var[component]) value = bits_to_f(m.op(spv::Op::OpLoad, t_u32, {probe_var[component]}));  // run --probe
             m.op_void(spv::Op::OpStore, {ptr, value});
             if (target == 0 && component == 3) alpha_value = value;
-            ++src;
         }
+        src += 4;
     }
     if (sph.ps_sample_mask) {
         result.iface.writes_sample_mask = true;

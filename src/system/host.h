@@ -24,9 +24,10 @@ void host_thread_close(HostThread& thread);
 void host_park(std::atomic<u32>& word, u32 undesired, s64 timeout_ns);
 void host_unpark(std::atomic<u32>& word);
 
+// Sleeps for at least this long. On Windows it wakes on a high-resolution timer of the thread's own, not at the system's timer tick.
 void host_sleep_ns(u64 nanoseconds);
 void host_yield();
-// Asks the system for a 1 ms timer tick for the rest of the process (Windows only; sleeps are otherwise 15 ms steps).
+// Asks the system for a 1 ms timer tick for the rest of the process, also while the user can neither see nor hear it (Windows only; timed waits are otherwise 15 ms steps).
 void host_fine_timer();
 
 // Looking at another thread, for the watchdog's dump: suspend it, read its instruction pointer and its CPU time, resume it.

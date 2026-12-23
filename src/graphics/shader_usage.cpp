@@ -83,7 +83,7 @@ ShaderUsage shader_usage_of(const std::string& hash, const ShaderStage& stage) {
         op.predicated = i.predicated();
         op.texel_offset = texel_offset;
         if (!bindless) slot_of_offset(offset, op.image, op.slot);
-        const std::string key = std::format("{}|{}|{}|{}|{}|{}|{}", op.op, op.cls, op.detail, op.image, op.slot, op.texel_offset, bindless ? "register" : "imm");
+        const std::string key = std::format("{}|{}|{}|{}|{}|{}|{}|{}", op.op, op.cls, op.detail, op.image, op.slot, op.texel_offset, op.predicated, bindless ? "register" : "imm");
         ShaderUsageOp& entry = ops.try_emplace(key, op).first->second;
         ++entry.count;
     };

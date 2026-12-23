@@ -76,7 +76,12 @@ struct DrawState {
     float tess_inner[2] = {1.0f, 1.0f}, tess_outer[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     u64 texture_pool = 0, sampler_pool = 0;  // the NVNtexturePool and NVNsamplerPool objects (guest storage addresses)
     const struct ShaderRow* program[kNvnStages] = {};  // the stages bound by BindProgram, by NVN stage
+    // Viewport 0 and scissor 0 have been set. They are the queue's state: a change of targets and a new submit leave them (sdk 0x47ace0 to 0x47b48c, nvnCommandBufferSetRenderTargets,
+    // writes neither); a queue that has set none draws into the whole target (targets_set).
     bool viewport_set = false, scissor_set = false;
+    // For the report (draws_with_a_kept_viewport_or_scissor, vk_draw.cpp): viewport 0 or scissor 0 was set before the targets now bound and does not cover exactly them, and their size.
+    bool kept_viewport = false, kept_scissor = false;
+    u32 target_width = 0, target_height = 0;
     // ---- the render block: every field emit_state (vk_draw.cpp) reads that is not a binding, in one run of memory, from `blend` to `patch_size`. emit_state keeps a copy of the block
     // it last recorded the dynamic state for, and a draw whose block is the same, with the same programs, primitive and targets, records none of it again. Nothing else may be put
     // between the two (the run is compared as bytes).
@@ -104,6 +109,8 @@ struct DrawState {
     bool depth_bounds_enable = false;
     float depth_bounds[2] = {0.0f, 1.0f};
     bool depth_clamp = false, rasterizer_discard = false;
+    bool conservative_raster = false;
+    float conservative_dilate = 0.0f;  // pixels, as SetConservativeRasterDilate takes them
     bool primitive_restart = false;
     u32 primitive_restart_index = 0;
     u32 sample_mask = 0xFFFFFFFFu;
@@ -113,6 +120,29 @@ struct DrawState {
     u32 attrib_count = 0;
     VertexStreamState stream[32];
     u32 stream_count = 0;
+
+    // SetRenderTargets, with targets of width by height of the game's texels.
+    void targets_set(u32 width, u32 height) {
+        target_width = width;
+        target_height = height;
+        const float w = static_cast<float>(width), h = static_cast<float>(height);
+        const s32 right = static_cast<s32>(width), top = static_cast<s32>(height);
+        if (!viewport_set) {
+            viewport[0][0] = viewport[0][1] = 0.0f;
+            viewport[0][2] = w;
+            viewport[0][3] = h;
+        }
+        if (!scissor_set) {
+            scissor[0][0] = scissor[0][1] = 0;
+            scissor[0][2] = right;
+            scissor[0][3] = top;
+        }
+        const float* v = viewport[0];
+        const s32* s = scissor[0];
+        kept_viewport = v[0] != 0.0f || v[1] != 0.0f || v[2] != w || v[3] != h;
+        // (64-bit: "no scissor" is 2147483647 wide)
+        kept_scissor = s[0] > 0 || s[1] > 0 || s64{s[0]} + s[2] < right || s64{s[1]} + s[3] < top;
+    }
 };
 struct RecordState {
     std::vector<Target> colors;

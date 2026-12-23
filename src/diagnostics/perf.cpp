@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
 #include <format>
@@ -129,6 +130,7 @@ ThreadRec* g_threads[kMaxThreads] = {};
 std::atomic<u32> g_thread_count{0};
 std::mutex g_register_lock;
 thread_local ThreadRec* t_rec = nullptr;
+std::atomic<u64> g_window_start{0};  // the capture's window, in ticks: a zone entered before it (a thread that has slept since the last capture) counts from there
 std::atomic<u64> g_counters[kPerfCounters];
 
 u64 ticks_now() {
@@ -236,6 +238,7 @@ struct Capture {
     std::vector<u64> ips;
     u64 dropped = 0, ticks = 0, suspend_ticks = 0, suspends = 0, suspend_failures = 0;
     u32 threads_at_end = 0;
+    u32 frames_joined = 0;  // frames whose costs on the game's threads were taken at the game's own present (GameTotals)
     ~Capture() {
         sampling = false;
         if (sampler.joinable()) sampler.join();
@@ -393,21 +396,71 @@ void sampler_main(Capture* cap) {
 
 // ---- recording ----
 
-void snapshot_zones(Capture& cap, bool emit) {
+// The totals of the game's threads as they were at each of the game's own presents. With the recording thread, perf_present runs when the recorder reaches a present, and by then the game's thread
+// is in its next pass (an update starts while the recorder is still on the render-only pass before it): read there, the start of the update was counted as the pass before. The game's
+// thread fills a slot before it queues the present, so the recorder finds the present's slot full, and it is at most one present behind the slot being written.
+struct GameTotals {
+    std::atomic<u64> present{0};  // the present the slot is of; 0 while it is written
+    std::array<bool, kMaxThreads> taken{};
+    std::array<u64, kMaxThreads> cycles{};
+    std::array<std::array<u64, kPerfZones>, kMaxThreads> self{}, incl{}, count{};
+};
+using GameTotalsRing = std::array<GameTotals, 4>;
+std::atomic<GameTotalsRing*> g_game_totals{nullptr};  // made by the first request of a capture (600 KB) and kept
+std::atomic<u64> g_game_totals_from{0};               // the first present a waiting capture needs them of
+
+void take_game_totals(u64 frame) {
+    GameTotalsRing* ring = g_game_totals.load(std::memory_order_acquire);
+    if (!ring) return;
+    GameTotals& s = (*ring)[frame % ring->size()];
+    s.present.store(0, std::memory_order_release);
+    const u32 count = g_thread_count.load(std::memory_order_acquire);
+    for (u32 i = 0; i < kMaxThreads; ++i) {
+        const ThreadRec* r = i < count ? g_threads[i] : nullptr;
+        s.taken[i] = r && r->guest_id;
+        if (!s.taken[i]) continue;
+        for (u32 z = 1; z < kPerfZones; ++z) {
+            s.self[i][z] = r->self[z].load(std::memory_order_relaxed);
+            s.incl[i][z] = r->incl[z].load(std::memory_order_relaxed);
+            s.count[i][z] = r->count[z].load(std::memory_order_relaxed);
+        }
+        s.cycles[i] = thread_cycles(*r);
+    }
+    s.present.store(frame, std::memory_order_release);
+}
+
+const GameTotals* game_totals_of(u64 frame) {
+    const GameTotalsRing* ring = g_game_totals.load(std::memory_order_acquire);
+    if (!ring || !frame) return nullptr;
+    const GameTotals& s = (*ring)[frame % ring->size()];
+    return s.present.load(std::memory_order_acquire) == frame ? &s : nullptr;
+}
+
+// Whether the thread that runs perf_present is the game's (no recording thread): what it reads is then of its own present.
+bool on_game_thread() { return t_rec && t_rec->guest_id; }
+
+// What each thread did since the last call: the game's threads up to the game's present `frame`, the others up to now.
+void snapshot_zones(Capture& cap, u64 frame, bool emit) {
+    const GameTotals* game = on_game_thread() ? nullptr : game_totals_of(frame);
+    if (game && emit) ++cap.frames_joined;
     const u32 count = g_thread_count.load(std::memory_order_acquire);
     for (u32 i = 0; i < count; ++i) {
         ThreadRec* r = g_threads[i];
         if (!r) continue;
+        const bool joined = game && game->taken[i];
         for (u32 z = 1; z < kPerfZones; ++z) {
             const size_t at = size_t{i} * kPerfZones + z;
-            const u64 self = r->self[z].load(std::memory_order_relaxed), incl = r->incl[z].load(std::memory_order_relaxed), n = r->count[z].load(std::memory_order_relaxed);
+            const u64 self = joined ? game->self[i][z] : r->self[z].load(std::memory_order_relaxed), incl = joined ? game->incl[i][z] : r->incl[z].load(std::memory_order_relaxed),
+                      n = joined ? game->count[i][z] : r->count[z].load(std::memory_order_relaxed);
+            if (n < cap.last_count[at] || self < cap.last_self[at] || incl < cap.last_incl[at]) continue;  // the recorder started within the window: the last totals are later than the game's present
             if (emit && (n != cap.last_count[at] || self != cap.last_self[at]))
                 cap.zones.push_back({static_cast<u16>(i), static_cast<u8>(z), static_cast<u32>(n - cap.last_count[at]), self - cap.last_self[at], incl - cap.last_incl[at]});
             cap.last_self[at] = self;
             cap.last_incl[at] = incl;
             cap.last_count[at] = n;
         }
-        const u64 cycles = thread_cycles(*r);
+        const u64 cycles = joined ? game->cycles[i] : thread_cycles(*r);
+        if (cycles < cap.last_cycles[i]) continue;
         if (emit && cycles > cap.last_cycles[i] && cap.last_cycles[i] != 0) cap.cycles.push_back({static_cast<u16>(i), cycles - cap.last_cycles[i]});
         cap.last_cycles[i] = cycles;
     }
@@ -432,7 +485,8 @@ void begin_window(Capture& cap, u64 frame) {
     cap.last_incl.assign(size_t{kMaxThreads} * kPerfZones, 0);
     cap.last_count.assign(size_t{kMaxThreads} * kPerfZones, 0);
     cap.last_cycles.assign(kMaxThreads, 0);
-    snapshot_zones(cap, false);
+    snapshot_zones(cap, frame, false);
+    g_window_start.store(cap.tsc0, std::memory_order_relaxed);
     for (u32 id = 0; id < kVcCount; ++id) cap.last_vk[id] = vk_counter(static_cast<VkCounterId>(id));
     for (u32 c = 0; c < kPerfCounters; ++c) cap.last_perf[c] = g_counters[c].load(std::memory_order_relaxed);
     if (!cap.request.profile) {
@@ -459,7 +513,7 @@ void record_frame(Capture& cap, u64 frame) {
     f.ms_since_start = std::chrono::duration<double, std::milli>(Clock::now() - cap.t0).count();
     f.zone_first = static_cast<u32>(cap.zones.size());
     f.cycle_first = static_cast<u32>(cap.cycles.size());
-    snapshot_zones(cap, true);
+    snapshot_zones(cap, frame, true);
     f.zone_count = static_cast<u32>(cap.zones.size()) - f.zone_first;
     f.cycle_count = static_cast<u32>(cap.cycles.size()) - f.cycle_first;
     for (u32 id = 0; id < kVcCount; ++id) {
@@ -736,6 +790,23 @@ double percentile(std::vector<double> v, double q) {
     return v[std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size())))];
 }
 
+// The interval over which a frame is a hitch, by kind (0: an update pass, and every frame with the enhancement off; 1: a render-only pass): half as long again as the kind's median, and 5 ms more. An
+// update pass takes longer than a render-only pass by design. (Not of the window's first frame, a partial interval.)
+std::array<double, 2> hitch_limits(const std::vector<double>& intervals, const std::vector<u8>& kinds) {
+    std::array<std::vector<double>, 2> of;
+    for (size_t f = 1; f < intervals.size(); ++f) of[kinds[f]].push_back(intervals[f]);
+    std::array<double, 2> limits{};
+    for (u32 k = 0; k < 2; ++k) {
+        const double median = percentile(of[k], 0.5);
+        limits[k] = std::max(median * 1.5, median + 5.0);
+    }
+    return limits;
+}
+
+// Whether time in the zone can be what made a frame of `interval_ms` long. A zone's time is added when it ends, so a thread that slept through several frames and woke in this one shows its
+// whole sleep here: a wait as long as the frame began before it.
+bool can_cause(PerfZone zone, double ms, double interval_ms) { return !perf_zone_waits(zone) || ms < interval_ms; }
+
 double mean_of(const std::vector<double>& v) {
     if (v.empty()) return 0;
     double s = 0;
@@ -969,8 +1040,18 @@ void analyse(std::unique_ptr<Capture> owned) {
             std::vector<std::string> counters, hot;
         };
         std::vector<Hitch> hitches;
+        std::vector<u8> kinds(nframes, 0);
+        for (u32 f = 0; f < nframes; ++f) kinds[f] = cap.enhanced && cap.frames[f].pass_index != 0;
+        const std::array<double, 2> hitch_over = hitch_limits(intervals, kinds);
+        const auto usual_ms = [&](u32 thread, u32 zone, u8 kind) {  // the zone's median in the frames of the kind
+            const auto& series = zone_ms[thread][zone];
+            std::vector<double> of;
+            for (u32 f = 1; f < nframes; ++f)
+                if (kinds[f] == kind) of.push_back(f < series.size() ? series[f] : 0.0);
+            return percentile(of, 0.5);
+        };
         for (u32 f = 1; f < nframes; ++f) {
-            if (intervals[f] <= std::max(median_interval * 1.5, median_interval + 5.0)) continue;
+            if (intervals[f] <= hitch_over[kinds[f]]) continue;
             Hitch h;
             h.frame = f;
             h.ms = intervals[f];
@@ -979,7 +1060,8 @@ void analyse(std::unique_ptr<Capture> owned) {
                 const ZoneDelta& d = cap.zones[fr.zone_first + k];
                 if (d.thread >= nthreads || d.zone == static_cast<u8>(PerfZone::CaptureWork)) continue;
                 const double ms = static_cast<double>(d.self) / tpm;
-                const double usual = percentile(zone_ms[d.thread][d.zone], 0.5);
+                if (!can_cause(static_cast<PerfZone>(d.zone), ms, intervals[f])) continue;
+                const double usual = usual_ms(d.thread, d.zone, kinds[f]);
                 if (ms - usual > 1.0) h.causes.push_back({ms - usual, std::format("{} on {}: {:.2f} ms (usually {:.2f})", kZoneDefs[d.zone].name, names[d.thread], ms, usual)});
             }
             std::sort(h.causes.begin(), h.causes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1114,6 +1196,9 @@ void analyse(std::unique_ptr<Capture> owned) {
         }
         j.end_array();
         if (cap.request.profile) vk_gpu_timing_report(j, nframes, 40);
+        j.key("hitches_over_ms").begin_object().field(cap.enhanced ? "update_pass" : "frame", hitch_over[0]);
+        if (cap.enhanced) j.field("render_only_pass", hitch_over[1]);
+        j.end_object();
         j.key("hitches").begin_array();
         for (const Hitch& h : hitches) {
             j.begin_object().field("present", cap.frames[h.frame].present).field("ms", h.ms).field("gpu_ms", gpu.count(cap.frames[h.frame].present) ? gpu[cap.frames[h.frame].present].busy_ms : 0.0);
@@ -1128,7 +1213,8 @@ void analyse(std::unique_ptr<Capture> owned) {
         j.end_array();
         if (cap.enhanced) {
             // with the frame-rate enhancement: the cost of an update pass against a render-only pass (the frames are the passes), per thread and per zone, in milliseconds per frame (frame f is the
-            // work between present f-1 and present f)
+            // work between present f-1 and present f: on the game's threads between the game's presents, on the others between the recording thread's)
+            j.field("frames_joined_at_the_games_present", cap.frames_joined);
             j.key("by_pass_kind").begin_array();
             for (const bool update : {true, false}) {
                 std::vector<u32> frames_of;
@@ -1277,7 +1363,7 @@ void analyse(std::unique_ptr<Capture> owned) {
             for (size_t n = 0; n < programs.size() && n < 15; ++n)
                 t += std::format("  {:7.3f} ms/frame  {:<10} {} ({} commands, max {:.0f} us)\n", programs[n].total_ms / std::max<u32>(nframes, 1), programs[n].kind, programs[n].program, programs[n].count, programs[n].max_us);
         }
-        t += std::format("\nHITCHES (frames over {:.1f} ms)\n", std::max(median_interval * 1.5, median_interval + 5.0));
+        t += cap.enhanced ? std::format("\nHITCHES (update passes over {:.1f} ms, render-only passes over {:.1f} ms)\n", hitch_over[0], hitch_over[1]) : std::format("\nHITCHES (frames over {:.1f} ms)\n", hitch_over[0]);
         if (hitches.empty()) t += "  none\n";
         for (size_t n = 0; n < hitches.size() && n < 12; ++n) {
             const Hitch& h = hitches[n];
@@ -1344,7 +1430,7 @@ void PerfScope::leave() {
     const u64 now = ticks_now();
     const u32 i = --r->depth;
     const u32 z = static_cast<u32>(r->stack[i]);
-    const u64 incl = now - r->start[i];
+    const u64 start = std::max(r->start[i], g_window_start.load(std::memory_order_relaxed)), incl = now > start ? now - start : 0;
     const u64 self = incl > r->child[i] ? incl - r->child[i] : 0;
     r->incl[z].store(r->incl[z].load(std::memory_order_relaxed) + incl, std::memory_order_relaxed);
     r->self[z].store(r->self[z].load(std::memory_order_relaxed) + self, std::memory_order_relaxed);
@@ -1428,6 +1514,8 @@ bool perf_request(const PerfRequest& request, std::string& why) {
         std::lock_guard lock(g_cap_lock);
         g_cap = std::move(cap);
     }
+    if (!g_game_totals.load(std::memory_order_acquire)) g_game_totals.store(new GameTotalsRing(), std::memory_order_release);
+    g_game_totals_from.store(request.start_present ? request.start_present - 1 : 0, std::memory_order_relaxed);
     g_stop_requested = false;
     g_state = State::Armed;
     set_status("waiting for the next present");
@@ -1454,6 +1542,98 @@ void perf_selftest(const std::function<void(std::string_view, bool)>& check) {
     check("perf cadence: with the frame-rate enhancement every present is at interval 1 of the display clock: the cadence is the display period (60, 120, 144 and 165 Hz: 16.67, 8.33, 6.94 and 6.06 ms; 143.98 Hz: 6.945), and a time scale of 2 halves it",
           about(perf_cadence_ms(1, 16.7, 1000, 60.0), 16.6667) && about(perf_cadence_ms(1, 8.3, 1000, 120.0), 8.3333) && about(perf_cadence_ms(1, 7.0, 1000, 144.0), 6.9444) && about(perf_cadence_ms(1, 6.0, 1000, 165.0), 6.0606) &&
               about(perf_cadence_ms(1, 7.0, 1000, 143.98), 6.9454) && about(perf_cadence_ms(1, 8.3, 2000, 120.0), 4.1667) && perf_below_cadence(10.0, perf_cadence_ms(1, 10.0, 1000, 120.0)) && !perf_below_cadence(8.4, perf_cadence_ms(1, 8.4, 1000, 120.0)));
+    {  // hitches
+        std::vector<double> intervals{3.0};
+        std::vector<u8> kinds{0};
+        for (u32 i = 0; i < 40; ++i) {
+            intervals.push_back(i % 5 ? 5.0 : 14.0);  // an update pass and four render-only passes, as a paced high-rate run has them
+            kinds.push_back(i % 5 ? 1 : 0);
+        }
+        intervals[17] = 30.0;
+        const std::array<double, 2> over = hitch_limits(intervals, kinds);
+        u32 found = 0;
+        for (size_t f = 1; f < intervals.size(); ++f) found += intervals[f] > over[kinds[f]];
+        check("perf hitches: a frame is compared with the frames of its own kind (update passes of 14 ms among render-only passes of 5 ms are none, one of 30 ms is)", found == 1);
+        check("perf hitches: a wait as long as the frame began before it and is no cause of it; a shorter wait, or work of any length, can be",
+              !can_cause(PerfZone::KernelSleep, 500.0, 40.0) && can_cause(PerfZone::NvnSyncWait, 30.0, 40.0) && can_cause(PerfZone::FsRead, 41.0, 40.0));
+    }
+    // The zones' totals, on a thread of the game's. (No capture runs here.)
+    if (!g_game_totals.load()) g_game_totals.store(new GameTotalsRing());
+    const bool zones_were_on = g_perf_zones_on.exchange(true);
+    const u64 window_was = g_window_start.load();
+    Capture cap;
+    cap.last_self.assign(size_t{kMaxThreads} * kPerfZones, 0);
+    cap.last_incl = cap.last_count = cap.last_self;
+    cap.last_cycles.assign(kMaxThreads, 0);
+    const double ticks_per_ms = [] {
+        const u64 ticks = ticks_now();
+        const auto from = Clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return static_cast<double>(ticks_now() - ticks) / std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+    }();
+    double clamped_ms = -1;
+    u32 reads = 0, sleeps = 0, sleeps_after = 0;
+    const auto count_of = [&](PerfZone zone) {
+        u32 n = 0;
+        for (const ZoneDelta& d : cap.zones)
+            if (g_threads[d.thread]->guest_id == ~0ull && d.zone == static_cast<u8>(zone)) n += d.count;
+        cap.zones.clear();
+        return n;
+    };
+    std::mutex turn;
+    std::condition_variable turned;
+    u32 step = 0;
+    const auto wait_for = [&](u32 wanted) {
+        std::unique_lock lock(turn);
+        turned.wait(lock, [&] { return step >= wanted; });
+    };
+    const auto advance = [&] {
+        std::lock_guard lock(turn);
+        ++step;
+        turned.notify_all();
+    };
+    std::thread game([&] {
+        perf_thread_register("perf self-test (a thread of the game)", ~0ull, false);
+        {
+            PerfScope zone(PerfZone::Movie);
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            g_window_start.store(ticks_now());  // a capture starts while the thread is in the zone
+        }
+        clamped_ms = static_cast<double>(t_rec->incl[static_cast<u32>(PerfZone::Movie)].load()) / ticks_per_ms;
+        take_game_totals(1);
+        advance();
+        wait_for(2);
+        { PerfScope zone(PerfZone::FsRead); }
+        take_game_totals(2);  // the game's present 2; then, before the recorder reaches it, the start of the next pass
+        { PerfScope zone(PerfZone::KernelSleep); }
+        advance();
+        wait_for(4);
+        take_game_totals(3);
+        advance();
+        wait_for(6);
+        perf_thread_exiting();
+    });
+    wait_for(1);
+    snapshot_zones(cap, 1, false);
+    advance();
+    wait_for(3);
+    snapshot_zones(cap, 2, true);
+    {
+        const std::vector<ZoneDelta> kept = cap.zones;
+        reads = count_of(PerfZone::FsRead);
+        cap.zones = kept;
+        sleeps = count_of(PerfZone::KernelSleep);
+    }
+    advance();
+    wait_for(5);
+    snapshot_zones(cap, 3, true);
+    sleeps_after = count_of(PerfZone::KernelSleep);
+    advance();
+    game.join();
+    g_window_start.store(window_was);
+    g_perf_zones_on.store(zones_were_on);
+    check(std::format("perf zones: a zone entered before the window counts from the window's start ({:.2f} ms of 40)", clamped_ms), clamped_ms >= 0 && clamped_ms < 20.0);
+    check("perf frames: what a game thread does after its present, before the recording thread reaches that present, belongs to the next frame", reads == 1 && sleeps == 0 && sleeps_after == 1 && cap.frames_joined == 2);
 }
 
 void perf_note_present_interval(u32 interval, double display_hz, bool enhanced) {
@@ -1462,12 +1642,22 @@ void perf_note_present_interval(u32 interval, double display_hz, bool enhanced) 
     g_present_display_hz.store(display_hz > 0 ? display_hz : 60.0, std::memory_order_relaxed);
 }
 
+void perf_game_present(u64 frame) {
+    const State state = g_state.load(std::memory_order_relaxed);
+    if (state != State::Armed && state != State::Recording) return;
+    if (frame < g_game_totals_from.load(std::memory_order_relaxed)) return;
+    PerfScope zone(PerfZone::CaptureWork);
+    take_game_totals(frame);
+    nvn_census_game_present(frame);
+}
+
 void perf_present(u64 frame) {
     const State state = g_state.load(std::memory_order_acquire);
     if (state == State::Armed) {
         std::lock_guard lock(g_cap_lock);
         if (!g_cap) return;
         if (g_cap->request.start_present && frame + 1 < g_cap->request.start_present) return;
+        if (!on_game_thread() && !game_totals_of(frame)) return;  // the game was past this present when the capture was asked for: the window starts at the first present it has the game's side of
         begin_window(*g_cap, frame);
         g_cap->present_interval = g_present_interval.load(std::memory_order_relaxed);
         g_cap->display_hz = g_present_display_hz.load(std::memory_order_relaxed);

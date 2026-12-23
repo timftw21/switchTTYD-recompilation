@@ -43,6 +43,37 @@ void capture_sink(void* user, const s16* frames, u32 frame_count, u32 channels, 
     AudioOutput::sink(c.output, frames, frame_count, channels, rate);
 }
 
+// How the driver's file differs from what the renderer gave the sink, both from the first sound on (`captured` from frame `first`, `written` from frame `at`).
+struct Comparison {
+    size_t compared = 0, differ = 0;
+    size_t added = 0;       // frames of silence the file has more, next to silence of the renderer's
+    bool complete = false;  // every captured frame was looked for
+    bool exact(u64 underrun_frames) const { return complete && differ == 0 && added <= underrun_frames; }
+};
+
+// The guest test closes its renderer before it plays through an AudioOut. Nothing gives sound in between, and a ring that runs dry there makes the device play silence, as it must, which moves the rest
+// of the file back. So silence may be longer in the file than in the capture; every other frame must be there, in order, with nothing between two frames of sound.
+Comparison compare_played(const std::vector<s16>& captured, size_t first, size_t frames, const std::vector<s16>& written, size_t at) {
+    Comparison result;
+    const auto silent = [](const std::vector<s16>& samples, size_t frame) { return samples[frame * 2] == 0 && samples[frame * 2 + 1] == 0; };
+    size_t f = first, w = at;
+    while (f < frames && w < written.size() / 2) {
+        if (std::memcmp(&written[w * 2], &captured[f * 2], 4) != 0) {
+            if (silent(written, w) && f > first && silent(captured, f - 1)) {
+                ++result.added;
+                ++w;
+                continue;
+            }
+            ++result.differ;
+        }
+        ++result.compared;
+        ++f;
+        ++w;
+    }
+    result.complete = f == frames;
+    return result;
+}
+
 class GameAudioHost final : public PlayHost {
 public:
     explicit GameAudioHost(fs::path raw, fs::path result) : raw_(std::move(raw)), result_(std::move(result)) {}
@@ -102,19 +133,22 @@ public:
                         at = f;
                         break;
                     }
-                size_t mismatches = 0, compared = 0;
-                if (at != std::string::npos) {
-                    compared = std::min(frames - first, written.size() / 2 - at);
-                    for (size_t f = 0; f < compared; ++f)
-                        if (std::memcmp(&written[(at + f) * 2], &g_capture.samples[(first + f) * 2], 4) != 0) ++mismatches;
-                }
-                const bool exact = at != std::string::npos && compared == frames - first && mismatches == 0;
-                check("every frame from the first sound on is in the disk driver's file bit for bit", exact,
+                Comparison played;
+                if (at != std::string::npos) played = compare_played(g_capture.samples, first, frames, written, at);
+                check("every frame from the first sound on is in the disk driver's file, in order, with nothing but silence added to a silence", at != std::string::npos && played.exact(stats.ring.underrun_frames),
                       at == std::string::npos ? "the first sound was not found in the file"
-                                              : std::format("{} frames from frame {} of the file; {} of {} differ; the renderer's first sound is frame {} of {}", compared, at, mismatches, frames - first, first, frames));
-                // The underruns are the silence after the last quantum, up to the close; the start-up silence is the prebuffer's.
+                                              : std::format("{} of {} frames compared from frame {} of the file; {} differ, {} frames of silence added; the renderer's first sound is frame {} of {}", played.compared, frames - first, at,
+                                                            played.differ, played.added, first, frames));
+                if (at != std::string::npos && at + 100 < written.size() / 2) {  // the comparison itself: a hole in the sound and a frame that is missing are found
+                    std::vector<s16> hole = written, missing = written;
+                    hole[(at + 50) * 2] = hole[(at + 50) * 2 + 1] = 0;
+                    missing.erase(missing.begin() + static_cast<std::ptrdiff_t>((at + 50) * 2), missing.begin() + static_cast<std::ptrdiff_t>((at + 51) * 2));
+                    check("a silent frame inside the sound and a missing one would be noticed", !compare_played(g_capture.samples, first, frames, hole, at).exact(stats.ring.underrun_frames) &&
+                                                                                                    !compare_played(g_capture.samples, first, frames, missing, at).exact(stats.ring.underrun_frames));
+                }
+                // The underruns are the silence after the last quantum, up to the close, and between the closed renderer and the AudioOut; the start-up silence is the prebuffer's.
                 check("the ring discarded and overran nothing", stats.ring.trimmed_frames == 0 && stats.ring.overrun_frames == 0,
-                      std::format("underrun events {} ({} frames: the silence after the last quantum, up to the close), discarded {} frames, overrun {}, start-up silence {} frames", stats.ring.underrun_events,
+                      std::format("underrun events {} ({} frames: the silence after the renderer and after the last quantum, up to the close), discarded {} frames, overrun {}, start-up silence {} frames", stats.ring.underrun_events,
                                   stats.ring.underrun_frames, stats.ring.trimmed_frames, stats.ring.overrun_frames, stats.startup_silence_frames));
             }
         } else if (opened_) {

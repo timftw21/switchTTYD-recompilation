@@ -256,6 +256,8 @@ void decode_bc(VkFormat f, u32 block_bytes, const u8* data, u32 width, u32 heigh
         }
 }
 
+bool preview_as_float(VkFormat format, const Desc& desc) { return desc.kind == Kind::Float && format != VK_FORMAT_D32_SFLOAT && format != VK_FORMAT_D32_SFLOAT_S8_UINT; }
+
 u8 preview_byte(float v, Kind kind, bool float_format) {
     if (std::isnan(v)) return 255;
     if (float_format) {

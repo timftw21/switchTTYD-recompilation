@@ -39,8 +39,8 @@ void arena_map_images(const GuestTables& tables, const fs::path& image_dir, cons
 // the committed, zeroed range's address.
 u64 arena_carve(u64 size, u64 alignment = 0x1000);
 
-// Turns host access violations into MemoryFault stops (see stop.h). Uses the Context registered with
-// stop_set_current_context on the faulting thread. A fault inside a demand range (below) commits mapped pages in the same 64 KiB granule
+// Turns host access violations into MemoryFault stops (see stop.h): those of this executable's code, and those of the C runtime's
+// DLLs on a guest address. Uses the Context registered with stop_set_current_context on the faulting thread. A fault inside a demand range (below) commits mapped pages in the same 64 KiB granule
 // and resumes if the access is permitted.
 void arena_install_fault_handler();
 

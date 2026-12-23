@@ -956,6 +956,16 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                              bank_text(r.iface.c2_offsets, r.iface.c2_indirect), r.module_hash, options.hang_guard ? std::format("{}-guard-{}", kShaderTranslatorVersion, options.hang_guard) : kShaderTranslatorVersion,
                              uniform_reads);
     }
+    // The pass-through control stage is made by the runtime and in no file, so the loop above never sees it: a few patch sizes and location masks of it are validated here.
+    for (const u32 patch : {1u, 3u, 32u})
+        for (const u32 mask : {0u, 0x1Fu, 0xFFFFu}) {
+            std::string message;
+            bool available = false;
+            if (!spirv_validate(shader_passthrough_tess_control(patch, mask), message, available) && available) {
+                ++invalid;
+                if (invalid_messages.size() < 10) invalid_messages.push_back(std::format("pass-through control stage, {} vertices, locations 0x{:x}: {}", patch, mask, message));
+            }
+        }
     const bool ok = stages != 0 && translated == stages && validator_available && invalid == 0 && malformed == 0 && blocked == 0 &&
                     integer_variants_invalid == 0 && creation.failed == 0 && flush_failed_plain == 0 && (!options.flush_compare || flush_stages == stages);
     if (ok && options.only.empty() && options.salt == 0) {

@@ -124,13 +124,14 @@ void write_entry(Entry& e, Desc d, VkFormat f, const u8* data, bool flip, u32 bl
         e.mean[c] = counted[c] ? sum[c] / static_cast<double>(counted[c]) : 0;
     }
     std::vector<u8> rgb(pixels * 3);
+    const bool as_float = texel::preview_as_float(f, d);
     for (u32 y = 0; y < e.height; ++y)
         for (u32 x = 0; x < e.width; ++x) {
             const u64 from = u64{flip ? e.height - 1 - y : y} * e.width + x, to = u64{y} * e.width + x;
             for (u32 c = 0; c < 3; ++c) {
                 const u32 source = ch == 1 ? 0 : (c < ch ? c : ch);  // one channel is grey; a missing channel is black
                 const float v = source < ch ? values[from * 4 + source] : 0.0f;
-                rgb[3 * to + c] = preview_byte(v, d.kind, d.kind == Kind::Float);
+                rgb[3 * to + c] = preview_byte(v, d.kind, as_float);
             }
             if (ch >= 1) {
                 const float nanv = values[from * 4];
@@ -229,8 +230,9 @@ void vk_dump_image(VkQueueData& q, NvnTexture& texture, const VkViewInfo& view, 
     entry.width = std::max(img.width >> entry.level, 1u);
     entry.height = std::max(img.height >> entry.level, 1u);
     entry.vk_format = std::format("{}", static_cast<u32>(img.format));
-    const u32 block_bytes = img.info.compressed && bc_format(img.format) ? img.info.bytes : 0;
-    if ((img.info.compressed && !block_bytes) || (!img.info.compressed && !describe(img.format, desc))) {
+    const bool blocks = img.info.compressed && !img.info.astc;  // (an ASTC texture's image holds its decoded texels)
+    const u32 block_bytes = blocks && bc_format(img.format) ? img.info.bytes : 0;
+    if ((blocks && !block_bytes) || (!blocks && !describe(img.format, desc))) {
         entry.problem = std::format("the Vulkan format {} is not decoded by the dump", static_cast<u32>(img.format));
         std::lock_guard lock(g_lock);
         g_entries.push_back(std::move(entry));

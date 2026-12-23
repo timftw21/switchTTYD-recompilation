@@ -2,7 +2,8 @@
 // ttyd-tool cpu: checks of the translated CPU code (DESIGN.txt section 8).
 //
 //   cpu --smoke              maps the linked images into the guest arena, calls translated sdk C-library exports with
-//                            generated inputs and compares results and memory effects with the host's own C library
+//                            generated inputs and compares results and memory effects with the host's own C library; also
+//                            what Unicorn cannot show of the runtime: the estimate tables and store-release ordering
 //   cpu --unicorn            every instruction form of reachable code (a few real encodings each) on random states,
 //                            translated test function against Unicorn executing the same instruction
 //   cpu --unicorn-functions  a sample of whole functions with pure call closures, translated against Unicorn executing

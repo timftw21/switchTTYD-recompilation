@@ -108,10 +108,10 @@ size_t find_marker(const std::vector<s16>& haystack, const std::vector<s16>& nee
     return std::string::npos;
 }
 
-// ---- the game's six channels (M4f) -----------------------------------------------------------------------------------------------------------------------
+// ---- other channel layouts ----------------------------------------------------------------------------------------------------------------------------
 //
-// The renderer mixes six channels at 48 kHz (a docked console's output, FL, FR, FC, LFE, BL, BR: SDL's order). The output opens its stream in that format and SDL converts it to the
-// device. Here the disk driver is the device, as a stereo device and as a six-channel one:
+// The game gives stereo (bind_audio.cpp). The output opens its stream in the format it is given and SDL converts it to the device. Here the disk driver is the device, with a layout of its own:
+//  - stereo to a six-channel device (FL, FR, FC, LFE, BL, BR: SDL's order), as on a 5.1 set: the front pair is the signal bit for bit and the other channels are silent;
 //  - six channels to a six-channel device: SDL passes the frames through, so the file is the signal bit for bit;
 //  - six channels to a stereo device: the file is stereo, and a DC level on one channel at a time gives SDL's own 5.1 to stereo matrix, which is compared with the ITU-R BS.775
 //    downmix (L = FL + 0.7071 FC + 0.7071 BL, R = FR + 0.7071 FC + 0.7071 BR, the LFE left out), with the shape any downmix must have (FL only left, FR only right, ...).
@@ -136,14 +136,14 @@ std::vector<s16> six_channel_signal() {
     return out;
 }
 
-// Runs the signal through an output with the game's six channels on a disk device of `device_channels`; returns what the file holds (device frames of 16 bits).
-bool play_six_channels(const fs::path& raw, u32 device_channels, const std::vector<s16>& signal, std::vector<s16>& written, std::string& note) {
+// Runs the signal through an output of `channels` on a disk device of `device_channels`; returns what the file holds (device frames of 16 bits).
+bool play_layout(const fs::path& raw, u32 channels, u32 device_channels, const std::vector<s16>& signal, std::vector<s16>& written, std::string& note) {
     std::error_code ec;
     fs::remove(raw, ec);
     SDL_SetHint(SDL_HINT_AUDIO_DISK_OUTPUT_FILE, display(raw).c_str());
     AudioOutput output;
     AudioOutputConfig config;
-    config.channels = kSixChannels;
+    config.channels = channels;
     config.device_channels = device_channels;
     std::string error;
     if (!output.open(config, error, "disk")) {
@@ -151,10 +151,10 @@ bool play_six_channels(const fs::path& raw, u32 device_channels, const std::vect
         return false;
     }
     const AudioOutputStats device = output.stats();
-    const u32 quanta = static_cast<u32>(signal.size() / (kPeriod * kSixChannels));
+    const u32 quanta = static_cast<u32>(signal.size() / (kPeriod * channels));
     for (u32 q = 0; q < quanta; ++q) {
         while (output.pending_frames() > kPeriod) std::this_thread::sleep_for(std::chrono::microseconds(500));
-        AudioOutput::sink(&output, &signal[static_cast<size_t>(q) * kPeriod * kSixChannels], kPeriod, kSixChannels, kRate);
+        AudioOutput::sink(&output, &signal[static_cast<size_t>(q) * kPeriod * channels], kPeriod, channels, kRate);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     output.close();
@@ -167,13 +167,30 @@ bool play_six_channels(const fs::path& raw, u32 device_channels, const std::vect
 }
 
 void six_channel_tests(const fs::path& reports, const std::function<void(std::string_view, bool, const std::string&)>& check, JsonWriter& result) {
+    // the game's stereo to a six-channel device: the front pair at full level, bit for bit, and nothing on the others
+    {
+        const std::vector<s16> stereo = synthetic(100, 3);
+        const size_t frames = stereo.size() / 2;
+        std::vector<s16> written;
+        std::string note;
+        const bool ok = play_layout(reports / "audio-selftest-2to6.raw", 2, kSixChannels, stereo, written, note);
+        const auto front = [&](size_t f) { return written[f * kSixChannels] == stereo[0] && written[f * kSixChannels + 1] == stereo[1]; };
+        size_t start = 0;
+        while (ok && start + frames <= written.size() / kSixChannels && !front(start)) ++start;
+        bool exact = ok && start + frames <= written.size() / kSixChannels;
+        for (size_t f = 0; exact && f < frames; ++f) {
+            const s16* v = &written[(start + f) * kSixChannels];
+            exact = v[0] == stereo[f * 2] && v[1] == stereo[f * 2 + 1] && v[2] == 0 && v[3] == 0 && v[4] == 0 && v[5] == 0;
+        }
+        check("the game's stereo on a six-channel disk device: the front pair is the signal bit for bit and the other channels are silent", exact, note);
+    }
     const std::vector<s16> signal = six_channel_signal();
     const size_t frames = signal.size() / kSixChannels;
     // six channels to a six-channel device: bit for bit, from the marker on
     {
         std::vector<s16> written;
         std::string note;
-        const bool ok = play_six_channels(reports / "audio-selftest-6to6.raw", 6, signal, written, note);
+        const bool ok = play_layout(reports / "audio-selftest-6to6.raw", kSixChannels, 6, signal, written, note);
         bool exact = false;
         size_t start = std::string::npos;
         if (ok)
@@ -185,7 +202,7 @@ void six_channel_tests(const fs::path& reports, const std::function<void(std::st
     // six channels to a stereo device: a stereo file, and SDL's matrix
     std::vector<s16> written;
     std::string note;
-    const bool ok = play_six_channels(reports / "audio-selftest-6to2.raw", 2, signal, written, note);
+    const bool ok = play_layout(reports / "audio-selftest-6to2.raw", kSixChannels, 2, signal, written, note);
     check("six channels to a stereo disk device: SDL converts the stream and the file is stereo 16-bit at 48 kHz", ok && written.size() % 2 == 0, note);
     if (!ok) return;
     const size_t device_frames = written.size() / 2;

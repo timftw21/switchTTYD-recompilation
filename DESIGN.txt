@@ -267,9 +267,10 @@ game's sample rate (normally 48 kHz, 240 samples) on the guest clock and
 signals the renderer's event, as the console's audio processor would. The
 server's own kernel calls (CreateEvent and Map/UnmapTransferMemory, which the
 game's NPDM does not list) are allowed for it alone, and the run report lists
-each use. AudioOut has no in-process server and is bound natively. The device
-sink's output (6 channels for this game) goes to an SDL3 audio stream, mixed
-down to what the device offers; underruns are detected.
+each use. AudioOut has no in-process server and is bound natively. The output
+is reported as stereo, so the SDK folds the game's 6 channels to 2 itself, as
+on a console with a stereo output. Those 2 go to an SDL3 audio stream at full
+level and SDL adapts them to the device; underruns are detected.
 Automated runs render normally and mute the output. Compare against hardware
 recordings where available.
 

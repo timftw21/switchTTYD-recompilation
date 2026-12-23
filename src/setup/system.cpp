@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <filesystem>
 #include <memory>
 
 namespace setup {
@@ -144,6 +145,19 @@ bool create_directories(const std::wstring& path) {
     if (directory_exists(path)) return true;
     const int result = SHCreateDirectoryExW(nullptr, path.c_str(), nullptr);
     return result == ERROR_SUCCESS || result == ERROR_ALREADY_EXISTS || result == ERROR_FILE_EXISTS;
+}
+
+bool remove_contents(const std::wstring& path) {
+    // A process that was just ended can hold a file for a moment longer.
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        if (attempt) Sleep(100);
+        std::error_code error;
+        std::vector<std::filesystem::path> inside;
+        for (std::filesystem::directory_iterator it(path, error), end; !error && it != end; it.increment(error)) inside.push_back(it->path());
+        for (const std::filesystem::path& entry : inside) std::filesystem::remove_all(entry, error);
+        if (directory_empty(path)) return true;
+    }
+    return false;
 }
 
 std::wstring parent_path(const std::wstring& path) {
@@ -360,15 +374,24 @@ ProcessResult run(const std::wstring& command_line, DWORD timeout_ms, const std:
     SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
     HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
 
+    // A command that can be stopped starts in a job, so that stopping it ends its children too: the git.exe on PATH is a launcher, and the git it starts would go
+    // on alone. An installer has no limit and no cancel flag, and what it leaves running is its own business: it gets no job.
+    HANDLE job = cancel || timeout_ms ? CreateJobObjectW(nullptr, nullptr) : nullptr;
+
     // Only these two handles are inherited, whatever else this process has open.
     HANDLE inherited[2] = {write, input};
     SIZE_T attribute_size = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &attribute_size);
     std::vector<char> attribute_buffer(attribute_size);
     auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_buffer.data());
-    InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_size);
+    InitializeProcThreadAttributeList(attributes, 2, 0, &attribute_size);
     UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, input == INVALID_HANDLE_VALUE ? sizeof(HANDLE) : sizeof inherited,
                               nullptr, nullptr);
+    if (job) UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr);
+    const auto stop = [&](HANDLE child, DWORD code) {
+        if (!job || !TerminateJobObject(job, code)) TerminateProcess(child, code);
+        WaitForSingleObject(child, 5000);
+    };
 
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof startup;
@@ -387,6 +410,7 @@ ProcessResult run(const std::wstring& command_line, DWORD timeout_ms, const std:
     if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
     if (!created) {
         CloseHandle(read);
+        if (job) CloseHandle(job);
         result.error = windows_error(create_error);
         return result;
     }
@@ -408,14 +432,12 @@ ProcessResult run(const std::wstring& command_line, DWORD timeout_ms, const std:
         drain();
         if (WaitForSingleObject(process.hProcess, 50) == WAIT_OBJECT_0) break;
         if (cancel && cancel->load()) {
-            TerminateProcess(process.hProcess, ERROR_CANCELLED);
-            WaitForSingleObject(process.hProcess, 5000);
+            stop(process.hProcess, ERROR_CANCELLED);
             result.error = L"stopped";
             break;
         }
         if (timeout_ms && GetTickCount64() - start > timeout_ms) {
-            TerminateProcess(process.hProcess, ERROR_TIMEOUT);
-            WaitForSingleObject(process.hProcess, 5000);
+            stop(process.hProcess, ERROR_TIMEOUT);
             result.error = L"timed out";
             break;
         }
@@ -425,6 +447,7 @@ ProcessResult run(const std::wstring& command_line, DWORD timeout_ms, const std:
     GetExitCodeProcess(process.hProcess, &result.exit_code);
     CloseHandle(process.hProcess);
     CloseHandle(read);
+    if (job) CloseHandle(job);  // (this ends nothing: what a finished command left running, such as git's own housekeeping, goes on)
     return result;
 }
 
@@ -475,6 +498,16 @@ bool sha256_handle(HANDLE file, std::string& hex) {
         if (!sha.update(buffer.data(), got)) return false;
     }
     return sha.finish(hex);
+}
+
+std::wstring path_of(HANDLE file) {
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!length || length >= path.size()) return {};
+    path.resize(length);
+    if (path.rfind(L"\\\\?\\UNC\\", 0) == 0) return L"\\\\" + path.substr(8);
+    if (path.rfind(L"\\\\?\\", 0) == 0) path.erase(0, 4);
+    return path;
 }
 
 // ---- downloads

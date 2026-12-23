@@ -348,7 +348,8 @@ G_INLINE F int_to_fp(I v, u32 fbits) {
     return r;
 }
 
-// FCVT between precisions. NaNs go through FPConvertNaN.
+// FCVT between precisions. NaNs go through FPConvertNaN. Arm judges underflow before rounding and x86 after it, so a
+// narrowing that rounds up to the smallest normal raises UFC here (its operand is compared as bits, which raises nothing).
 G_INLINE f64 fcvt_to_f64(Context& c, f32 a) {
     const f64 r = static_cast<f64>(a);
     if (__builtin_expect(r != r, 0)) return fv(fp_convert_nan(c, fb(a), 32, 64));
@@ -357,6 +358,7 @@ G_INLINE f64 fcvt_to_f64(Context& c, f32 a) {
 G_INLINE f32 fcvt_to_f32(Context& c, f64 a) {
 #pragma clang fp exceptions(strict)
     const f32 r = static_cast<f32>(a);
+    if (__builtin_expect(minimum_normal(r), 0) && (fb(a) & ~kF64Sign) < 0x3810000000000000ull) c.fpsr |= kFpsrUfc | kFpsrIxc;  // below 2^-126
     if (__builtin_expect(r != r, 0)) return fv(static_cast<u32>(fp_convert_nan(c, fb(a), 64, 32)));
     return r;
 }
@@ -379,6 +381,7 @@ G_INLINE u16 fcvt_f32_to_f16(Context& c, f32 a) {
         return fp_f64_to_f16(c, fb(static_cast<f64>(a)));
     }
     const u16 r = _cvtss_sh(a, _MM_FROUND_CUR_DIRECTION);
+    if (__builtin_expect((r & 0x7FFF) == 0x0400, 0) && (fb(a) & 0x7FFFFFFFu) < 0x38800000u) c.fpsr |= kFpsrUfc | kFpsrIxc;  // below 2^-14
     if (__builtin_expect(a != a, 0)) return static_cast<u16>(fp_convert_nan(c, fb(a), 32, 16));
     return r;
 }

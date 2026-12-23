@@ -85,7 +85,8 @@ void vk_extend_sides(VkQueueData& queue);
 void vk_queue_create(NvnQueue& queue);
 void vk_queue_destroy(NvnQueue& queue);
 u64 vk_queue_completed(VkQueueData& queue);  // the timeline's counter now
-// Runs `fn` on the completion thread once the queue's timeline has reached `value`.
+// Runs `fn` once the queue's timeline has reached `value`, after everything registered earlier for that value or a lower one: on the completion thread, or at once on this thread when the value has
+// been reached and nothing registered earlier is outstanding.
 void vk_queue_after(VkQueueData& queue, u64 value, std::function<void()> fn);
 // Always runs on the completion thread, after earlier actions for the same timeline value.
 void vk_queue_after_ordered(VkQueueData& queue, u64 value, std::function<void()> fn);

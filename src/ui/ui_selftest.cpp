@@ -11,6 +11,7 @@
 #include "system/render_resolution.h"
 #include "ui/display.h"
 #include "ui/game_font.h"
+#include "ui/play_host.h"
 #include "ui/settings_ui.h"
 
 namespace ttyd {
@@ -83,6 +84,12 @@ int ui_selftest(JsonWriter& result) {
                   frame.crop[2] == height * 16 / 9 && frame.crop[3] == height && size[0] == s32(w) && size[1] == s32(h));
         }
     }
+
+#ifdef _WIN32
+    check("Restart game starts ttyd without its --no-mods and leaves the rest of the command line as it was",
+          without_no_mods(LR"("C:\a --no-mods b\ttyd.exe" --no-mods --settings "x --no-mods y" --no-mods)") == LR"("C:\a --no-mods b\ttyd.exe" --settings "x --no-mods y")" &&
+              without_no_mods(L"ttyd.exe --no-modsx") == L"ttyd.exe --no-modsx" && without_no_mods(L"ttyd.exe") == L"ttyd.exe");
+#endif
 
     IMGUI_CHECKVERSION();
 

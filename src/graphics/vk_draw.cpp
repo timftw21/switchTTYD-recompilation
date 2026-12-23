@@ -76,7 +76,7 @@ constexpr u32 kSetCapacity[kShaderKindCount] = {2048, 0, 256, 0, 2048, 256};  //
     X(BlendDstAlpha, "blend dst alpha") X(BlendEquationRgb, "blend equation rgb") X(BlendEquationAlpha, "blend equation alpha") X(LogicOp, "logic op")                                      \
     X(DeviceWindowOriginMode, "device window origin mode") X(DeviceDepthMode, "device depth mode") X(VertexInputWithoutAttribute, "vertex input without an attribute state")                 \
     X(VertexAttributeFormatInteger, "vertex attribute format (integer)") X(VertexAttributeFormat, "vertex attribute format") X(VertexStreamDivisor, "vertex stream divisor")                  \
-    X(BlendStateTarget, "blend state target") X(DrawBaseInstance, "draw base instance")
+    X(BlendStateTarget, "blend state target") X(DrawBaseInstance, "draw base instance") X(ConservativeRasterEnable, "conservative raster enable")
 
 enum class StateField : u32 {
 #define TTYD_STATE_FIELD_ENUM(name, text) name,
@@ -99,6 +99,7 @@ struct Stats {
     std::atomic<u64> dynamic_calls_made{0}, dynamic_calls_skipped{0};  // dynamic state, shader object and vertex buffer calls a draw made, and the ones it skipped as the command buffer held them already
     std::atomic<u64> nonzero_base_vertex{0}, nonzero_base_instance{0}, texture_descriptor_writes{0}, slots_of_recreated_textures{0}, descriptor_class_changes{0}, sampler_creates{0}, set_allocations{0}, render_passes_split_for_textures{0}, descriptor_waits{0};
     std::atomic<u64> palette_ring_full{0};
+    std::atomic<u64> conservative_raster_unavailable{0};  // draws with conservative rasterization on, drawn without it (conservative_raster_device)
     std::atomic<u64> stage_sets_reused{0}, index_binds_skipped{0};  // a draw's stage set that equals the set its kind has bound in the command buffer (no write, no bind), and the index buffer binds a draw did not make
     // the values the game's state commands carry, by field
     std::atomic<u64> small_values[kStateFieldCount][kSmallValues] = {};
@@ -134,6 +135,46 @@ void note_value(StateField field, u32 value) {
         }
     }
     bump(s.values_dropped);
+}
+
+// The draws whose viewport 0 or scissor 0 was set before their render targets and does not cover exactly them (DrawState::targets_set): the console draws them with what was set, so a
+// picture that is wrong with such a draw in it is the first place to look. By target size, viewport and scissor, with the stages of the first draw of each.
+struct KeptRects {
+    struct Case {
+        u32 width = 0, height = 0;
+        float viewport[4] = {};
+        s32 scissor[4] = {};
+        const ShaderRow* vertex = nullptr;
+        const ShaderRow* pixel = nullptr;
+        u64 first_present = 0, draws = 0;
+    };
+    std::mutex lock;  // taken by such a draw only, and by the report
+    std::array<Case, 32> cases{};
+    u32 count = 0;
+    u64 draws = 0, viewports = 0, scissors = 0, not_listed = 0;
+};
+KeptRects g_kept_rects;
+
+void note_kept_rects(const DrawState& d, const ShaderRow& vertex, const ShaderRow* pixel) {
+    KeptRects& k = g_kept_rects;
+    std::lock_guard lock(k.lock);
+    ++k.draws;
+    k.viewports += d.kept_viewport;
+    k.scissors += d.kept_scissor;
+    for (u32 i = 0; i < k.count; ++i) {
+        KeptRects::Case& e = k.cases[i];
+        if (e.width != d.target_width || e.height != d.target_height || !std::equal(e.viewport, e.viewport + 4, d.viewport[0]) || !std::equal(e.scissor, e.scissor + 4, d.scissor[0])) continue;
+        ++e.draws;
+        return;
+    }
+    if (k.count == k.cases.size()) {
+        ++k.not_listed;
+        return;
+    }
+    KeptRects::Case& e = k.cases[k.count++];
+    e = {d.target_width, d.target_height, {}, {}, &vertex, pixel, vk_diag_present_now(), 1};
+    std::copy_n(d.viewport[0], 4, e.viewport);
+    std::copy_n(d.scissor[0], 4, e.scissor);
 }
 
 // ---- the anisotropic-filtering enhancement (the rule is nvn::effective_anisotropy, nvn_enums.h) ----------------------------------------------------------------------------
@@ -270,6 +311,8 @@ struct DynamicShadow {
     Last<u32> constants;  // the states that never vary (depth clip range, alpha to one, provoking vertex): recorded once per command buffer
     Last<std::array<float, 3>> depth_bias;
     Last<float> line_width;
+    Last<VkConservativeRasterizationModeEXT> conservative_mode;
+    Last<float> conservative_extra;
     Last<VkSampleCountFlagBits> samples;
     Last<std::array<u32, 2>> sample_mask;  // the samples and the mask, the arguments of vkCmdSetSampleMaskEXT
     // depth and stencil
@@ -417,6 +460,7 @@ struct Globals {
         const NvnDescriptorPool* textures = nullptr;
         const NvnDescriptorPool* samplers = nullptr;
         u64 texture_generation = 0, sampler_generation = 0, value = 0, slot_writes = 0, finalizes = 0;
+        u64 pool_generation = 0;  // nvn_pool_generation when every kept texture's memory pool was last seen alive
         u32 queue = ~0u;
         u32 level = 0;  // the anisotropic-filtering level the sampler slots were made for (a change of it is a change of the pools: the walk makes them again)
         std::vector<u32> texture_ids, sampler_ids;
@@ -1034,13 +1078,25 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     const u64 finalizes = nvn_texture_finalize_count();
     // (the anisotropic-filtering level is read before the walk, like the generations: a change during it is the next walk's)
     const u32 level = vk_anisotropic_filtering();
-    const bool unchanged = b.textures == textures && b.samplers == samplers && b.texture_generation == texture_generation && b.sampler_generation == sampler_generation && b.slot_writes == g.slot_writes &&
-                           b.finalizes == finalizes && b.level == level;
+    bool unchanged = b.textures == textures && b.samplers == samplers && b.texture_generation == texture_generation && b.sampler_generation == sampler_generation && b.slot_writes == g.slot_writes &&
+                     b.finalizes == finalizes && b.level == level;
+    const u64 pool_generation = nvn_pool_generation();
+    const auto live_pools = [] {
+        std::vector<const NvnPool*> pools;
+        nvn_pools_for_each([&](const NvnPool& p) { pools.push_back(&p); });
+        std::sort(pools.begin(), pools.end());
+        return pools;
+    };
+    if (unchanged && b.pool_generation != pool_generation) {  // a memory pool was made or finalized since: a kept texture of a finalized one must go before the pool is deleted (nvn_pools_retire)
+        const std::vector<const NvnPool*> pools = live_pools();
+        unchanged = std::all_of(b.textures_used.begin(), b.textures_used.end(), [&](const NvnTexture* t) { return std::binary_search(pools.begin(), pools.end(), static_cast<const NvnPool*>(t->pool)); });
+        if (unchanged) b.pool_generation = pool_generation;
+    }
     if (unchanged && b.queue == q.index && b.value == vk_queue_open_value(q)) return;  // this command buffer already has the pools as they are
     const auto started = std::chrono::steady_clock::now();
     if (unchanged) {  // the arrays hold the pools already: this command buffer's uploads and stamps only
         {
-            const VkPoolSyncCoalesce coalesce;  // the textures in CPU-visible pools ask the operating system about their pool once, not once each
+            const VkPoolSyncCoalesce coalesce;  // a pool with an OS write watch is asked about once, not once for each of its textures; in the others each texture's own pages are compared
             // (a texture's remembered verdict is answered here from the pointer to its epoch: the asks and the answers are counted all the same)
             u64 answered = 0;
             const size_t used = b.textures_used.size();
@@ -1073,9 +1129,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     b.uses.clear();
     std::vector<Registered> live;
     if (textures) {
-        std::vector<const NvnPool*> pools;  // the memory pools alive: a texture whose pool the game finalized is not touched (its registration is stale)
-        nvn_pools_for_each([&](const NvnPool& p) { pools.push_back(&p); });
-        std::sort(pools.begin(), pools.end());
+        const std::vector<const NvnPool*> pools = live_pools();  // a texture whose pool the game finalized is not touched (its registration is stale)
         const u32 count = static_cast<u32>(std::min<size_t>(textures->entries.size(), kSampledCount - 1));
         for (u32 id = 0; id < count; ++id) {
             const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*textures, id);  // one registration whole: the texture and the view of the same one
@@ -1123,6 +1177,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     b.sampler_generation = sampler_generation;
     b.level = level;
     b.finalizes = finalizes;
+    b.pool_generation = pool_generation;
     stamp_pools(g, q);  // with the buffer open now (a settle above may have submitted the one that was)
     b.slot_writes = g.slot_writes;
     ++b.syncs;
@@ -2169,6 +2224,29 @@ void emit_vertex_buffers(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shad
     }
 }
 
+// VK_EXT_conservative_rasterization, when it is among the extensions vk_device.cpp enabled. Without it a draw that asks for it is drawn as if it were off, and counted.
+struct ConservativeRasterDevice {
+    bool enabled = false, points_and_lines = false;
+    float max_extra = 0.0f;
+};
+const ConservativeRasterDevice& conservative_raster_device() {
+    static const ConservativeRasterDevice device = [] {
+        ConservativeRasterDevice d;
+        const auto& names = vk().extensions;
+        d.enabled = std::find(names.begin(), names.end(), VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) != names.end();
+        if (d.enabled) {
+            VkPhysicalDeviceConservativeRasterizationPropertiesEXT limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            ask.pNext = &limits;
+            vkGetPhysicalDeviceProperties2(vk().physical, &ask);
+            d.points_and_lines = limits.conservativePointAndLineRasterization != VK_FALSE;
+            d.max_extra = limits.maxExtraPrimitiveOverestimationSize;
+        }
+        return d;
+    }();
+    return device;
+}
+
 // Rasterization, depth and stencil, blending, viewports and scissors, and the primitive restart: everything but the vertex input and the vertex buffers.
 void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow, CallTally& tally, DrawState& d, const DrawInfo& draw) {
     RecordState& r = *q.record;
@@ -2217,6 +2295,14 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
     }
     // (The line width is not scaled by the internal resolution: the game draws no lines (every draw is a triangle list or strip), and a width other than 1 needs the wideLines feature.)
     set_if_changed(tally, shadow.line_width, d.line_width, [&] { vkCmdSetLineWidth(cb, d.line_width); });
+    if (const ConservativeRasterDevice& device = conservative_raster_device(); device.enabled) {
+        const bool triangles = draw.mode >= 4 && draw.mode != 10 && draw.mode != 11;
+        const VkConservativeRasterizationModeEXT mode = d.conservative_raster && (triangles || device.points_and_lines) ? VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT : VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+        set_if_changed(tally, shadow.conservative_mode, mode, [&] { vkCmdSetConservativeRasterizationModeEXT(cb, mode); });
+        // the dilation in whole quarters of a pixel, rounded up, 0.75 at the most (the driver's own encoding, sdk 0x470b70)
+        const float extra = std::min(std::clamp(std::ceil(d.conservative_dilate * 4.0f), 0.0f, 3.0f) / 4.0f, device.max_extra);
+        set_if_changed(tally, shadow.conservative_extra, extra, [&] { vkCmdSetExtraPrimitiveOverestimationSizeEXT(cb, extra); });
+    }
     // the samples are the targets' (the multisample state's own counts say the same when the game is right)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     for (const Target& t : r.colors)
@@ -2283,9 +2369,15 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
                 log_note(log, StateField::BlendEquationAlpha, mode_a);
             }
             VkColorBlendEquationEXT& e = equation[i];
+            if (enable[i] && d.blend_set[i] && bits(d.blend[i][0], 8, 6))
+                vk_stop("draw", std::format("the advanced blend mode {} on render target {}: only the ordinary blend equations are built", bits(d.blend[i][0], 8, 6), i));
             if (!nvn::blend_factor(src_rgb, e.srcColorBlendFactor) || !nvn::blend_factor(dst_rgb, e.dstColorBlendFactor) || !nvn::blend_factor(src_a, e.srcAlphaBlendFactor) ||
-                !nvn::blend_factor(dst_a, e.dstAlphaBlendFactor) || !nvn::blend_op(mode_rgb, e.colorBlendOp) || !nvn::blend_op(mode_a, e.alphaBlendOp))
-                vk_stop("draw", std::format("an NVN blend function or equation out of nvn_enums.h's tables (src {}/{}, dst {}/{}, equation {}/{})", src_rgb, src_a, dst_rgb, dst_a, mode_rgb, mode_a));
+                !nvn::blend_factor(dst_a, e.dstAlphaBlendFactor) || !nvn::blend_op(mode_rgb, e.colorBlendOp) || !nvn::blend_op(mode_a, e.alphaBlendOp)) {
+                if (enable[i])
+                    vk_stop("draw", std::format("an NVN blend function or equation out of nvn_enums.h's tables (src 0x{:x}/0x{:x}, dst 0x{:x}/0x{:x}, equation {}/{}; 0x10 to 0x13 blend with a second "
+                                                "colour output, which no translated stage has)", src_rgb, src_a, dst_rgb, dst_a, mode_rgb, mode_a));
+                e = {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};  // blending is off: nothing reads it
+            }
             const u32 nibble = bits(d.channel_mask, 4 * i, 4);
             write[i] = ((nibble & 1) ? VK_COLOR_COMPONENT_R_BIT : 0) | ((nibble & 2) ? VK_COLOR_COMPONENT_G_BIT : 0) | ((nibble & 4) ? VK_COLOR_COMPONENT_B_BIT : 0) | ((nibble & 8) ? VK_COLOR_COMPONENT_A_BIT : 0);
         }
@@ -2441,7 +2533,8 @@ enum class S : u8 {
     None, BindProgram, BindUniformBuffer, BindUniformBuffers, BindStorageBuffer, BindStorageBuffers, BindTexture, BindTextures, BindImage, BindImages, BindVertexBuffer, BindVertexBuffers,
     BindVertexAttribState, BindVertexStreamState, BindBlendState, BindChannelMaskState, BindColorState, BindDepthStencilState, BindMultisampleState, BindPolygonState, SetTexturePool, SetSamplerPool,
     SetViewport, SetViewports, SetScissor, SetScissors, SetDepthRange, SetDepthRanges, SetBlendColor, SetAlphaRef, SetStencilMask, SetStencilRef, SetStencilValueMask, SetLineWidth, SetPointSize,
-    SetPolygonOffsetClamp, SetPrimitiveRestart, SetRasterizerDiscard, SetSampleMask, SetDepthClamp, SetDepthBounds, SetPatchSize, SetInnerTessellationLevels, SetOuterTessellationLevels, Ignored
+    SetPolygonOffsetClamp, SetPrimitiveRestart, SetRasterizerDiscard, SetSampleMask, SetDepthClamp, SetDepthBounds, SetPatchSize, SetInnerTessellationLevels, SetOuterTessellationLevels,
+    SetConservativeRasterEnable, SetConservativeRasterDilate, Ignored
 };
 
 S classify_state(std::string_view name) {
@@ -2456,7 +2549,8 @@ S classify_state(std::string_view name) {
         {"SetStencilValueMask", S::SetStencilValueMask}, {"SetLineWidth", S::SetLineWidth}, {"SetPointSize", S::SetPointSize}, {"SetPolygonOffsetClamp", S::SetPolygonOffsetClamp},
         {"SetPrimitiveRestart", S::SetPrimitiveRestart}, {"SetRasterizerDiscard", S::SetRasterizerDiscard}, {"SetSampleMask", S::SetSampleMask}, {"SetDepthClamp", S::SetDepthClamp},
         {"SetDepthBounds", S::SetDepthBounds}, {"SetPatchSize", S::SetPatchSize}, {"SetInnerTessellationLevels", S::SetInnerTessellationLevels},
-        {"SetOuterTessellationLevels", S::SetOuterTessellationLevels}, {"SetShaderScratchMemory", S::Ignored}, {"SetConservativeRasterEnable", S::Ignored}, {"SetConservativeRasterDilate", S::Ignored},
+        {"SetOuterTessellationLevels", S::SetOuterTessellationLevels}, {"SetShaderScratchMemory", S::Ignored}, {"SetConservativeRasterEnable", S::SetConservativeRasterEnable},
+        {"SetConservativeRasterDilate", S::SetConservativeRasterDilate},
         {"SetSubpixelPrecisionBias", S::Ignored}, {"ResetCounter", S::Ignored}};
     const auto it = table.find(name);
     return it == table.end() ? S::None : it->second;
@@ -2591,6 +2685,7 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
             d.viewport[0][3] = static_cast<float>(static_cast<s32>(at[4]));
             d.viewport_count = std::max(d.viewport_count, 1u);
             d.viewport_set = true;
+            d.kept_viewport = false;
             std::memcpy(q.record->viewport, at + 1, 16);
             break;
         case S::SetViewports:
@@ -2598,11 +2693,15 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
                 for (u32 k = 0; k < 4; ++k) d.viewport[at[1] + i][k] = float_of(at[3 + 4 * i + k]);
                 d.viewport_count = std::max(d.viewport_count, at[1] + i + 1);
             }
-            d.viewport_set = true;
+            if (at[1] == 0 && at[2] >= 1) {
+                d.viewport_set = true;
+                d.kept_viewport = false;
+            }
             break;
         case S::SetScissor:
             for (u32 k = 0; k < 4; ++k) d.scissor[0][k] = static_cast<s32>(at[1 + k]);
             d.scissor_set = true;
+            d.kept_scissor = false;
             std::memcpy(q.record->scissor, at + 1, 16);
             q.record->scissor_set = true;
             break;
@@ -2612,8 +2711,9 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
             if (at[1] == 0 && at[2] >= 1) {
                 std::memcpy(q.record->scissor, at + 3, 16);
                 q.record->scissor_set = true;
+                d.scissor_set = true;
+                d.kept_scissor = false;
             }
-            d.scissor_set = true;
             break;
         case S::SetDepthRange:
             d.depth_range[0][0] = float_of(at[1]);
@@ -2636,6 +2736,11 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
             break;
         }
         case S::SetLineWidth: d.line_width = float_of(at[1]); break;
+        case S::SetConservativeRasterEnable:
+            d.conservative_raster = (at[1] & 0xFF) != 0;
+            note_value(StateField::ConservativeRasterEnable, at[1] & 0xFF);
+            break;
+        case S::SetConservativeRasterDilate: d.conservative_dilate = float_of(at[1]); break;
         case S::SetPointSize: d.point_size = float_of(at[1]); break;
         case S::SetPatchSize:
             if (at[1] < 1 || at[1] > 32) vk_stop("SetPatchSize", std::format("a patch size of {} (1 to 32)", at[1]));
@@ -2664,9 +2769,7 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
 }
 
 void vk_draw_render_targets_set(VkQueueData& q) {
-    // The viewport and the scissor start as the targets' size (a command buffer that sets neither draws into the whole target).
-    RecordState& r = *q.record;
-    DrawState& d = r.draw;
+    const RecordState& r = *q.record;
     u32 width = ~0u, height = ~0u;
     auto fit = [&](const Target& t) {
         if (!t.texture) return;
@@ -2677,16 +2780,7 @@ void vk_draw_render_targets_set(VkQueueData& q) {
     for (const Target& t : r.colors) fit(t);
     fit(r.depth);
     if (width == ~0u) return;
-    d.viewport[0][0] = 0.0f;
-    d.viewport[0][1] = 0.0f;
-    d.viewport[0][2] = static_cast<float>(width);
-    d.viewport[0][3] = static_cast<float>(height);
-    d.viewport_count = 1;
-    d.scissor[0][0] = 0;
-    d.scissor[0][1] = 0;
-    d.scissor[0][2] = static_cast<s32>(width);
-    d.scissor[0][3] = static_cast<s32>(height);
-    d.viewport_set = d.scissor_set = false;
+    q.record->draw.targets_set(width, height);
 }
 
 // ---- draws and dispatches ----------------------------------------------------------------------------------------------------------------
@@ -2775,7 +2869,7 @@ const ShaderRow& require_stage(DrawState& d, u32 stage, const char* what) {
 // Words 6 and 7 carry the run and pass scales in sixths. Word 10 carries the compute sub-dispatch offset.
 void push_parameters(VkCommandBuffer cb, VkQueueData& q, DynamicShadow& shadow, DrawState& d, s32 base_vertex, u32 base_instance, bool repeat_skipped, RenderScale pass_scale, u32 sub_offset, VertexAnimationBlend animation = {}) {
     std::array<u32, 32> push = {};
-    std::memcpy(&push[16], d.tess_outer, 16);  // the tessellation levels the pass-through control stage sets (shader_passthrough_tess_control: bytes 64 to 83)
+    std::memcpy(&push[16], d.tess_outer, 16);  // the tessellation levels the pass-through control stage sets (shader_passthrough_tess_control: bytes 64 to 87)
     std::memcpy(&push[20], d.tess_inner, 8);
     const u32 alpha = bits(d.color_state, 24, 4);
     push[0] = alpha == 0 ? 7 : alpha - 1;  // NVN's compare enum minus one (shader_translate.h)
@@ -3045,7 +3139,7 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
         {
             const u32 polygon = d.polygon;
             const u32 cull = bits_of(polygon, 0, 2);
-            j.key("raster").begin_object().field("cull", cull == 0 ? "none" : cull == 1 ? "front" : cull == 2 ? "back" : "front and back").field("front_face_nvn", bits_of(polygon, 2, 1) ? "clockwise" : "counter-clockwise");
+            j.key("raster").begin_object().field("cull", cull == 0 ? "none" : cull == 1 ? "front" : cull == 2 ? "back" : "front and back").field("front_face_nvn", bits_of(polygon, 2, 1) ? "counter-clockwise" : "clockwise");
             j.field("polygon_mode", bits_of(polygon, 3, 2) == 0 ? "point" : bits_of(polygon, 3, 2) == 1 ? "line" : "fill").field("depth_bias_enables", bits_of(polygon, 15, 4));
             if (d.polygon_offset_factor != 0 || d.polygon_offset_units != 0) j.field("depth_bias", std::format("factor {} units {} clamp {}", d.polygon_offset_factor, d.polygon_offset_units, d.polygon_offset_clamp));
             j.field("rasterizer_discard", d.rasterizer_discard).field("line_width", static_cast<double>(d.line_width)).field("alpha_to_coverage", d.multisample_set && bits_of(d.multisample[0], 1, 1));
@@ -3193,6 +3287,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     RecordState& r = *q.record;
     const ShaderRow& vertex = require_stage(d, 0, "vertex");
     const ShaderRow* pixel = d.program[1];
+    if (d.kept_viewport || d.kept_scissor) note_kept_rects(d, vertex, pixel);
+    if (d.conservative_raster && !conservative_raster_device().enabled) bump(stats().conservative_raster_unavailable);
     // The anti-aliasing enhancement (vk_smaa.h): the game's own FXAA pass is skipped, or SMAA is recorded in its place.
     if (pixel && vk_smaa_take_draw(c, q, *pixel, draw.count, draw.instance_count)) return;
     // The game's programs have no geometry stage and no tessellation control stage (the census found none); a tessellation evaluation stage gets the runtime's own pass-through
@@ -3660,6 +3756,21 @@ void vk_draw_report(JsonWriter& json) {
     json.field("state_commands_recorded", n(s.state_commands)).field("draws_with_a_base_vertex", n(s.nonzero_base_vertex)).field("draws_with_a_base_instance", n(s.nonzero_base_instance));
     json.field("dynamic_state_calls_made", n(s.dynamic_calls_made)).field("dynamic_state_calls_skipped_as_held", n(s.dynamic_calls_skipped));
     if (frame_rate_on()) json.field("palette_buffers_skipped_ring_full", n(s.palette_ring_full));
+    json.field("draws_with_conservative_raster_unavailable", n(s.conservative_raster_unavailable));
+    {
+        KeptRects& k = g_kept_rects;
+        std::lock_guard lock(k.lock);
+        json.key("draws_with_a_kept_viewport_or_scissor").begin_object().field("draws", k.draws).field("viewport", k.viewports).field("scissor", k.scissors).field("draws_not_listed", k.not_listed);
+        json.field("note", "set before the render targets and not exactly their size: the console draws with what was set");
+        json.key("cases").begin_array();
+        for (u32 i = 0; i < k.count; ++i) {
+            const KeptRects::Case& e = k.cases[i];
+            json.begin_object().field("target", std::format("{}x{}", e.width, e.height)).field("viewport", std::format("{},{} {}x{}", e.viewport[0], e.viewport[1], e.viewport[2], e.viewport[3]));
+            json.field("scissor", std::format("{},{} {}x{}", e.scissor[0], e.scissor[1], e.scissor[2], e.scissor[3])).field("draws", e.draws).field("first_present", e.first_present);
+            json.field("vertex", e.vertex->hash.substr(0, 12)).field("pixel", e.pixel ? e.pixel->hash.substr(0, 12) : std::string("none")).end_object();
+        }
+        json.end_array().end_object();
+    }
     json.field("texture_descriptor_writes", n(s.texture_descriptor_writes)).field("descriptor_slots_of_textures_made_again_at_the_same_address", n(s.slots_of_recreated_textures)).field("descriptor_ids_whose_view_class_changed", n(s.descriptor_class_changes)).field("samplers_created", n(s.sampler_creates)).field("bank_sets_allocated", n(s.set_allocations)).field("stage_sets_reused_without_a_write", n(s.stage_sets_reused)).field("index_buffer_binds_skipped", n(s.index_binds_skipped)).field("render_passes_split_for_textures", n(s.render_passes_split_for_textures)).field("descriptor_rewrites_that_waited", n(s.descriptor_waits));
     {
         const Globals& g = globals();
@@ -3693,6 +3804,58 @@ void vk_draw_report(JsonWriter& json) {
     }
     if (const u64 dropped = n(s.values_dropped)) json.field("values_dropped_table_full", dropped);
     json.end_object();
+}
+
+void vk_draw_selftest(const std::function<void(std::string_view, bool)>& check) {
+    {
+        const std::pair<u32, VkBlendFactor> known[] = {
+            {1, VK_BLEND_FACTOR_ZERO}, {2, VK_BLEND_FACTOR_ONE}, {3, VK_BLEND_FACTOR_SRC_COLOR}, {4, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR}, {5, VK_BLEND_FACTOR_SRC_ALPHA},
+            {6, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA}, {7, VK_BLEND_FACTOR_DST_ALPHA}, {8, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA}, {9, VK_BLEND_FACTOR_DST_COLOR},
+            {10, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR}, {11, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE}, {0x61, VK_BLEND_FACTOR_CONSTANT_COLOR}, {0x62, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR},
+            {0x63, VK_BLEND_FACTOR_CONSTANT_ALPHA}, {0x64, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA}};
+        u32 accepted = 0;
+        for (u32 v = 0; v < 256; ++v) {
+            VkBlendFactor f;
+            accepted += nvn::blend_factor(v, f);
+        }
+        const bool right = std::all_of(std::begin(known), std::end(known), [](const auto& k) {
+            VkBlendFactor f = VK_BLEND_FACTOR_MAX_ENUM;
+            return nvn::blend_factor(k.first, f) && f == k.second;
+        });
+        check("draw state: the 15 blend factors of nn::gfx's table that need one colour output are Vulkan's (0x61 to 0x64 are the constant ones), and every other value is refused, 0x10 to 0x13 too",
+              right && accepted == std::size(known));
+    }
+    {
+        const auto record = std::make_unique<RecordState>();
+        const auto queue = std::make_unique<VkQueueData>();
+        const auto context = std::make_unique<Context>();
+        queue->record = record.get();
+        DrawState& d = record->draw;
+        const auto set = [&](S what, std::array<u32, 4> v) {
+            u32 opcode = 0;
+            while (opcode < 4096 && state_kind(opcode) != what) ++opcode;
+            const u32 words[5] = {0, v[0], v[1], v[2], v[3]};
+            vk_state_command(*context, *queue, opcode, "a self-test's command", words, 5);
+        };
+        const auto viewport_is = [&](float w, float h) { return d.viewport[0][0] == 0 && d.viewport[0][1] == 0 && d.viewport[0][2] == w && d.viewport[0][3] == h; };
+        const auto scissor_is = [&](s32 w, s32 h) { return d.scissor[0][0] == 0 && d.scissor[0][1] == 0 && d.scissor[0][2] == w && d.scissor[0][3] == h; };
+        d.targets_set(1600, 900);
+        d.targets_set(128, 64);
+        const bool follows = viewport_is(128, 64) && scissor_is(128, 64) && !d.kept_viewport && !d.kept_scissor;
+        set(S::SetViewport, {0, 0, 1280, 720});
+        d.targets_set(1920, 1080);
+        const bool viewport_stays = viewport_is(1280, 720) && scissor_is(1920, 1080) && d.kept_viewport && !d.kept_scissor;
+        set(S::SetScissor, {0, 0, 0x7FFFFFFF, 0x7FFFFFFF});
+        d.targets_set(1280, 720);
+        const bool same_size = viewport_is(1280, 720) && !d.kept_viewport && !d.kept_scissor;
+        set(S::SetScissor, {0, 0, 640, 360});
+        d.targets_set(1280, 720);
+        const bool scissor_stays = scissor_is(640, 360) && d.kept_scissor;
+        set(S::SetScissor, {0, 0, 640, 360});
+        const bool set_after = !d.kept_scissor;
+        check("draw state: the viewport and the scissor follow the render targets until the game sets them, and then stay through SetRenderTargets, noted when they do not cover the new targets",
+              follows && viewport_stays && same_size && scissor_stays && set_after);
+    }
 }
 
 }  // namespace ttyd

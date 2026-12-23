@@ -138,11 +138,11 @@ struct NvnBlockLinearLevel {
     u32 gobs_tall = 1, gobs_deep = 1;
     u64 storage_bytes = 0;
 };
-// Level `level` of a texture whose level 0 is width x height x depth. False: the format has no size in the driver's table.
-bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, NvnBlockLinearLevel* out);
+// Level `level` of a texture whose level 0 is width x height x depth. False: the format has no size in the driver's table. `shape`: NvnTexture::block_shape.
+bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, NvnBlockLinearLevel* out, u32 shape = 0);
 // The byte offset of byte `x_bytes` of block row `y` in slice `z` of level `level` (from the level's start), for a texture whose level 0 is width x height x
 // depth (the CPU reference the GPU deswizzle is checked against).
-u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, u64 x_bytes, u64 y, u64 z);
+u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, u64 x_bytes, u64 y, u64 z, u32 shape = 0);
 // The driver's own 48-byte entry for a format (sdk GOT 0xd18b60; byte +8 and +9 the block's size in texels, +10 to +15 the bits of R, G, B, A, depth and
 // stencil, +16 the bytes of a block, +18 set for sRGB, +19 set for normalized types), or null past the table.
 const u8* nvn_format_entry(u32 format);

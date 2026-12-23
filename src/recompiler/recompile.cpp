@@ -49,7 +49,9 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
     if (stage != "link" && stage != "analysis" && stage != "generate" && stage != "tests" && stage != "all")
         fail("unknown stage '{}': use link, analysis, generate, tests or all", stage);
     const bool generate = stage == "generate" || stage == "all";
-    const bool tests = stage == "tests";
+    // The CPU tests hold the emitter's output too: written once (--stage tests), they follow every later generation, or cpu --unicorn would pass on
+    // the code of an older emitter. An installation never writes them, so players do not build them, and a mod build leaves them alone.
+    const bool tests = stage == "tests" || (stage == "all" && settings.mods.empty() && fs::exists(paths.local / "generated_tests" / "sources.cmake"));
     if (!generate && !settings.mods.empty()) fail("--mod requires --stage all or generate");
     if ((generate || tests) && !only_module.empty()) fail("{} needs both modules: leave --module out", stage);
     const auto start = std::chrono::steady_clock::now();
@@ -109,7 +111,7 @@ int command_recompile(const InstallPaths& paths, std::string_view stage, std::st
         GenerateOptions options;
         options.out_dir = paths.local / "generated_tests";
         options.native = native_binding_symbols();
-        generated_ok = generate_tests(analysis, hints, options, result);
+        generated_ok &= generate_tests(analysis, hints, options, result);
         std::println(stderr, "recompile: generated in {:.1f} s", seconds_since(start));
     }
     // Peak memory of the whole run, last in the result: it is the one part that differs between runs.

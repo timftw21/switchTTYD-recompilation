@@ -581,8 +581,9 @@ void op_vote(Tx& t, const MxInst& i) {
 }
 
 void op_fswzadd(Tx& t, const MxInst& i) {
-    // FSWZADD Rd, Ra, Rb, mask: the quad swizzle add (derivative maths): the 8-bit mask at 28 holds two bits for each lane of a quad, 0 a + b, 1 b - a, 2 a - b, 3 b; the lane
-    // is the invocation's position in its quad (lane id & 3). ndv 38, rounding 39..40, ftz 44 and cc 47 are not built (the game's 10 words have none).
+    // FSWZADD Rd, Ra, Rb, mask: the quad swizzle add (derivative maths): the 8-bit mask at 28 holds two bits for each lane of a quad, 0 a + b, 1 a - b, 2 b - a, 3 b; the lane
+    // is the invocation's position in its quad (lane id & 3). The codes are Mesa NAK's (sm50.rs OpFSwzAdd: SubLeft 1, SubRight 2, checked on hardware by its test_fswzadd): with a the
+    // neighbour's value from SHFL.BFLY and b the lane's own, the compiler's masks 0x99 and 0xa5 are right minus left and lower minus upper in every lane. ndv 38, rounding 39..40, ftz 44 and cc 47 are not built (the game's 10 words have none).
     if (!t.bits_ok(i, span(20, 8) | span(28, 8))) return;
     const u32 mask = t.cu(field(i, 28, 8));
     const u32 quad_lane = t.and_(t.lane_id(), t.cu(3));
@@ -591,8 +592,8 @@ void op_fswzadd(Tx& t, const MxInst& i) {
     const u32 sum = t.fadd(a, b), reversed = t.fsub(b, a), difference = t.fsub(a, b);
     u32 r = b;
     r = t.selb_f(t.ieq(code, t.c0), sum, r);
-    r = t.selb_f(t.ieq(code, t.c1), reversed, r);
-    r = t.selb_f(t.ieq(code, t.c2), difference, r);
+    r = t.selb_f(t.ieq(code, t.c1), difference, r);
+    r = t.selb_f(t.ieq(code, t.c2), reversed, r);
     t.st_reg_f(i.rd(), r);
 }
 

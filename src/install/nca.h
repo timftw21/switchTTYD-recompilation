@@ -49,6 +49,9 @@ public:
     bool has_key() const { return key_.has_value(); }
     const std::string& key_description() const { return key_description_; }  // key names only
     const Aes128& key() const;
+    // Whether the key is the right one, not only there: decrypts the first hashes of each encrypted section (a patch section's tables) and compares them with the
+    // header. Empty when they agree, else the first section that does not decrypt ("section 0"). For an NCA that has a key.
+    std::string key_problem() const;
 
     StoragePtr raw() const { return raw_; }
     StoragePtr section_raw(const NcaSection& s) const;

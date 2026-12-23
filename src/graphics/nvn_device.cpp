@@ -16,15 +16,25 @@ namespace {
 NvnDevice* g_device = nullptr;
 
 // The answers of nvnDeviceGetInteger that the driver reads from its device record, which it fills from the GPU service when the device
-// starts (sdk 0x463718 copies two of them from the GPU's description). The binary holds the way each answer is used, not its value, so
-// a value here is the Switch's GM20B as established for the reason in `why`. The report lists the ones the game asked for.
+// starts (sdk 0x463718 copies two of them from the GPU's description). The binary holds the way each answer is used, not its value. The values
+// here, and those of cases 23, 24 and 55 below, are what a console answered to every case (Super Mario Odyssey's NVN on a Switch):
+// https://github.com/open-ead/nnheaders/blob/master/include/nvn/nvn_DeviceConstantsNX.h. The report lists the ones the game asked for.
 struct HardwareProperty {
     u32 which;
     s32 value;
     const char* why;
 };
 constexpr HardwareProperty kHardwareProperties[] = {
-    {59, 1, "assumed: the driver answers byte[device+6941] ^ 1 and the game only tests it for non-zero (bit 4 of its feature mask, main 0x203f54)"},
+    {43, 262144, "measured on a console: the GPU's level 2 cache (device +32, in KiB, sdk 0x4545d0)"},
+    {45, 2048, "measured on a console: texture array layers (device +60)"},
+    {56, 32, "measured on a console: linear texture stride alignment (device +68)"},
+    {58, 65536, "measured on a console: memory pool page size (device +200, which the texture sizes use as the big page)"},
+    {59, 1, "measured on a console: reads of unmapped virtual pool pages give zero (byte[device+6941] ^ 1)"},
+    {61, 16384, "measured on a console: texture size (device +40)"},
+    {62, 134217728, "measured on a console: buffer texture size (device +64)"},
+    {63, 2048, "measured on a console: 3D texture size (device +44)"},
+    {64, 16384, "measured on a console: cube map size (device +48)"},
+    {65, 16384, "measured on a console: rectangle texture size (device +52)"},
 };
 struct InfoRecord {
     std::atomic<u64> calls{0};
@@ -87,8 +97,9 @@ NVN_FN(DeviceGetInteger) {
     switch (which) {
         case 0: value = 55; source = "driver constant (movz w0, #55)"; break;  // API major version, loaded before the jump
         case 1: value = 15; source = "driver constant (movz w0, #15)"; break;  // API minor version
-        case 23: value = static_cast<s32>(device->warps_per_sm); source = "GPU record +180 (assumed: warps per multiprocessor)"; break;
-        case 24: value = static_cast<s32>(device->sm_count * device->warps_per_sm); source = "GPU record +172 * +180 (assumed)"; break;
+        // The scratch memory scale factors: the minimum, the recommended one and, in case 55, the compute minimum.
+        case 23: value = static_cast<s32>(device->sm_count); source = "GPU record +180 (measured on a console: multiprocessors)"; break;
+        case 24: value = static_cast<s32>(device->sm_count * device->warps_per_sm); source = "GPU record +172 * +180 (measured on a console)"; break;
         case 40: case 41: case 42: case 46: case 47: case 50: case 66: case 67: case 68:
         case 72: case 73: case 74: case 75: case 76: case 87:
             value = 1;  // constant 1 (movz w0, #1): capabilities every Switch driver has
@@ -96,7 +107,7 @@ NVN_FN(DeviceGetInteger) {
             break;
         case 48: value = 16; source = "driver constant (movz w0, #16)"; break;
         case 49: value = 5; source = "driver constant (movz w0, #5)"; break;
-        case 55: value = static_cast<s32>(device->sm_count); source = "GPU record +172 (assumed: multiprocessors)"; break;
+        case 55: value = static_cast<s32>(device->warps_per_sm); source = "GPU record +172 (measured on a console: warps per multiprocessor)"; break;
         default:
             if (which > 98) break;
             if (answers_from_static_table(which)) {
@@ -113,7 +124,7 @@ NVN_FN(DeviceGetInteger) {
                     source = property.why;
                     known = true;
                 }
-            if (!known && (which == 43 || which == 45 || which == 56 || which == 58 || (which >= 61 && which <= 65) || which == 98)) {
+            if (!known && which == 98) {
                 static thread_local char text[96];
                 std::snprintf(text, sizeof text, "DeviceGetInteger(which=%u): a hardware property with no value yet", which);
                 nvn_unsupported(c, __func__, text);

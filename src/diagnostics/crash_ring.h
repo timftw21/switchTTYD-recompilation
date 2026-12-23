@@ -3,12 +3,14 @@
 // it without a report used to leave nothing but its exit code. This file is a memory-mapped file under data/local/reports/ that the run writes as it goes; the operating system keeps
 // the pages of a mapped file when the process dies, so the file is whole after any death except a crash of the machine.
 //
-// Layout (`crash-forensics.bin`, 110,592 bytes):
-//   0     the header: "TTYDCRASH1\n", u32 record size (256) at 16, u32 record count (256) at 20, u32 process id at 24, u32 bytes used in the crash area at 40
-//   4096  the crash area, 8 KiB of text lines appended by the exception handlers, the device-lost report and the clean end marker (NUL where unused)
+// Layout (`crash-forensics.bin`, 208,896 bytes):
+//   0     the header: "TTYDCRASH1\n", u32 record size (256) at 16, u32 record count (256) at 20, u32 process id at 24, u32 bytes used in the crash area at 40, u32 live pools the pool table has
+//         no room for at 44, u32 bytes of text the crash area had no room for at 48
+//   4096  the crash area, 8 KiB of text lines appended by the exception handlers, the device-lost report and the clean end marker (NUL where unused). Notes can fill the first 5 KiB only: the
+//         last 3 KiB are for the lines that say how the run ended, and the last 768 bytes of those for the unhandled exception's
 //   12288 256 records of 256 bytes, a ring: record n is at 12288 + 256 * (seq % 256), a u64 sequence number and then the text of the command; the sequence number is stored last, so a
 //         record that is being written is never read as whole
-//   77824 the pool table: 1024 entries of 32 bytes (u64 base, u64 end, two reserved), an entry with an end of 0 free
+//   77824 the pool table: 4096 entries of 32 bytes (u64 base, u64 end, two reserved), an entry with an end of 0 free
 //
 // Nothing here allocates or takes a lock on the path a command takes (a snprintf into the slot and one store), and the handlers use the stack only. `ttyd-tool crash-report` prints the
 // file as JSON. `crash_ring_selftest` is the test without a GPU: a child process that notes 300 commands and dies by a deliberate fault, and the parent reads what is left.

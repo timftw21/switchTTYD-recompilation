@@ -4,7 +4,7 @@
 //
 // How: a render-only pass rebuilds and resubmits the whole frame (the same state), and the game's draws read their per-draw data (camera banks, object matrices, texture transforms)
 // from uniform buffers in CPU-visible pools. For a draw that is bound to a graphics stage, each such buffer (banks c3 and up) is compared with what the same draw's buffer held in the
-// earlier passes: a word that changed starts to move from the value shown in the pass before to the new one, over one step period (a step's worth of display time: frame_rate.h, which
+// earlier passes: a word that changed starts to move from where its last motion ends to the new value, over one step period (a step's worth of display time: frame_rate.h, which
 // also says when each pass is planned to flip; the fraction of the way is (t[pass] - t[change] + d) / T for display times t, display period d and step period T). The shown words go into the command buffer's
 // ring and the draw binds that range; a buffer that shows the game's content as it is keeps the zero-copy binding of its pool. Nothing in the game's memory is touched.
 //
@@ -15,6 +15,7 @@
 // data for that bank. Shared banks in those draws retain their histories. Only the recording thread calls this (the submit lock holds it), and only while frame_rate_interpolating().
 
 #include <span>
+#include <string>
 #include <vector>
 
 #include "common/json.h"
@@ -119,5 +120,7 @@ const u32* vk_interp_shown(u32 nvn_stage, u32 bank);
 double vk_interp_pass_slot();  // display slot in paced mode, pass number when uncapped
 
 void vk_interp_report(JsonWriter& json);
+// A uniform and a model's pose that make the same motion are shown at the same point of it in every pass, at whole and broken rates and through stalls. No device; false with what differed.
+bool vk_interp_selftest(std::string& detail);
 
 }  // namespace ttyd

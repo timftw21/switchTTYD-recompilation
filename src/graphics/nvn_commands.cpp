@@ -44,11 +44,19 @@ std::vector<CommandInfo>& command_table() {
 
 // ---- memory ----------------------------------------------------------------------------------------------------------------------
 
-// Calls the game's callback so it adds memory; true when `needed` bytes of the kind are available afterwards.
+// Calls the game's callback so it adds memory. The caller checks that it added enough. The callback is guest code: it can leave anything in the registers a call does not keep (x0 to x18, v0 to v7,
+// v16 to v31 and the upper halves of v8 to v15), and the NVN function that ran out of memory reads its arguments from them after this (record_command writes in a second pass). The driver moves its
+// arguments out of the way before it calls (sdk 0x47ba50); here the registers are put back as they were.
 void call_memory_callback(Context& c, NvnCommandBuffer& cmd, u32 event, u64 minimum) {
     if (!cmd.callback || !(event == 0 ? cmd.command_callback_enabled : cmd.control_callback_enabled))
         nvn_unsupported(c, "nvnCommandBuffer", event == 0 ? "out of command memory and no callback to add more" : "out of control memory and no callback to add more");
+    u64 x[std::size(c.x)];
+    V128 v[std::size(c.v)];
+    std::memcpy(x, c.x, sizeof x);
+    std::memcpy(v, c.v, sizeof v);
     guest_call(c, cmd.callback, {cmd.storage, event, minimum, cmd.callback_data});
+    std::memcpy(c.x, x, sizeof x);
+    std::memcpy(c.v, v, sizeof v);
 }
 
 // Makes room for `words` more 32-bit words in the command memory, calling the game's callback when the chunk is full.
@@ -228,8 +236,10 @@ static void write_control_record(NvnCommandBuffer& cmd) {
 }
 
 // void nvnCommandBufferAddCommandMemory(NVNcommandBuffer*, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
-// The new chunk follows the current one. Commands written to the current chunk since its last boundary are noted in control memory and the
-// chunk ends with a jump to the new one (the driver does the same, sdk 0x444190: with nothing written it just replaces the chunk).
+// The new chunk follows the current one. Commands written to the current chunk since its last boundary are noted in control memory (the driver
+// does the same, sdk 0x444190: with nothing written it adds no note). In a recording the chunk always ends with a jump to the new one, also when
+// nothing was written since the boundary: the handle names the place the recording began at, and a jump before it may lead here (the driver's handle
+// names its list of notes instead, so an empty start needs nothing there). The bytes kept at the chunk's end always hold the jump.
 NVN_FN(CommandBufferAddCommandMemory) {
     NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
     const NvnPool* pool = nvn_object_at<NvnPool>(arg(c, 1));
@@ -237,16 +247,15 @@ NVN_FN(CommandBufferAddCommandMemory) {
     if (!pool->cpu_visible || pool->virtual_pool || offset + size > pool->size || size < 2 * kJumpReserveBytes || ((pool->memory + offset) & 3) != 0)
         nvn_unsupported(c, __func__, "command memory must be a 4-byte aligned range of a CPU-visible pool, at least 32 bytes");
     u32* begin = reinterpret_cast<u32*>(pool->memory + offset);
-    if (cmd.cursor && cmd.cursor != cmd.registered) {
-        ensure_control_space(c, cmd, __func__);
-        if (cmd.recording) {  // mid-recording: the chunk ends with a jump to the new one
-            cmd.cursor[0] = command_header(3, kOpJump);
-            *reinterpret_cast<u64*>(cmd.cursor + 1) = reinterpret_cast<u64>(begin);
-            cmd.cursor += 3;
-            cmd.chunk_changed = true;
-        }
-        write_control_record(cmd);
+    const bool written = cmd.cursor && cmd.cursor != cmd.registered;
+    if (written) ensure_control_space(c, cmd, __func__);
+    if (cmd.recording) {
+        cmd.cursor[0] = command_header(3, kOpJump);
+        *reinterpret_cast<u64*>(cmd.cursor + 1) = reinterpret_cast<u64>(begin);
+        cmd.cursor += 3;
+        cmd.chunk_changed = true;
     }
+    if (written) write_control_record(cmd);
     cmd.chunk_begin = cmd.cursor = cmd.registered = begin;
     cmd.hard_end = reinterpret_cast<u32*>(reinterpret_cast<u8*>(begin) + size);
     cmd.soft_end = reinterpret_cast<u32*>(reinterpret_cast<u8*>(cmd.hard_end) - kJumpReserveBytes);
@@ -258,8 +267,7 @@ NVN_FN(CommandBufferAddControlMemory) {
     u8* memory = arg_ptr<u8>(c, 1);
     const u64 size = arg(c, 2);
     if (size < 2 * kControlRecordBytes) nvn_unsupported(c, __func__, "control memory needs at least 32 bytes");
-    if (!cmd.control_begin) cmd.control_begin = memory;
-    cmd.control_cursor = memory;
+    cmd.control_begin = cmd.control_cursor = memory;  // Used, Free and Size are of the block given last (sdk 0x4443ec, 0x444460 to 0x444498)
     cmd.control_end = memory + size;
 }
 

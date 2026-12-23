@@ -8,12 +8,12 @@
 //  1. The reporting code reads guest memory only through checked reads (host_readable), and copies the text of a stop with a bound (stop.cpp).
 //  2. On Windows, a fault inside the report ends the process through report_fail_exit. On Linux a fatal signal sends a fixed record to an already running
 //     reporter thread. The interrupted thread enforces the deadline even if the reporter needs a lock that thread holds.
-//  3. A watchdog thread, started when a report begins, ends the process through report_fail_exit when the report has not finished after the limit (a lock that is never released,
-//     a driver that never returns), naming the phase the report was in.
+//  3. A watchdog thread, parked since report_watchdog_configure and woken when a report begins, ends the process through report_fail_exit when the report has not finished after
+//     the limit (a lock that is never released, a driver that never returns), naming the phase the report was in.
 //
 // report_fail_exit takes no lock and allocates nothing (static buffers, the file and standard-error handles directly): it must work when the heap or the C library's locks are held by a
-// thread that will never release them. The file it writes is the run report's own path, so a harness that reads data/local/reports/run.json finds the reason, the phase and
-// "degraded": true instead of an old report.
+// thread that will never release them (on Windows it also skips the loader's lock and the DLLs' own exit code). The file it writes is the run report's own path, so a harness that
+// reads data/local/reports/run.json finds the reason, the phase and "degraded": true instead of an old report.
 
 #include <functional>
 #include <string_view>
@@ -23,9 +23,10 @@
 namespace ttyd {
 
 // Where the minimal report goes ("" or null: standard error only) and how long a report may take (0: the default of 45 s). `unattended` (a headless run): a process that dies of a fault
-// ends at once, without the operating system's "stopped working" window that no one is there to close.
-void report_watchdog_configure(const char* path, unsigned limit_ms, bool unattended = false);
-// Starts the watchdog thread (once; a later call changes nothing). `reason` is the stop's or the run's end reason and `detail` its text, both copied.
+// ends at once, without the operating system's "stopped working" window that no one is there to close. `command` (a string literal) is the report's "command". On Windows the file is
+// opened here, without changing what it holds, and stays open: the failure path may not be able to open anything.
+void report_watchdog_configure(const char* path, unsigned limit_ms, bool unattended = false, const char* command = "run");
+// Starts the watchdog's time (once; a later call changes nothing). `reason` is the stop's or the run's end reason and `detail` its text, both copied.
 void report_watchdog_start(const char* reason, const char* detail);
 // The step the report is in (a string literal: the minimal report names it).
 void report_watchdog_phase(const char* phase);

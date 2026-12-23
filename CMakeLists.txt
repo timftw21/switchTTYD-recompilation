@@ -333,7 +333,9 @@ if(WIN32)
     target_include_directories(ttyd-setup PRIVATE src resources)
     target_include_directories(ttyd-setup SYSTEM PRIVATE third_party/vulkan/include)
     target_compile_definitions(ttyd-setup PRIVATE UNICODE _UNICODE)
-    target_link_options(ttyd-setup PRIVATE /MANIFESTUAC:NO)  # resources/setup.manifest holds its asInvoker level
+    # resources/setup.manifest holds its asInvoker level. DEPENDENTLOADFLAG 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): its DLLs come from System32 alone, never from the
+    # folder it was downloaded to, where another program could have left a file of the same name for the elevated helper to load.
+    target_link_options(ttyd-setup PRIVATE /MANIFESTUAC:NO /DEPENDENTLOADFLAG:0x800)
     target_link_libraries(ttyd-setup PRIVATE winhttp bcrypt crypt32 wintrust comctl32 shell32 ole32 windowscodecs gdiplus dwmapi)
     set_property(SOURCE resources/setup.rc APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/ttyd.ico")
 endif()

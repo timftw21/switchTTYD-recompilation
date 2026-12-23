@@ -16,9 +16,11 @@
 #include "cpu/dispatch.h"
 #include "cpu/service_entries.h"
 #include "graphics/capture.h"
+#include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_selftest.h"
+#include "graphics/vk_queue.h"
 #include "graphics/vk_resources.h"
 #include "system/bindings.h"
 #include "system/platform_state.h"
@@ -52,7 +54,8 @@ u64 g_callback_pool = 0;
 int g_callback_calls = 0;
 
 // What nn::gfx's out-of-memory callback does: void (*)(NVNcommandBuffer*, event, size_t minimum, void* data). It adds memory of the kind
-// asked for: the next 256 bytes of a pool for commands (event 0) or fresh control memory (event 1).
+// asked for: the next 256 bytes of a pool for commands (event 0) or fresh control memory (event 1). It leaves other values in the registers a
+// call does not keep, as compiled code may: the command that ran out of memory must still be recorded with its own arguments.
 void memory_callback(Context& c) {
     const u64 cmd = c.x[0], event = c.x[1];
     static u64 offset = 128;
@@ -64,6 +67,33 @@ void memory_callback(Context& c) {
         static u8 extra[512];
         call(c, "CommandBufferAddControlMemory", {cmd, reinterpret_cast<u64>(extra), sizeof extra});
     }
+    for (u32 i = 0; i <= 17; ++i) c.x[i] = 0xDEAD0000 + i;
+    for (u32 i = 0; i < 32; ++i)
+        if (i < 8 || i >= 16) c.v[i] = V128{0xDEAD0100 + i, 0xDEAD0200 + i};
+}
+
+// The commands of a recording, as `name argument argument ...` with the arguments as words in hex, read from the handle the way a submit does. A recording
+// that holds anything else ends the list with a line that says so, where a submit would stop the run.
+std::vector<std::string> recorded_commands(u64 handle) {
+    std::vector<std::string> commands;
+    const u32* at = reinterpret_cast<const u32*>(handle & 0x0000'FFFF'FFFF'FFFEull);
+    while (commands.size() < 1000) {
+        const u32 opcode = command_opcode(*at), words = command_words(*at);
+        if (opcode == kOpEnd) return commands;
+        if (opcode == kOpJump) {
+            at = reinterpret_cast<const u32*>(*reinterpret_cast<const u64*>(at + 1));
+            continue;
+        }
+        if (opcode >= nvn_command_count() || words == 0 || words > 64) {
+            commands.push_back(std::format("not a command (0x{:08x})", *at));
+            return commands;
+        }
+        std::string text = nvn_command_name(opcode);
+        for (u32 i = 1; i < words; ++i) text += std::format(" {:x}", at[i]);
+        commands.push_back(std::move(text));
+        at += words;
+    }
+    return commands;
 }
 
 u64 roundup(u64 v, u64 a) { return (v + a - 1) / a * a; }
@@ -124,9 +154,11 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         c.x[0] = name_text;
         if (loader) loader->fn(c);
         check("proc table: nvnBootstrapLoader(\"nvnDeviceGetProcAddress\") returns that entry", loader && c.x[0] == service_entry_address(static_cast<u32>(nvn_find("DeviceGetProcAddress"))));
+        // The 61 names without an implementation (the run report lists them) stop the run when called; the game asks for none of them. A name that loses its
+        // registration shows here.
         const NvnTableStats stats = nvn_table_stats();
-        check("proc table: every name is served by native code or by the driver's own pure function, or stops when called",
-              stats.native + stats.driver_original <= kNvnFunctionCount, std::format("{} native, {} driver original", stats.native, stats.driver_original));
+        check("proc table: at most 61 of the names have neither native code nor the driver's own pure function",
+              stats.native + stats.driver_original + 61 >= kNvnFunctionCount, std::format("{} native, {} driver original", stats.native, stats.driver_original));
     }
 
     // ---- state objects and builders (the driver's own functions) ---------------------------------------------------------------------
@@ -150,6 +182,7 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
     };
     check("device: the API version is 55.15 (the driver's answers)", info(0) == 55 && info(1) == 15, std::format("{}.{}", info(0), info(1)));
     check("device: a number above the table (99) answers 0", info(99) == 0 && info(1000) == 0);
+    check("device: the scratch memory scale factors are a console's (cases 23, 24 and 55: 2, 256 and 128)", info(23) == 2 && info(24) == 256 && info(55) == 128, std::format("{} {} {}", info(23), info(24), info(55)));
     check("device: the static limits are the driver's own table (case 2 is 14, case 4 is 256, case 15 is 32, case 36 is 1 MiB)", info(2) == 14 && info(4) == 256 && info(15) == 32 && info(36) == 1048576, std::format("{} {} {} {}", info(2), info(4), info(15), info(36)));
     check("device: the handle encodings are the driver's (texture 5 sampler 3 = 0x1'0030'0005)", call(c, "DeviceGetTextureHandle", {device, 5, 3}) == 0x1'0030'0005ull);
     call(c, "DeviceSetDepthMode", {device, 1});
@@ -217,7 +250,10 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 rule_agrees = false;
                 disagreement += std::format(" {}x{}: driver {} rule {};", t.w, t.h, size, expected);
             }
-            if (alignment != 512 && alignment != 0x10000 && alignment != 0x1000) disagreement += std::format(" {}x{} alignment {};", t.w, t.h, alignment);
+            if (alignment != 512 && alignment != 0x10000 && alignment != 0x1000) {
+                rule_agrees = false;
+                disagreement += std::format(" {}x{} alignment {};", t.w, t.h, alignment);
+            }
         }
         check("texture: RGBA8 2D sizes from the driver's layout code equal the block-linear rule (GOB 64 x 8, block height up to 16 GOBs)", rule_agrees, disagreement);
         {
@@ -477,7 +513,13 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 check("texture: a strided read of a window returns its texels and leaves the padding between rows alone", ok && padding);
             }
             // Cache maintenance for texels is nothing here (platform-bindings.tsv).
-            check("texture: nvnTextureFlushTexels and InvalidateTexels do nothing", (call(c, "TextureFlushTexels", {rgba_128, 0, 0}), call(c, "TextureInvalidateTexels", {rgba_128, 0, 0}), true));
+            {
+                const u8* storage_bytes = reinterpret_cast<const u8*>(texture_pool_memory + 0x20000);
+                const std::vector<u8> before(storage_bytes, storage_bytes + call(c, "TextureGetStorageSize", {rgba_128}));
+                call(c, "TextureFlushTexels", {rgba_128, 0, 0});
+                call(c, "TextureInvalidateTexels", {rgba_128, 0, 0});
+                check("texture: nvnTextureFlushTexels and InvalidateTexels leave the texture's bytes alone", !before.empty() && std::memcmp(before.data(), storage_bytes, before.size()) == 0);
+            }
         }
         const u64 sampler_builder = storage(64), sampler = storage(128);
         call(c, "SamplerBuilderSetDefaults", {sampler_builder});
@@ -507,7 +549,7 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         call(c, "QueueBuilderSetDefaults", {queue_builder});
         call(c, "QueueBuilderSetDevice", {queue_builder, device});
         check("queue: QueueInitialize succeeds", call(c, "QueueInitialize", {queue, queue_builder}) == 1);
-        check("queue: a new sync is not signalled (SyncWait times out)", call(c, "SyncInitialize", {sync, device}) == 1 && call(c, "SyncWait", {sync, 0}) == 2);
+        check("queue: SyncWait on a sync nothing has fenced fails at once (3, the driver's answer)", call(c, "SyncInitialize", {sync, device}) == 1 && call(c, "SyncWait", {sync, 0}) == 3);
         FrameStats& stats = capture_stats();
         const u64 draws_before = stats.draws;
         const u64 handles = storage(64);
@@ -520,12 +562,13 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         check("queue: a fence signals its sync when the queue's work has completed", fence_wait == 0 || fence_wait == 1, std::format("SyncWait answered {}", fence_wait));
 
         // nvnSyncWait waits for the signal (the driver's codes, sdk 0x45dcc0): 2 when its time runs out, 1 when a signal comes during the wait,
-        // 0 when the sync is signalled at the call. A timeout of ~0 has no limit.
+        // 0 when the sync is signalled at the call. A timeout of ~0 has no limit. Both syncs are reset as a fence's call does, so they are fenced and not signalled.
         {
             using Clock = std::chrono::steady_clock;
             const u64 waiting = storage(128), unlimited = storage(128);
             call(c, "SyncInitialize", {waiting, device});
             call(c, "SyncInitialize", {unlimited, device});
+            for (const u64 s : {waiting, unlimited}) vk_sync_reset(*nvn_object_at<NvnSync>(s), 1);
             auto started = Clock::now();
             const u64 timed_out = call(c, "SyncWait", {waiting, 20'000'000});
             auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
@@ -567,10 +610,47 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         call(c, "CommandBufferBeginRecording", {cmd2});
         const u64 reports = pools + 0x1E0000;
         for (int i = 0; i < 40; ++i) call(c, "CommandBufferDrawArrays", {cmd2, 4, 0, 3});
+        const int draw_callbacks = g_callback_calls;
+        for (int i = 0; i < 40; ++i) call(c, "CommandBufferSetDepthRange", {cmd2}, {0.0f, 1.0f});  // (the range every queue starts with) floats, which arrive in v0 and v1
         call(c, "CommandBufferReportValue", {cmd2, 0xBEEF, gpu_a + 0x3000});
         const u64 handle2 = call(c, "CommandBufferEndRecording", {cmd2});
         (void)reports;
-        check("commands: the out-of-memory callback was called and added memory to go on", g_callback_calls >= 1, std::format("{} calls", g_callback_calls));
+        check("commands: the out-of-memory callback was called and added memory to go on", draw_callbacks >= 1 && g_callback_calls > draw_callbacks, std::format("{} calls", g_callback_calls));
+        {
+            std::vector<std::string> expected(40, "DrawArrays 4 0 3");
+            expected.insert(expected.end(), 40, "SetDepthRange 0 3f800000");
+            const u64 report_address = gpu_a + 0x3000;
+            expected.push_back(std::format("ReportValue beef {:x} {:x}", static_cast<u32>(report_address), static_cast<u32>(report_address >> 32)));
+            const std::vector<std::string> recorded = recorded_commands(handle2);
+            size_t same = 0;
+            while (same < std::min(recorded.size(), expected.size()) && recorded[same] == expected[same]) ++same;
+            check("commands: every command keeps its arguments, also the ones that made the callback add memory", recorded == expected,
+                  std::format("{} commands, {} expected; the first {} agree{}", recorded.size(), expected.size(), same, same < recorded.size() ? "; then: " + recorded[same] : ""));
+        }
+        // A second recording that begins 4 words before a chunk's end (enough to begin) with a command of 5: the callback's chunk comes before anything is written.
+        {
+            const u64 cmd3 = storage(256), first_control = storage(256), control3 = storage(512);
+            call(c, "CommandBufferInitialize", {cmd3, device});
+            call(c, "CommandBufferSetMemoryCallback", {cmd3, runtime_entry_address(kCallbackEntry)});
+            call(c, "CommandBufferAddControlMemory", {cmd3, first_control, 256});
+            call(c, "CommandBufferAddControlMemory", {cmd3, control3, 512});
+            check("commands: control memory used, free and size are the last block's", call(c, "CommandBufferGetControlMemorySize", {cmd3}) == 512 && call(c, "CommandBufferGetControlMemoryUsed", {cmd3}) == 0 &&
+                  call(c, "CommandBufferGetControlMemoryFree", {cmd3}) == 512);
+            call(c, "CommandBufferAddCommandMemory", {cmd3, second_pool, 0x8000, (5 + 4) * 4 + 16});  // a draw and the end, 4 words, and the 16 bytes kept for the jump
+            call(c, "CommandBufferBeginRecording", {cmd3});
+            call(c, "CommandBufferDrawArrays", {cmd3, 4, 0, 3});
+            call(c, "CommandBufferEndRecording", {cmd3});
+            g_callback_calls = 0;
+            call(c, "CommandBufferBeginRecording", {cmd3});
+            const int at_begin = g_callback_calls;
+            call(c, "CommandBufferSetViewport", {cmd3, 0, 0, 1280, 720});
+            for (int i = 0; i < 3; ++i) call(c, "CommandBufferDrawArrays", {cmd3, 4, 0, 3});
+            const u64 handle3 = call(c, "CommandBufferEndRecording", {cmd3});
+            const std::vector<std::string> recorded = recorded_commands(handle3), expected = {"SetViewport 0 0 500 2d0", "DrawArrays 4 0 3", "DrawArrays 4 0 3", "DrawArrays 4 0 3"};
+            check("commands: a recording whose first command does not fit its chunk is found through its handle", at_begin == 0 && g_callback_calls >= 1 && recorded == expected,
+                  std::format("{} callbacks; {} commands{}", g_callback_calls, recorded.size(), recorded.empty() ? "" : "; the first: " + recorded[0]));
+            call(c, "CommandBufferFinalize", {cmd3});
+        }
         *reinterpret_cast<u64*>(handles) = handle2;
         const u64 draws_mid = stats.draws;
         call(c, "QueueSubmitCommands", {queue, 1, handles});

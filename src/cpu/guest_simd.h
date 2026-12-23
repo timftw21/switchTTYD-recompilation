@@ -734,9 +734,19 @@ template <class F> G_INLINE V128 vfrsqrts(Context& c, V128 a, V128 b) {
 template <class F, int N = Lanes<F>> G_INLINE V128 vfrecpe(Context& c, V128 a) { return flane1<F, N>(a, [&](F p) { return frecpe(c, p); }); }
 template <class F, int N = Lanes<F>> G_INLINE V128 vfrsqrte(Context& c, V128 a) { return flane1<F, N>(a, [&](F p) { return frsqrte(c, p); }); }
 template <int Mode, class F> G_INLINE V128 vfrint(Context& c, V128 a) { return flane1<F>(a, [&](F p) { return frint<Mode>(c, p); }); }
-template <class F> G_INLINE V128 vfcmeq(V128 a, V128 b) { return __builtin_bit_cast(V128, as<F>(a) == as<F>(b)); }
-template <class F> G_INLINE V128 vfcmge(V128 a, V128 b) { return __builtin_bit_cast(V128, as<F>(a) >= as<F>(b)); }
-template <class F> G_INLINE V128 vfcmgt(V128 a, V128 b) { return __builtin_bit_cast(V128, as<F>(a) > as<F>(b)); }
+// Strict, so that a NaN raises its exception in every lane, also in those whose result nothing reads (the optimizer would compare just the others).
+template <class F> G_INLINE V128 vfcmeq(V128 a, V128 b) {
+#pragma clang fp exceptions(strict)
+    return __builtin_bit_cast(V128, as<F>(a) == as<F>(b));
+}
+template <class F> G_INLINE V128 vfcmge(V128 a, V128 b) {
+#pragma clang fp exceptions(strict)
+    return __builtin_bit_cast(V128, as<F>(a) >= as<F>(b));
+}
+template <class F> G_INLINE V128 vfcmgt(V128 a, V128 b) {
+#pragma clang fp exceptions(strict)
+    return __builtin_bit_cast(V128, as<F>(a) > as<F>(b));
+}
 template <class F> G_INLINE V128 vfacge(V128 a, V128 b) { return vfcmge<F>(vfabs<F>(a), vfabs<F>(b)); }
 template <class F> G_INLINE V128 vfacgt(V128 a, V128 b) { return vfcmgt<F>(vfabs<F>(a), vfabs<F>(b)); }
 // Float to integer lanes (I is the same-width integer type) and back.

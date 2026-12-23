@@ -20,6 +20,12 @@
 #include <memory>
 #include <mutex>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "common/time_scale.h"
+#include "graphics/frame_rate.h"
 #include "system/bindings.h"
 #include "system/kernel.h"
 #include "system/native.h"
@@ -49,6 +55,9 @@ struct Oe {
     u32 cpu_boost_mode = 0;
     s32 performance_configuration[2] = {-1, -1};  // the last SetPerformanceConfiguration per performance mode
     u64 start_tick = 0;
+    u64 slept_at_start = 0, slept = 0;  // host_slept_ms at Initialize, and the last value taken
+    u64 active_ticks = 0;               // the last total active time, in guest ticks
+    GameStepTime step_time;             // the time task's view of it
     u64 messages_popped = 0;
 } g_oe;
 
@@ -56,6 +65,30 @@ std::atomic<int> g_mode_override{-1};  // run --operation-mode-at: the console's
 bool docked_now() { const int o = g_mode_override.load(); return o >= 0 ? o == static_cast<int>(kOperationConsole) : platform_config().docked; }
 u32 operation_mode() { return docked_now() ? kOperationConsole : kOperationHandheld; }
 u32 performance_mode() { return docked_now() ? kPerformanceBoost : kPerformanceNormal; }
+
+// The time the PC has slept or hibernated since it started, in ms: the tick count goes on through it, the unbiased interrupt time does not. Both move at the same timer interrupts, and the
+// tick count is read first, so a thread switch between the two can only make the answer too small. Linux's steady clock stops for a suspend by itself.
+u64 host_slept_ms() {
+#ifdef _WIN32
+    const u64 all = GetTickCount64();
+    ULONGLONG awake = 0;
+    if (!QueryUnbiasedInterruptTime(&awake)) return 0;
+    return all > awake / 10000 ? all - awake / 10000 : 0;
+#else
+    return 0;
+#endif
+}
+
+// The guest ticks the application has been active for: the guest's clock since Initialize, less the PC's sleep. It never goes back. (Under the oe lock.)
+u64 active_ticks_locked() {
+    const u64 now = guest_cntpct();  // before the sleep is read: a sleep in between then holds the time back for this call, instead of adding hours to it
+    const u64 slept = host_slept_ms();
+    if (slept > g_oe.slept + 100) g_oe.slept = slept;  // (less is the grain of the two clocks)
+    const u64 slept_ticks = (g_oe.slept - g_oe.slept_at_start) * time_scale_milli() * 96 / 5;  // ms of real time to 19.2 MHz ticks of the guest's clock (common/time_scale.h)
+    const u64 since = now - g_oe.start_tick;
+    g_oe.active_ticks = std::max(g_oe.active_ticks, since > slept_ticks ? since - slept_ticks : 0);
+    return g_oe.active_ticks;
+}
 
 // AM's queue: operation, performance and resume messages exist only while the application asked for them.
 void post_locked(OeMessage message) {
@@ -90,6 +123,30 @@ void oe_set_operation_mode(bool docked) {
     post_locked(OeMessage::OperationModeChanged);
 }
 
+// Whether the console could close the game now without cutting a save off. AM posts ExitRequest (4) and waits for the application to leave its exit-request section. The game enters the section once at
+// start-up (main 0x32791c); its handler (main 0x329a38 to 0x329a90) polls until its three save jobs are idle and then leaves. This makes the same test and posts no message, because the handler also
+// destroys the movie players before it leaves (main 0x8485e0 to 0x953bc8: it joins their threads and frees them) while the main thread goes on updating them (main 0x8487fc): closing the window during a
+// movie could end in a guest fault.
+//   main+0x2525008 -> the save manager (null until main 0x327bcc has built it); [+0x8] -> [+0x28] -> the job queue, with an idle byte per job at +0x260, +0x2a0 and +0x2e0
+// The game clears a job's byte before it queues the job (main 0x93c0bc, 0x93c120), and the SAVE_Task thread sets it after the job has run, its commit included (main 0x93d0e8): a job that is queued and
+// has not started counts as busy. The offsets are 1.0.1's; the recompiler takes no other main, and the mapped image is checked against the generated code by its hash.
+bool oe_exit_allowed() {
+    {
+        std::lock_guard lock(g_oe.lock);
+        if (g_oe.exit_section_depth <= 0) return true;
+    }
+    const GuestTables* tables = tables_installed();
+    if (!tables || tables->module_count == 0 || tables->modules[0].text_size != 0xac1a80) return true;  // not main 1.0.1
+    const auto pointer_at = [](u64 address) { return host_readable(address, 8) ? __atomic_load_n(reinterpret_cast<const u64*>(address), __ATOMIC_ACQUIRE) : 0; };
+    const u64 manager = pointer_at(tables->modules[0].base + 0x2525008);
+    const u64 owner = manager ? pointer_at(manager + 0x8) : 0;
+    const u64 queue = owner ? pointer_at(owner + 0x28) : 0;
+    if (!queue || !host_readable(queue + 0x260, 0x81)) return true;  // no save manager yet: nothing to save
+    for (const u64 idle : {0x260, 0x2a0, 0x2e0})
+        if (!__atomic_load_n(reinterpret_cast<const u8*>(queue + idle), __ATOMIC_ACQUIRE)) return false;
+    return true;
+}
+
 void oe_report(JsonWriter& json) {
     std::lock_guard lock(g_oe.lock);
     json.key("oe").begin_object().field("initialized", g_oe.initialized);
@@ -117,6 +174,7 @@ TTYD_NATIVE(_ZN2nn2oe10InitializeEv) {
     if (g_oe.initialized) return;  // the game calls it again after the SDK did (main 0x327810)
     g_oe.initialized = true;
     g_oe.start_tick = guest_cntpct();
+    g_oe.slept_at_start = g_oe.slept = host_slept_ms();
     post_locked(OeMessage::FocusStateChanged);  // AM tells the application it is in focus
     while (pop_locked() != static_cast<u32>(OeMessage::FocusStateChanged)) {}  // InitializeApplet's loop
     g_oe.focus_state = kFocusInFocus;
@@ -176,10 +234,12 @@ TTYD_NATIVE(_ZN2nn2oe24SetExpectedVolumeBalanceEff) {
     g_oe.volume_sub = arg_f32(c, 1);
 }
 
-// The time the application has been active (AM's total minus the time it was suspended): nothing suspends it here.
+// The time the application has been active: AM's total less the time it was suspended (sdk 0x39c1f0), which is the PC's sleep here. The game's time task gets the same time counted in whole
+// steps while a higher display rate keeps the game's rhythm (frame_rate.h, GameStepTime): it makes its time step and the play time it saves of the difference between two calls.
 TTYD_NATIVE(_ZN2nn2oe25GetProgramTotalActiveTimeEv) {
     std::lock_guard lock(g_oe.lock);
-    const u64 ticks = guest_cntpct() - g_oe.start_tick;
+    u64 ticks = active_ticks_locked();
+    if (frame_rate_is_time_task(c)) ticks = g_oe.step_time.advance(ticks, frame_rate_step_ticks());
     set_result(c, ticks / 12 * 625 + ticks % 12 * 625 / 12);  // 19.2 MHz ticks to nanoseconds (nn::TimeSpan)
 }
 

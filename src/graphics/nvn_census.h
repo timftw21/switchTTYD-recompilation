@@ -10,6 +10,7 @@
 namespace ttyd {
 
 void nvn_census_begin(u64 first_present, u32 frames);  // the window starts (before the first of its presents, which is `first_present`); room for `frames` presents
+void nvn_census_game_present(u64 present);              // with the recording thread: the game's thread at its own present, whose calls are counted up to here (nvn_census_present runs later, on the other thread)
 void nvn_census_present(u64 present, u32 pass_index);  // a present of the window: the calls since the one before are its (pass_index: 0 for a game step's update pass, 1 and up render-only)
 void nvn_census_end();                                 // the window ended
 bool nvn_census_report(JsonWriter& json);              // member "call_census" for the last window (false, and nothing written, when there was none)

@@ -189,11 +189,13 @@ G_INLINE T ld_ordered(u64 a) {
     check_atomic_alignment<T>(a);
     return __atomic_load_n(reinterpret_cast<const volatile T*>(a), Order);
 }
+// Arm keeps a store-release and a later load-acquire in order (how C++ compiles seq_cst atomics). x86 lets a
+// load overtake an ordinary store, and the lock's barrier comes before the store, so the store itself is a barrier.
 template <class T>
 G_INLINE void st_rel(u64 a, T v) {
     check_atomic_alignment<T>(a);
     ReservationGuard guard(a);
-    __atomic_store_n(reinterpret_cast<T*>(a), v, __ATOMIC_RELEASE);
+    __atomic_store_n(reinterpret_cast<T*>(a), v, __ATOMIC_SEQ_CST);
     ++guard.slot.generation;
 }
 

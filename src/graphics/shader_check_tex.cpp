@@ -6,8 +6,8 @@
 // invocations a workgroup, four workgroups) run one texture instruction each over random coordinates, and a C++ evaluator, written apart from the emitter, says which texel
 // each invocation must have read and into which registers it goes. What is compared exactly: TLD and TLDS (every texel by coordinate, level, array layer and offset), TEXS
 // and TEX at texel centres with the nearest sampler and with the linear one (the linear filter at a texel centre is the texel), TLD4S gather, TXQ sizes, and SUST (the image is
-// read back and every texel compared). What the tool does not state: the filtered values between texel centres (the device's own), depth-compare sampling, cube maps, and
-// implicit-level samples (a compute stage has no derivatives: the translator samples level 0, which is what these check).
+// read back and every texel compared). What the tool does not state: the filtered values between texel centres (the device's own), depth-compare sampling, cube maps, TMML,
+// and implicit-level samples (a compute stage has no derivatives: the translator samples level 0, which is what these check).
 //
 // Game shader words are never used here.
 
@@ -505,7 +505,8 @@ Program make_tld4s(Rng& r) {
     return p;
 }
 
-// TLD4 with per-texel offsets (PTP) and without: the gather of the four texels around a corner, each texel j shifted by offset j (four signed bytes x0 y0 x1 y1 | x2 y2 x3 y3).
+// TLD4 without offsets gathers the four texels around a corner. With per-texel offsets (PTP: four pairs of signed bytes x0 y0 x1 y1 | x2 y2 x3 y3) result j is always the footprint's
+// first texel (i, j) moved by offset j, never corner j: "the single texel T_i0_j0 is selected" for each offset (ARB_gpu_shader5; Vulkan says the same of ConstOffsets).
 Program make_tld4(Rng& r) {
     Program p;
     const u32 component = r.below(4), sampler = r.below(2), mask = 1 + r.below(15);
@@ -537,8 +538,9 @@ Program make_tld4(Rng& r) {
     };
     p.expect = [=](const Lane& in, Lane& out) {
         const s32 i = static_cast<s32>(as_f(in.r[4]) * 16.0f) - 1, j = static_cast<s32>(as_f(in.r[5]) * 16.0f) - 1;
-        // texel k of the footprint: (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j), plus its offset, clamped to the edge of the 16 by 16 image
-        const s32 fx[4] = {i, i + 1, i + 1, i}, fy[4] = {j + 1, j + 1, j, j};
+        // plain: texel k of the footprint, (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j); PTP: texel (i, j) plus offset k. Clamped to the edge of the 16 by 16 image
+        const s32 right = ptp ? 0 : 1, below = right;
+        const s32 fx[4] = {i, i + right, i + right, i}, fy[4] = {j + below, j + below, j, j};
         float v[4];
         for (u32 k = 0; k < 4; ++k) {
             const s32 x = std::min(std::max(fx[k] + ox[k], 0), 15), y = std::min(std::max(fy[k] + oy[k], 0), 15);
@@ -721,7 +723,7 @@ Program make_scaled_txq_image(Rng& r) {
     return p;
 }
 
-// TLD4 with per-texel offsets (the PTP form) on a scaled texture: each texel j of the gather is shifted by the game's offset times N.
+// TLD4 with per-texel offsets (the PTP form) on a scaled texture: result j is the footprint's first texel shifted by the game's offset j times N.
 Program make_scaled_tld4(Rng& r) {
     Program p;
     const ScaledRun s = pick_scaled_run(r);
@@ -751,10 +753,9 @@ Program make_scaled_tld4(Rng& r) {
         const s32 x0 = static_cast<s32>(std::floor(as_f(in.r[4]) * s.side - 0.5f));
         const s32 y0 = static_cast<s32>(std::floor(as_f(in.r[5]) * s.side - 0.5f));
         const s32 last = static_cast<s32>(s.side) - 1;
-        const s32 fx[4] = {x0, x0 + 1, x0 + 1, x0}, fy[4] = {y0 + 1, y0 + 1, y0, y0};
         float v[4];
         for (u32 k = 0; k < 4; ++k) {
-            const s32 x = std::min(std::max(fx[k] + s.edge(ox[k]), 0), last), y = std::min(std::max(fy[k] + s.edge(oy[k]), 0), last);
+            const s32 x = std::min(std::max(x0 + s.edge(ox[k]), 0), last), y = std::min(std::max(y0 + s.edge(oy[k]), 0), last);
             v[k] = scaled_texel(static_cast<u32>(x), static_cast<u32>(y), 0, component);
         }
         u32 at = rd;
@@ -1124,6 +1125,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     result.value("depth-compare sampling");
     result.value("cube maps and cube arrays");
     result.value("implicit-level and bias samples (a compute stage has no derivatives)");
+    result.value("TMML, the level-of-detail query (it needs derivatives too)");
     result.end_array();
     result.key("families_detail").begin_array();
     for (const auto& [name, t] : by_family) {

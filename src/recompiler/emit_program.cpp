@@ -82,6 +82,13 @@ std::vector<ExlaunchHook> compile_exlaunch(const ModPackage& mod, const emit::Pr
     ma.analyzed = true;
     ma.module = &module;
     ma.functions = std::move(plan.functions);
+    for (auto& [at, table] : plan.jump_tables) {
+        auto& site = ma.sites.emplace_back();
+        site.address = at;
+        site.cls = static_cast<u8>(BrClass::JumpTable);
+        site.table = static_cast<s32>(ma.jump_tables.size());
+        ma.jump_tables.push_back(std::move(table));
+    }
     emit::Program program(analysis, {});
     const auto& sdk = *linked.find("sdk");
     for (const auto& [at, symbol] : plan.bindings) {
@@ -96,6 +103,7 @@ std::vector<ExlaunchHook> compile_exlaunch(const ModPackage& mod, const emit::Pr
             if (target.kind != emit::Target::Kind::Function && target.kind != emit::Target::Kind::Binding)
                 fail("Cannot bind {} for exlaunch", symbol);
         }
+        variants.dispatch.push_back({module.base + at, target.name});  // for calls through a pointer
     }
     emit::Stats stats;
     std::string text;
@@ -108,7 +116,7 @@ std::vector<ExlaunchHook> compile_exlaunch(const ModPackage& mod, const emit::Pr
     }
     if (!stats.unsupported.empty()) fail("Unsupported exlaunch instruction: {}", stats.unsupported_examples.front());
     for (const auto& [reason, sites] : stats.stop_examples)
-        if (reason != "NoReturnReturned" && reason != "Svc") fail("{} in exlaunch at {}", reason, sites.front());
+        if (reason != "NoReturnReturned" && reason != "Svc" && reason != "JumpTableRange") fail("{} in exlaunch at {}", reason, sites.front());
     auto& source = variants.module;
     source = kHeader;
     for (const auto& name : externs) source += std::format("void {}(Context& c);\n", name);
@@ -151,6 +159,9 @@ Variants compile_mods(const ProgramAnalysis& base, const Hints& hints, const Gen
         if (!changed.empty()) modified = analyze_program(copy, hints, {});
         const auto& patched = changed.empty() ? base : modified;
         if (!patched.ok()) fail("Patched program failed analysis for {} ({} unresolved branches)", display(folder), patched.unresolved_total());
+        // Only the functions of the original game and their patched bodies are generated.
+        for (const Function& f : patched.modules[m].functions)
+            if (!base.modules[m].function_starting(f.start)) fail("A code patch in {} leads to main + 0x{:x}, where the original game has no function", display(folder), f.start);
         emit::Program program(patched, traps, options.native);
         std::map<u64, std::vector<ExlaunchHook>> hooks;
         if (!mod.executable.empty()) {
@@ -194,6 +205,10 @@ Variants compile_mods(const ProgramAnalysis& base, const Hints& hints, const Gen
             }
             if (body.text.empty()) body = emitter.run("_" + flag);
             if (!stats.unsupported.empty()) fail("Unsupported instruction in mod: {}", stats.unsupported_examples.front());
+            // Branches can only enter a translated function at its start. A detour that returns behind the patched instruction does not.
+            for (const char* reason : {"NotAnEntry", "FlowOffEnd"})
+                if (const auto it = stats.stop_examples.find(reason); it != stats.stop_examples.end())
+                    fail("The code patch in {} cannot be translated: the branch or call at {} does not lead to the start of a function", display(folder), it->second.front());
             variants.bodies[start].emplace_back(flag, std::move(body));
             variants.registrations += std::format("0x{:x}ull,", start);
         }

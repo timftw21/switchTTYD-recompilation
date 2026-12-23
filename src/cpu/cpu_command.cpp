@@ -1,12 +1,15 @@
 #include "cpu/cpu_command.h"
 #include "guest_config.h"
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdlib>
-#include <array>
 #include <cstring>
 #include <print>
+#include <thread>
 
 #include "common/aes.h"
 #include "common/memory.h"
@@ -973,10 +976,19 @@ void test_fft(Smoke& s) {
     }
 }
 
-// Reported when a stop ends the run: the stop report, what the smoke test finished and what the Unicorn checks were doing.
+fs::path g_report_path;  // reports/cpu.json
+
+// Reported when a stop ends the run: the stop report, what the smoke test finished and what the Unicorn checks were doing. The stop ends the process
+// before main can save the command's report, so this does.
 void on_stop(const std::string& report) {
-    std::println("{{\"command\": \"cpu\", \"ok\": false, \"stopped\": true, \"completed_before_stop\": \"{}\", \"during\": \"{}\", \"stop\": {}}}", g_partial, check_progress(), report);
+    const std::string text = std::format("{{\"command\": \"cpu\", \"ok\": false, \"stopped\": true, \"completed_before_stop\": \"{}\", \"during\": \"{}\", \"stop\": {}}}\n", g_partial, check_progress(), report);
+    std::print("{}", text);
     std::fflush(stdout);
+    try {
+        write_text(g_report_path, text);
+    } catch (const std::exception&) {
+        // The report on stdout is authoritative.
+    }
 }
 
 #ifdef TTYD_HAVE_GUEST_TESTS
@@ -1018,6 +1030,51 @@ EstimateCheck check_estimate_tables() {
     return check;
 }
 
+// STLR followed by LDAR of another address (guest.h st_rel, ld_ordered), which Unicorn cannot show: two threads that each store one word and then load the
+// other's must not both miss the other's store. A quarter of a second gives hundreds of thousands of rounds, and a store without a barrier fails a few percent.
+struct OrderCheck {
+    u64 rounds = 0, both_missed = 0;
+    bool ok() const { return rounds != 0 && both_missed == 0; }
+};
+
+OrderCheck check_store_load_order() {
+    alignas(64) static u32 words[2 * 64];  // two words in different reservation granules
+    static std::atomic<u64> turn{0};
+    static std::atomic<u32> done{0};
+    static u32 seen[2];
+    constexpr u64 kStop = ~u64{0};
+    const u64 at[2] = {reinterpret_cast<u64>(&words[0]), reinterpret_cast<u64>(&words[64])};
+    const auto play = [&](u32 me) {
+        st_rel<u32>(at[me], 1);
+        seen[me] = ld_ordered<u32, __ATOMIC_ACQUIRE>(at[1 - me]);
+        done.fetch_add(1);
+    };
+    std::thread other([&] {
+        for (u64 last = 0;;) {
+            u64 now;
+            while ((now = turn.load()) == last) _mm_pause();
+            if (now == kStop) return;
+            last = now;
+            play(1);
+        }
+    });
+    OrderCheck check;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (std::chrono::steady_clock::now() < end) {
+        for (int k = 0; k < 256; ++k) {
+            words[0] = words[64] = 0;
+            done.store(0);
+            turn.store(++check.rounds);
+            play(0);
+            while (done.load() != 2) _mm_pause();
+            check.both_missed += seen[0] == 0 && seen[1] == 0;
+        }
+    }
+    turn.store(kStop);
+    other.join();
+    return check;
+}
+
 // cpu --smoke: calls translated C-library exports and compares them with the host's C library. Returns true without mismatches.
 bool run_smoke(const GuestTables& tables, JsonWriter& result) {
     Smoke smoke_run(tables);
@@ -1050,12 +1107,13 @@ bool run_smoke(const GuestTables& tables, JsonWriter& result) {
     test_memcmp(smoke_run, "nnmem_nlib_memcmp_simd");
 
     u64 total_cases = 0, total_mismatches = 0;
-    bool required_found = true;
+    bool required_found = !smoke_run.results.empty();  // every routine above is an export of the supported sdk: one that is missing was not checked
     result.key("smoke").begin_object();
     result.key("functions").begin_array();
     for (const FnResult& r : smoke_run.results) {
         total_cases += r.cases;
         total_mismatches += r.mismatches;
+        required_found &= r.found && r.cases != 0;
         result.begin_object().field("name", r.name).field("found", r.found);
         if (r.found) result.field("address", std::format("0x{:016x}", r.address));
         result.field("cases", r.cases).field("mismatches", r.mismatches);
@@ -1067,17 +1125,14 @@ bool run_smoke(const GuestTables& tables, JsonWriter& result) {
         result.end_object();
     }
     result.end_array();
-    for (const char* required : {"strlen", "strnlen", "strcmp", "strncmp", "strchr", "strrchr", "memchr", "memcmp", "memcpy", "memmove", "memset"}) {
-        bool found = false;
-        for (const FnResult& r : smoke_run.results) found |= r.name == required && r.found && r.cases > 0;
-        required_found &= found;
-    }
     result.field("total_cases", total_cases).field("total_mismatches", total_mismatches).field("required_functions_tested", required_found);
     const EstimateCheck estimates = check_estimate_tables();
     result.key("estimate_tables").begin_object().field("recip_inputs", estimates.recip_inputs).field("recip_mismatches", estimates.recip_mismatches).field("rsqrt_inputs", estimates.rsqrt_inputs);
     result.field("rsqrt_mismatches", estimates.rsqrt_mismatches).field("results_out_of_range", estimates.out_of_range).field("ok", estimates.ok()).end_object();
+    const OrderCheck order = check_store_load_order();
+    result.key("store_release_load_acquire_order").begin_object().field("rounds", order.rounds).field("both_missed", order.both_missed).field("ok", order.ok()).end_object();
     result.end_object();
-    return total_mismatches == 0 && required_found && estimates.ok();
+    return total_mismatches == 0 && required_found && estimates.ok() && order.ok();
 }
 
 constexpr u64 kMemoryBudget = u64{2} << 30;  // private bytes a heavy command may use
@@ -1095,10 +1150,14 @@ int command_cpu(const InstallPaths& paths, const CpuOptions& options, JsonWriter
     if (unicorn) oracle.emplace(uc::library_path(paths.local));
     const GuestTables& tables = guest_tables();
     tables_install(&tables);
+    // The report of an earlier run must not survive this one, however it ends.
+    g_report_path = paths.local / "reports" / "cpu.json";
+    std::error_code ignored;
+    fs::remove(g_report_path, ignored);
     stop_set_hook(on_stop);
-    const auto stop_path = display(paths.local / "reports" / "cpu-stop.json");
-    stop_set_report_file(stop_path);
-    report_watchdog_configure(stop_path.c_str(), 0, true);
+    stop_set_report_file(display(paths.local / "reports" / "cpu-stop.json"));
+    static const std::string report_path = display(g_report_path);
+    report_watchdog_configure(report_path.c_str(), 0, true, "cpu");
     std::println(stderr, "cpu: mapping the linked images into the guest arena");
     arena_reserve_or_restart();
     arena_map_images(tables, paths.local / "recompiler");

@@ -1,6 +1,7 @@
 #include "system/mods.h"
 
 #include <charconv>
+#include <format>
 #include <set>
 #include <sstream>
 #include "common/sha256.h"
@@ -265,5 +266,37 @@ void ModEntry::inspect(ModPackage* mount) {
         mount->cheats += mod.cheats;
     }
     ready = true;
+}
+
+std::vector<std::string> mount_mods(std::span<ModEntry> mods, ModPackage& mount, bool none) {
+    std::vector<std::string> failed;
+    for (ModEntry& mod : mods) {
+        const bool load = mod.enabled && !none;
+        try {
+            mod.inspect(load ? &mount : nullptr);
+        } catch (const std::exception& e) {
+            if (load) failed.push_back(std::format("{} was not loaded. {}", mod.folder, e.what()));
+            mod.description = e.what();
+        }
+        if (mod.enabled && none) mod.description = "Not loaded this time (--no-mods)  |  " + mod.description;
+    }
+    return failed;
+}
+
+void mods_selftest(const std::function<void(std::string_view, bool)>& check) {
+    std::error_code ec;
+    const fs::path root = fs::temp_directory_path() / "ttyd-mods-selftest";
+    fs::remove_all(root, ec);
+    write_text(root / "art" / "romfs" / "a.bin", "a");
+    const std::vector<ModEntry> saved = {{.folder = display(root / "art"), .enabled = true, .description = {}}, {.folder = display(root / "missing"), .enabled = true, .description = {}},
+                                         {.folder = display(root / "art"), .enabled = false, .description = {}}};
+    std::vector<ModEntry> loaded = saved, none = saved;
+    ModPackage mount, untouched;
+    const auto failed = mount_mods(loaded, mount, false), skipped = mount_mods(none, untouched, true);
+    check("mods: an enabled package is mounted, one whose folder is missing is reported with its reason, and what the player chose stays in both",
+          loaded == saved && mount.files.size() == 1 && failed.size() == 1 && failed[0].contains("missing was not loaded") && loaded[0].ready && !loaded[1].ready && !loaded[1].description.empty());
+    check("mods: --no-mods mounts nothing, reports nothing, says so on the page and leaves every mod as the player set it",
+          none == saved && untouched.files.empty() && skipped.empty() && none[0].description.contains("--no-mods") && !none[2].description.contains("--no-mods"));
+    fs::remove_all(root, ec);
 }
 }  // namespace ttyd

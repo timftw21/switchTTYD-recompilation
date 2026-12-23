@@ -202,8 +202,7 @@ u64 write_frame(u64 frame, bool presented, u64 window_storage, u32 texture_index
         put32(file, 1);
         put32(file, 0);
         put64(file, frame);
-        put64(file, 0);  // chunk count, patched below
-        g_capture.chunk_count = 0;
+        put64(file, 0);  // chunk count, patched below (the frame's STREAM chunks were counted as they arrived)
         nvn_pools_for_each([&](const NvnPool& pool) {
             u8 data[16];
             std::memcpy(data, &pool.memory, 8);
@@ -243,6 +242,7 @@ u64 write_frame(u64 frame, bool presented, u64 window_storage, u32 texture_index
     g_capture.cap_streams.clear();
     g_capture.referenced.clear();
     g_capture.submit_index = 0;
+    g_capture.chunk_count = 0;
     return frame;
 }
 

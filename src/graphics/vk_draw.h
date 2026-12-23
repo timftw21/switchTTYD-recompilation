@@ -19,7 +19,7 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
 // A Draw* command (DrawArrays, DrawElementsInstanced, ...).
 void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words);
 void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at);
-// SetRenderTargets: the viewport and the scissor start as the size of the targets.
+// SetRenderTargets: a queue that has set no viewport or scissor yet draws into the whole target; one that has keeps them.
 void vk_draw_render_targets_set(VkQueueData& q);
 // A command buffer of the queue's ring is opened again: what it held (descriptor sets, the driver banks' memory) is free.
 void vk_draw_slot_reset(VkQueueData& q, u32 slot);
@@ -54,6 +54,7 @@ void vk_anisotropic_filtering_report(JsonWriter& json);
 extern std::atomic<u64> g_vk_foreign_pushes;
 inline void vk_draw_foreign_push() { g_vk_foreign_pushes.fetch_add(1, std::memory_order_relaxed); }
 void vk_draw_report(JsonWriter& json);
+void vk_draw_selftest(const std::function<void(std::string_view, bool)>& check);  // the blend factors, and the viewport and scissor through a change of targets (no device)
 // For gpu-hang.txt (any thread, at a hang): every entry of the global texture and image arrays that is not null, one line each: the texture whose view it holds, and whether
 // that texture is still alive (when not, its image may be destroyed, and a bindless read of the id reaches freed memory).
 std::string vk_draw_slots_text();

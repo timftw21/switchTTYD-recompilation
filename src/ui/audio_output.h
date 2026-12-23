@@ -31,9 +31,9 @@ struct AudioOutputConfig {
     u32 target_periods = 3;    // the most periods that may wait in the ring when the device asks (more are discarded)
     u32 prebuffer_frames = 360;  // the device plays silence (not counted as an underrun) until the ring first holds this many: a period and a half, so one late quantum is not a gap
     u32 device_frames = 0;     // the device's own buffer, in frames; 0: one period
-    // The stream is always in the game's own format (16-bit, `channels` at `rate`: the six channels of a docked console's output, as the renderer mixes them), and SDL converts it to
-    // what the device takes (5.1 to stereo for a stereo device). `device_channels` (0: the device the stream opens with) makes the device a stereo or other layout of its own, which is
-    // how the self-test makes the disk driver a stereo device behind a six-channel stream.
+    // The stream is always in the game's own format (16-bit, `channels` at `rate`: the stereo mix the SDK makes for a console's stereo output, bind_audio.cpp), and SDL converts it to what the
+    // device takes: nothing to do for a stereo device, the front pair of a 5.1 one. `device_channels` (0: the device the stream opens with) makes the device a stereo or other layout of its own,
+    // which is how the self-test puts the disk driver behind a stream of another layout.
     u32 device_channels = 0;
     float volume = 1.0f;       // 0 to 1
     bool mute = false;

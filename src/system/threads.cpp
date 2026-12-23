@@ -2,11 +2,13 @@
 //
 // Horizon schedules strictly by priority on three cores; host threads run freely, so priority and core mask are only
 // recorded (and reported). The thread's own stack is guest memory the SDK allocated; the generated code keeps its call
-// frames on the host stack instead, so each host thread reserves a large stack. How large: a guest frame is at least 16 bytes
-// and the SDK's default stack is 1 MiB, so a thread can nest at most 64 Ki calls; a translated function's host frame is
-// the return address, the callee-saved registers and the spills of the registers it promoted (a few hundred bytes for the
-// large ones, more than a kilobyte for the very largest). 64 MiB covers 1 KiB per call at that depth, and Windows
-// commits it only as it is touched, so the reservation costs address space and no private memory.
+// frames on the host stack instead, so each host thread, and each fiber (bind_fiber.cpp), reserves a large stack
+// (kHostStackBytes, cpu/context.h). How large: a guest frame is at least 16 bytes and the SDK's default stack is 1 MiB, so a
+// thread can nest at most 64 Ki calls, and 64 MiB covers 1 KiB per call at that depth. Host frames average 200 bytes. The
+// compact shards keep every temporary on the stack (they build without optimization), so 2 % of the functions use more than
+// 1 KiB and the largest 52 KiB: 64 MiB still holds more than 1,200 nested calls of that one. The game gives its room-loading
+// fiber a 32 MiB guest stack, so a fiber needs the reservation as much as a thread. Windows commits it only as it is touched:
+// it costs address space and no private memory.
 
 #include <algorithm>
 #include <bit>
@@ -24,7 +26,6 @@ void cpu_thread_init(Context& c);  // cpu/runtime_fp.cpp: the host floating-poin
 
 namespace {
 
-constexpr u64 kHostStackBytes = u64{64} << 20;
 constexpr u32 kCoreMaskAll = 0x7;  // the NPDM allows cores 0 to 2
 constexpr s32 kLowestPriority = 59, kHighestPriority = 28;
 constexpr u32 kEntryReturned = 0;  // runtime entry 0: x30 of a thread's entry function

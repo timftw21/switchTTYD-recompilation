@@ -40,6 +40,8 @@ struct CaseProfile {
     u32 index_shift = 0;
     u32 alignment = 1;         // alignment the address needs (exclusive and ordered accesses)
     int fp_bits = 0;           // 16, 32 or 64 for floating-point forms: the lane width of the hard values
+    int narrow_from = 0, narrow_to = 0;  // FCVT, FCVTN and FCVTXN to a narrower format: the two lane widths, and the source register
+    int narrow_reg = -1;
     int msr_kind = 0;          // 1: MSR FPCR, 2: MSR FPSR (their sources must hold implemented bits only)
     int msr_reg = -1;
     u32 x_used = 0, v_used = 0;  // registers the instruction names, for the report (bit n = xn, vn)
@@ -56,6 +58,7 @@ void make_input(Rng& rng, const CaseProfile& profile, u64 window, u64 window_siz
 // Hard integer and floating-point values (also used to fill function arguments).
 u64 random_integer(Rng& rng);
 u64 random_float(Rng& rng, int bits);  // zero, denormal, infinity, NaN with payloads, extremes, integer limits, halfway values
+u64 random_narrowing(Rng& rng, int from, int to);  // a `from`-bit value at or next to a rounding, underflow or overflow boundary of the `to`-bit format
 u32 random_fpcr(Rng& rng);
 V128 random_vector(Rng& rng, int fp_bits);
 

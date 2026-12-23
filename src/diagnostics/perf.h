@@ -118,6 +118,9 @@ void perf_note_present_interval(u32 interval, double display_hz = 60.0, bool enh
 double perf_cadence_ms(u32 present_interval, double median_interval_ms, u32 time_scale_milli, double display_hz = 60.0);
 bool perf_below_cadence(double median_interval_ms, double cadence_ms);
 void perf_selftest(const std::function<void(std::string_view, bool)>& check);
+// With the recording thread: the game's thread at each of its presents, before it queues the present. What the game's threads have done so far is kept for perf_present, which runs on the recording
+// thread once the game is already in its next pass. One relaxed load when no capture runs.
+void perf_game_present(u64 frame);
 // Called by the graphics layer at every present (the presenting thread, under the submit lock): starts, records and ends the window.
 void perf_present(u64 frame);
 // For the window's toast: "" when idle, else "recording 3.1 s", "analysing", "saved <dir>" (the last for 8 s), "failed: <why>".

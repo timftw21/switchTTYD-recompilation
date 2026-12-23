@@ -518,7 +518,8 @@ void Display::run() {
                 reset_sources_ = false;
                 mail_cv_.notify_one();
                 // Leave the last swap-chain picture on screen instead of drawing the overlay over a blank frame.
-                mail_cv_.wait(lock, [&] { return stop_.load() || reset_sources_ || mail_.has_value(); });
+                // (stop() sets stop_ without this lock, which a crashed thread could hold, so its wake-up can fall just before the wait: look again now and then.)
+                while (!mail_cv_.wait_for(lock, std::chrono::milliseconds(50), [&] { return stop_.load() || reset_sources_ || mail_.has_value(); })) {}
                 continue;
             }
             fresh = std::move(mail_);

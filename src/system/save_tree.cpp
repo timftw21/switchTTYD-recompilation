@@ -6,7 +6,9 @@
 #include <mutex>
 #include <cstring>
 #include <format>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -25,6 +27,7 @@
 namespace ttyd {
 
 fs::path SaveTreePaths::marker() const { return fs::path(next) += ".complete"; }
+fs::path SaveTreePaths::scratch() const { return fs::path(next) += ".file"; }
 
 SaveTreePaths save_tree_paths(const fs::path& committed) {
     return {committed, fs::path(committed) += ".work", fs::path(committed) += ".next", fs::path(committed) += ".previous"};
@@ -33,6 +36,81 @@ SaveTreePaths save_tree_paths(const fs::path& committed) {
 fs::path save_tree_user_dir(const fs::path& data_user) { return data_user / "save"; }
 
 namespace {
+
+// What the marker beside `next` says of it: the folder is whole, and nothing of it is in `committed` yet; or its files are being put into `committed` one at a time.
+constexpr std::string_view kComplete = "complete\n", kInPlace = "in place\n";
+
+// Windows refuses to rename or delete a folder while another program has a file in it open, however that program shares it, or has the folder as its working folder. A virus scanner, an indexer or a
+// backup looks at a new file for a moment only, so a step that failed is tried again, with a growing pause, until `budget` has passed. Linux has no such refusals: one attempt.
+constexpr std::chrono::milliseconds kFolderWait{250}, kFileWait{2000};
+bool try_for(std::chrono::milliseconds budget, const auto& step) {
+#ifdef _WIN32
+    const auto end = std::chrono::steady_clock::now() + budget;
+    for (std::chrono::milliseconds pause{1};; pause = std::min(pause * 2, std::chrono::milliseconds{50})) {
+        if (step()) return true;
+        if (std::chrono::steady_clock::now() + pause >= end) return false;
+        std::this_thread::sleep_for(pause);
+    }
+#else
+    (void)budget;
+    return step();
+#endif
+}
+
+bool rename_within(std::chrono::milliseconds budget, const fs::path& from, const fs::path& to) {
+    return try_for(budget, [&] {
+        std::error_code ec;
+        fs::rename(from, to, ec);  // replaces an existing file
+        return !ec;
+    });
+}
+
+bool remove_within(std::chrono::milliseconds budget, const fs::path& path) {
+    return try_for(budget, [&] {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        return !ec;
+    });
+}
+
+// Leaves nothing at `path`, or an empty folder when another program keeps the folder itself (it is its working folder): a copy can be made into that. (remove_all on the folder would not empty it then.)
+bool clear_folder(const fs::path& path) {
+    std::error_code ec;
+    if (save_path_is_plain(path) && fs::is_directory(path, ec)) {
+        std::vector<fs::path> inside;
+        for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) inside.push_back(it->path());
+        for (const fs::path& entry : inside) {
+            if (ec) break;
+            fs::remove_all(entry, ec);
+        }
+        if (ec) return false;
+        fs::remove(path, ec);
+        return true;
+    }
+    fs::remove_all(path, ec);
+    return !ec;
+}
+
+// Renames a file over another one. A program that reads the old file and shares it for deletion does not stop this (the POSIX rename of Windows 10 1709): it goes on reading the old contents.
+bool replace_file(const fs::path& from, const fs::path& to) {
+#ifdef _WIN32
+    const HANDLE file = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    std::error_code failed;
+    const std::wstring name = fs::absolute(to, failed).native();
+    std::vector<u64> storage((sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t)) / sizeof(u64) + 1);
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+    std::memcpy(info->FileName, name.data(), info->FileNameLength);
+    const bool renamed = SetFileInformationByHandle(file, FileRenameInfoEx, info, static_cast<DWORD>(storage.size() * sizeof(u64))) != 0;
+    CloseHandle(file);
+    if (renamed) return true;  // (a file system without it, exFAT or FAT32, takes the ordinary rename)
+#endif
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    return !ec;
+}
 
 // The file's data on the disk before the call returns.
 bool flush_file(const fs::path& path) {
@@ -172,8 +250,8 @@ bool atomic_write_file(const fs::path& path, std::string_view contents) {
 
 bool save_tree_copy(const fs::path& from, const fs::path& to, bool flush) {
     std::error_code ec;
-    fs::remove_all(to, ec);
-    return !ec && copy_contents(from, to, flush);
+    if (linked(from, ec) || ec || !fs::is_directory(from, ec)) return false;  // no wait helps
+    return try_for(kFileWait, [&] { return clear_folder(to) && copy_contents(from, to, flush); });
 }
 
 bool save_path_is_plain(const fs::path& path) {
@@ -183,8 +261,14 @@ bool save_path_is_plain(const fs::path& path) {
 
 #ifdef _WIN32
 std::shared_ptr<void> hold_save_directory(const fs::path& path) {
-    HANDLE dir = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    // Windows applies a handle's sharing only when the handle asks for the folder's data (its listing): with the attributes alone the folder could still be renamed or deleted. Another program that
+    // has the folder open to rename or delete it makes this fail for as long as it does.
+    HANDLE dir = INVALID_HANDLE_VALUE;
+    try_for(kFileWait, [&] {
+        dir = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        return dir != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION;
+    });
     if (dir == INVALID_HANDLE_VALUE) return {};
     std::shared_ptr<void> held(dir, CloseHandle);
     BY_HANDLE_FILE_INFORMATION info{};
@@ -213,65 +297,147 @@ bool save_import_disjoint(const fs::path& from, const SaveTreePaths& p) {
     return true;
 }
 
-// Both normal commits and imports publish a flushed tree through the same
-// marker and renames. The active game keeps its own working copy throughout.
-static bool replace_save(const SaveTreePaths& p, const auto& prepare_next) {
+namespace {
+
+bool write_within(const fs::path& path, std::string_view contents) {
+    return try_for(kFileWait, [&] { return atomic_write_file(path, contents); });
+}
+
+// The marker's text: empty when there is none. False when it is there and cannot be read.
+bool read_marker(const SaveTreePaths& p, std::string& text) {
+    text.clear();
+    return try_for(kFileWait, [&] {
+        std::error_code ec;
+        const bool there = fs::exists(p.marker(), ec);
+        if (ec || !there) return !ec;
+        try {
+            const std::vector<u8> bytes = read_file(p.marker());
+            text.assign(bytes.begin(), bytes.end());
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    });
+}
+
+// Whether a commit that could not rename the folders is still putting the files of `next` into `committed`.
+bool in_place_pending(const SaveTreePaths& p) {
+    std::string text;
+    std::error_code ec;
+    return read_marker(p, text) && text == kInPlace && fs::is_directory(p.next, ec);
+}
+
+bool same_file(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    if (!fs::is_regular_file(b, ec)) return false;
+    try {
+        return read_file(a) == read_file(b);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// Makes the contents of `to` those of `from`, a file at a time: each is copied to `scratch`, flushed and renamed over the old one, so that a stop leaves every file whole. A file that is the same
+// already is left alone (another program may be reading it).
+bool replace_contents(const fs::path& from, const fs::path& to, const fs::path& scratch) {
+    std::error_code ec, ignored;
+    if (linked(to, ec) || ec || !ensure_directory(to)) return false;
+    std::set<fs::path> names;
+    for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& source = it->path();
+        const fs::path dest = to / source.filename();
+        names.insert(source.filename());
+        const bool folder = fs::is_directory(source, ignored);
+        if (fs::exists(dest, ignored) && fs::is_directory(dest, ignored) != folder && !remove_within(kFileWait, dest)) return false;
+        if (folder) {
+            if (!replace_contents(source, dest, scratch)) return false;
+        } else if (!same_file(source, dest) && !(remove_within(kFileWait, scratch) && copy_save_file(source, scratch, true) && try_for(kFileWait, [&] { return replace_file(scratch, dest); }))) {
+            return false;
+        }
+    }
+    if (ec) return false;
+    std::vector<fs::path> gone;  // what the game deleted
+    for (fs::directory_iterator it(to, ec), end; !ec && it != end; it.increment(ec))
+        if (!names.contains(it->path().filename())) gone.push_back(it->path());
+    if (ec) return false;
+    for (const fs::path& path : gone)
+        if (!remove_within(kFileWait, path)) return false;
+    return sync_directory(to);
+}
+
+// Puts the files of `next` into `committed`. Until all of them are there `next` and its marker stay, and a later try, also at the next start, goes on with them.
+bool publish_in_place(const SaveTreePaths& p) {
+    if (!replace_contents(p.next, p.committed, p.scratch())) return false;
+    if (remove_within(kFileWait, p.marker())) clear_folder(p.next);  // (with the marker left, the same files would only be compared again)
+    return true;
+}
+
+// Commits and imports publish a flushed tree through the same marker and renames. The active game keeps its own working copy throughout. A commit whose folder renames are refused goes on file by file
+// (`in_place`); an import does not, because an import that fails must leave the save as it was.
+bool replace_save(const SaveTreePaths& p, const auto& prepare_next, bool in_place) {
     std::error_code ec;
     const auto parent = p.committed.parent_path();
+    // An earlier commit that is not all in `committed` yet goes first. When it still cannot, this commit has its files too (the game's copy was made from them, save_tree_latest).
+    if (in_place_pending(p) && !publish_in_place(p) && !in_place) return false;
     const bool committed = fs::is_directory(p.committed, ec);
     if (ec && ec != std::errc::no_such_file_or_directory) return false;
     // A previous failed promotion must be recovered before starting another transaction.
     if (!committed && fs::exists(p.previous, ec)) return false;
+    if (!remove_within(kFileWait, p.marker()) || !prepare_next() || !write_within(p.marker(), kComplete)) return false;
+    bool published = false;
+    if (!committed) {
+        published = rename_within(kFileWait, p.next, p.committed);
+    } else if (const auto wait = in_place ? kFolderWait : kFileWait; remove_within(wait, p.previous) && rename_within(wait, p.committed, p.previous)) {
+        if (!sync_directory(parent)) return false;
+        published = rename_within(wait, p.next, p.committed);
+        if (!published && !rename_within(kFileWait, p.previous, p.committed)) return false;  // recovery finds `next` whole
+    }
+    if (!published && committed && in_place) published = write_within(p.marker(), kInPlace) && publish_in_place(p);
+    if (!published || !sync_directory(parent)) return false;
+    // The save is published. What is left over is removed here or, when something keeps it, by the next commit or start.
+    fs::remove_all(p.previous, ec);
     fs::remove(p.marker(), ec);
-    if (ec || !prepare_next() || !atomic_write_file(p.marker(), "complete\n")) return false;
-    fs::remove_all(p.previous, ec);
-    if (ec) return false;
-    if (committed) {
-        fs::rename(p.committed, p.previous, ec);
-        if (ec || !sync_directory(parent)) return false;
-    }
-    fs::rename(p.next, p.committed, ec);
-    if (ec) {
-        if (committed) fs::rename(p.previous, p.committed, ec);
-        return false;
-    }
-    if (!sync_directory(parent)) return false;
-    fs::remove_all(p.previous, ec);
-    if (!ec) fs::remove(p.marker(), ec);
-    return !ec && sync_directory(parent);
+    sync_directory(parent);
+    return true;
 }
+
+}  // namespace
+
+fs::path save_tree_latest(const SaveTreePaths& p) { return in_place_pending(p) ? p.next : p.committed; }
 
 bool save_tree_install(const SaveTreePaths& p, const fs::path& source) {
-    return replace_save(p, [&] { return save_tree_copy(source, p.next, true); });
+    return replace_save(p, [&] { return save_tree_copy(source, p.next, true); }, false);
 }
 
-bool save_tree_commit(const SaveTreePaths& p) { return save_tree_install(p, p.work); }
+bool save_tree_commit(const SaveTreePaths& p) {
+    return replace_save(p, [&] { return save_tree_copy(p.work, p.next, true); }, true);
+}
 
 bool save_tree_recover(const SaveTreePaths& p) {
     std::error_code ec;
-    for (const auto& path : {p.committed, p.work, p.next, p.previous, p.marker()})
+    for (const auto& path : {p.committed, p.work, p.next, p.previous, p.marker(), p.scratch()})
         if (!save_path_is_plain(path)) return false;
     const bool exists = fs::exists(p.committed, ec);
     if (ec || (exists && !fs::is_directory(p.committed, ec))) return false;
     if (exists && !sync_directory(p.committed.parent_path())) return false;
-    if (!exists) {
+    std::string marker;
+    if (!read_marker(p, marker)) return false;
+    if (exists) {
+        if (marker == kInPlace && fs::is_directory(p.next, ec) && !publish_in_place(p)) return false;
+    } else {
         const bool next = fs::exists(p.next, ec);
         if (ec) return false;
-        const bool complete = next && fs::exists(p.marker(), ec);
-        if (ec) return false;
+        const bool complete = next && !marker.empty();
         const bool previous = fs::exists(p.previous, ec);
         if (ec) return false;
         if (complete || previous) {
             const auto& candidate = complete ? p.next : p.previous;
             if (!fs::is_directory(candidate, ec)) return false;
-            fs::rename(candidate, p.committed, ec);
-            if (ec || !sync_directory(p.committed.parent_path())) return false;
+            if (!rename_within(kFileWait, candidate, p.committed) || !sync_directory(p.committed.parent_path())) return false;
         }
     }
-    for (const auto& obsolete : {p.marker(), p.next, p.previous, p.work}) {
-        fs::remove_all(obsolete, ec);
-        if (ec) return false;
-    }
+    for (const auto& obsolete : {p.marker(), p.scratch(), p.next, p.previous, p.work})
+        if (!try_for(kFileWait, [&] { return clear_folder(obsolete); })) return false;
     return true;
 }
 
@@ -310,7 +476,8 @@ void SwitchSave::install(const SaveTreePaths& p) const {
     // This backup outlives ordinary commits and crash recovery. Reserve a fresh
     // directory so two imports in one second can never overwrite each other.
     std::error_code ec;
-    if (!fs::is_empty(p.committed, ec)) {
+    const fs::path current = save_tree_latest(p);
+    if (!fs::is_empty(current, ec)) {
         const fs::path backups = p.committed.parent_path() / "save-backups";
         if (ec || !save_path_is_plain(backups) || !ensure_directory(backups)) fail("Cannot open the save backup folder.");
         const auto stamp = std::format("{:%Y%m%d-%H%M%S}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
@@ -319,19 +486,18 @@ void SwitchSave::install(const SaveTreePaths& p) const {
             if (ec) fail("Cannot create a save backup. Check folder permissions.");
             backup = backups / std::format("{}-{}", stamp, n);
         }
-        if (!copy_contents(p.committed, backup, true) || !sync_directory(backups)) {
+        if (!copy_contents(current, backup, true) || !sync_directory(backups)) {
             fs::remove_all(backup, ec);
             fail("Could not back up the current save. Check free space and folder permissions.");
         }
     }
-    const bool installed = replace_save(p, [&] {
-        fs::remove_all(p.next, ec);
-        if (ec || !ensure_directory(p.next)) return false;
+    const auto prepare = [&] {
+        if (!try_for(kFileWait, [&] { return clear_folder(p.next); }) || !ensure_directory(p.next)) return false;
         for (const auto& [name, bytes] : files_)
-            if (!atomic_write_file(p.next / name, {reinterpret_cast<const char*>(bytes.data()), bytes.size()})) return false;
+            if (!write_within(p.next / name, {reinterpret_cast<const char*>(bytes.data()), bytes.size()})) return false;
         return true;
-    });
-    if (!installed) fail("Could not finish importing the save. Check free space and folder permissions.");
+    };
+    if (!replace_save(p, prepare, false)) fail("Could not finish importing the save. Close programs that use the save folder and check free space and folder permissions.");
 }
 
 // ---- the self-test ----------------------------------------------------------------------------------------------------------------------------------------
@@ -424,6 +590,77 @@ void save_tree_selftest(const std::function<void(std::string_view, bool)>& check
         const bool second = save_tree_commit(p);
         check("save: commits go on working after one that failed", second && get(p.committed / "a.bin") == "again");
     }
+#ifdef _WIN32
+    {
+        // Another program looks at the save while the game commits. Windows then refuses to rename the folder, and the save must still arrive.
+        const auto opened = [](const fs::path& path, DWORD access, DWORD share) {
+            const HANDLE h = CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            return std::shared_ptr<void>(h == INVALID_HANDLE_VALUE ? nullptr : h, [](void* held) { if (held) CloseHandle(held); });
+        };
+        constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        int number = 0;
+        const auto game_saves = [&] {  // mount, write one file, delete another, commit
+            put(p.committed / "gone.bin", "deleted by this save");
+            const bool mounted = save_tree_copy(save_tree_latest(p), p.work, false);
+            put(p.work / "a.bin", std::format("save {}", ++number));
+            fs::remove(p.work / "gone.bin", ec);
+            return mounted && save_tree_commit(p);
+        };
+        const auto arrived = [&] {
+            return get(p.committed / "a.bin") == std::format("save {}", number) && get(p.committed / "b.bin") == "bee" && !fs::exists(p.committed / "gone.bin") && !fs::exists(p.marker()) && !fs::exists(p.scratch());
+        };
+        put(p.committed / "b.bin", "bee");
+        {
+            const auto reader = opened(p.committed / "b.bin", GENERIC_READ, kShareAll);
+            check("save: a commit arrives while another program reads a file the game did not change", reader && game_saves() && arrived());
+        }
+        {
+            const auto reader = opened(p.committed / "a.bin", GENERIC_READ, kShareAll);
+            check("save: a commit arrives while another program reads the file it replaces", reader && game_saves() && arrived());
+        }
+        {
+            const auto folder = opened(p.committed, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE);  // what a program holds of its working folder
+            check("save: a commit arrives while the save folder is another program's working folder", folder && game_saves() && arrived());
+        }
+        {
+            const auto watcher = opened(p.committed, FILE_LIST_DIRECTORY, kShareAll);
+            check("save: a commit arrives while a file window watches the save folder", watcher && game_saves() && arrived());
+        }
+        {
+            const auto work = opened(p.work, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE);
+            check("save: a mount and a commit work while the working copy is another program's working folder", work && game_saves() && arrived());
+        }
+        {
+            // a file that cannot be replaced at all: the commit fails, but the save is kept beside the old one, the next mount has it, and it is put in place at the next start
+            auto locked = opened(p.committed / "a.bin", GENERIC_READ, FILE_SHARE_READ);
+            const std::string old = get(p.committed / "a.bin");
+            const bool failed = locked && !game_saves();
+            const std::string wanted = std::format("save {}", number);
+            const bool kept = get(p.committed / "a.bin") == old && old != wanted && get(save_tree_latest(p) / "a.bin") == wanted;
+            locked.reset();
+            const bool finished = save_tree_recover(p) && arrived() && !fs::exists(p.next) && !fs::exists(p.previous) && !fs::exists(p.work);
+            check("save: a commit that a locked file refuses fails, loses nothing and is finished at the next start", failed && kept && finished);
+        }
+        {
+            // a stop in the middle of putting the files in place: one is new, one old, and a half-written one is on its way
+            game_saves();
+            put(p.next / "a.bin", "new a");
+            put(p.next / "b.bin", "new b");
+            put(p.marker(), kInPlace);
+            put(p.committed / "a.bin", "new a");
+            put(p.scratch(), "new");
+            const bool recovered = save_tree_recover(p);
+            check("save: a stop while the files are put in place goes on with the rest at the next start",
+                  recovered && get(p.committed / "a.bin") == "new a" && get(p.committed / "b.bin") == "new b" && !fs::exists(p.next) && !fs::exists(p.marker()) && !fs::exists(p.scratch()));
+        }
+        {
+            const auto held = hold_save_directory(p.committed);
+            fs::rename(p.committed, root / "moved", ec);
+            check("save: a folder that is held cannot be renamed", held && ec && fs::exists(p.committed));
+            fs::rename(root / "moved", p.committed, ec);
+        }
+    }
+#endif
     check("save: the player's save is data/user/save", save_tree_user_dir("data/user") == fs::path("data/user") / "save");
     fs::remove_all(root, ec);
 }

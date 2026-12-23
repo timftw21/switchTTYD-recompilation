@@ -389,7 +389,7 @@ void op_fcmp(Tx& t, const MxInst& i) {
 void op_rro(Tx& t, const MxInst& i) {
     // RRO.SINCOS (bit 39 clear): the angle in revolutions, a / 2pi; RRO.EX2 (set): the argument as it is. Negate 45, absolute value 49.
     if (!t.bits_ok(i, operand_mask(i.form) | bit(39) | bit(45) | bit(49))) return;
-    u32 v = fin(t, t.bits_to_f(t.src_b_u32()), mx_bits(i.word, 45, 1), mx_bits(i.word, 49, 1), false);
+    u32 v = fin(t, t.bits_to_f(operand_b(t, i, true)), mx_bits(i.word, 45, 1), mx_bits(i.word, 49, 1), false);
     if (!mx_bits(i.word, 39, 1)) v = t.fmul(v, t.cf(0.15915494309189535f));
     t.st_reg_f(i.rd(), v);
 }
@@ -574,24 +574,33 @@ void set_cc_logic(Tx& t, u32 value) { set_cc_result(t, value, t.c_false, t.c_fal
 
 void op_iadd(Tx& t, const MxInst& i) {
     // IADD Rd, Ra, B: extend (carry in) 43, cc 47, neg b 48, neg a 49, saturate 50. IADD32I: cc 52, extend 53, saturate 54, neg a 56.
+    // Both negations together are not a negation of both: they are .PO, a + b + 1 (Mesa NAK sm50.rs, Ryujinx's AvgMode, yuzu). With the extend a negation is the inversion alone,
+    // the one it needs comes in as the carry (NAK's OpIAdd2X, which its hw_tests.rs runs on the hardware). No public description says what .PO does with the extend, the
+    // saturation or the flags, nor what the saturation does with the extend: declined. The game has none of these combinations.
     const bool wide = i.op == MxOp::IADD32I;
     const unsigned x_bit = wide ? 53 : 43, cc_bit = wide ? 52 : 47, sat_bit = wide ? 54 : 50, neg_a_bit = wide ? 56 : 49, neg_b_bit = wide ? kNoBit : 48;
     if (!t.bits_ok(i, operand_mask(i.form) | bit(x_bit) | bit(cc_bit) | bit(sat_bit) | bit(neg_a_bit) | bit(neg_b_bit))) return;
+    const bool neg_a = flag(i, neg_a_bit), neg_b = flag(i, neg_b_bit), plus_one = neg_a && neg_b, extend = flag(i, x_bit), saturate = flag(i, sat_bit);
+    if ((plus_one && (extend || saturate || flag(i, cc_bit))) || (extend && saturate)) {
+        t.note_unsupported(shader_op_name(i) + (plus_one ? ".PO with .X, .SAT or .CC" : ".X.SAT"));
+        return;
+    }
     u32 a = t.ld_reg(i.ra()), b = t.src_b_u32(), cin = t.c0;
-    if (flag(i, neg_a_bit)) {
+    if (plus_one) {
+        cin = t.iadd(cin, t.c1);
+    } else if (neg_a) {
         a = t.not_(a);
-        cin = t.iadd(cin, t.c1);
-    }
-    if (flag(i, neg_b_bit)) {
+        if (!extend) cin = t.iadd(cin, t.c1);
+    } else if (neg_b) {
         b = t.not_(b);
-        cin = t.iadd(cin, t.c1);
+        if (!extend) cin = t.iadd(cin, t.c1);
     }
-    if (flag(i, x_bit)) cin = t.iadd(cin, t.sel(t.ld_cc(2), t.c1, t.c0));
+    if (extend) cin = t.iadd(cin, t.sel(t.ld_cc(2), t.c1, t.c0));
     const Sum s = add_with_carry(t, a, b, cin);
     u32 result = s.value;
-    if (flag(i, sat_bit)) {
-        // signed saturation of the true sum: an overflow takes the limit on the side of the operands' sign
-        const u32 limit = t.sel(t.slt(t.ld_reg(i.ra()), t.c0), t.c0x80000000, t.c0x7FFFFFFF);
+    if (saturate) {
+        // signed saturation of the true sum: an overflow takes the limit on the side of the operands' sign (A's after its negation: the register's own is the other one then)
+        const u32 limit = t.sel(t.slt(a, t.c0), t.c0x80000000, t.c0x7FFFFFFF);
         result = t.sel(s.overflow, limit, result);
     }
     t.st_reg(i.rd(), result);
@@ -615,7 +624,7 @@ void op_iadd3(Tx& t, const MxInst& i) {
 }
 
 void op_iscadd(Tx& t, const MxInst& i) {
-    // ISCADD Rd, Ra, B, shift: (Ra << shift) + B; shift 39..43, cc 47, neg b 48, neg a 49
+    // ISCADD Rd, Ra, B, shift: (Ra << shift) + B; shift 39..43, cc 47, neg b 48, neg a 49; both negations together are .PO, as in IADD: (Ra << shift) + B + 1
     if (i.op != MxOp::ISCADD) {
         t.note_unsupported(shader_op_name(i));
         return;
@@ -623,11 +632,16 @@ void op_iscadd(Tx& t, const MxInst& i) {
     if (!t.bits_ok(i, operand_mask(i.form) | span(39, 5) | bit(47) | bit(48) | bit(49))) return;
     u32 a = t.shl(t.ld_reg(i.ra()), t.cu(static_cast<u32>(mx_bits(i.word, 39, 5))));
     u32 b = t.src_b_u32(), cin = t.c0;
-    if (mx_bits(i.word, 49, 1)) {
+    if (mx_bits(i.word, 48, 2) == 3) {
+        if (mx_bits(i.word, 47, 1)) {
+            t.note_unsupported(shader_op_name(i) + ".PO.CC");
+            return;
+        }
+        cin = t.iadd(cin, t.c1);
+    } else if (mx_bits(i.word, 49, 1)) {
         a = t.not_(a);
         cin = t.iadd(cin, t.c1);
-    }
-    if (mx_bits(i.word, 48, 1)) {
+    } else if (mx_bits(i.word, 48, 1)) {
         b = t.not_(b);
         cin = t.iadd(cin, t.c1);
     }
@@ -765,7 +779,7 @@ void op_lop(Tx& t, const MxInst& i) {
         if (mx_bits(i.word, 52, 1)) set_cc_logic(t, r);
         return;
     }
-    // LOP.<op 41..42> Rd, Ra, B: invert a 39, invert b 40, extend 43 (not built), predicate result 44..45, cc 47, predicate destination 48..50
+    // LOP.<op 41..42> Rd, Ra, B: invert a 39, invert b 40, extend 43 (not built), predicate result 44..45 (0 false, 1 true, 2 zero, 3 non-zero), cc 47, predicate destination 48..50
     if (!t.bits_ok(i, operand_mask(i.form) | span(39, 3) | span(41, 2) | span(44, 2) | bit(47) | span(48, 3))) return;
     if (mx_bits(i.word, 43, 1)) {
         t.note_unsupported("LOP.X");
@@ -777,7 +791,7 @@ void op_lop(Tx& t, const MxInst& i) {
     const u32 r = lop_combine(t, static_cast<u32>(mx_bits(i.word, 41, 2)), a, b);
     t.st_reg(i.rd(), r);
     const u32 mode = static_cast<u32>(mx_bits(i.word, 44, 2)), pd = static_cast<u32>(mx_bits(i.word, 48, 3));
-    if (mode != 0 && pd != kMxPT) t.st_pred(pd, mode == 1 ? t.c_true : mode == 2 ? t.ieq(r, t.c0) : t.ine(r, t.c0));
+    if (pd != kMxPT) t.st_pred(pd, mode == 0 ? t.c_false : mode == 1 ? t.c_true : mode == 2 ? t.ieq(r, t.c0) : t.ine(r, t.c0));
     if (mx_bits(i.word, 47, 1)) set_cc_logic(t, r);
 }
 
@@ -841,21 +855,23 @@ void op_shr(Tx& t, const MxInst& i) {
 }
 
 void op_bfe(Tx& t, const MxInst& i) {
-    // BFE.<U32|S32> Rd, Ra, B: the position is B's low byte, the length its second byte; reverse 40 (not built), signed 48
+    // BFE.<U32|S32> Rd, Ra, B: the position is B's low byte, the length its second byte; reverse 40 (not built), signed 48. A signed field that starts past bit 31 is the sign of A
+    // (PTX bfe: "the destination is filled with the replicated sign bit"; yuzu's translator too); a length of zero gives zero.
     if (!t.bits_ok(i, operand_mask(i.form) | bit(48))) return;
     const bool is_signed = mx_bits(i.word, 48, 1);
     const u32 a = t.ld_reg(i.ra()), b = t.src_b_u32();
     const u32 pos = t.and_(b, t.cu(0xFF));
-    u32 len = t.and_(t.shr(b, t.cu(8)), t.cu(0xFF));
+    const u32 asked = t.and_(t.shr(b, t.cu(8)), t.cu(0xFF));
     const u32 room = t.sel(t.ult(pos, t.cu(32)), t.isub(t.cu(32), pos), t.c0);  // the bits from the position to the top
-    len = t.sel(t.ult(len, room), len, room);
+    const u32 len = t.sel(t.ult(asked, room), asked, room);
     const u32 shifted = t.sel(t.ult(pos, t.cu(32)), t.shr(a, t.and_(pos, t.cu(31))), is_signed ? t.sel(t.slt(a, t.c0), t.cffff_ffff, t.c0) : t.c0);
     u32 r;
     if (is_signed) {
         // sign-extend from bit len - 1
         const u32 up = t.isub(t.c31, t.and_(t.isub(len, t.c1), t.cu(31)));
         r = t.sar(t.shl(shifted, up), up);
-        r = t.sel(t.ieq(len, t.c0), t.sel(t.ult(pos, t.cu(32)), t.c0, t.c0), r);
+        r = t.sel(t.ult(pos, t.cu(32)), r, shifted);  // past the top: the sign, which `shifted` holds there
+        r = t.sel(t.ieq(asked, t.c0), t.c0, r);
     } else {
         const u32 mask = t.sel(t.ieq(len, t.cu(32)), t.cffff_ffff, t.isub(t.shl(t.c1, t.and_(len, t.cu(31))), t.c1));
         r = t.and_(shifted, mask);
@@ -885,12 +901,14 @@ void op_flo(Tx& t, const MxInst& i) {
 }
 
 void op_shf(Tx& t, const MxInst& i) {
-    // SHF.<L|R> Rd, Ra, B, Rc: a funnel shift of the 64-bit value Rc:Ra (Ra the low word at 8..15, Rc the high word at 39..46) by B. The data type at 37..38 is 0 for the
-    // 32-bit funnel (the only one the game uses: bits 37..38 are declined otherwise), whose shift amount clamps at 32 (wrap 50: modulo 32), as PTX's shf.b32 does. SHF.L
+    // SHF.<L|R> Rd, Ra, B, Rc: a funnel shift of the 64-bit value Rc:Ra (Ra the low word at 8..15, Rc the high word at 39..46) by B, a register or a 6-bit immediate at 20..25 (the
+    // type is inside the field of the other ops' 20-bit immediate). The data type at 37..38 is 0 for the 32-bit funnel (the only one the game uses: a word with bits 37..38, or
+    // with the flags' 47, is declined), whose shift amount clamps at 32 (wrap 50: modulo 32), as PTX's shf.b32 does. SHF.L
     // gives the HIGH word of the shifted value; .HI (48) on a left shift is an illegal encoding. SHF.R gives the low word, or the high word with .HI. Independent sources: Mesa
     // NAK's SM50 encoder (MIT: "if we're shifting left, the HW will throw an illegal instruction encoding error if we set .high and will give us the high part anyway") and
     // PTX's shf.l/shf.r (upper and lower 32 bits). All 1,357 SHF words of the game are SHF.L Rx, RZ, 7, Rx: Rx << 7 (before m4j.1 the translator gave the low word: 0).
-    if (!t.bits_ok(i, operand_mask(i.form) | span(39, 8) | bit(47) | bit(48) | bit(50))) return;
+    const bool imm = i.form == MxForm::Imm;
+    if (!t.bits_ok(i, (imm ? span(20, 6) : operand_mask(i.form)) | span(39, 8) | bit(48) | bit(50))) return;
     const bool left = i.op == MxOp::SHF_L, hi = mx_bits(i.word, 48, 1), wrap = mx_bits(i.word, 50, 1);
     if (left && hi) {
         t.note_unsupported("SHF.L with .HI (bit 48): an illegal encoding on Maxwell");
@@ -899,7 +917,7 @@ void op_shf(Tx& t, const MxInst& i) {
     t.m.capability(spv::Capability::Int64);
     if (!t.t_u64) t.t_u64 = t.m.type_int(64, false);
     const u32 lo = t.ld_reg(i.ra()), hi_word = t.ld_reg(i.rc());
-    u32 n = t.src_b_u32();
+    u32 n = imm ? t.cu(static_cast<u32>(mx_bits(i.word, 20, 6))) : t.src_b_u32();
     n = wrap ? t.and_(n, t.cu(31)) : t.sel(t.ult(n, t.cu(32)), n, t.cu(32));
     const u32 wide = t.m.op(spv::Op::OpBitwiseOr, t.t_u64,
                             {t.m.op(spv::Op::OpShiftLeftLogical, t.t_u64, {t.m.op(spv::Op::OpUConvert, t.t_u64, {hi_word}), t.cu(32)}), t.m.op(spv::Op::OpUConvert, t.t_u64, {lo})});

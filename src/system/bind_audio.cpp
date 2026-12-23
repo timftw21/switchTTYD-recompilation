@@ -80,6 +80,7 @@ constexpr u64 kMaxCatchUpQuanta = 8;
 constexpr size_t kQuantumSamples = 1 << 18;      // how many quanta's busy times are kept (22 minutes); the rest only count
 constexpr size_t kWavLimitFrames = 48000 * 120;  // audio.wav stops growing after two minutes of 48 kHz audio
 constexpr u32 kMaxVoices = 256;                  // voices counted per quantum (the renderer's own limit is lower: 96 in the game's parameter)
+constexpr u32 kActiveChannels = 2;               // the channels of the active output device. ASSUMPTION: stereo (the console reports what the TV or the speaker offers; the game asks for it)
 constexpr size_t kMaxOutputSamples = 24 * 1024;  // frames x channels of one quantum of a device sink: up to 24 inputs, up to 1024 frames
 
 u64 ticks_to_ns(u64 ticks) { return ticks * 625 / 12; }  // 1e9 / 19.2e6
@@ -145,7 +146,7 @@ struct State {
     std::vector<u32> busy_us;  // per quantum: what the thread spent between waking and asking for the next quantum
     u32 busy_max_us = 0;
     char device_name[64] = {};
-    u64 upsample_lists = 0;
+    u64 downmix_lists = 0;
     std::vector<s16> scratch_output;  // the quantum being taken out of the mix (the renderer thread only); both buffers are reserved once by audio_start
     std::vector<s16> last_output;
     bool collect = false;          // the self-test: keep every first-sink frame
@@ -216,7 +217,7 @@ void audio_thread_entry(Context& c) {
 // ---- the DSP stand-in ----------------------------------------------------------------------------------------------------------------------
 
 constexpr u32 kCommandPcm16 = 1, kCommandAdpcm = 2, kCommandPcmFloat = 3;  // data source commands (header byte +5, sdk 0x2089e8, 0x208ca8; ADPCM by order)
-constexpr u32 kCommandUpsample = 0x11, kCommandDeviceSink = 0x13;           // sdk 0x20c3bc (Upsample) and 0x20c550 (DeviceSink) write these types
+constexpr u32 kCommandDownMix = 0x11, kCommandDeviceSink = 0x13;            // sdk 0x20c254 (DownMix6chTo2ch) and 0x20c584 (DeviceSink) write these types
 
 // Adds the AudioOut frames the clock has played (the movies' sound: the game's movie player plays its decoded PCM through an AudioOut, main 0x845d90) to a quantum of the
 // renderer: up to `frames` of each output's ring, at the output's volume, its channels onto the quantum's first ones (a mono output onto both of a stereo pair), clamped
@@ -251,7 +252,8 @@ void mix_audio_out_locked(std::vector<s16>& out, u32 frames, u32 channels, u32 r
 }
 
 // Takes the device sinks' output out of a processed command list: for each enabled DeviceSink command, its input mix buffers
-// (count at +304, 16-bit indexes from +308, in the list's mix buffer array) as interleaved 16-bit frames. The int32 to int16 rule is
+// (count at +304, 16-bit indexes from +308, in the list's mix buffer array), as many as the device has channels, as interleaved 16-bit frames. The game's sink has six inputs. For a device of two
+// channels the SDK puts its own DownMix6chTo2ch before the sink (sdk 0x20c214, with the game's coefficients, main 0x18eeb0), which leaves the finished stereo mix in the first two and clears the rest. The int32 to int16 rule is
 // the circular buffer sink's (sdk 0x21dd38 to 0x21dd50, in Process's handler for command type 0x14): clamp to -32768..32767, no shift.
 //
 // This runs on the renderer thread every quantum, where nothing may allocate (DESIGN.txt): the voice list is a fixed array and the frames go
@@ -296,7 +298,7 @@ void take_device_output(const u8* list) {
     const u32 rate = *reinterpret_cast<const u32*>(list + 24);
     std::array<u32, kMaxVoices> voices;  // distinct node ids of the data sources playing (the renderer has at most 96 voices; more would not be counted)
     u32 voice_count = 0;
-    bool first_sink = true, upsample = false;
+    bool first_sink = true, downmix = false;
     std::vector<s16>& out = g.scratch_output;
     const u8* command = list + 32;
     u32 channels_seen = 0;
@@ -307,10 +309,10 @@ void take_device_output(const u8* list) {
         if (type == static_cast<s32>(kCommandPcm16) || type == static_cast<s32>(kCommandAdpcm) || type == static_cast<s32>(kCommandPcmFloat)) {
             const u32 node = *reinterpret_cast<const u32*>(command + 12);
             if (std::find(voices.begin(), voices.begin() + voice_count, node) == voices.begin() + voice_count && voice_count < kMaxVoices) voices[voice_count++] = node;
-        } else if (type == static_cast<s32>(kCommandUpsample)) {
-            upsample = true;
+        } else if (type == static_cast<s32>(kCommandDownMix)) {
+            downmix = true;
         } else if (type == static_cast<s32>(kCommandDeviceSink)) {
-            const u32 inputs = std::min<u32>(*reinterpret_cast<const u32*>(command + 304), 24);
+            const u32 inputs = std::min(*reinterpret_cast<const u32*>(command + 304), kActiveChannels);
             const s16* index = reinterpret_cast<const s16*>(command + 308);
             if (first_sink) {
                 channels_seen = inputs;
@@ -337,7 +339,7 @@ void take_device_output(const u8* list) {
     {
         std::lock_guard lock(g.lock);
         g.stats.peak_voices = std::max<u32>(g.stats.peak_voices, voice_count);
-        g.upsample_lists += upsample;
+        g.downmix_lists += downmix;
         // AudioOut, the movies' sound: what its clock played since the last quantum is mixed into this one. A list without a device sink still carries it, in the format the
         // output last had.
         bool audio_out = false;
@@ -687,8 +689,8 @@ TTYD_NATIVE(_ZN2nn5audio6server6detail26GetAudioDeviceOutputVolumeEPKNS0_15Audio
 // The master volume of the system's setting for a device: full.
 TTYD_NATIVE(_ZN2nn5audio6server6detail33GetAudioSystemMasterVolumeSettingEPKNS0_15AudioDeviceNameE) { set_float_result(c, 1.0f); }
 
-// The active channel count of the output: stereo. ASSUMPTION (the console reports what the TV or the speaker offers; the game asks for 2).
-TTYD_NATIVE(_ZN2nn5audio6server6detail21GetActiveChannelCountEv) { set_result(c, 2); }
+// The active channel count of the output. The SDK folds the game's six channels down to it (take_device_output).
+TTYD_NATIVE(_ZN2nn5audio6server6detail21GetActiveChannelCountEv) { set_result(c, kActiveChannels); }
 
 TTYD_NATIVE(_ZN2nn5audio6server6detail27QueryAudioDeviceSystemEventEPjRKNS_6applet20AppletResourceUserIdE) { set_result(c, never_signalled_event(arg(c, 0))); }
 TTYD_NATIVE(_ZN2nn5audio6server6detail38QueryAudioDeviceInputNotificationEventEPjRKNS_6applet20AppletResourceUserIdE) { set_result(c, never_signalled_event(arg(c, 0))); }
@@ -838,13 +840,12 @@ TTYD_NATIVE(_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE) {
     set_result(c, out && out->started ? kStateStarted : kStateStopped);
 }
 
-// The buffers the AudioOut still holds for the application: appended, played or not, until GetReleasedAudioOutBuffer returns them.
-// ASSUMPTION: the console's count includes released buffers that were not fetched yet.
+// The buffers the device still has to play. Released ones that were not fetched yet do not count: with none left the game takes a released buffer and appends silence (main 0x62f34 to 0x62fa8).
 TTYD_NATIVE(_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE) {
     audio_out_pump();
     std::lock_guard lock(g.lock);
     const State::Out* out = out_of(arg(c, 0));
-    set_result(c, out ? out->queue.size() + out->released.size() : 0);
+    set_result(c, out ? out->queue.size() : 0);
 }
 
 TTYD_NATIVE(_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE) {
@@ -946,7 +947,7 @@ void audio_report(JsonWriter& json) {
     std::vector<u32> busy;
     AudioStats stats;
     std::string wav_path;
-    u64 out_opened, out_appended, out_mixed, out_dropped, out_mismatches, upsample_lists, resyncs, systems_started;
+    u64 out_opened, out_appended, out_mixed, out_dropped, out_mismatches, downmix_lists, resyncs, systems_started;
     u32 busy_max;
     u64 quantum;
     bool truncated;
@@ -960,7 +961,7 @@ void audio_report(JsonWriter& json) {
         out_mixed = g.out_frames_mixed;
         out_dropped = g.out_frames_dropped;
         out_mismatches = g.out_rate_mismatches;
-        upsample_lists = g.upsample_lists;
+        downmix_lists = g.downmix_lists;
         resyncs = g.resyncs;
         systems_started = g.systems_started;
         busy_max = g.busy_max_us;
@@ -1003,7 +1004,7 @@ void audio_report(JsonWriter& json) {
     json.field("peak_voices_playing", stats.peak_voices).field("peak_sample", stats.peak_sample);
     json.field("output_hash", std::format("{:016x}", stats.output_hash)).field("output_frames", stats.output_frames);
     json.field("output_channels", stats.channels).field("output_rate", stats.rate).field("device_sink_name", std::string(device));
-    json.field("command_lists_with_upsample", upsample_lists);
+    json.field("command_lists_with_downmix", downmix_lists);
     if (wav_path.empty()) json.key("wav").null();
     else json.field("wav", wav_path).field("wav_truncated", truncated);
     json.key("audio_out").begin_object().field("opened", out_opened).field("buffers_appended", out_appended).field("buffers_released", stats.audio_out_released).field("frames_played", stats.audio_out_frames).field("frames_mixed", out_mixed).field("frames_dropped", out_dropped).field("rate_mismatches", out_mismatches).end_object();

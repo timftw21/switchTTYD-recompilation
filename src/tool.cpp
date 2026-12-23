@@ -30,11 +30,14 @@
 #include "graphics/maxwell_decode.h"
 #include "graphics/shader_census.h"
 #include "graphics/vk_diag.h"
+#include "graphics/vk_draw.h"
 #include "graphics/vk_lifetime.h"
+#include "graphics/vk_resources.h"
 #include "install/install.h"
 #include "recompiler/a64_selftest.h"
 #include "recompiler/census.h"
 #include "recompiler/decode_check.h"
+#include "recompiler/exlaunch.h"
 #include "recompiler/lz4.h"
 #include "recompiler/nso.h"
 #include "cpu/cpu_command.h"
@@ -43,6 +46,7 @@
 #include "recompiler/recompile.h"
 #include "system/boot.h"
 #include "system/input.h"
+#include "system/mods.h"
 #include "system/movie.h"
 #include "system/render_resolution.h"
 #include "system/save_tree.h"
@@ -62,7 +66,8 @@ commands:
   decode-check  verify the A64 decoder against LLVM for every word of every module
   recompile  link main and sdk, then find and analyse every function
                --stage link | analysis | generate | tests | all   (default: analysis; all = link, analysis, generate;
-                                tests = the CPU test sources in data/local/generated_tests)
+                                tests = the CPU test sources in data/local/generated_tests; all refreshes them once
+                                they exist, unless mods are given)
                --shard-kib <n>  generate: kibibytes of module text per generated shard (default: 256)
                --annotate 1     generate: comment every instruction with its address and disassembly
   cpu        checks of the translated CPU code (the options combine)
@@ -374,6 +379,10 @@ int command_selftest(JsonWriter& result) {
     audio_ring_selftest(check);
     crash_ring_selftest(fs::temp_directory_path() / "ttyd-crash-selftest", check);  // starts child processes of this executable that die by a deliberate fault
     vk_lifetime_selftest(check);  // run --lifetime-check: every kind of violation on made-up objects
+    vk_draw_selftest(check);      // the blend factors, and the viewport and scissor through a change of render targets
+    vk_pool_sync_selftest(check);  // CPU writes to pools without an OS write watch
+    mods_selftest(check);
+    exlaunch_selftest(check);     // callbacks with switches, function pointers, constructors and heaps, on hand-assembled modules
     vk_diag_selftest(check);      // the crash ring's record formatter against the snprintf it replaced
     perf_selftest(check);         // the performance capture's cadence: the present interval, not the nearest multiple of 16.67 ms
     frame_rate_selftest(check);   // the frame-rate scheduler: a pure decision, simulated against a model of the display
@@ -676,7 +685,10 @@ int main(int argc, char** argv) try {
         else if (arg == "--mod") {
             if (command == "recompile") generate_settings.mods.emplace_back(value);
             else if (command == "run") run_options.mods.push_back(display(value));
-            else fail("--mod is for run or recompile");
+            else {
+                std::print(stderr, "--mod is for run or recompile\n{}", kUsage);
+                return 2;
+            }
         }
         else if (arg == "--save") run_options.save = display(value);
         else if (arg == "--frames") run_options.frames = number<u32>(arg, input, 1);
@@ -863,8 +875,7 @@ int main(int argc, char** argv) try {
         }
         else if (arg == "--gpu-sync" && (display(value) == "submit" || display(value) == "command" || display(value) == "before-dispatch" || display(value) == "after-dispatch")) run_options.gpu_sync = display(value);
         else if (arg == "--time-scale") {
-            const double scale = number<double>(arg, input);
-            run_options.time_scale_milli = static_cast<u32>(std::clamp(scale, 0.1, 32.0) * 1000.0 + 0.5);
+            run_options.time_scale_milli = static_cast<u32>(number<double>(arg, input, 0.1, 32.0) * 1000.0 + 0.5);
         }
         else if (arg == "--gpu-sync-from") run_options.gpu_sync_from = number<u32>(arg, input);
         else if (arg == "--trace-commands") {  // <from>[-<to>]: presents
@@ -1069,6 +1080,8 @@ int main(int argc, char** argv) try {
                 } else if (mod.enabled) run_options.mods.push_back(mod.folder);
             }
         }
+        for (const std::string_view reader : {"census", "decode-check", "recompile", "run", "boot", "inspect", "shader", "movie"})  // the commands that read the extracted game
+            if (command == reader) require_whole_extraction(paths);
         if (command == "selftest") code = command_selftest(result);
         else if (command == "verify") code = command_verify(paths, result);
         else if (command == "extract") code = command_extract(paths, result);
@@ -1115,4 +1128,7 @@ int main(int argc, char** argv) try {
 } catch (const InvalidValue& error) {
     std::println(stderr, "Invalid value for {}", error.what());
     return 2;
+} catch (const std::exception& error) {  // before the command ran (reading the options): a command's own errors are caught above
+    std::println(stderr, "internal error: {}", error.what());
+    return 3;
 }

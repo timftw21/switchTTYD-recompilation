@@ -179,7 +179,7 @@ If a mod needs new native code, the restart confirmation tells you. The game clo
 
 Mods load from the folders you chose. If two packages supply the same RomFS file, the one later in **Load order** wins. **Remove from list** leaves the folder on disk. To recover from a bad mod, launch `build\release\ttyd.exe --no-mods` and remove the package in Settings.
 
-The loader supports new and replacement files under `romfs`, main-module IPS and IPS32 patches named for the supported build ID, and static main-memory writes from the matching cheat text file. The loader follows the package's Ryujinx `enabled.txt` when present. Otherwise, it enables the package's cheats together. Overlapping writes or competing versions of the same function cannot be combined. Runtime cheat programs and replacement shader programs are unsupported.
+The loader supports new and replacement files under `romfs`, main-module IPS and IPS32 patches named for the supported build ID, and static main-memory writes from the matching cheat text file. The loader follows the package's Ryujinx `enabled.txt` when present. Otherwise, it enables the package's cheats together. Overlapping writes or competing versions of the same function cannot be combined. A code patch must branch to the start of a function: detours that return into the middle of one are rejected when the mod is built. Runtime cheat programs and replacement shader programs are unsupported.
 
 For exlaunch mods, select the extracted folder containing `0100ECD018EBE000` or its `exefs` folder. During recompilation the tool follows the module's startup code to find inline, replacement and trampoline hooks on the main game module. It translates the callbacks and their dependencies ahead of time. Keep a separate backup of your save.
 

@@ -9,6 +9,9 @@ with its evidence: `hints/recompiler_hints.tsv` (facts the recompiler cannot
 derive, such as trap words and data inside `.text`) and
 `platform-bindings.tsv` (native bindings that do nothing on purpose).
 
+The [December 22 source correctness audit](source-correctness-audit-2026-12-22.md) covers all
+330 files under `src`: 110 findings, their repairs, the checks and what is still open.
+
 The [December 13 source correctness audit](source-correctness-audit.md) covers all
 311 files under `src`, the fixes, package and runtime checks, and remaining uncertainties.
 The [SignalToAddress follow-up](source-correctness-audit.md#signaltoaddress-follow-up)
@@ -207,10 +210,11 @@ build, including a scene outside the training run.
 - **Texture layout:** sizes and alignments come from the driver's own pure
   code. It asks the GPU service one thing, the page kind for a format
   (`NvRmGpuDeviceChooseKind`), and reads a few device fields the GPU service
-  fills in. Five of those are GM20B hardware facts the binary does not hold
-  and are assumed (2 multiprocessors, 64 warps each, a 64 KiB big page, a
-  4 KiB queue-memory alignment, compressible kinds available); the run report
-  lists each with its basis.
+  fills in. Five of those are GM20B hardware facts the binary does not hold.
+  Three match a console's own answers (nvn_device.cpp): 2 multiprocessors,
+  128 warps each and a 64 KiB big page. Two are assumed: a 4 KiB
+  queue-memory alignment and compressible kinds. The run report lists each
+  with its basis.
 - **Before the first frame:** the game creates 1 device, 1 queue, 231 memory
   pools, 16 textures, 27,402 programs and 2 command buffers. Its 1,765
   distinct shader stages are all found in the RomFS shader files (code and
@@ -433,6 +437,7 @@ Addresses are sdk offsets unless they name main.
     tessellation evaluation), and all pass spirv-val. The driver accepted
     the 10,673 built before the device loss; the 2 tessellation stages have
     not been given to it yet.
+  - (These counts are of November 27. Since December 22 the 193 pixel stages with a BRX are structured too.)
   - 3,173 are one block, 4,641 are structured and 2,859 use the dispatcher
     loop: 1,447 for BRX, 1,227 for loops with two exits and 185 for
     irregular merges.
@@ -766,11 +771,18 @@ Addresses are sdk offsets unless they name main.
   on the ids No1 and Handheld (main 0x3119ec). It reads the buttons and both
   sticks of `GetNpadState`, and its button bits are the SDK's (A bit 0
   through Down bit 15, main 0x311b8c). It imports no touch-screen function.
-  The binary has no threshold for the virtual stick-direction buttons; the
-  input core sets them at half range, and the game does not read them.
+  The binary has no threshold for the virtual stick-direction buttons (bits
+  16 to 23). The game copies them into its pad flags (main 0x311c8c) and its
+  menus test them together with the D-pad (main 0x9ae804, 0x9af128,
+  0x4b354c). The input core sets them at half range; the console's own
+  threshold is unknown.
 - **Save commits:** a commit copies the working tree, flushes every file,
   writes a completion marker, then swaps the trees with two renames. At the
   next start, a stop at any point leaves the old save or the whole new one.
+  When another program has the save open Windows refuses those renames, and the
+  files go in one by one instead, each by its own atomic rename (save_tree.h).
+  The game never looks at the result of a commit, so a failed one is counted
+  and shown by ttyd.
   Play keeps its save in data/user/save and runs keep theirs in
   data/local/runs/save.
 - **Reference catalogue:** `knowledge/references.json` lists the reference
@@ -784,8 +796,12 @@ Addresses are sdk offsets unless they name main.
   tolerances (mean error 6, 2 % bad pixels, PSNR 26 dB) are still to be
   calibrated.
 - **Audio output:** the renderer's first device sink gives one quantum of
-  240 frames of 16-bit audio at 48 kHz every 5 ms, in 6 channels (5.1) in
-  the game; the audio self-test's sink is stereo. In play it goes through
+  240 frames of 16-bit audio at 48 kHz every 5 ms. The game's sink has 6
+  channels (5.1), but the SDK folds them to 2 before it for a stereo output
+  (the game's coefficients are 1 for front and back, 0 for centre and LFE,
+  main 0x18eeb0), so the first two are the whole mix and the rest silence.
+  Only those two are taken. Sending all six made SDL fold them again, at 0.29
+  of the level (-10.6 dB), until December 2026. In play they go through
   a lock-free ring to an SDL3 audio stream, with about 3 quanta (15 ms) of
   latency in tests on SDL's disk driver, bit for bit. A real device has not
   been tested yet. At start the renderer delivers its first quanta faster
@@ -924,10 +940,13 @@ Addresses are sdk offsets unless they name main.
   differs. Writing 1 into that field as well (so the game believes it chose
   60 fps) changed nothing: transitions at presents 242/486. No timestep comes
   from it.
-- **Clock reads.** The game module reads the system counter only through
-  `nn::os::GetSystemTick` (43 call sites). Two are beside the main loop
-  (main 0x2e7678 and 0x2e7750, callers of the loop main 0x2e7428); what they
-  measure is not known yet. They do not keep the game at real-time speed.
+- **Clock reads.** The game module reads the system counter through
+  `nn::os::GetSystemTick` (43 call sites). Its time task (main 0x2e7750) uses
+  `nn::oe::GetProgramTotalActiveTime` instead: it measures the time since its
+  last run and rounds it to 60ths of a second, 2 to 4 of them (more than 14
+  count as 2). That is the time step of scripts, text and fades, so the game
+  makes up for a slow frame, but never runs slower for a fast one. See
+  [the game's own counts](#the-games-own-counts-2026-12-22).
 - **So:** real frames above 30 fps need the simulation kept at 30 Hz and
   extra frames drawn between updates with interpolated camera and object
   transforms (the approach of the N64 recompilations), or the frame-step
@@ -1079,7 +1098,7 @@ section stands).
   hold whole steps: a pass is timed by the slot it is *expected* to flip at when it is recorded (the planned slot, or the one after now when the pass is late), and a change is
   counted from its pass's *nominal* slot (the planned slot less the rounding of its step's update pass to a slot). Evidence (c8 view x, the pan's six steps of 0.45, fit against
   display slot, `--time-scale 0.25` so that no pass is late): 144 Hz worst residual from a straight line 10.1% of a step's motion (rms 3.1%) with the brief's planned slots, 6.3%
-  (2.2%) with nominal ones; 165 Hz 6.8% (3.4%) against 6.4% (3.0%); 120 Hz 0.0%. The remaining 6% is the single pass of a late-rounded update that must still hold the old state.
+  (2.2%) with nominal ones; 165 Hz 6.8% (3.4%) against 6.4% (3.0%); 120 Hz 0.0%. The remaining 6% is the single pass of a late-rounded update that must still hold the old state. (2026-12-22: part of it was where a motion started from. See [the game's own counts](#the-games-own-counts-2026-12-22).)
 - **Acceptance.** *Walk with the user's save, one script at every rate* (`present` numbers are steps, a Rogueport pan at steps 1150 to 1167): steps a second over the seconds after
   the loads, 30.00 at 60 Hz, 30.03 at 120 (30 to 31 in any second), 30.00 at 144, 30.00 at 165, with 60, 85, 74 and 78 presents a second, 2.0, 2.8, 2.5 and 2.6 passes a step:
   headless the walk's ~1,000-draw frames do not fit every slot above 60 Hz (below), so render-only passes are dropped and the steps keep their pace (before: 23 steps a second
@@ -1715,6 +1734,16 @@ Draw 304 at present 9317 uses a 56-joint palette. The skin matrices include a ro
 
 In the 21:9 replay, only 27 of 192 intermediate samples originally moved every changing joint. After the change, all 223 did. The passes for the shadow, depth and colour agreed. At the start of the interaction, part zero of `Capt_CLDA` displayed the full 2134×900 room capture in the centre 1600×900 for two updates. It now uses the full capture area. The flap itself keeps the projected outline of the wall.
 
+### The game's own counts (2026-12-22)
+
+Three things ran at the wrong pace between two updates.
+
+**The frame counter.** The main loop adds 1 to a counter at main `0x2520810` before each pass (`0x329854`). With render-only passes in between it counted 144 a second instead of 30. Update code uses it as a count of frames. `nannpc_main_func`, the crowd on the two ships, waits for 72 of them. The rainbow line of the scissors move takes its colour from it, and scripts read it as `get_tick_count()`. The hook now takes 1 off before each render-only pass, so the counter follows the steps. `nvn.frame_rate.game_frame_counter` in the run report should stay a few frames from `steps`.
+
+**The time step.** At 70 Hz a step lasts two or three display slots, 28.6 or 42.9 ms. The game's time task rounds those to 2 and 3 60ths, which made it run 17% fast. In the scheduler's model the game gained 4 to 28% from 31 to 47 Hz, 2 to 18% from 61 to 71 Hz and 2 to 8% from 91 to 95 Hz, and a few percent at other rates when passes were very uneven. A step that keeps the step clock's rhythm now adds exactly its period to the time the task reads. Steps at 30 Hz, steps after a restart and the first step after a live change add the measured time. The self-test runs the game's arithmetic from 40 to 360 Hz. The time a PC spends asleep is left out of it, as on the console, so it no longer enters the save's play time.
+
+**The camera beside the models.** A model's pose moves from the end of the last step. Every other uniform, the camera's among them, used to start from the value last shown. When the last pass of a step comes before its end, as with 4 passes in 4.8 slots, that value is short of the end and the camera stayed behind the models. They were apart in 37.5% of passes at 144 Hz and 45.5% at 165 Hz, by up to 0.08 of a step's motion, and by up to 0.16 at 75 Hz. After a stall longer than a step the camera also jumped to its new place while the models still moved there. Both now start from the same point. The self-test compares the two paths from 50 to 240 Hz, with and without stalls.
+
 ### Measuring complete updates (2026-12-21)
 
 `ttyd --benchmark-updates 240 4000 1200 --inputs <route>` selects the 240 FPS preset through the settings UI for this run, applies the rest of the user's settings and loads a scratch copy of the save. Each ordinary pass advances the game and submits a full render. The benchmark removes display pacing and the extra renders between updates. Normal play keeps the game's own timing. The input script addresses game steps, so the movie before file select can shift the first gameplay step relative to the present number.
@@ -1941,7 +1970,7 @@ cmake --build --preset windows-release --parallel 3
     +-960 plates) cover the wide canvas as they were, the curtain's pieces and folds are 4/3 as wide (its 17 strips a side reach -968, the valance's 9 pieces +-864: nothing outside the 16:9
     canvas to place beyond, so a stretch is the only way; folds and tassels look right side by side with 16:9). A switch back to 16:9 puts the ones still alive back to 1.
     The iris (the `[fade + 132]` path of 0x231164 and 0x231e7c: Mario's position through the projection at 0x2312dc and 0x231f5c, which are in the converter table now, then clamped to 100..1820 at
-    0x2313c0, 0x2313c8, 0x2320f4 and 0x2320fc, which become -220 and 2140): **not reached** (the new points hit 0 times in the runs made; the fades the prologue of a new game and the pinned save's scene change meet at 21:9 are `OFF_d_maku_center_*` and `cinema_out_2d`); the plate and a circle's shape were not touched (a circle
+    0x2313c0, 0x2313c8, 0x2320f4 and 0x2320fc, which become -220 and 2140; the clamp of y to 100..980 that follows uses the same register for its 100, so the right limit's point puts that back): **not reached** (the new points hit 0 times in the runs made; the fades the prologue of a new game and the pinned save's scene change meet at 21:9 are `OFF_d_maku_center_*` and `cinema_out_2d`); the plate and a circle's shape were not touched (a circle
     must stay one), so whether the iris plate covers the wide picture is unknown. Not touched either, unseen: `btl_start_*`, `OFF_f_*`, `Trans_Vertical`, `gameover_*`, `telescope_*`, `flash_*`,
     `OFF_map_*`. The report's `fade_names_seen` lists the fades a run met at 21:9.
     **Pipe transitions (2026-12-21).** All four directions in and out use `Capt_DokanMove`. In capture 18834, draw 253 laid down the black backing and draw 254 folded a 2134×900 room capture.

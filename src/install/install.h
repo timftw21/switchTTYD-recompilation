@@ -14,6 +14,10 @@ struct InstallPaths {
     fs::path knowledge;  // knowledge
 };
 
+// `extract` writes this file in data/local before it removes the files of the extraction before, and deletes it as its last step: while it is there, what data/local
+// holds is part of a game (the disk filled up, the window was closed). Fails then, for the commands that read the extracted files and for the game itself.
+void require_whole_extraction(const InstallPaths& paths);
+
 // Both write a structured result into `result` and return the process exit code.
 int command_verify(const InstallPaths& paths, JsonWriter& result);
 int command_extract(const InstallPaths& paths, JsonWriter& result);

@@ -31,6 +31,9 @@ struct PlayHost {
     virtual void game_starting() = 0;
     // Every 5 ms from the coordinator: the window's events, the controller and the overlay's requests. False once the player has closed the window.
     virtual bool pump() = 0;
+    // After pump said false, every 1 ms while the game finishes a save it is writing (5 s at most): only the window's events. False ends the wait: the player asked to close again, or an import has
+    // replaced the save.
+    virtual bool pump_closing() { return true; }
     // The run is ending: stops the display thread and the audio, and writes the host's own numbers into the run report (inside an object the caller opened).
     virtual void stopping(JsonWriter& report) = 0;
     // After pump said false: whether the player asked to restart the game rather than closed the window (the report's end says which).

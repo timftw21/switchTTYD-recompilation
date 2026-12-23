@@ -417,9 +417,8 @@ void Tx::finish_pixel_inputs() {
         if ((klass & 3) == 2) m.decorate(var, spv::Decoration::Flat);
         else if ((klass & 3) == 1) m.decorate(var, spv::Decoration::NoPerspective);
         if (klass & 0x10) m.decorate(var, spv::Decoration::Centroid);
-        if (klass & 0x20) m.decorate(var, spv::Decoration::Sample);
         for (ShaderAttribute& a : result.iface.inputs)
-            if (a.location == location) a.interpolation = (klass & 3) == 2 ? 2u : ((klass & 3) == 1 ? 1u : 0u) | (klass & 0x30);
+            if (a.location == location) a.interpolation = (klass & 3) == 2 ? 2u : ((klass & 3) == 1 ? 1u : 0u) | (klass & 0x10);
     }
 }
 
@@ -865,7 +864,8 @@ struct Resolved {
     std::map<u32, u32> pop_target;  // pop instruction -> the instruction it jumps to
 };
 
-bool resolve_stack(const Cfg& cfg, Resolved& out, std::string& why) {
+// `follow_brx`: a BRX goes to every entry of its table with the same stack; without it a BRX ends the resolution.
+bool resolve_stack(const Cfg& cfg, Resolved& out, std::string& why, bool follow_brx = false) {
     struct Tok {
         u8 kind;
         u32 target;
@@ -889,8 +889,12 @@ bool resolve_stack(const Cfg& cfg, Resolved& out, std::string& why) {
             state[i] = stack;
             const MxInst& x = in[i];
             if (x.op == MxOp::BRX) {
-                why = "BRX";
-                return false;
+                if (!follow_brx) {
+                    why = "BRX";
+                    return false;
+                }
+                for (const u32 b : cfg.blocks[cfg.block_of[i]].brx_targets) work.emplace_back(cfg.blocks[b].first, stack);
+                break;
             }
             if (is_push(x)) {
                 stack.push_back({static_cast<u8>(push_kind(x)), static_cast<u32>(cfg.target_index(mx_branch_target(x)))});
@@ -942,6 +946,7 @@ struct SNode {
     u32 exit_barriers = 0; // a return: the barriers the invocation executes before it returns (the ones the rest of its workgroup still has ahead: Tx::exit_barriers)
     int uncond = -1;      // unconditional successor
     int t = -1, f = -1;   // conditional: successors when the guard holds and when it does not
+    std::vector<std::pair<u32, int>> cases;  // a BRX: each code offset of its table once, and the node it leads to
     bool conditional = false;
     bool is_return = false;
     bool alive_exit = false;  // a conditional EXIT with barriers after it: the leaving invocations are marked dead and go on to `uncond` (Tx::leave_alive)
@@ -952,6 +957,9 @@ struct SNode {
         if (conditional) {
             s.push_back(t);
             s.push_back(f);
+        } else if (!cases.empty()) {
+            for (const auto& [offset, node] : cases)
+                if (std::find(s.begin(), s.end(), node) == s.end()) s.push_back(node);
         } else if (uncond >= 0) {
             s.push_back(uncond);
         }
@@ -970,7 +978,7 @@ private:
     const Resolved& resolved_;
     const std::function<void(u32)>& body_;
     std::vector<SNode> nodes_;
-    std::vector<int> idom_, ipdom_, rpo_index_;
+    std::vector<int> idom_, ipdom_, rpo_index_, pdom_index_;  // pdom_index_: the order of the reversed graph the post-dominators are found in
     std::vector<std::vector<int>> preds_fwd_;
     std::vector<bool> is_header_, emitted_;
     std::vector<std::set<int>> loop_nodes_;
@@ -994,6 +1002,10 @@ private:
     bool analyse();
     bool emit_node(int n);
     bool emit_terminator(int n);
+    bool emit_switch(int n);
+    bool exit_arm(int n, int x) const;
+    bool direct_arm(int n, int x, int merge) const;
+    int common_postdominator(int a, int b) const;
     bool branch_to(int target, bool relaxed);
     bool is_back_edge(int from, int to) const { return is_header_[static_cast<size_t>(to)] && dominates(to, from); }
     bool dominates(int a, int b) const {
@@ -1062,7 +1074,11 @@ bool Structurizer::build_nodes() {
                     n.is_return = true;
                 }
                 break;
-            case Term::Brx: return fail("BRX");
+            case Term::Brx:
+                if (last.predicated()) return fail("a guarded BRX");
+                for (size_t k = 0; k < blk.brx_offsets.size(); ++k)
+                    if (std::none_of(n.cases.begin(), n.cases.end(), [&](const auto& c) { return c.first == blk.brx_offsets[k]; })) n.cases.emplace_back(blk.brx_offsets[k], static_cast<int>(blk.brx_targets[k]));
+                break;
         }
     }
     for (u32 b = 0; b < nodes_.size(); ++b)
@@ -1155,17 +1171,10 @@ bool Structurizer::analyse() {
     };
     rdfs(virtual_exit);
     std::reverse(rorder.begin(), rorder.end());
-    std::vector<int> ridx(n + 1, -1);
-    for (size_t i = 0; i < rorder.size(); ++i) ridx[static_cast<size_t>(rorder[i])] = static_cast<int>(i);
+    pdom_index_.assign(n + 1, -1);
+    for (size_t i = 0; i < rorder.size(); ++i) pdom_index_[static_cast<size_t>(rorder[i])] = static_cast<int>(i);
     ipdom_.assign(n + 1, -1);
     ipdom_[static_cast<size_t>(virtual_exit)] = virtual_exit;
-    auto rintersect = [&](int a, int b) {
-        while (a != b) {
-            while (ridx[static_cast<size_t>(a)] > ridx[static_cast<size_t>(b)]) a = ipdom_[static_cast<size_t>(a)];
-            while (ridx[static_cast<size_t>(b)] > ridx[static_cast<size_t>(a)]) b = ipdom_[static_cast<size_t>(b)];
-        }
-        return a;
-    };
     for (bool changed = true; changed;) {
         changed = false;
         for (size_t i = 1; i < rorder.size(); ++i) {
@@ -1173,7 +1182,7 @@ bool Structurizer::analyse() {
             int d = -1;
             for (int s : succ_g[static_cast<size_t>(v)]) {
                 if (ipdom_[static_cast<size_t>(s)] < 0) continue;
-                d = d < 0 ? s : rintersect(s, d);
+                d = d < 0 ? s : common_postdominator(s, d);
             }
             if (d != ipdom_[static_cast<size_t>(v)]) {
                 ipdom_[static_cast<size_t>(v)] = d;
@@ -1201,7 +1210,7 @@ bool Structurizer::analyse() {
             int merge = *exits.begin();
             for (int v : exits) {
                 if (ipdom_[static_cast<size_t>(v)] < 0) return fail("a loop exit has no path to a return");
-                merge = rintersect(merge, v);
+                merge = common_postdominator(merge, v);
             }
             if (loop_nodes_[h].contains(merge)) return fail("a loop's exits re-enter its body");
             std::vector<int> work(exits.begin(), exits.end());
@@ -1240,6 +1249,14 @@ bool Structurizer::analyse() {
     }
     emitted_.assign(n, false);
     return true;
+}
+
+int Structurizer::common_postdominator(int a, int b) const {
+    while (a != b) {
+        while (pdom_index_[static_cast<size_t>(a)] > pdom_index_[static_cast<size_t>(b)]) a = ipdom_[static_cast<size_t>(a)];
+        while (pdom_index_[static_cast<size_t>(b)] > pdom_index_[static_cast<size_t>(a)]) b = ipdom_[static_cast<size_t>(b)];
+    }
+    return a;
 }
 
 bool Structurizer::branch_to(int target, bool relaxed) {
@@ -1300,6 +1317,69 @@ bool Structurizer::emit_node(int n) {
     return emit_terminator(n);
 }
 
+// An arm that leaves the construct (a continue, a break, a return stub).
+bool Structurizer::exit_arm(int n, int x) const {
+    if (is_back_edge(n, x)) return true;
+    const int inner = innermost_[static_cast<size_t>(n)];
+    if (inner >= 0 && !loop_nodes_[static_cast<size_t>(inner)].count(x)) return true;
+    return nodes_[static_cast<size_t>(x)].is_return && nodes_[static_cast<size_t>(x)].preds.size() == 1;
+}
+
+// An arm whose node can be emitted right here; the others get a stub that branches on.
+bool Structurizer::direct_arm(int n, int x, int merge) const {
+    return x != merge && !emitted_[static_cast<size_t>(x)] && preds_fwd_[static_cast<size_t>(x)].size() == 1 && !is_back_edge(n, x) && !exit_arm(n, x);
+}
+
+// A BRX as an OpSwitch on the offset it branches to, with an arm for each node of its table. The merge is the first block that every arm which stays must reach, so the lanes that took
+// different entries are together again there, as the SYNC or BRK at the end of each arm makes them on the hardware. (The dispatcher runs a block when a lane gets to it: the lanes of a quad
+// that come by ways of different lengths run the merge block in different turns, and the derivatives of a sample in it are then undefined.) An offset outside the table ends the thread,
+// as in the dispatcher.
+bool Structurizer::emit_switch(int n) {
+    Tx& t = tx_;
+    const SNode& node = nodes_[static_cast<size_t>(n)];
+    const Block& blk = cfg_.blocks[node.block];
+    t.inst = &cfg_.insts()[blk.last];
+    t.guard_done = false;
+    const std::vector<int> arms = node.succs();
+    int merge = -1;
+    for (const int x : arms) {
+        if (exit_arm(n, x)) continue;
+        if (pdom_index_[static_cast<size_t>(x)] < 0) return fail("a BRX arm has no path to a return");
+        merge = merge < 0 ? x : common_postdominator(merge, x);
+    }
+    if (merge == static_cast<int>(nodes_.size())) merge = -1;  // the arms meet only at the end
+    const u32 target = t.iadd(t.ld_reg(t.inst->ra()), t.cu(blk.brx_base)), merge_label = t.m.new_id(), default_label = t.m.new_id();
+    std::vector<u32> labels;
+    std::vector<bool> direct;
+    for (const int x : arms) {
+        direct.push_back(direct_arm(n, x, merge));
+        labels.push_back(direct.back() ? entry_label(x) : t.m.new_id());
+    }
+    std::vector<u32> ops{target, default_label};
+    for (const auto& [offset, x] : node.cases) {
+        ops.push_back(offset);
+        ops.push_back(labels[static_cast<size_t>(std::find(arms.begin(), arms.end(), x) - arms.begin())]);
+    }
+    t.m.selection_merge(merge_label);
+    t.m.op_void(spv::Op::OpSwitch, ops);
+    ctx_.push_back({false, merge_label, merge, 0, -1});
+    for (size_t k = 0; k < arms.size(); ++k) {
+        if (direct[k]) {
+            if (!emit_node(arms[k])) return false;
+        } else {
+            t.m.label(labels[k]);
+            if (!branch_to(arms[k], false)) return false;
+        }
+    }
+    ctx_.pop_back();
+    t.m.label(default_label);
+    t.m.ret();
+    t.m.label(merge_label);
+    if (merge >= 0) return branch_to(merge, true);
+    t.m.unreachable();
+    return true;
+}
+
 bool Structurizer::emit_terminator(int n) {
     Tx& t = tx_;
     const SNode& node = nodes_[static_cast<size_t>(n)];
@@ -1320,6 +1400,7 @@ bool Structurizer::emit_terminator(int n) {
         t.leave_alive(condition);
         return branch_to(node.uncond, false);
     }
+    if (!node.cases.empty()) return emit_switch(n);
     if (!node.conditional) return branch_to(node.uncond, false);
     // the guard
     const MxInst& g = in[node.guard_inst];
@@ -1327,23 +1408,15 @@ bool Structurizer::emit_terminator(int n) {
     t.guard_done = false;
     u32 condition = g.predicated() ? t.guard() : t.c_true;
     if ((g.word & 0x1F) != 0xF && (g.op == MxOp::BRA || g.op == MxOp::EXIT)) condition = t.band(condition, t.cc_test(static_cast<u32>(g.word & 0x1F)));
-    // arms: an arm that leaves the construct (a continue, a break, a return stub) is an exit arm; the other, when there is one, is the merge
-    auto exit_arm = [&](int x) {
-        if (is_back_edge(n, x)) return true;
-        const int inner = innermost_[static_cast<size_t>(n)];
-        if (inner >= 0 && !loop_nodes_[static_cast<size_t>(inner)].count(x)) return true;
-        return nodes_[static_cast<size_t>(x)].is_return && nodes_[static_cast<size_t>(x)].preds.size() == 1;
-    };
-    const bool et = exit_arm(node.t), ef = exit_arm(node.f);
+    // arms: when one leaves the construct (exit_arm) the other is the merge
+    const bool et = exit_arm(n, node.t), ef = exit_arm(n, node.f);
     int merge = -1;
     if (et && ef) merge = -1;
     else if (et) merge = node.f;
     else if (ef) merge = node.t;
     else merge = ipdom_[static_cast<size_t>(n)] >= 0 && ipdom_[static_cast<size_t>(n)] < static_cast<int>(nodes_.size()) ? ipdom_[static_cast<size_t>(n)] : -1;
     const u32 merge_label = t.m.new_id();
-    // each arm: the node itself (when it can be emitted right here) or a stub that branches on
-    auto direct = [&](int x) { return x != merge && !emitted_[static_cast<size_t>(x)] && preds_fwd_[static_cast<size_t>(x)].size() == 1 && !is_back_edge(n, x) && !exit_arm(x); };
-    const bool dt = direct(node.t), df = direct(node.f);
+    const bool dt = direct_arm(n, node.t, merge), df = direct_arm(n, node.f, merge);
     const u32 lt = dt ? entry_label(node.t) : t.m.new_id(), lf = df ? entry_label(node.f) : t.m.new_id();
     t.m.selection_merge(merge_label);
     t.m.branch_conditional(condition, lt, lf);
@@ -1597,6 +1670,12 @@ bool emit_dispatcher(Tx& t, const Cfg& cfg, std::string& why) {
 
 namespace {
 
+// Pixel stages with a BRX go to the structurizer (Structurizer::emit_switch), and to the dispatcher only when it cannot take them: their derivatives need the quad to stay together. Off: every BRX
+// stage uses the dispatcher, as before aot.13. The structurizer takes most vertex stages too, but they have no derivatives, and their interpolation data (uniform_types) would change with the module's
+// shape. Compute BRX stages have warp operations, which the dispatcher's lockstep serves and `shader --check-mem` tests.
+constexpr bool kStructuredBrx = true;
+bool structures_brx(ShaderKind kind) { return kStructuredBrx && kind == ShaderKind::Pixel; }
+
 bool translate_once(const ShaderStage& stage, const TranslateOptions& options, bool structured, TranslateResult& result, std::string& why) {
     result = TranslateResult{};
     Tx t(stage, options, result);
@@ -1613,6 +1692,15 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
     }
     result.iface.blocks = static_cast<u32>(cfg.blocks.size());
     result.iface.instructions = static_cast<u32>(stage.code.insts.size());
+    // SYNC, BRK, CONT and BRX have the condition field BRA has (envytools gm107.c), and neither emitter reads it from them, nor the guard of a BRX: declined, not translated as if unset.
+    for (u32 i = 0; i < stage.code.insts.size(); ++i) {
+        const MxInst& x = stage.code.insts[i];
+        const Term term = term_of(x);
+        if (cfg.block_of[i] == ~0u || (term != Term::Pop && term != Term::Brx)) continue;
+        t.inst = &x;
+        if ((x.word & 0x1F) != 0xF) t.note_unsupported(std::format("{} with condition code {}", shader_op_name(x), x.word & 0x1F));
+        if (term == Term::Brx && x.predicated()) t.note_unsupported("a guarded BRX");
+    }
 
     std::vector<u32> params;
     const u32 void_fn = m.type_function(t.t_void, {});
@@ -1636,11 +1724,11 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
     if (structured) {
         Resolved resolved;
         std::string reason;
-        if (cfg.has_brx) {
+        if (cfg.has_brx && !structures_brx(stage.kind)) {
             why = "BRX";
             return false;
         }
-        if (!resolve_stack(cfg, resolved, reason)) {
+        if (!resolve_stack(cfg, resolved, reason, true)) {
             why = reason;
             return false;
         }

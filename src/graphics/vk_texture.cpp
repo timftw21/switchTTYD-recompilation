@@ -67,8 +67,8 @@ VkPipelineLayout g_astc_layout = VK_NULL_HANDLE;
 VkPipeline g_astc_pipeline = VK_NULL_HANDLE;
 
 constexpr u32 kTargetBuffer = 10;
-constexpr u32 kFlagDisplay = 0x1, kFlagCompressible = 0x8, kFlagLinear = 0x10, kFlagLayoutBits = 0x2 | 0x10 | 0x20 | 0x40 | 0x200;
-constexpr u32 kLastBcId = 80;  // ids above this with a block larger than one texel are ASTC
+constexpr u32 kFlagDisplay = 0x1, kFlagCompressible = 0x8, kFlagLinear = 0x10 | 0x40, kFlagLayoutBits = 0x2 | 0x10 | 0x20 | 0x40 | 0x200;
+constexpr u32 kFirstAstcId = 121, kLastAstcId = 148;  // 14 footprints, UNORM then sRGB (the 4x4 blocks past them, ids 157 to 160, are not ASTC)
 
 // ---- the NVN format enum -------------------------------------------------------------------------------------------------------------
 
@@ -106,7 +106,7 @@ constexpr FormatRow kFormats[] = {
     {49, VK_FORMAT_S8_UINT, 1, {0, 0, 0, 0, 0, 8}, kStencil}, {50, VK_FORMAT_D16_UNORM, 2, {0, 0, 0, 0, 16, 0}, kDepth},
     {51, VK_FORMAT_X8_D24_UNORM_PACK32, 4, {0, 0, 0, 0, 24, 0}, kDepth | kUnchecked}, {52, VK_FORMAT_D32_SFLOAT, 4, {0, 0, 0, 0, 32, 0}, kDepth},
     {53, VK_FORMAT_D24_UNORM_S8_UINT, 4, {0, 0, 0, 0, 24, 8}, kDepth | kStencil}, {54, VK_FORMAT_D32_SFLOAT_S8_UINT, 8, {0, 0, 0, 0, 32, 8}, kDepth | kStencil | kUnchecked},
-    COLOR(55, VK_FORMAT_R8G8B8A8_SRGB, 4, 8, 8, 8, 0, kSrgb | kNorm | kUnchecked), COLOR(56, VK_FORMAT_R8G8B8A8_SRGB, 4, 8, 8, 8, 8, kSrgb | kNorm),
+    COLOR(56, VK_FORMAT_R8G8B8A8_SRGB, 4, 8, 8, 8, 8, kSrgb | kNorm),
     COLOR(61, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 10, 10, 10, 2, kNorm), COLOR(62, VK_FORMAT_A2B10G10R10_UINT_PACK32, 4, 10, 10, 10, 2, 0),
     COLOR(63, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, 11, 11, 10, 0, 0),
     BLOCK(65, VK_FORMAT_BC1_RGB_UNORM_BLOCK, 8, kNorm), BLOCK(66, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, kNorm), BLOCK(67, VK_FORMAT_BC2_UNORM_BLOCK, 16, kNorm),
@@ -181,7 +181,7 @@ bool vk_format_info(u32 nvn_format, VkFormatInfo& out, std::string& why) {
     out.bytes = entry[16];
     const FormatRow* row = find_row(nvn_format);
     if (!row) {
-        if (nvn_format > kLastBcId && (entry[8] > 1 || entry[9] > 1)) {  // ASTC: a block of 4x4 to 12x12 texels, 16 bytes
+        if (nvn_format >= kFirstAstcId && nvn_format <= kLastAstcId) {  // ASTC: a block of 4x4 to 12x12 texels, 16 bytes
             if (entry[16] != 16 || !astc_footprint_valid(entry[8], entry[9])) {
                 why = std::format("NVN format {} is a {}x{} block of {} bytes: not an ASTC footprint", nvn_format, entry[8], entry[9], entry[16]);
                 return false;
@@ -317,16 +317,17 @@ std::vector<std::pair<u32, std::string>> vk_format_table_problems() {
     return out;
 }
 
-u32 vk_target_layers(u32 target, u32 depth) {
+u32 vk_target_layers(u32 target, u32 height, u32 depth) {
     switch (target) {
-        case 3: case 4: case 6: return std::max(depth, 1u);  // arrays: the builder's depth is the layer count
-        case 8: return 6;                                    // a cube map
-        case 9: return std::max(depth, 6u);                  // a cube map array
+        case 3: return std::max(height, 1u);         // a 1D array: the builder's height is the layer count
+        case 4: case 6: return std::max(depth, 1u);  // the other arrays: the builder's depth is
+        case 8: return 6;                            // a cube map
+        case 9: return std::max(depth, 6u);          // a cube map array
         default: return 1;
     }
 }
 
-bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels, VkTextureLayout& out, std::string& why) {
+bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels, VkTextureLayout& out, std::string& why, u32 shape) {
     out = VkTextureLayout{};
     u32 block_width = 1, block_height = 1, bytes = 0;
     nvn_format_block(format, &block_width, &block_height, &bytes);
@@ -334,7 +335,8 @@ bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth,
         why = std::format("NVN format {} has no size in the driver's table", format);
         return false;
     }
-    out.layers = vk_target_layers(target, depth);
+    out.layers = vk_target_layers(target, height, depth);
+    if (target == 3) height = 1;  // the layers of a 1D array are one row each
     u64 source = 0, staging = 0;
     for (u32 level = 0; level < levels; ++level) {
         VkLevelGeometry g;
@@ -342,7 +344,7 @@ bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth,
         g.height = std::max(height >> level, 1u);
         g.depth = target == 2 ? std::max(depth >> level, 1u) : 1;
         NvnBlockLinearLevel b;
-        if (!nvn_block_linear_level(target, format, width, height, depth, level, &b)) {
+        if (!nvn_block_linear_level(target, format, width, height, depth, level, &b, shape)) {
             why = "the block-linear rule has no size for the format";
             return false;
         }
@@ -375,13 +377,13 @@ namespace {
 
 // ---- the image registry ---------------------------------------------------------------------------------------------------------------
 
-using ImageKey = std::tuple<const NvnPool*, u64, u32, u32, u32, u32, u32, u32, u32, u32>;  // pool, offset, target, width, height, depth, levels, samples, layout flags, row stride
+using ImageKey = std::tuple<const NvnPool*, u64, u32, u32, u32, u32, u32, u32, u32, u32>;  // pool, offset, target, width, height, depth, levels, samples, layout flags, row stride or block shape
 std::mutex g_registry_lock;
 std::map<ImageKey, VkImageRec*> g_registry;
 std::set<VkImageRec*> g_screen_targets;  // includes independent format aliases, once per image
 std::mutex g_read_lock;  // CPU readbacks share a scratch image and must finish before resizing it
 
-ImageKey key_of(const NvnTexture& t) { return {t.pool, t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits, (t.flags & kFlagLinear) ? t.stride : 0u}; }
+ImageKey key_of(const NvnTexture& t) { return {t.pool, t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits, (t.flags & kFlagLinear) ? t.stride : t.block_shape}; }
 
 std::array<u32, 10> view_key(const VkViewInfo& v, VkFormat format, VkImageViewType type, VkImageAspectFlags aspect) {
     return {v.base_level, v.level_count, v.base_layer, v.layer_count, static_cast<u32>(type), static_cast<u32>(format), static_cast<u32>(aspect),
@@ -411,6 +413,9 @@ VkImageUsageFlags usage_for(VkFormat format, const VkFormatInfo& info) {
     return usage;
 }
 
+// The UNORM form of an sRGB format the GPU can render into and compute (VK_FORMAT_UNDEFINED: none).
+VkFormat unorm_form(VkFormat format) { return format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED; }
+
 [[noreturn]] void texture_stop(const NvnTexture& t, const std::string& why) {
     vk_stop("texture", std::format("texture {} (target {}, format {}, {}x{}x{}, {} levels): {}", t.id, t.target, t.format, t.width, t.height, t.depth, t.levels, why));
 }
@@ -434,7 +439,7 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     if ((t.flags & kFlagDisplay) && t.target == 1) img->nvn_width = std::max(img->nvn_width, aspect_ratio_wide_width(img->nvn_height));
     img->depth = t.target == 2 ? std::max(t.depth, 1u) : 1;
     img->type = (t.target == 0 || t.target == 3) ? VK_IMAGE_TYPE_1D : t.target == 2 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-    img->layers = vk_target_layers(t.target, t.depth);
+    img->layers = vk_target_layers(t.target, t.height, t.depth);
     img->cube = t.target == 8 || t.target == 9;
     img->samples = sample_count(t.samples);
     const u32 max_dim = std::max({img->nvn_width, img->nvn_height, img->depth});
@@ -447,7 +452,7 @@ VkImageRec* create_image(NvnTexture& t, const VkFormatInfo& info) {
     if (info.astc) vk_count(kVcAstcImages);
     std::string layout_why;
     if (t.target != kTargetBuffer && !(t.flags & kFlagLinear)) {
-        if (vk_texture_layout(t.target, t.format, t.width, t.height, t.depth, img->levels, img->layout, layout_why)) {
+        if (vk_texture_layout(t.target, t.format, t.width, t.height, t.depth, img->levels, img->layout, layout_why, t.block_shape)) {
             // The rule's size against the driver's: it can only be larger when the driver rounds up (compressible textures); never smaller.
             if (img->layout.source_bytes > t.size) texture_stop(t, std::format("the block-linear rule needs {} bytes, the driver sized the storage at {}", img->layout.source_bytes, t.size));
             if (img->layout.source_bytes != t.size && !(t.flags & kFlagCompressible)) note(std::format("texture {} (target {}, format {}, {}x{}x{}, {} levels): the layout rule gives {} bytes, the driver {}", t.id, t.target, t.format, t.width, t.height, t.depth, t.levels, img->layout.source_bytes, t.size));
@@ -464,13 +469,18 @@ void allocate_image(VkImageRec* img, const NvnTexture& t, RenderScale scale) {
     img->scale = scale;
     img->width = scale.pixels(img->nvn_width);
     img->height = scale.pixels(img->nvn_height);
-    const VkImageUsageFlags usage = usage_for(img->format, info);
+    VkImageUsageFlags usage = usage_for(img->format, info);
+    // A device may have no storage images of sRGB formats. A texture the GPU writes (the compressible flag: no asset has it) can still be bound as one through a UNORM view, or a UNORM
+    // texture at its address, so its image gets that use, which the views of its own format then leave out (vk_texture_view).
+    img->extended_usage = (t.flags & kFlagCompressible) && !info.compressed && !(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm_form(img->format) != VK_FORMAT_UNDEFINED &&
+                          (usage_for(unorm_form(img->format), info) & VK_IMAGE_USAGE_STORAGE_BIT);
+    if (img->extended_usage) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) texture_stop(t, std::format("the Vulkan format {} cannot be a transfer destination", static_cast<int>(img->format)));
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     // A square 2D array of six layers or more can be looked at as a cube (the game's texture descriptors choose the view's target, not the texture: a view of type cube over an image
     // that was not made cube-compatible is VUID-VkImageViewCreateInfo-image-01003), so every such image is made cube-compatible.
     const bool could_be_cube = img->type == VK_IMAGE_TYPE_2D && img->layers >= 6 && img->width == img->height && img->samples == VK_SAMPLE_COUNT_1_BIT;
-    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (img->cube || could_be_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0);
+    ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | (img->cube || could_be_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) | (img->extended_usage ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0);
     ci.imageType = img->type;
     ci.format = img->format;
     ci.extent = {img->width, img->height, img->depth};
@@ -484,6 +494,8 @@ void allocate_image(VkImageRec* img, const NvnTexture& t, RenderScale scale) {
     VkImageFormatProperties limits;
     if (vkGetPhysicalDeviceImageFormatProperties(v.physical, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &limits) != VK_SUCCESS) {
         ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        ci.flags &= ~VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        img->extended_usage = false;
         if (vkGetPhysicalDeviceImageFormatProperties(v.physical, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &limits) != VK_SUCCESS) {
             texture_stop(t, "the device cannot create an image of this shape and format");
         }
@@ -513,6 +525,27 @@ void allocate_image(VkImageRec* img, const NvnTexture& t, RenderScale scale) {
     vk_count(kVcImagesCreated);
 }
 
+// An image is being made for `t` (under g_registry_lock): counts it when another live image holds some of the same memory. Each has its own copy of those bytes, so what the GPU writes into the
+// one is not seen through the other.
+void count_overlap(const NvnTexture& t) {
+    static u64 largest = 0;  // the largest texture made so far: how far before `t` one that reaches into it can begin
+    static u32 noted = 0;
+    const NvnTexture* other = nullptr;
+    const auto at = g_registry.lower_bound(ImageKey{t.pool, t.offset, 0, 0, 0, 0, 0, 0, 0, 0});
+    for (auto it = at; it != g_registry.end() && std::get<0>(it->first) == t.pool && std::get<1>(it->first) < t.offset + t.size && !other; ++it) other = it->second->users.front();
+    for (auto it = at; it != g_registry.begin() && !other;) {
+        --it;
+        if (std::get<0>(it->first) != t.pool || std::get<1>(it->first) + largest <= t.offset) break;
+        if (const NvnTexture* before = it->second->users.front(); before->offset + before->size > t.offset) other = before;
+    }
+    largest = std::max(largest, t.size);
+    if (!other) return;
+    vk_count(kVcAliasUnserved);
+    if (noted++ < 8)
+        note(std::format("texture {} (target {}, format {}, {}x{}x{}, {} bytes at offset 0x{:x}) shares memory with texture {} (target {}, format {}, {}x{}x{}, {} bytes at 0x{:x}) of another shape: each has an image of its own", t.id, t.target, t.format, t.width,
+                         t.height, t.depth, t.size, t.offset, other->id, other->target, other->format, other->width, other->height, other->depth, other->size, other->offset));
+}
+
 VkImageRec* ensure(NvnTexture& t) {
     VkTexData& d = *t.vk;
     if (d.image) return d.image;
@@ -535,6 +568,7 @@ VkImageRec* ensure(NvnTexture& t) {
         d.image = create_image(t, info);
         return d.image;
     }
+    count_overlap(t);
     d.image = create_image(t, info);
     g_registry[key] = d.image;
     return d.image;
@@ -742,9 +776,13 @@ void record_upload_scaled(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImage
     vk_scale_stats().transfers_up.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The textures whose contents only ever come from the GPU's work: they take no upload from memory (vk_texture.h).
+bool contents_from_gpu(const VkImageRec& img, const NvnTexture& t) { return img.info.depth != img.info.stencil || (t.flags & kFlagCompressible) || img.samples != VK_SAMPLE_COUNT_1_BIT; }
+
 bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overwrites_all, VkPoolData& pool, u64* version, bool count = true) {
-    if (img.info.depth != img.info.stencil) return false;
-    if (use == VkTexUse::RenderTarget || (t.flags & kFlagCompressible)) return false;  // a render target's contents come from rendering
+    if (contents_from_gpu(img, t)) return false;
+    // A render target's contents come from rendering in a pool the CPU cannot see. Where it can, the memory may hold what the rendering goes over, and is taken before the first one.
+    if (use == VkTexUse::RenderTarget && !pool.host_visible) return false;
     *version = pool.host_visible ? vk_pool_sync_writes(pool, t.offset, t.size) : vk_write_version();
     if (overwrites_all) return false;
     if (!img.uploaded) {
@@ -1107,6 +1145,15 @@ bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32
     return true;
 }
 
+bool vk_texture_image_is_newest(const NvnTexture& t) {
+    const VkImageRec* img = t.vk ? t.vk->image : nullptr;
+    if (!img || !img->rendered) return false;
+    if (contents_from_gpu(*img, t)) return true;
+    VkPoolData& pool = vk_pool_data(*t.pool);
+    vk_pool_sync_writes(pool, t.offset, t.size);
+    return !vk_pool_written_since(pool, t.offset, t.size, img->uploaded_version);
+}
+
 // A texture upload or clear is a transfer the driver may run as a kernel of its own, in the same command buffer as the draw that needs it: it is noted (and checkpointed) as a command, so
 // that a fault in it is told from one in the draw after it (D1: the faulting code of the scene-change resets is the same at every run, in every mode of the layer).
 static void note_transfer(VkQueueData& q, VkCommandBuffer cb, const char* kind, const NvnTexture& t, const VkImageRec& img, u64 source_address, u64 bytes) {
@@ -1194,6 +1241,7 @@ bool vk_texture_needs_prepare(NvnTexture& t, VkTexUse use) {
     if (!img.initialized) return true;
     VkPoolData& pool = vk_pool_data(*t.pool);
     u64 version = 0;
+    if (pool.host_visible && use != VkTexUse::Source && !img.rendered) return true;  // vk_texture_prepare notes that the image is about to be newer than the memory the CPU can read
     if (pool.host_visible) g_needs_prepare_cpu_visible.store(g_needs_prepare_cpu_visible.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     const bool needs = needs_upload(img, t, use, false, pool, &version, false);
     if (!needs && use != VkTexUse::RenderTarget && !pool.host_visible) cache.clean_epoch.store(epoch, std::memory_order_relaxed);
@@ -1267,7 +1315,11 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
         VkFormatInfo other;
         std::string why;
         if (!vk_format_info(effective_format, other, why)) texture_stop(t, why);
-        if (!other.astc) format = other.format;
+        // The view's format decides the sRGB conversion, as in the texture header the driver writes (sdk 0x47de4c to 0x47de9c), for the decoded texels of an ASTC texture too (they were
+        // rounded for the texture's own format, which can differ in the last bit). Blocks seen as texels, or as blocks of another size, are not decoded for it.
+        if (other.astc != img.info.astc || (other.astc && (other.block_width != img.info.block_width || other.block_height != img.info.block_height)))
+            texture_stop(t, std::format("a view of format {} of an image of format {}: only one of them is ASTC, or their blocks differ", effective_format, img.nvn_format));
+        format = other.format;
     }
     VkImageSubresourceRange range = vk_texture_range(t, view);
     range.aspectMask = aspect_of(img, view);
@@ -1280,7 +1332,7 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
     if (const auto it = img.views.find(key); it != img.views.end()) return it->second;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    if (format != img.format) {
+    if (format != img.format || img.extended_usage) {
         usage.usage = img.usage & usage_for(format, img.info);
         info.pNext = &usage;
     }

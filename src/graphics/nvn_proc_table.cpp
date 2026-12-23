@@ -7,6 +7,7 @@
 // The address of a name can always be asked for: only calling a missing entry stops the run.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <format>
 #include <map>
@@ -100,6 +101,7 @@ struct Census {
     std::vector<u32> deltas;      // [frame * kNvnFunctionCount + entry]: the calls since the present before
     std::vector<u32> pass;        // each frame's pass index
     std::vector<u64> previous;    // the table's counters at the last present
+    std::array<std::pair<u64, std::vector<u64>>, 8> at_present;  // the totals at the game's own last presents, by present: the recording thread asks for them up to a few presents later
     u32 threads = 0;
     std::vector<u64> thread_base;   // [thread * kNvnFunctionCount + entry] at the window's start
     std::vector<u32> thread_calls;  // the window's calls by thread
@@ -316,6 +318,7 @@ void nvn_census_begin(u64 first_present, u32 frames) {
     g_census.deltas.reserve(static_cast<size_t>(frames) * kNvnFunctionCount);
     g_census.pass.clear();
     g_census.pass.reserve(frames);
+    for (auto& [of, totals] : g_census.at_present) of = 0;
     g_census.previous.assign(kNvnFunctionCount, 0);
     for (u32 i = 0; i < kNvnFunctionCount; ++i) g_census.previous[i] = nvn_function_calls(i);
     g_census.threads = std::min(g_census_threads_used.load(), kCensusThreads);
@@ -327,13 +330,24 @@ void nvn_census_begin(u64 first_present, u32 frames) {
     g_census.thread_ids.clear();
 }
 
-void nvn_census_present(u64, u32 pass_index) {
+void nvn_census_game_present(u64 present) {
     std::lock_guard lock(g_census.lock);
     if (!g_census.have || g_census.pass.size() >= g_census.frames_wanted) return;
+    auto& [of, totals] = g_census.at_present[present % g_census.at_present.size()];
+    of = present;
+    totals.resize(kNvnFunctionCount);
+    for (u32 i = 0; i < kNvnFunctionCount; ++i) totals[i] = nvn_function_calls(i);
+}
+
+void nvn_census_present(u64 present, u32 pass_index) {
+    std::lock_guard lock(g_census.lock);
+    if (!g_census.have || g_census.pass.size() >= g_census.frames_wanted) return;
+    const auto& [of, totals] = g_census.at_present[present % g_census.at_present.size()];
+    const bool noted = of == present && !totals.empty();  // the game's own thread noted them; without the recording thread this is that thread
     const size_t at = g_census.deltas.size();
     g_census.deltas.resize(at + kNvnFunctionCount);
     for (u32 i = 0; i < kNvnFunctionCount; ++i) {
-        const u64 now = nvn_function_calls(i);
+        const u64 now = std::max(noted ? totals[i] : nvn_function_calls(i), g_census.previous[i]);
         g_census.deltas[at + i] = static_cast<u32>(now - g_census.previous[i]);
         g_census.previous[i] = now;
     }

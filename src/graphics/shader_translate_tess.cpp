@@ -117,12 +117,13 @@ u32 Tx::infer_tess_domain() {
 // ---- the pass-through tessellation control stage ------------------------------------------------------------------------------------------------------------
 
 // A control stage for a draw whose program has only a tessellation evaluation stage (the NVN draw of a patch list with no control stage in the program): the patch goes through as it
-// is, every generic per-vertex location in `location_mask`, and the tessellation levels, which the missing stage would have set, come from the push constants (bytes 64 to 83: outer
+// is, every generic per-vertex location in `location_mask`, and the tessellation levels, which the missing stage would have set, come from the push constants (bytes 64 to 87: outer
 // levels 0 to 3, then inner levels 0 and 1; the draw fills them from the NVN state, whose defaults a draw that never sets them uses).
 std::vector<u32> shader_passthrough_tess_control(u32 patch_vertices, u32 location_mask) {
     SpvModule m;
     m.capability(spv::Capability::Shader);
     m.capability(spv::Capability::Tessellation);
+    m.memory_model(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
     const u32 t_void = m.type_void(), t_u32 = m.u32_type(), t_f32 = m.f32_type(), t_v4 = m.type_vector(t_f32, 4);
     auto cu = [&](u32 v) { return m.constant_u32(v); };
     std::vector<u32> interface_ids;

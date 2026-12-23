@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <print>
 #include <set>
 #include <unordered_map>
 
@@ -60,15 +61,15 @@ namespace {
 // ---- results -----------------------------------------------------------------------------------------------------------------
 constexpr u32 fs_result(u32 description) { return result::make(2, description); }
 constexpr u32 kPathNotFound = fs_result(1), kPathAlreadyExists = fs_result(2);
-constexpr u32 kUsableSpaceNotEnough = fs_result(34);  // not verified against the console (the range is 30 to 45)
-constexpr u32 kMountNameAlreadyExists = fs_result(60);  // not verified
+constexpr u32 kUsableSpaceNotEnough = fs_result(34);  // not verified against the console (the range is 30 to 45; 34 to 38 are the console's own storage)
+constexpr u32 kMountNameAlreadyExists = fs_result(60);
 constexpr u32 kTargetNotFound = fs_result(1002);
 constexpr u32 kOutOfRange = fs_result(3005);
-constexpr u32 kInvalidPathFormat = fs_result(6004), kDirectoryUnobtainable = fs_result(6005);
+constexpr u32 kInvalidPathFormat = fs_result(6005), kDirectoryUnobtainable = fs_result(6006);
 constexpr u32 kInvalidOffset = fs_result(6061), kInvalidSize = fs_result(6062), kNullptrArgument = fs_result(6063), kInvalidMountName = fs_result(6065);
 constexpr u32 kInvalidOpenMode = fs_result(6072);
 constexpr u32 kFileExtensionWithoutOpenModeAllowAppend = fs_result(6201), kReadNotPermitted = fs_result(6202), kWriteNotPermitted = fs_result(6203);
-constexpr u32 kUnsupportedWriteForReadOnlyFileSystem = fs_result(6300);  // not verified (the range is 6300 to 6399)
+constexpr u32 kUnsupportedWriteForRomFsFileSystem = fs_result(6364);  // RomFsFileSystem's DoCreateFile, DoDeleteFile and DoCreateDirectory, sdk 0xe48f4 to 0xe4910
 
 constexpr s32 kOpenRead = 1, kOpenWrite = 2, kOpenAppend = 4;
 constexpr s32 kEntryDirectory = 0, kEntryFile = 1;
@@ -327,12 +328,14 @@ struct Save {
     fs::path committed, work, next, previous;
     u64 size = 0, journal = 0;
     bool mounted = false, replaced = false;
+    bool changed = false;  // the working tree differs from the committed one
     std::set<std::pair<std::string, u64>> dirty;  // (file, block) pairs written since the last commit: the journal's contents
     u64 commits = 0;
     u64 bytes_written = 0;
 };
 
 struct Fs {
+    std::mutex save_lock;  // held through every change of the save's trees, which can take seconds when another program is in the way; taken before `lock`, so that the game's other threads go on opening files
     std::mutex lock;
     std::map<std::string, std::shared_ptr<Mount>> mounts;
     std::vector<std::shared_ptr<File>> files;
@@ -393,7 +396,7 @@ bool guard_save_path(Path& path) {
 u32 parse_path(const char* text, Path& out) {
     if (!text) return kNullptrArgument;
     const char* colon = std::strchr(text, ':');
-    if (!colon || colon == text) return kInvalidPathFormat;
+    if (!colon) return kInvalidMountName;  // (sdk 0x9b1fc)
     if (!valid_mount_name(text, static_cast<size_t>(colon - text))) return kInvalidMountName;
     if (colon[1] != '/') return kInvalidPathFormat;
     out.mount = find_mount(std::string_view(text, static_cast<size_t>(colon - text)));
@@ -418,6 +421,9 @@ u32 parse_path(const char* text, Path& out) {
     if (out.mount && out.mount->kind == Kind::Save && !guard_save_path(out)) return kPathNotFound;
     return result::kSuccess;
 }
+
+// The save tree's lock for an operation on `mount`; nothing for the RomFS.
+std::unique_lock<std::mutex> hold_save(const Mount& mount) { return mount.kind == Kind::Save ? std::unique_lock(g_fs.save_lock) : std::unique_lock<std::mutex>(); }
 
 std::shared_ptr<File> file_of(u64 handle) {
     if ((handle & kTagMask) != kFileTag) return nullptr;
@@ -455,7 +461,7 @@ u64 save_used_blocks() {
             it.disable_recursion_pending();
             continue;
         }
-        if (it->is_regular_file(ec)) blocks += (it->file_size(ec) + kSaveBlock - 1) / kSaveBlock;
+        if (it->is_regular_file(ec)) blocks += (fs::file_size(it->path(), ec) + kSaveBlock - 1) / kSaveBlock;  // not the entry's own size: a folder's listing has the old one while the file is open
     }
     return blocks;
 }
@@ -469,6 +475,15 @@ bool journal_blocks(DirtyBlocks& next, const std::string& rel, u64 offset, u64 c
     for (u64 block = offset / kSaveBlock; block <= (offset + count - 1) / kSaveBlock; ++block) next.emplace(rel, block);
     if (next.size() * kSaveBlock > g_fs.save.journal) return false;
     return true;
+}
+
+std::atomic<u64> g_commit_failures{0};
+
+// A commit that failed. The game does not look at the result (main 0x9f9c24) and tells the player that it saved, so this is counted for the window to show (save_commit_failures) and noted here.
+u32 commit_failed(u32 result) {
+    ++g_commit_failures;
+    std::println(stderr, "fs: the game's save could not be written to {}: another program may have its files open", display(g_fs.save.committed));
+    return result;
 }
 
 std::vector<DirEntry> list_directory(const Path& path, s32 mode) {
@@ -489,7 +504,7 @@ std::vector<DirEntry> list_directory(const Path& path, s32 mode) {
         if (!save_path_is_plain(entry.path())) continue;
         const std::string name = display(entry.path().filename());
         if (entry.is_directory(ec)) dirs.push_back({name, true, 0});
-        else files.push_back({name, false, entry.file_size(ec)});
+        else files.push_back({name, false, fs::file_size(entry.path(), ec)});
     }
     const auto by_name = [](const DirEntry& a, const DirEntry& b) { return a.name < b.name; };
     std::sort(dirs.begin(), dirs.end(), by_name);
@@ -527,6 +542,8 @@ bool parent_is_directory(const Path& path) {
 
 }  // namespace
 
+u64 save_commit_failures() { return g_commit_failures.load(); }
+
 // ---- start and report -----------------------------------------------------------------------------------------------------------------
 void fs_start(const PlatformConfig& config) {
     load_rom(config);
@@ -549,10 +566,11 @@ void fs_start(const PlatformConfig& config) {
 void fs_import_switch_save(const SwitchSave& incoming) {
     // Serialize the backup and publication with Commit. A late commit from
     // this session must never publish the old working copy over the import.
-    std::lock_guard lock(g_fs.lock);
+    std::lock_guard save_lock(g_fs.save_lock);
     Save& save = g_fs.save;
     if (save.replaced || save.committed.empty()) fail("The save folder is unavailable.");
     incoming.install(save_tree_paths(save.committed));
+    std::lock_guard lock(g_fs.lock);
     save.replaced = true;
 }
 
@@ -572,7 +590,7 @@ void fs_report(JsonWriter& json) {
     json.field("open_native_files", open_files).field("native_opens", g_fs.opens.load()).field("native_reads", g_fs.reads.load()).field("native_bytes_read", g_fs.read_bytes.load());
     json.field("calls_run_by_the_translated_original", g_fs.forwarded.load());
     json.key("save").begin_object().field("directory", display(g_fs.save.committed)).field("size", g_fs.save.size).field("journal_size", g_fs.save.journal);
-    json.field("mounted", g_fs.save.mounted).field("commits", g_fs.save.commits).field("bytes_written", g_fs.save.bytes_written).field("journal_blocks_in_use", g_fs.save.dirty.size());
+    json.field("mounted", g_fs.save.mounted).field("commits", g_fs.save.commits).field("failed_commits", save_commit_failures()).field("bytes_written", g_fs.save.bytes_written).field("journal_blocks_in_use", g_fs.save.dirty.size());
     json.end_object().end_object();
 }
 
@@ -622,16 +640,28 @@ TTYD_NATIVE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
     if (!valid_mount_name(name, std::strlen(name))) return set_result(c, kInvalidMountName);
     const PlatformConfig& config = platform_config();
     if (uid[0] != config.user_id[0] || uid[1] != config.user_id[1]) return set_result(c, kTargetNotFound);  // no save data for that user
-    std::lock_guard lock(g_fs.lock);
-    if (g_fs.mounts.contains(name)) return set_result(c, kMountNameAlreadyExists);
+    std::lock_guard save_lock(g_fs.save_lock);
     Save& save = g_fs.save;
-    if (save.replaced) return set_result(c, kTargetNotFound);
-    if (!save.mounted) {  // the working tree starts as the committed one
-        if (!save_tree_copy(save.committed, save.work, false)) return set_result(c, kTargetNotFound);
+    const auto taken = [&] {
+        std::lock_guard lock(g_fs.lock);
+        return g_fs.mounts.contains(name);
+    };
+    if (taken()) return set_result(c, kMountNameAlreadyExists);
+    // The working tree starts as the committed one. The game ends itself on any error here (main 0x93c194), so a commit that lost both its folder names is recovered first. An imported save (`replaced`)
+    // is mounted like any other: the jobs the game still had run to their end, and Commit drops what they write.
+    if (!save.mounted) {
+        std::error_code ec;
+        const SaveTreePaths tree{save.committed, save.work, save.next, save.previous};
+        if (!fs::is_directory(save.committed, ec) && !save_tree_recover(tree)) return set_result(c, kTargetNotFound);
+        if (!save_tree_copy(save_tree_latest(tree), save.work, false)) return set_result(c, kTargetNotFound);
+    }
+    std::lock_guard lock(g_fs.lock);
+    if (!g_fs.mounts.try_emplace(name, std::make_shared<Mount>(Mount{name, Kind::Save})).second) return set_result(c, kMountNameAlreadyExists);
+    if (!save.mounted) {
         save.mounted = true;
+        save.changed = false;
         save.dirty.clear();
     }
-    g_fs.mounts[name] = std::make_shared<Mount>(Mount{name, Kind::Save});
     set_result(c, 0);
 }
 
@@ -639,6 +669,8 @@ TTYD_NATIVE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
 TTYD_NATIVE(_ZN2nn2fs7UnmountEPKc) {
     const char* name = arg_ptr<const char>(c, 0);
     if (name) {
+        const std::shared_ptr<Mount> known = find_mount(name);
+        const auto save_lock = known ? hold_save(*known) : std::unique_lock<std::mutex>();
         std::lock_guard lock(g_fs.lock);
         const auto it = g_fs.mounts.find(name);
         if (it != g_fs.mounts.end()) {
@@ -670,14 +702,24 @@ TTYD_NATIVE(_ZN2nn2fs6CommitEPKc) {
         FORWARD(_ZN2nn2fs6CommitEPKc);
     }
     if (mount->kind == Kind::Rom) return set_result(c, 0);  // nothing to commit
-    std::lock_guard lock(g_fs.lock);
-    if (!mount->active) return set_result(c, kTargetNotFound);
+    std::lock_guard save_lock(g_fs.save_lock);
     Save& save = g_fs.save;
-    if (save.replaced) return set_result(c, kTargetNotFound);
-    for (const auto& file : g_fs.files)
-        if (file && file->mount->kind == Kind::Save && (file->mode & kOpenWrite) && !file->host.flush()) return set_result(c, kTargetNotFound);
-    // The working tree is copied and flushed, marked whole, and swapped in by two renames (save_tree.h): a stop at any point leaves the old save or the new one.
-    if (!save_tree_commit({save.committed, save.work, save.next, save.previous})) return set_result(c, kUsableSpaceNotEnough);
+    bool changed;
+    {
+        std::lock_guard lock(g_fs.lock);
+        if (!mount->active) return set_result(c, kTargetNotFound);
+        if (save.replaced) return set_result(c, 0);  // an imported save took this one's place and the game is about to restart: what it still writes is dropped, as the player was told
+        changed = save.changed;
+        for (const auto& file : g_fs.files)
+            if (file && file->mount->kind == Kind::Save && (file->mode & kOpenWrite) && !file->host.flush()) return set_result(c, commit_failed(kTargetNotFound));
+    }
+    // The working tree is copied and flushed, marked whole, and swapped in by two renames (save_tree.h): a stop at any point leaves the old save or the new one. The game commits after a load too: with
+    // nothing written there is nothing to swap, unless an earlier commit is still being put in place. This runs on the game's SAVE_Task thread (main 0x93d0a0), without `lock`: it can wait seconds for
+    // another program that has the save open.
+    const SaveTreePaths tree{save.committed, save.work, save.next, save.previous};
+    if ((changed || save_tree_latest(tree) != save.committed) && !save_tree_commit(tree)) return set_result(c, commit_failed(kUsableSpaceNotEnough));
+    std::lock_guard lock(g_fs.lock);
+    save.changed = false;
     save.dirty.clear();
     ++save.commits;
     set_result(c, 0);
@@ -691,6 +733,7 @@ TTYD_NATIVE(_ZN2nn2fs16GetFreeSpaceSizeEPlPKc) {
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs16GetFreeSpaceSizeEPlPKc);
     }
+    const auto save_lock = hold_save(*mount);
     std::lock_guard lock(g_fs.lock);
     if (!mount->active) return set_result(c, kTargetNotFound);
     s64 free_bytes = 0;
@@ -711,6 +754,7 @@ TTYD_NATIVE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc);
     }
+    const auto save_lock = hold_save(*path.mount);
     std::lock_guard lock(g_fs.lock);
     const int kind = entry_kind(path);
     if (kind == 0) return set_result(c, kPathNotFound);
@@ -729,7 +773,8 @@ TTYD_NATIVE(_ZN2nn2fs10CreateFileEPKcl) {
     }
     const s64 size = static_cast<s64>(arg(c, 1));
     if (size < 0) return set_result(c, kInvalidSize);
-    if (path.mount->kind == Kind::Rom) return set_result(c, kUnsupportedWriteForReadOnlyFileSystem);
+    if (path.mount->kind == Kind::Rom) return set_result(c, kUnsupportedWriteForRomFsFileSystem);
+    const auto save_lock = hold_save(*path.mount);
     std::lock_guard lock(g_fs.lock);
     if (path.rel.empty() || entry_kind(path) != 0) return set_result(c, kPathAlreadyExists);
     if (!parent_is_directory(path)) return set_result(c, kPathNotFound);
@@ -745,6 +790,7 @@ TTYD_NATIVE(_ZN2nn2fs10CreateFileEPKcl) {
         return set_result(c, kUsableSpaceNotEnough);
     }
     g_fs.save.dirty.swap(next);
+    g_fs.save.changed = true;
     set_result(c, 0);
 }
 
@@ -757,11 +803,13 @@ TTYD_NATIVE(_ZN2nn2fs10DeleteFileEPKc) {
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs10DeleteFileEPKc);
     }
-    if (path.mount->kind == Kind::Rom) return set_result(c, kUnsupportedWriteForReadOnlyFileSystem);
+    if (path.mount->kind == Kind::Rom) return set_result(c, kUnsupportedWriteForRomFsFileSystem);
+    const auto save_lock = hold_save(*path.mount);
     std::lock_guard lock(g_fs.lock);
     if (entry_kind(path) != 2) return set_result(c, kPathNotFound);
     std::error_code ec;
     fs::remove(save_path(path.rel), ec);
+    g_fs.save.changed = true;
     set_result(c, ec ? kTargetNotFound : 0);
 }
 
@@ -774,12 +822,14 @@ TTYD_NATIVE(_ZN2nn2fs15CreateDirectoryEPKc) {
         ++g_fs.forwarded;
         FORWARD(_ZN2nn2fs15CreateDirectoryEPKc);
     }
-    if (path.mount->kind == Kind::Rom) return set_result(c, kUnsupportedWriteForReadOnlyFileSystem);
+    if (path.mount->kind == Kind::Rom) return set_result(c, kUnsupportedWriteForRomFsFileSystem);
+    const auto save_lock = hold_save(*path.mount);
     std::lock_guard lock(g_fs.lock);
     if (path.rel.empty() || entry_kind(path) != 0) return set_result(c, kPathAlreadyExists);
     if (!parent_is_directory(path)) return set_result(c, kPathNotFound);
     std::error_code ec;
     fs::create_directory(save_path(path.rel), ec);
+    g_fs.save.changed = true;
     set_result(c, ec ? kPathNotFound : 0);
 }
 
@@ -801,11 +851,12 @@ TTYD_NATIVE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     file->mode = mode;
     file->rel = path.rel;
     {
+        const auto save_lock = hold_save(*path.mount);
         std::lock_guard lock(g_fs.lock);
         u64 size = 0;
         if (entry_kind(path, &size) != 2) return set_result(c, kPathNotFound);
         if (path.mount->kind == Kind::Rom) {
-            if (mode & kOpenWrite) return set_result(c, kWriteNotPermitted);
+            if (mode & kOpenWrite) return set_result(c, kInvalidOpenMode);  // RomFsFileSystem::DoOpenFile, sdk 0xe461c
             try {
                 const auto mod = g_rom.overrides.find(path.rel);
                 file->rom = std::make_unique<InputFile>(mod == g_rom.overrides.end() ? g_rom.root / utf8_path(path.rel) : mod->second);
@@ -835,8 +886,8 @@ u32 read_native(const File& file, s64 offset, u8* out, u64 size, bool exact, u64
         else length = file.host.size();
     }
     const u64 start = static_cast<u64>(offset);
-    if (exact && (start > length || size > length - start)) return kOutOfRange;
-    const u64 count = start >= length ? 0 : std::min(size, length - start);
+    if (start > length || (exact && size > length - start)) return kOutOfRange;  // past the end is an error for both, the end itself is not (sdk 0xe3af4)
+    const u64 count = std::min(size, length - start);
     if (count) {
         // The operating system fills the guest's buffer, and a heap page the guest has not touched yet is still uncommitted (it commits
         // on the first access by guest code, which a kernel write is not): commit the pages first.
@@ -906,6 +957,7 @@ TTYD_NATIVE(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE) {
     if (offset < 0) return set_result(c, kInvalidOffset);
     if (!data && size) return set_result(c, kNullptrArgument);
     std::lock_guard lock(file->lock);
+    std::lock_guard save_lock(g_fs.save_lock);
     std::lock_guard fs_lock(g_fs.lock);
     if (!file->mount->active) return set_result(c, kTargetNotFound);
     const u64 length = file->host.size(), end = static_cast<u64>(offset) + size;
@@ -917,8 +969,10 @@ TTYD_NATIVE(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE) {
     }
     DirtyBlocks next;
     if (!journal_blocks(next, file->rel, static_cast<u64>(offset), size)) return set_result(c, kUsableSpaceNotEnough);
+    g_fs.save.changed = true;
     if (end > length && !file->host.resize(end)) return set_result(c, kUsableSpaceNotEnough);
     u64 written = 0;
+    if (size) arena_demand_touch(reinterpret_cast<u64>(data), size);  // as for a read: the operating system cannot commit a page of the guest's that was never touched
     if (size && !file->host.write(static_cast<u64>(offset), data, size, written)) {
         const bool restored = end <= length || file->host.resize(length);
         if (restored) journal_blocks(next, file->rel, static_cast<u64>(offset), std::min(written, length > static_cast<u64>(offset) ? length - offset : 0));
@@ -969,6 +1023,7 @@ TTYD_NATIVE(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl) {
     if (!(file->mode & kOpenWrite)) return set_result(c, kWriteNotPermitted);
     if (size < 0) return set_result(c, kInvalidSize);
     std::lock_guard lock(file->lock);
+    std::lock_guard save_lock(g_fs.save_lock);
     std::lock_guard fs_lock(g_fs.lock);
     if (!file->mount->active) return set_result(c, kTargetNotFound);
     const u64 length = file->host.size();
@@ -977,6 +1032,7 @@ TTYD_NATIVE(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl) {
         const u64 grown = (static_cast<u64>(size) + kSaveBlock - 1) / kSaveBlock - (length + kSaveBlock - 1) / kSaveBlock;
         if ((save_used_blocks() + grown) * kSaveBlock > g_fs.save.size || !journal_blocks(next, file->rel, length, static_cast<u64>(size) - length)) return set_result(c, kUsableSpaceNotEnough);
     }
+    g_fs.save.changed = true;
     if (!file->host.resize(static_cast<u64>(size))) return set_result(c, kUsableSpaceNotEnough);
     if (static_cast<u64>(size) > length) g_fs.save.dirty.swap(next);
     set_result(c, 0);
@@ -1010,6 +1066,7 @@ TTYD_NATIVE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
     if (mode < 1 || mode > 3) return set_result(c, kInvalidOpenMode);
     auto directory = std::make_shared<Directory>();
     {
+        const auto save_lock = hold_save(*path.mount);
         std::lock_guard lock(g_fs.lock);
         if (entry_kind(path) != 1) return set_result(c, kPathNotFound);
         directory->mount = path.mount;

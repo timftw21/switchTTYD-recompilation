@@ -363,6 +363,7 @@ void test_sync(Context& c) {
         check("GetThreadPriority reports the NPDM's main priority", svc(c, 0x0C, 0, kPseudoCurrentThread) == 0 && c.x[1] == 44);
         check("SetThreadPriority rejects a priority the NPDM does not allow", svc(c, 0x0D, kPseudoCurrentThread, 10) == result::kInvalidPriority);
         check("GetThreadId of the current thread is 1", svc(c, 0x25, 0, kPseudoCurrentThread) == 0 && c.x[1] == 1);
+        check("GetInfo(DebuggerAttached) takes no handle, as the SDK calls it", svc(c, 0x29, 0, 8, 0, 0) == 0 && c.x[1] == 0 && svc(c, 0x29, 0, 8, kPseudoCurrentProcess, 0) == result::kInvalidHandle);
         check("SetThreadCoreMask rejects a mask outside cores 0-2", svc(c, 0x0F, kPseudoCurrentThread, 0, 0x8) == result::kInvalidCoreId);
         check("an unrestricted ideal core still uses the selected affinity", svc(c, 0x0F, kPseudoCurrentThread, static_cast<u64>(-1), 4) == 0 &&
               svc(c, 0x10) == 2 && svc(c, 0x0E, 0, 0, kPseudoCurrentThread) == 0 && c.x[2] == 4);
@@ -615,6 +616,28 @@ void test_platform(Context& c) {
         wait_all(c, {poster}, 5000);
     }
     check("oe: the program has been active for a while", native(c, "_ZN2nn2oe25GetProgramTotalActiveTimeEv") > 0);
+    {  // closing the window waits for a save: a stand-in for the game's save manager (bind_oe.cpp, oe_exit_allowed), whose three jobs each have an idle byte
+        u64* const manager = reinterpret_cast<u64*>(tables_installed()->modules[0].base + 0x2525008);
+        const u64 object = heap + kBig, owner = object + 0x100, queue = object + 0x200;
+        native(c, "_ZN2nn2oe31EnterExitRequestHandlingSectionEv");
+        check("oe: the game may be closed before it has a save manager", oe_exit_allowed());
+        *reinterpret_cast<u64*>(object + 0x8) = owner;
+        *reinterpret_cast<u64*>(owner + 0x28) = queue;
+        for (const u64 idle : {0x260, 0x2a0, 0x2e0}) *reinterpret_cast<u8*>(queue + idle) = 1;
+        *manager = object;
+        bool each_job_holds = oe_exit_allowed();
+        for (const u64 idle : {0x260, 0x2a0, 0x2e0}) {
+            *reinterpret_cast<u8*>(queue + idle) = 0;
+            each_job_holds = each_job_holds && !oe_exit_allowed();
+            *reinterpret_cast<u8*>(queue + idle) = 1;
+        }
+        check("oe: each save job that is not idle holds the close back", each_job_holds);
+        *reinterpret_cast<u8*>(queue + 0x260) = 0;
+        native(c, "_ZN2nn2oe31LeaveExitRequestHandlingSectionEv");
+        check("oe: outside the exit-request section nothing holds it back", oe_exit_allowed());
+        *manager = 0;
+        std::memset(reinterpret_cast<void*>(object), 0, 0x600);
+    }
 
     // settings: the console's 18 language codes in Language order.
     const u64 codes = heap + kBuffer;
@@ -727,7 +750,7 @@ void test_platform(Context& c) {
         check("fs: QueryMountRomCacheSize is the SDK's sum of the image header's four table sizes, rounded up to 8", expected > 0 && *reinterpret_cast<u64*>(heap + kOut) == expected,
               std::format("{} against {}", *reinterpret_cast<u64*>(heap + kOut), expected));
     }
-    check("fs: MountRom twice fails", native(c, "_ZN2nn2fs8MountRomEPKcPvm", {put(0x400, "contents"), 0, 0}) != 0);
+    check("fs: MountRom twice is ResultMountNameAlreadyExists (0x7802)", native(c, "_ZN2nn2fs8MountRomEPKcPvm", {put(0x400, "contents"), 0, 0}) == 0x7802);
     {
         // The root listing follows the image's own sibling lists (extract recorded each entry's place in romfs_index.tsv: kind and order).
         const std::vector<u8> index = read_file(config.romfs_index);
@@ -782,8 +805,15 @@ void test_platform(Context& c) {
         check("fs: ReadFile returns the file's bytes", native(c, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", {read, *reinterpret_cast<u64*>(handle), 16, data, 64}) == 0 && *reinterpret_cast<u64*>(read) == 64 &&
               host.size() >= 80 && std::memcmp(reinterpret_cast<void*>(data), host.data() + 16, 64) == 0);
         check("fs: the short read at the end gets what is there", native(c, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", {read, *reinterpret_cast<u64*>(handle), host.size() - 10, data, 64}) == 0 && *reinterpret_cast<u64*>(read) == 10);
-        check("fs: the exact ReadFile past the end is ResultOutOfRange", native(c, "_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", {*reinterpret_cast<u64*>(handle), host.size() - 10, data, 64}) != 0);
-        check("fs: writing a RomFS file is refused", native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle + 8, put(0x500, "contents:/ui/icon/icon.bntx.zst"), 2}) != 0);
+        check("fs: the exact ReadFile past the end is ResultOutOfRange (0x177a02)", native(c, "_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", {*reinterpret_cast<u64*>(handle), host.size() - 10, data, 64}) == 0x177A02);
+        check("fs: a read that starts at the end gets nothing, one that starts after it is ResultOutOfRange",
+              native(c, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", {read, *reinterpret_cast<u64*>(handle), host.size(), data, 64}) == 0 && *reinterpret_cast<u64*>(read) == 0 &&
+                  native(c, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", {read, *reinterpret_cast<u64*>(handle), host.size() + 1, data, 64}) == 0x177A02);
+        check("fs: opening a RomFS file for writing is ResultInvalidOpenMode (0x2f7002), creating one is refused by the RomFS (0x31b802)",
+              native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle + 8, put(0x500, "contents:/ui/icon/icon.bntx.zst"), 2}) == 0x2F7002 && native(c, "_ZN2nn2fs10CreateFileEPKcl", {put(0x500, "contents:/new.bin"), 0}) == 0x31B802);
+        check("fs: a path without a mount name, without its slash and above the root have the SDK's own results (0x2f6202, 0x2eea02, 0x2eec02)",
+              native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {size, put(0x500, "ui")}) == 0x2F6202 && native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {size, put(0x500, "contents:ui")}) == 0x2EEA02 &&
+                  native(c, "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", {size, put(0x500, "contents:/ui/../../ui")}) == 0x2EEC02);
         native(c, "_ZN2nn2fs9CloseFileENS0_10FileHandleE", {*reinterpret_cast<u64*>(handle)});
     }
 
@@ -828,9 +858,27 @@ void test_platform(Context& c) {
         check("fs: the committed tree holds the file", on_disk.size() == 10 && std::memcmp(on_disk.data(), "hello save", 10) == 0);
         check("fs: GetFreeSpaceSize shrank by a block", native(c, "_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", {free_out, put(0x600, "save")}) == 0 && *reinterpret_cast<s64*>(free_out) == static_cast<s64>(config.control.user_save_size) - 16384);
         check("fs: a file bigger than the save is ResultUsableSpaceNotEnough", native(c, "_ZN2nn2fs10CreateFileEPKcl", {put(0x500, "save:/big.bin"), 5ll << 20}) == 0x4402);
-        check("fs: a write without Write mode is refused", native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle, put(0x500, "save:/a.bin"), 1}) == 0 &&
-              native(c, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", {*reinterpret_cast<u64*>(handle), 0, data, 1, option}) != 0);
+        check("fs: a write without Write mode is ResultWriteNotPermitted (0x307602)", native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle, put(0x500, "save:/a.bin"), 1}) == 0 &&
+              native(c, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", {*reinterpret_cast<u64*>(handle), 0, data, 1, option}) == 0x307602);
         native(c, "_ZN2nn2fs9CloseFileENS0_10FileHandleE", {*reinterpret_cast<u64*>(handle)});
+        {
+            // 128 KiB of the heap that nothing has touched: its pages have no memory yet, and the write must still store their zeros
+            constexpr u64 kUntouched = 0x30'0000, kZeros = 0x2'0000;
+            const u64 path = put(0x500, "save:/zeros.bin");
+            const bool opened = native(c, "_ZN2nn2fs10CreateFileEPKcl", {path, 0}) == 0 && native(c, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", {handle, path, 7}) == 0;
+            const u64 committed_before = arena_demand_committed();
+            const u64 wrote = native(c, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", {*reinterpret_cast<u64*>(handle), 0, heap + kUntouched, kZeros, option});
+            const bool untouched = arena_demand_committed() == committed_before + kZeros;
+            native(c, "_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", {free_out, put(0x600, "save")});
+            check("fs: the free space counts what an open file has grown by", *reinterpret_cast<s64*>(free_out) == static_cast<s64>(config.control.user_save_size - 16384 - kZeros), std::format("{}", *reinterpret_cast<s64*>(free_out)));
+            std::memset(reinterpret_cast<void*>(data), 0xEE, 64);
+            const u64 read_back = native(c, "_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", {*reinterpret_cast<u64*>(handle), kZeros - 64, data, 64});
+            bool zeros = true;
+            for (u64 i = 0; i < 64; ++i) zeros = zeros && reinterpret_cast<const u8*>(data)[i] == 0;
+            check("fs: WriteFile stores guest memory that was never touched, as zeros", opened && untouched && wrote == 0 && read_back == 0 && zeros, std::format("write 0x{:x}, read 0x{:x}", wrote, read_back));
+            native(c, "_ZN2nn2fs9CloseFileENS0_10FileHandleE", {*reinterpret_cast<u64*>(handle)});
+            native(c, "_ZN2nn2fs10DeleteFileEPKc", {put(0x500, "save:/zeros.bin")});
+        }
         check("fs: DeleteFile", native(c, "_ZN2nn2fs10DeleteFileEPKc", {put(0x500, "save:/a.bin")}) == 0 && native(c, "_ZN2nn2fs10DeleteFileEPKc", {put(0x500, "save:/a.bin")}) == 0x202);
         check("fs: the delete is not committed yet", fs::exists(committed));
         native(c, "_ZN2nn2fs7UnmountEPKc", {put(0x600, "save")});

@@ -100,6 +100,7 @@ struct NvnTexture : NvnHeader {
     NvnPool* pool = nullptr;
     u64 offset = 0;
     u64 size = 0, alignment = 0;  // what the driver's own layout code said for this builder (nvnTextureGetStorageSize)
+    u32 block_shape = 0;  // the block shape its file declares when that is not the driver's own choice (log2 of the GOBs down in bits 4 to 7, of the slices in bits 8 to 11); 0: the driver's choice
     u64 gpu_address = 0;
     VkTexData* vk = nullptr;      // the texture's image, made when it is first used (vk_texture.cpp)
     std::atomic<u32> window_id{0};  // the display surface identity shared by its swap-chain textures
@@ -260,12 +261,12 @@ struct NvnCommandBuffer : NvnHeader {
 // ---- the device -----------------------------------------------------------------------------------------------------------------
 
 // What the device reports about the GPU (nvnDeviceGetInteger). The Switch's GPU is a GM20B: two streaming multiprocessors, each holding
-// up to 64 warps. The numbers here are the ones nvn_device.cpp documents with their evidence.
+// up to 128 warps. The numbers here are the ones nvn_device.cpp documents with their evidence.
 struct NvnDevice : NvnHeader {
     NvnDevice() : NvnHeader(NvnKind::Device) {}
     u32 flags = 0;
     u32 sm_count = 2;
-    u32 warps_per_sm = 64;
+    u32 warps_per_sm = 128;
     std::atomic<u64> fast_clears{0};  // clear values the game registered
 };
 

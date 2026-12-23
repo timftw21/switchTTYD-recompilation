@@ -203,18 +203,23 @@ PatchedSection open_patched_section(const Nca& base, const NcaSection& base_sect
     return out;
 }
 
-StoragePtr verify_pfs0_region(const StoragePtr& section, const NcaSection& s) {
+// The table of block hashes of a section protected by hierarchical SHA-256, checked against the header's master hash.
+static std::vector<u8> read_pfs0_hash_table(const Storage& section, const NcaSection& s) {
     if (s.hash_type != 2) fail("section {} is not protected by hierarchical SHA-256", s.index);
     const u8* h = s.fs_header.data() + 8;
-    const u32 block_size = load<u32>(h + 0x20);
-    if (load<u32>(h + 0x24) != 2 || block_size == 0) fail("section {}: unexpected hash layout", s.index);
-    const u64 table_offset = load<u64>(h + 0x28), table_size = load<u64>(h + 0x30);
-    const u64 data_offset = load<u64>(h + 0x38), data_size = load<u64>(h + 0x40);
-
-    const StoragePtr data = sub_storage(section, data_offset, data_size);
-    const std::vector<u8> table = section->read_vector(table_offset, table_size);
+    if (load<u32>(h + 0x24) != 2 || load<u32>(h + 0x20) == 0) fail("section {}: unexpected hash layout", s.index);
+    std::vector<u8> table = section.read_vector(load<u64>(h + 0x28), load<u64>(h + 0x30));
     const auto master = Sha256::of(table);
     if (!std::equal(master.begin(), master.end(), h)) fail("section {}: hash table does not match its master hash", s.index);
+    return table;
+}
+
+StoragePtr verify_pfs0_region(const StoragePtr& section, const NcaSection& s) {
+    const std::vector<u8> table = read_pfs0_hash_table(*section, s);
+    const u8* h = s.fs_header.data() + 8;
+    const u32 block_size = load<u32>(h + 0x20);
+    const u64 data_offset = load<u64>(h + 0x38), data_size = load<u64>(h + 0x40);
+    const StoragePtr data = sub_storage(section, data_offset, data_size);
     const u64 blocks = data_size / block_size + (data_size % block_size != 0);
     if (blocks > table.size() / 32) fail("section {}: hash table is too small", s.index);
 
@@ -279,6 +284,29 @@ std::vector<u8> verify_ivfc_hash_levels(const Storage& section, const Ivfc& ivfc
         hashes = std::move(data);
     }
     return hashes;
+}
+
+std::string Nca::key_problem() const {
+    for (const NcaSection& s : sections_) {
+        if (s.encryption_type != 3 && s.encryption_type != 4) continue;
+        try {
+            const StoragePtr plain = aes_ctr_storage(section_raw(s), key(), s.counter_high, s.offset);
+            if (s.encryption_type == 4) {
+                // The two tables of a patch are encrypted with the section's own counter; their node counts must agree with the header's entry counts.
+                const auto fh = std::span<const u8>(s.fs_header);
+                read_bucket_tree(*plain, load<u64>(fh, 0x100), load<u64>(fh, 0x108), fh.subspan(0x110, 0x10), 0x14);
+                read_bucket_tree(*plain, load<u64>(fh, 0x120), load<u64>(fh, 0x128), fh.subspan(0x130, 0x10), 0x10);
+            } else if (s.hash_type == 2) {
+                read_pfs0_hash_table(*plain, s);
+            } else if (s.hash_type == 3) {
+                const Ivfc ivfc = parse_ivfc(s);
+                verify_blocks(plain->read_vector(ivfc.levels[0].offset, ivfc.levels[0].size), ivfc.levels[0].block_order, ivfc.master_hash, 0);
+            }
+        } catch (const Failure&) {
+            return std::format("section {}", s.index);
+        }
+    }
+    return {};
 }
 
 }  // namespace ttyd

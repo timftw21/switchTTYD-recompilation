@@ -543,6 +543,15 @@ Report detect(const std::wstring& source_dir) {
     return report;
 }
 
+std::vector<std::wstring> unusable_tools(const Report& report, const std::vector<std::wstring>& keys) {
+    std::vector<std::wstring> names;
+    for (const std::wstring& key : keys) {
+        const Check* check = report.find(key);
+        if (!check || check->fix != Fix::None || check->state == State::Problem) names.push_back(check ? check->name : key);
+    }
+    return names;
+}
+
 // ---- the source
 
 static bool is_source(const std::wstring& dir) { return file_exists(join(dir, L"Install.cmd")) && file_exists(join(dir, L"CMakeLists.txt")); }
@@ -669,6 +678,14 @@ bool run_steps(const std::vector<Step>& steps, StatusFile& status) {
                 fail(L"could not open " + step.file + L": " + windows_error(GetLastError()));
                 continue;
             }
+            // What is checked and started is the open file's own place. A link (a junction) on the way the job names could be pointed at another file after the check;
+            // the folders the file is really in cannot be renamed or replaced while it is open.
+            const std::wstring installer = path_of(file);
+            if (installer.empty()) {
+                CloseHandle(file);
+                fail(L"could not tell where " + step.file + L" is");
+                continue;
+            }
             std::wstring why;
             bool verified = false;
             if (pin->sha256) {
@@ -676,14 +693,14 @@ bool run_steps(const std::vector<Step>& steps, StatusFile& status) {
                 verified = sha256_handle(file, hash) && hash == pin->sha256;
                 if (!verified) why = L"the download does not match its pinned SHA-256";
             } else {
-                verified = signed_by(file, step.file, pin->publisher, true, why);
+                verified = signed_by(file, installer, pin->publisher, true, why);
             }
             if (!verified) {
                 CloseHandle(file);
                 fail(why);
                 continue;
             }
-            const ProcessResult result = run(install_command(*pin, step.file), 0);
+            const ProcessResult result = run(install_command(*pin, installer), 0);
             CloseHandle(file);
             save_output(step.key, result.output);
             if (!result.started) {
@@ -996,10 +1013,18 @@ bool get_source(const std::wstring& dir, Logger& log, const Events& events) {
         log(L"Git is needed to get the source code, and it was not found.");
         return false;
     }
-    std::wstring command;
-    if (is_checkout(dir)) {
+    struct Command {
+        std::wstring line;
+        const std::atomic<bool>* cancel;
+    };
+    std::vector<Command> commands;
+    const bool cloning = !is_checkout(dir), new_folder = !directory_exists(dir);
+    if (!cloning) {
         log(L"Updating the source code in " + dir + L"...");
-        command = quote(git) + L" -C " + quote(dir) + L" pull --ff-only --progress";
+        // git pull --ff-only in its two halves: the download can be stopped at any time, but a git stopped while it changes the files would leave its lock and a mix
+        // of old and new files, so that short half always finishes.
+        commands.push_back({quote(git) + L" -C " + quote(dir) + L" fetch --progress", events.cancel});
+        commands.push_back({quote(git) + L" -C " + quote(dir) + L" merge --ff-only --progress @{upstream}", nullptr});
     } else {
         if (directory_exists(dir) && !directory_empty(dir)) {
             log(L"The source folder " + dir + L" is not empty and holds no Paper Mache checkout. Choose an empty or new folder.");
@@ -1011,10 +1036,10 @@ bool get_source(const std::wstring& dir, Logger& log, const Events& events) {
             return false;
         }
         log(L"Getting the source code from " + std::wstring(kRepositoryUrl) + L" into " + dir + L"...");
-        command = quote(git) + L" clone --progress " + kRepositoryUrl + L" " + quote(dir);
+        commands.push_back({quote(git) + L" clone --progress " + kRepositoryUrl + L" " + quote(dir), events.cancel});
     }
     std::string pending;
-    const ProcessResult result = run(command, 0, [&](std::string_view chunk) {
+    const auto on_output = [&](std::string_view chunk) {
         pending.append(chunk);
         size_t end;
         while ((end = pending.find_first_of("\r\n")) != std::string::npos) {
@@ -1030,7 +1055,12 @@ bool get_source(const std::wstring& dir, Logger& log, const Events& events) {
             }
             log.progress(L"Getting the source code: " + line, fraction);
         }
-    }, {}, events.cancel);
+    };
+    ProcessResult result;
+    for (const Command& command : commands) {
+        result = run(command.line, 0, on_output, {}, command.cancel);
+        if (!result.started || result.exit_code != 0 || !result.error.empty()) break;
+    }
     if (!result.started) {
         log(L"Git did not start: " + result.error + L".");
         return false;
@@ -1038,6 +1068,13 @@ bool get_source(const std::wstring& dir, Logger& log, const Events& events) {
     if (result.exit_code != 0 || !result.error.empty()) {
         std::string tail = result.output.size() > 600 ? result.output.substr(result.output.size() - 600) : result.output;
         log(L"Git stopped" + (result.error.empty() ? L" with code " + std::to_wstring(result.exit_code) : L" (" + result.error + L")") + L": " + trim(wide(tail)));
+        // A git that was stopped leaves its half-made copy, and the next try would refuse the folder. It was missing or empty before the clone, so all of it is the
+        // clone's, unless the player has made the folder for the game files there in the meantime (the source holds none): then nothing is touched.
+        if (cloning && directory_exists(dir)) {
+            if (directory_exists(join(dir, kGameFolder)) || !remove_contents(dir))
+                log(L"An unfinished copy of the source code is left in " + dir + L": move your own files out of it and delete it before you try again.");
+            else if (new_folder) RemoveDirectoryW(dir.c_str());
+        }
         return false;
     }
     const std::wstring game = join(dir, kGameFolder);
@@ -1097,6 +1134,9 @@ Outcome apply(const Report& report, const Plan& plan, const Events& events) {
                 DeleteFileW(steps[i].file.c_str());
     }
 
+    // The helper sets VULKAN_SDK for the PC, and a value of this user's own comes before that one: one that points at no usable SDK has to follow.
+    if (std::find(worker.done.begin(), worker.done.end(), L"vulkan") != worker.done.end() && !vulkan_sdk_usable(fresh_env(L"VULKAN_SDK"))) user_fixes.push_back(Fix::VulkanEnv);
+
     // An installed tool the build cannot find: point this user's environment at it.
     for (const Fix fix : user_fixes) {
         std::wstring error;
@@ -1121,17 +1161,35 @@ Outcome apply(const Report& report, const Plan& plan, const Events& events) {
         source_ok = get_source(plan.source_dir, log, events);
     }
 
+    // An installer that ran well is not yet a tool the build can use (an older clang-cl can still come first on PATH): look again. A tool that waits for a restart is
+    // left to the check after it.
+    std::vector<std::wstring> tools;
+    for (const Pin& pin : pins()) tools.push_back(pin.key);
+    const Report after = detect(plan.source_dir);
+    const std::vector<std::wstring> unusable = worker.restart ? std::vector<std::wstring>() : unusable_tools(after, plan.fixes), missing = unusable_tools(after, tools);
+    const auto names = [](const std::vector<std::wstring>& list) {
+        std::wstring text;
+        for (const std::wstring& name : list) text += (text.empty() ? L"" : L", ") + name;
+        return text;
+    };
+    for (const std::wstring& key : plan.fixes)
+        if (const Check* check = after.find(key); check && !unusable.empty() && !unusable_tools(after, {key}).empty())
+            log(L"  " + check->name + L": " + check->found + (check->action.empty() ? L"" : L" (" + check->action + L")") + L".");
+
     outcome.restart_needed = worker.restart;
-    outcome.ok = worker.ok && source_ok;
+    outcome.ok = worker.ok && source_ok && unusable.empty();
     if (!outcome.ok) {
-        outcome.summary = !worker.ok ? L"Something did not install. The log says what; run Setup again to retry." : L"The tools are installed, but getting the source code failed. The log says why.";
+        outcome.summary = !worker.ok          ? L"Something did not install. The log says what; run Setup again to retry."
+                          : !unusable.empty() ? L"Setup ran, but the build cannot use this yet: " + names(unusable) + L". Its row and the log say why."
+                                              : L"The tools are installed, but getting the source code failed. The log says why.";
     } else if (updating) {
         outcome.summary = L"Done. The source code is up to date: run Install.cmd again to rebuild (double-click it, or use a new terminal window).";
     } else if (plan.get_source) {
         outcome.summary = L"Done. Put your two NSPs in \"" + join(plan.source_dir, kGameFolder) + L"\" and your keys in its Keys folder, then run Install.cmd (double-click it, or use a new terminal window).";
     } else {
-        outcome.summary = L"Done. Every tool Paper Mache needs to build is installed.";
+        outcome.summary = missing.empty() ? L"Done. Every tool Paper Mache needs to build is installed." : L"Done.";
     }
+    if (outcome.ok && !worker.restart && !missing.empty()) outcome.summary += L" Still needed to build: " + names(missing) + L".";
     if (outcome.restart_needed) outcome.summary += L" Restart Windows first: an installer asked for it.";
     log(outcome.summary);
     return outcome;

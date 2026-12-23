@@ -456,7 +456,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         return;
     }
     if (name == "RRO") {
-        float x = fmod(as_f(operand_b(s, w, form)), fl(45), fl(49), false);
+        float x = fmod(as_f(operand_b_float(s, w, form)), fl(45), fl(49), false);
         if (!fl(39)) x = x * 0.15915494309189535f;
         set_reg(s, rd, as_u(x));
         return;
@@ -526,14 +526,22 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         return;
     }
     if (name == "IADD" || name == "IADD32I") {
+        // Both negations together are .PO, a + b + 1. A negation with the extend is the inversion alone (the carry brings the one). The references are in the translator's op_iadd.
         const bool wide = name == "IADD32I";
-        u32 x = a, y = operand_b(s, w, form), cin = 0;
-        if (fl(wide ? 56 : 49)) { x = ~x; ++cin; }
-        if (!wide && fl(48)) { y = ~y; ++cin; }
-        if (fl(wide ? 53 : 43)) cin += s.cc[2] ? 1 : 0;
+        const bool na = fl(wide ? 56 : 49), nb = !wide && fl(48), extend = fl(wide ? 53 : 43);
+        u32 x = a, y = operand_b(s, w, form), cin = extend && s.cc[2] ? 1 : 0;
+        if (na && nb) {
+            cin = 1;
+        } else if (na || nb) {
+            (na ? x : y) = na ? ~x : ~y;
+            if (!extend) cin = 1;
+        }
         const Carry c = add3(x, y, cin);
         u32 v = c.value;
-        if (fl(wide ? 54 : 50) && c.overflow) v = static_cast<s32>(a) < 0 ? 0x80000000u : 0x7FFFFFFFu;
+        if (fl(wide ? 54 : 50)) {  // the exact sum of the operands as they enter it, limited to 32 signed bits
+            const s64 exact = (na ? -static_cast<s64>(static_cast<s32>(a)) : static_cast<s64>(static_cast<s32>(a))) + (nb ? -static_cast<s64>(static_cast<s32>(~y)) : static_cast<s64>(static_cast<s32>(y)));
+            v = static_cast<u32>(static_cast<s32>(std::clamp<s64>(exact, INT32_MIN, INT32_MAX)));
+        }
         set_reg(s, rd, v);
         if (fl(wide ? 52 : 47)) write_cc_int(s, v, c.carry, c.overflow);
         return;
@@ -548,9 +556,10 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         return;
     }
     if (name == "ISCADD") {
-        u32 x = a << field(w, 39, 5), y = operand_b(s, w, form), cin = 0;
-        if (fl(49)) { x = ~x; ++cin; }
-        if (fl(48)) { y = ~y; ++cin; }
+        u32 x = a << field(w, 39, 5), y = operand_b(s, w, form);
+        const u32 cin = fl(49) || fl(48) ? 1 : 0;  // the one of a negation, or the one of .PO (both bits: a + b + 1, no negation)
+        if (fl(49) && !fl(48)) x = ~x;
+        if (fl(48) && !fl(49)) y = ~y;
         const Carry c = add3(x, y, cin);
         set_reg(s, rd, c.value);
         if (fl(47)) write_cc_int(s, c.value, c.carry, c.overflow);
@@ -634,7 +643,7 @@ void evaluate(u64 w, const char* op, int form, State& s) {
         set_reg(s, rd, v);
         if (!wide) {
             const u32 mode = static_cast<u32>(field(w, 44, 2)), pd = static_cast<u32>(field(w, 48, 3));
-            if (mode != 0 && pd != 7) set_pred(s, pd, mode == 1 || (mode == 2 ? v == 0 : v != 0));
+            set_pred(s, pd, mode == 1 || (mode == 2 && v == 0) || (mode == 3 && v != 0));  // mode 0 is false
         }
         if (fl(wide ? 52 : 47)) write_cc_int(s, v, false, false);
         return;
@@ -671,27 +680,20 @@ void evaluate(u64 w, const char* op, int form, State& s) {
     }
     if (name == "SHF_L" || name == "SHF_R") {
         const u64 wide = (u64{reg(s, static_cast<u32>(field(w, 39, 8)))} << 32) | a;
-        u32 n = operand_b(s, w, form);
+        u32 n = form == 2 ? static_cast<u32>(field(w, 20, 6)) : operand_b(s, w, form);  // the immediate is 6 bits: the type is at 37 and 38
         n = fl(50) ? (n & 31) : std::min<u32>(n, 32);  // the 32-bit funnel: clamp at 32, or modulo 32 with .W (Mesa NAK SM50, PTX shf.b32)
         const u64 shifted = name == "SHF_L" ? (wide << n) : (wide >> n);
         set_reg(s, rd, static_cast<u32>((name == "SHF_L" || fl(48)) ? (shifted >> 32) : shifted));  // SHF.L gives the high word; SHF.R the low one, or the high one with .HI
         return;
     }
     if (name == "BFE") {
+        // PTX's definition of bfe, bit by bit: the field's bits up to bit 31, then the sign: the field's last bit, or A's bit 31 where the field reaches past it (0 for an unsigned or
+        // an empty field)
         const u32 b = operand_b(s, w, form);
-        const u32 pos = b & 0xFF;
-        u32 len = (b >> 8) & 0xFF;
-        const u32 room = pos < 32 ? 32 - pos : 0;
-        len = std::min(len, room);
-        u32 v;
-        if (fl(48)) {
-            const u32 shifted = pos < 32 ? (a >> pos) : (static_cast<s32>(a) < 0 ? 0xFFFFFFFFu : 0u);
-            if (len == 0) v = 0;
-            else v = static_cast<u32>(static_cast<s32>(shifted << (32 - len)) >> (32 - len));
-        } else {
-            const u32 shifted = pos < 32 ? (a >> pos) : 0;
-            v = len == 32 ? shifted : (shifted & ((1u << len) - 1u));
-        }
+        const u32 pos = b & 0xFF, len = (b >> 8) & 0xFF;
+        const u32 sign = fl(48) && len != 0 ? (a >> std::min<u32>(pos + len - 1, 31)) & 1 : 0;
+        u32 v = 0;
+        for (u32 bit = 0; bit < 32; ++bit) v |= (bit < len && pos + bit <= 31 ? (a >> (pos + bit)) & 1 : sign) << bit;
         set_reg(s, rd, v);
         return;
     }
@@ -956,8 +958,17 @@ std::vector<Spec> make_specs() {
         add("FSETP", MxOp::FSETP, three[k], three_code[k], Judge::Exact, true, [](Rng& r) {
             return (r.bits(3) << 0) | (r.bits(3) << 3) | flag(r, 6) | flag(r, 7) | (r.bits(3) << 39) | flag(r, 42) | flag(r, 43) | flag(r, 44) | (r.bits(2) % 3 << 45) | flag(r, 47, 50) | (r.bits(4) << 48);
         });
-        add("IADD", MxOp::IADD, three[k], three_code[k], Judge::Exact, false, [](Rng& r) { return flag(r, 43) | flag(r, 47, 40) | flag(r, 48) | flag(r, 49) | flag(r, 50, 10); });
-        add("ISCADD", MxOp::ISCADD, three[k], three_code[k], Judge::Exact, false, [](Rng& r) { return (r.bits(5) << 39) | flag(r, 47, 20) | flag(r, 48) | flag(r, 49); });
+        // The combinations a word can have (op_iadd declines the others): plain or one negation, with the extend or the saturation or neither, and the flags; or .PO alone. The two
+        // cases a random draw of single bits hardly makes, .PO and the saturation of a negated A, get their share.
+        add("IADD", MxOp::IADD, three[k], three_code[k], Judge::Exact, false, [](Rng& r) {
+            const u64 sign = r.below(4);  // 0 none, 1 -B, 2 -A, 3 .PO
+            if (sign == 3) return sign << 48;
+            return (sign << 48) | flag(r, 47, 40) | pick(r, {0, u64{1} << 43, u64{1} << 50});
+        });
+        add("ISCADD", MxOp::ISCADD, three[k], three_code[k], Judge::Exact, false, [](Rng& r) {
+            const u64 sign = r.below(4);
+            return (r.bits(5) << 39) | (sign << 48) | (sign == 3 ? 0 : flag(r, 47, 20));
+        });
         add("IMNMX", MxOp::IMNMX, three[k], three_code[k], Judge::Exact, false, [](Rng& r) { return (r.bits(3) << 39) | flag(r, 42) | flag(r, 48); });
         add("ISETP", MxOp::ISETP, three[k], three_code[k], Judge::Exact, false, [](Rng& r) {
             return (r.bits(3) << 0) | (r.bits(3) << 3) | (r.bits(3) << 39) | flag(r, 42) | flag(r, 43, 20) | (r.bits(2) % 3 << 45) | flag(r, 48) | (r.bits(3) << 49);
@@ -982,7 +993,7 @@ std::vector<Spec> make_specs() {
     }
     add("FADD32I", MxOp::FADD32I, MxForm::Imm32, 3, Judge::FloatExact, true, [](Rng& r) { return flag(r, 53) | flag(r, 54) | flag(r, 55, 60) | flag(r, 56) | flag(r, 57); });
     add("FMUL32I", MxOp::FMUL32I, MxForm::Imm32, 3, Judge::FloatExact, true, [](Rng& r) { return (u64{pick(r, {0, 1, 2})} << 53) | flag(r, 55); });
-    add("IADD32I", MxOp::IADD32I, MxForm::Imm32, 3, Judge::Exact, false, [](Rng& r) { return flag(r, 52, 30) | flag(r, 53) | flag(r, 54, 10) | flag(r, 56); });
+    add("IADD32I", MxOp::IADD32I, MxForm::Imm32, 3, Judge::Exact, false, [](Rng& r) { return flag(r, 52, 30) | pick(r, {0, u64{1} << 53, u64{1} << 54}) | flag(r, 56, 50); });
     add("LOP32I", MxOp::LOP32I, MxForm::Imm32, 3, Judge::Exact, false, [](Rng& r) { return flag(r, 52, 30) | (r.bits(2) << 53) | flag(r, 55) | flag(r, 56); });
     add("FFMA", MxOp::FFMA, MxForm::Reg, 0, Judge::FloatExact, true, [](Rng& r) { return flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
     add("FFMA", MxOp::FFMA, MxForm::Imm, 2, Judge::FloatExact, true, [](Rng& r) { return flag(r, 48) | flag(r, 49) | flag(r, 50) | (r.bits(2) << 51) | (u64{pick(r, {0, 1, 2})} << 53); });
@@ -1130,6 +1141,8 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
             // the conversions have no Ra: bits 8 to 13 hold their formats; XMAD's immediate form has a 16-bit immediate and no bit 56
             if (spec.op == MxOp::F2F || spec.op == MxOp::F2I || spec.op == MxOp::I2F || spec.op == MxOp::I2I) word &= ~(u64{0xFF} << 8);
             if (spec.op == MxOp::XMAD && spec.form == MxForm::Imm) word &= ~(u64{1} << 56) & ~(u64{7} << 36);
+            // SHF's immediate is 6 bits: the type is at 37 and 38, inside the others' 20-bit field, and only type 0 is translated (the declined words below)
+            if ((spec.op == MxOp::SHF_L || spec.op == MxOp::SHF_R) && spec.form == MxForm::Imm) word &= ~(((u64{1} << 13) - 1) << 26) & ~(u64{1} << 56);
             if (spec.op == MxOp::HSETP2) word &= ~u64{0xFF};  // predicate destinations are encoded by modifiers
             if (spec.op == MxOp::CSETP) word &= ~(u64{0xFF} << 8);  // the condition code is at 8..12, not a register
             word |= spec.modifiers(rng);
@@ -1249,8 +1262,10 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
         }
     }
 
-    // Forms the translator must decline rather than guess: the flags of a float result (they cannot say a NaN from a number) and the condition codes 24 to 31 of CSETP.
+    // Forms the translator must decline rather than guess: the flags of a float result (they cannot say a NaN from a number), the condition codes 24 to 31 of CSETP, SHF's flags and
+    // 64-bit types (in the immediate form the type lies where the other ops have the top of their immediate), and the sums whose modifiers no public description combines.
     u64 declined_checked = 0, declined_accepted = 0;
+    std::string first_accepted;
     {
         struct Case {
             MxOp op;
@@ -1261,6 +1276,13 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
                                    {MxOp::F2F, MxForm::Reg, (u64{2} << 8) | (u64{2} << 10) | (u64{1} << 47)}, {MxOp::I2F, MxForm::Reg, (u64{2} << 8) | (u64{1} << 47)},
                                    {MxOp::FADD32I, MxForm::Imm32, u64{1} << 52}, {MxOp::FMUL32I, MxForm::Imm32, u64{1} << 52}};
         for (u64 code = 24; code < 32; ++code) cases.push_back({MxOp::CSETP, MxForm::None, code << 8});
+        for (const MxOp op : {MxOp::SHF_L, MxOp::SHF_R})
+            for (const MxForm form : {MxForm::Reg, MxForm::Imm})
+                for (const u64 bits : {u64{2} << 37, u64{3} << 37, u64{1} << 47}) cases.push_back({op, form, bits | (u64{4} << 20)});  // .U64, .S64, .CC
+        const u64 po = u64{3} << 48;
+        for (const u64 bits : {po | (u64{1} << 43), po | (u64{1} << 50), po | (u64{1} << 47), (u64{1} << 43) | (u64{1} << 50)}) cases.push_back({MxOp::IADD, MxForm::Reg, bits});  // .PO.X, .PO.SAT, .PO.CC, .X.SAT
+        cases.push_back({MxOp::ISCADD, MxForm::Reg, po | (u64{1} << 47)});
+        cases.push_back({MxOp::IADD32I, MxForm::Imm32, (u64{1} << 53) | (u64{1} << 54)});
         for (const Case& c : cases) {
             ShaderStage stage;
             stage.kind = ShaderKind::Compute;
@@ -1270,7 +1292,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
             topt.alu_test = true;
             topt.test_register_count = kRegs;
             ++declined_checked;
-            if (translate_shader(stage, topt).ok) ++declined_accepted;
+            if (translate_shader(stage, topt).ok && declined_accepted++ == 0) first_accepted = std::format("{} 0x{:016x}", shader_op_name(stage.code.insts[0]), stage.code.insts[0].word);
         }
         total_mismatches += declined_accepted;
     }
@@ -1278,6 +1300,7 @@ int command_shader_check_alu(const InstallPaths&, const ShaderOptions& options, 
     const bool ok = total_cases != 0 && total_mismatches == 0 && total_driver == 0 && total_unsupported == 0;
     result.field("mode", "check_alu").field("ok", ok);
     result.field("declined_forms_checked", declined_checked).field("declined_forms_accepted_wrongly", declined_accepted);
+    if (!first_accepted.empty()) result.field("first_accepted_wrongly", first_accepted);
     result.field("forms_tested", by_form.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_unsupported).field("modules_the_driver_refused", total_driver);
     result.field("cases_matching_only_the_device_flush_behaviour", total_flush_only);
     result.field("seconds", std::chrono::duration<double>(Clock::now() - started).count());

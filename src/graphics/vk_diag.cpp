@@ -40,7 +40,7 @@ std::atomic<u64> g_seq{0}, g_present{0};
 
 VkOwnedBuffer g_guard;
 u32 g_guard_budget = 0;
-constexpr u32 kGuardTableBytes = 256, kGuardTableEntries = 1024;
+constexpr u32 kGuardTableBytes = 256, kGuardTableEntries = 4096;  // (the title screen alone has 1,047 pools; an access to a pool the table has no room for stops the run)
 std::mutex g_pool_lock;
 std::vector<std::pair<u64, u64>> g_pool_entries;  // the guard's pool table by index; (0, 0) is free
 u64 g_pool_overflow = 0;
@@ -140,10 +140,11 @@ private:
 
 // ---- GPU breadcrumbs (VK_AMD_buffer_marker) -------------------------------------------------------------------------------------------------------------------
 //
-// Before each noted command the GPU writes the command's number (its low 32 bits) twice into host memory: word 2 q when the front end of queue q reaches it (top of pipe), word
-// 2 q + 1 when every command before it has finished (bottom of pipe). The memory is the host's, so after a hang it is read without asking the driver anything: after the
-// checkpoint and fault queries had crashed the user-mode driver (2026-11-29, present 16278), nothing said which command the GPU was on. "Finished before #N" with N the
-// command after the last finished one names the command that did not finish; the front end's number says how far the GPU had read ahead.
+// With each noted command the GPU writes the command's number (its low 32 bits) twice into host memory: word 2 q when the front end of queue q reaches it (top of pipe), word
+// 2 q + 1 when every command recorded before the marker has finished (bottom of pipe). The memory is the host's, so after a hang it is read without asking the driver anything: after the
+// checkpoint and fault queries had crashed the user-mode driver (2026-11-29, present 16278), nothing said which command the GPU was on. The marker of a draw or a dispatch is recorded before
+// it, the marker of a transfer after it (noted_after), so which command had not finished follows from the kinds of the last marker's command and of the one after it (unfinished); the front
+// end's number says how far the GPU had read ahead.
 constexpr u32 kCrumbQueues = 8;
 struct Crumbs {
     std::once_flag made;
@@ -196,6 +197,41 @@ std::string hung_detail(const Note& n, u32 most = 16) {
     return text;
 }
 
+// Whether a command of this kind is noted once it is recorded: its marker says that it has finished. (vk_queue.cpp, vk_texture.cpp and vk_resources.cpp note their clears, copies, fills, updates
+// and uploads so: what is recorded can start with a scope or a barrier of its own. The copy into the flip ring is noted before.)
+bool noted_after(std::string_view kind) {
+    if (kind == "copy window texture to flip image") return false;
+    return kind.starts_with("clear") || kind.starts_with("copy") || kind.starts_with("fill") || kind.starts_with("update") || kind.starts_with("texture") || kind.starts_with("begin");
+}
+
+// The commands that may be the unfinished one when the last bottom-of-pipe marker is `last`'s: at most two, in the order they were recorded. `next` is the command noted after it (null: none).
+//   last noted before it ran, next too:       last (everything before it had finished, and next's marker waits for it)
+//   last noted before it ran, next after:     last or next (next's marker is behind both)
+//   last noted after it ran:                  next (last had finished)
+struct Unfinished {
+    const Note* first = nullptr;
+    const Note* second = nullptr;
+};
+Unfinished unfinished(const Note& last, const Note* next) {
+    if (noted_after(last.command.kind)) return {next, nullptr};
+    return {&last, next && noted_after(next->command.kind) ? next : nullptr};
+}
+Unfinished unfinished_at(u64 marker) {
+    const Note& last = g_ring[marker % kRing];
+    if (last.seq != marker) return {};
+    const Note* next = nullptr;  // the queue's: another queue's notes can lie between
+    for (u64 seq = marker + 1; !next && seq < marker + 64 && g_ring[seq % kRing].seq == seq; ++seq)
+        if (g_ring[seq % kRing].command.queue == last.command.queue) next = &g_ring[seq % kRing];
+    return unfinished(last, next);
+}
+
+std::string unfinished_text(const Unfinished& u) {
+    if (!u.first) return " (no command noted after it: the GPU had finished what was noted)";
+    std::string text = " " + describe(*u.first) + ";" + hung_detail(*u.first, 8);
+    if (u.second) text += " or " + describe(*u.second) + ", noted once it was recorded;" + hung_detail(*u.second, 8);
+    return text;
+}
+
 std::FILE* open_diagnostic(const fs::path& path) {
 #ifdef _WIN32
     return _wfopen(path.c_str(), L"wb");
@@ -208,13 +244,16 @@ std::FILE* open_diagnostic(const fs::path& path) {
 // own (a CPU-visible pool: imported, the GPU reads these very bytes) or a device-local pool's (the GPU has its own copy). The words the game may have written since the command was
 // recorded are the only difference from what the GPU read. Then what every entry of the global texture and image arrays holds, and whether its texture is still alive: a handle
 // read from those buffers names an entry by its low 20 bits. A plain file: the process is alive at a stall.
-void write_hang_file(const Note& n, const std::string& when) {
+void write_hang_file(const Unfinished& u, const std::string& when) {
+    // the buffers of the one of the two that runs a shader
+    const auto shader = [](const Note& n) { const std::string_view kind(n.command.kind); return kind.starts_with("draw") || kind == "dispatch"; };
+    const Note& n = u.second && !shader(*u.first) ? *u.second : *u.first;
     if (g_reports_dir.empty()) return;
     const fs::path path = g_reports_dir / "gpu-hang.txt";
     std::FILE* f = open_diagnostic(path);
     if (!f) return;
     const VkDiagCommand& c = n.command;
-    std::fprintf(f, "Written %s.\nThe command the GPU did not finish (GPU breadcrumbs): %s\n", when.c_str(), describe(n).c_str());
+    std::fprintf(f, "Written %s.\nThe command the GPU did not finish (GPU breadcrumbs): %s%s\n", when.c_str(), describe(*u.first).c_str(), u.second ? (" or " + describe(*u.second)).c_str() : "");
     std::fprintf(f, "textures:%s\n", hung_detail(n).c_str());
     const bool dispatch = std::string_view(c.kind) == "dispatch";
     auto dump = [&](u32 s, const char* what, const VkDiagCommand::Bound& b, u32 limit) {
@@ -254,10 +293,8 @@ std::string crumbs_text() {
     for (u32 q = 0; q < kCrumbQueues; ++q) {
         const u64 reached = crumb_seq(g_crumbs.words[2 * q], noted), finished_before = crumb_seq(g_crumbs.words[2 * q + 1], noted);
         if (!reached && !finished_before) continue;
-        text += std::format(" queue {}: the GPU's front end reached #{}; every command before #{} had finished, and #{} had not (when work was pending: in a hang, the hung command):", q, reached,
-                            finished_before, finished_before);
-        const Note& n = g_ring[finished_before % kRing];
-        text += n.seq == finished_before ? " " + describe(n) + ";" + hung_detail(n, 8) : " (no longer in the ring of notes);";
+        text += std::format(" queue {}: the GPU's front end reached #{}; the last marker behind finished work is #{}'s; not finished (when work was pending: in a hang, the hung command):", q, reached, finished_before);
+        text += g_ring[finished_before % kRing].seq == finished_before ? unfinished_text(unfinished_at(finished_before)) : " (no longer in the ring of notes);";
         if (reached > finished_before) text += std::format(" the {} after it were read ahead;", reached - finished_before);
     }
     return text.empty() ? " (no breadcrumb written yet)" : text;
@@ -275,10 +312,11 @@ void hang_evidence(const std::string& when) {
     if (g_hang_file_written.exchange(true)) return;
     const u64 noted = g_seq.load();
     for (u32 q = 0; q < kCrumbQueues; ++q)
-        if (const u64 hung = crumb_seq(g_crumbs.words[2 * q + 1], noted); hung && g_ring[hung % kRing].seq == hung) {
-            write_hang_file(g_ring[hung % kRing], when);
-            break;
-        }
+        if (const u64 marker = crumb_seq(g_crumbs.words[2 * q + 1], noted); marker)
+            if (const Unfinished u = unfinished_at(marker); u.first) {
+                write_hang_file(u, when);
+                break;
+            }
 }
 
 // The stall gate (vk_diag.h): set by a queue's completion thread when the GPU has work and makes no progress, cleared when it moves again.
@@ -624,7 +662,8 @@ const char* gpu_sync_mode_name(NvnOptions::GpuSync mode) {
 }
 u32 vk_diag_gpu_sync_timeout_ms() { return g_sync.timeout_ms; }
 void vk_diag_gpu_sync_done() { g_sync.synced_seq.store(g_seq.load(std::memory_order_relaxed), std::memory_order_relaxed); }
-bool vk_diag_gpu_hung() { return g_sync.hung.load(std::memory_order_relaxed); }
+static std::atomic<bool> g_gpu_gone{false};  // a device loss was seen, or a wait hit its limit (vk_diag_note_device_lost)
+bool vk_diag_gpu_hung() { return g_sync.hung.load(std::memory_order_relaxed) || g_gpu_gone.load(std::memory_order_relaxed); }
 
 // The checkpoint report from a thread of its own with a limit: the driver of a hung GPU may not answer, and the report must not keep the process from ending.
 [[noreturn]] void vk_diag_gpu_sync_timeout(u32 queue, u64 value, u64 reached, const char* where) {
@@ -679,6 +718,7 @@ void vk_diag_gpu_sync_note_wait(u64 microseconds) {
 }
 
 std::string vk_diag_note_device_lost(const char* where) {
+    g_gpu_gone.store(true);
     // Before anything asks the driver: recording waits at its next command (the stall gate), and the file says the loss was seen, in case the report below never returns
     // (a driver that holds its lock while it resets) or the recording thread dies in the driver first.
     vk_diag_set_stalled(true);
@@ -996,6 +1036,24 @@ void vk_diag_selftest(const std::function<void(std::string_view, bool)>& check) 
           mismatches == 0 && cut > 0);
     check(std::format("crash ring: the compact record the hot path writes reads as the same text ({} commands){}", compact_cases, compact_mismatches ? std::format(": {} differ, the first {}", compact_mismatches, compact_difference) : std::string()),
           compact_mismatches == 0 && compact_cases > 0);
+    {  // which command the breadcrumbs name, by the kinds of the last marker's command and of the next one
+        const auto note = [](u64 seq, const char* kind) {
+            Note n;
+            n.seq = seq;
+            n.command.kind = kind;
+            return n;
+        };
+        const Note draw_before = note(7, "draw indexed"), scope_end = note(7, "end rendering scope"), cleared = note(7, "clear texture"), draw_next = note(8, "draw"), copy_next = note(8, "copy texture to texture"),
+                   upload_next = note(8, "texture upload"), flip_next = note(8, "copy window texture to flip image");
+        const auto named = [](const Unfinished& u) { return std::pair<u64, u64>{u.first ? u.first->seq : 0, u.second ? u.second->seq : 0}; };
+        using Two = std::pair<u64, u64>;
+        check("breadcrumbs: a draw or dispatch whose marker is the last one is the unfinished command, and so is the draw behind a clear or a copy that has finished",
+              named(unfinished(draw_before, &draw_next)) == Two{7, 0} && named(unfinished(draw_before, &flip_next)) == Two{7, 0} && named(unfinished(draw_before, nullptr)) == Two{7, 0} &&
+                  named(unfinished(cleared, &draw_next)) == Two{8, 0} && named(unfinished(cleared, nullptr)) == Two{0, 0});
+        check("breadcrumbs: a clear, copy or upload that hangs is named (its own marker is behind it, so the last one is the command's before it)",
+              named(unfinished(scope_end, &copy_next)) == Two{7, 8} && named(unfinished(scope_end, &upload_next)) == Two{7, 8} && named(unfinished(cleared, &copy_next)) == Two{8, 0} &&
+                  unfinished_text(unfinished(scope_end, &copy_next)).find("copy texture to texture") != std::string::npos);
+    }
     // a record of a draw as the crash report knows it: the fields, in order, and the buffers
     VkDiagCommand draw;
     draw.kind = "draw indexed";

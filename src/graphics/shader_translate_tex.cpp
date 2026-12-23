@@ -323,7 +323,7 @@ void op_texs(Tx& t, const MxInst& i) {
         case 2: r.dim = D2; r.coords = {fa(), fb()}; r.lod_mode = Lod::Zero; break;
         case 3: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.lod_mode = Lod::Level; r.lod = fb(); break; }
         case 4: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.dref = fb(); break; }
-        case 5: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.dref = fb(); r.lod_mode = Lod::Level; r.lod = fb(); break; }
+        case 5: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.lod_mode = Lod::Level; r.lod = fb(); r.dref = fb(); break; }  // the level, then the reference, as in TEX
         case 6: { r.dim = D2; const u32 x = fa(), y = fa(); r.coords = {x, y}; r.dref = fb(); r.lod_mode = Lod::Zero; break; }
         case 7: { r.dim = D2A; const u32 l = layer(); const u32 x = fa(); const u32 y = fb(); r.coords = {x, y, l}; break; }
         case 8: { r.dim = D2A; const u32 l = layer(); const u32 x = fa(); const u32 y = fb(); r.coords = {x, y, l}; r.lod_mode = Lod::Zero; break; }
@@ -457,7 +457,8 @@ void op_tld4(Tx& t, const MxInst& i) {
     // TLD4.<R|G|B|A>[.PTP] Rd, Ra, Rb: the immediate-handle form (the handle at bank 2, index at 36), a 2D gather of one component (56..57) of the four texels around the
     // coordinates (Ra, Ra+1), the channels 31..34 written to registers from Rd in order. The offset mode at 54..55 is 0 none, 1 AOFFI, 2 PTP: per-texel offsets, four (x, y)
     // pairs in the two registers Rb and Rb+1, one signed byte each, in the order x0 y0 x1 y1, x2 y2 x3 y3 (read so, the game's offsets form a cross of four texels at
-    // distance 4; read as nibbles they are noise); offset j belongs to texel j of the gather, as GLSL's textureGatherOffsets has it. Not built, because the game has none: AOFFI (the
+    // distance 4; read as nibbles they are noise). Result j is texel i0j0 of the footprint (the gather's fourth component) moved by offset j, never corner j: GLSL's textureGatherOffsets and
+    // Vulkan's ConstOffsets say so, and Mesa NAK gives their offsets to this mode unchanged. Not built, because the game has none: AOFFI (the
     // packing of its single register is not settled), a depth compare, arrays, other dimensions, the bindless form (its fields are elsewhere), ndv.
     if (i.form != MxForm::None) {
         t.note_unsupported(std::format("{} (the bindless form)", shader_op_name(i)));
@@ -502,7 +503,7 @@ void op_tld4(Tx& t, const MxInst& i) {
                 const u32 ox = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6)), offset_scale)), oy = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)), offset_scale));
                 const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
                 const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
-                texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, j});
+                texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, 3});
             }
             result = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {texel[0], texel[1], texel[2], texel[3]});
         }
@@ -682,8 +683,9 @@ void op_txq(Tx& t, const MxInst& i) {
 
 void op_tmml(Tx& t, const MxInst& i) {
     // TMML.LOD Rd, Ra, [Rb]: the level of detail a sample at the coordinates would use (a fragment stage's derivatives): the channels 31..34, dim 28..30 as TEX, the handle at bank
-    // 2 (13-bit index at 36) or bindless (the first of the Rb registers); Ra holds the coordinates. The results are the two levels (the clamped and the unclamped) in fixed
-    // point with eight fractional bits, the unclamped first (Ryujinx reads them that way).
+    // 2 (13-bit index at 36) or bindless (the first of the Rb registers); Ra holds the coordinates. The channels are the two levels in fixed point with
+    // eight fractional bits: x the unclamped one (signed), y the clamped one (unsigned). The mask names channels, not positions: mask 2 writes the clamped level to Rd (nouveau's
+    // handleTXLQ; the game converts it as unsigned, so the negative unclamped level of a magnified texture would become a huge one).
     const bool bindless = i.form == MxForm::Bindless;
     if (!t.bits_ok(i, span(20, 8) | span(28, 8) | (bindless ? 0 : span(36, 13)) | bit(35) | bit(49))) return;
     if (t.stage.kind != ShaderKind::Pixel) {
@@ -708,15 +710,13 @@ void op_tmml(Tx& t, const MxInst& i) {
     const u32 lod = typed_access(t, r.handle, t.t_v2f32, [&] { return t.m.op(spv::Op::OpImageQueryLod, t.t_v2f32, {t.sampled_image_of(r.dim, r.handle), make_coord(t, r)}); });
     const u32 x = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 0}), y = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 1});
     const u32 scale = t.cf(256.0f);
-    const u32 first = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(y, scale)})), second = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(x, scale)}));
+    const u32 unclamped = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(y, scale)})), clamped = t.as_u(t.m.op(spv::Op::OpConvertFToS, t.t_s32, {t.fmul(x, scale)}));
     u32 rd = i.rd();
     const u32 mask = field(i, 31, 4);
-    u32 slot = 0;
     for (u32 k = 0; k < 4; ++k) {
         if (!(mask & (1u << k))) continue;
         if (rd == kMxRZ) break;
-        t.st_reg(rd++, slot == 0 ? first : (slot == 1 ? second : t.c0));
-        ++slot;
+        t.st_reg(rd++, k == 0 ? unclamped : (k == 1 ? clamped : t.c0));
     }
 }
 

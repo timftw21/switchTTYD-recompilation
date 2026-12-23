@@ -12,7 +12,7 @@
 //
 // Which stages. By default one stage per distinct control-flow shape (shader_flow_shape: everything either emitter reads from the block graph; the bodies go through the same
 // instruction translation in both): the representative is the first stage of the shape in file order, and the report says how many stages each shape covers. `--every-stage` runs
-// every stage instead (the baseline the shape run is measured against). A stage the structurizer cannot take (a BRX, a loop with two exits, an irregular merge) has only the
+// every stage instead (the baseline the shape run is measured against). A stage the structurizer cannot take (a compute stage with a BRX, an irregular merge) has only the
 // dispatcher: with `--every-stage` it is run once (it must compile and end), by default it is counted and not run (its module is made and accepted by the driver by
 // `shader --translate --create`).
 //

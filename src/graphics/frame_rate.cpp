@@ -25,6 +25,7 @@
 #include "graphics/nvn.h"
 #include "graphics/nvn_objects.h"
 #include "graphics/nvn_window.h"
+#include "graphics/vk_interpolate.h"
 #include "graphics/vk_recorder.h"
 #include "system/movie.h"
 #include "system/text_speed.h"
@@ -72,6 +73,11 @@ u32 frame_rate_fixed_passes(double hz) { return std::max<u32>(1, static_cast<u32
 namespace {
 
 constexpr u64 kMainLoopTaskCall = 0x2e6e54;  // main: the indirect call of each task's run method
+constexpr u64 kTimeTaskReturn = 0x2e7764;    // main: where the time task's call of nn::oe::GetProgramTotalActiveTime returns
+// main: the game's frame counter (u32), which its main loop raises before every pass (0x329854). Update code reads it as a count of 30 Hz frames: the crowd of the ship scene waits for 72 of
+// them (nannpc_main_func, 0xa43a90, 0xa44610, 0xa458ec), the rainbow line of the scissors move takes its colour from it (gfx::models::PrimObj, 0x94edcc) and scripts read it as
+// get_tick_count() (0x316c40). The time and camera steps, the emitters and the per-frame components (0x2e754c, 0x248618, 0x92fc34, 0xa83e80 and others) only ask whether it changed.
+constexpr u64 kFrameCounter = 0x2520810;
 constexpr u32 kPassHistogram = 17;           // passes per step: 1 to 16, and more in the last
 constexpr u32 kSecondBuckets = 3600;
 
@@ -127,6 +133,8 @@ std::atomic<u32> g_movie_game_interval{2};
 std::atomic<u64> g_movie_interpolation_epoch{0}, g_movie_interpolation_anchor{0}, g_movie_interpolation_period{0};
 std::atomic<u64> g_movie_drawn_pass{~u64{0}};  // the pass number of the last pass that drew a movie's picture in paced play (movie_reuse_picture)
 std::atomic<u64> g_step_number{1};                    // the step being run (1-based): what run --inputs scripts count
+std::atomic<u64> g_step_ticks{0};                     // frame_rate_step_ticks()
+u32 g_frame_counter = 0;                              // the game's frame counter in the last update pass (while render-only passes follow it)
 u32 g_passes_in_step = 0;
 u32 g_presents_in_run = 0;                            // presents since the render task began its run
 u64 g_flip_slot = 0, g_previous_flip_slot = 0;        // the slots of the last two flips
@@ -173,7 +181,7 @@ void pass_finished() {
     bool update = true;
     u64 slot = g_pass_number.load(std::memory_order_relaxed);
     double anchor = static_cast<double>(slot);
-    bool restarted = false;
+    bool restarted = false, kept = false;
     u64 now_slot = 0, last_slot = 0;
     if (enhanced && paced && nvn_display_clock(now_slot, last_slot)) {
         if (presented && g_clock.started) g_dropped.fetch_add(frame_schedule_dropped(g_previous_flip_slot, g_flip_slot, g_pass_due.load(std::memory_order_relaxed)), std::memory_order_relaxed);
@@ -182,6 +190,7 @@ void pass_finished() {
         slot = d.slot;
         anchor = d.anchor;
         restarted = d.restarted;
+        kept = d.update && !d.restarted;
     } else if (enhanced && !paced) {
         const u64 movie = g_movie_seen.exchange(0, std::memory_order_relaxed);
         const u64 previous_movie = g_movie_player.exchange(movie, std::memory_order_relaxed);
@@ -210,6 +219,7 @@ void pass_finished() {
         }
     }  // else the display clock has not started (no pass has asked for a texture yet): a full pass
     if (restarted) g_restarts.fetch_add(1, std::memory_order_relaxed);
+    g_step_ticks.store(kept ? static_cast<u64>(std::llround(g_step_slots.load(std::memory_order_relaxed) / frame_rate_display_hz() * static_cast<double>(guest_cntfrq()))) : 0, std::memory_order_relaxed);
     if (update) {
         // a step is complete: its passes
         if (g_passes_in_step) {
@@ -227,6 +237,10 @@ void pass_finished() {
         set_pass(true, 0, slot, anchor);
         run_step_begins(step);  // the input script's state for this step (boot.cpp)
     } else {
+        // The main loop raises the game's frame counter again before the next pass. Take that one off now: nothing reads the counter in between, as the tasks after the render task are
+        // skipped, and the render-only pass then shows the update pass's count.
+        g_frame_counter = ld<u32>(g_palette_main + kFrameCounter);
+        st<u32>(g_palette_main + kFrameCounter, g_frame_counter - 1);
         set_pass(false, index + 1, slot, anchor);
     }
 }
@@ -248,6 +262,9 @@ void scheduler_task(Context& c, u64 target, GuestFn fn) {
         g_recoveries.fetch_add(1, std::memory_order_relaxed);
         g_calls_since_render = 0;
         g_clock = FrameStepClock{};
+        // The passes without the render task raised the frame counter with no update behind them: this update is the one after the last.
+        st<u32>(g_palette_main + kFrameCounter, g_frame_counter + 1);
+        g_step_ticks.store(0, std::memory_order_relaxed);
         g_passes_in_step = 0;
         g_step_shift = 0.0;
         if (g_movie_interpolation_epoch.load(std::memory_order_relaxed)) {
@@ -390,6 +407,7 @@ void apply_frame_settings() {
     // The display has a fresh epoch. Keep the game step and present counts monotonic.
     g_clock = {};
     g_step_shift = 0;
+    g_step_ticks.store(0, std::memory_order_relaxed);
     g_previous_flip_slot = g_flip_slot = 0;
     const u64 slot = frame_rate_paced() ? 1 : frame_rate_pass_number();
     set_pass(true, 0, slot, static_cast<double>(slot));
@@ -580,6 +598,17 @@ u64 frame_rate_step_number() {
     if (t_view) return t_view->step_number;
     return g_scheduled ? g_step_number.load(std::memory_order_relaxed) : g_pass_number.load(std::memory_order_relaxed) + 1;
 }
+u64 GameStepTime::advance(u64 now, u64 step_ticks) {
+    time = !started ? now : time + (step_ticks ? step_ticks : now - measured);
+    started = true;
+    measured = now;
+    return time;
+}
+u64 frame_rate_step_ticks() { return g_step_ticks.load(std::memory_order_relaxed); }
+bool frame_rate_is_time_task(const Context& c) {
+    static const u64 main_base = guest_module_base("main");
+    return main_base && c.x[30] == main_base + kTimeTaskReturn;
+}
 u64 frame_rate_pass_number() { return t_view ? t_view->pass_number : g_pass_number.load(std::memory_order_relaxed); }
 u32 frame_rate_pass_index() { return t_view ? t_view->pass_index : g_index.load(std::memory_order_relaxed); }
 u64 frame_rate_flip_slot_of(u64 pass) { return g_flip_log[pass % kFlipLog].load(std::memory_order_relaxed); }
@@ -693,6 +722,7 @@ void frame_rate_report(JsonWriter& json) {
     json.field("hz", frame_rate_display_hz()).field("paced", g_paced.load()).field("interpolation", frame_rate_interpolating()).field("nominal_passes_per_step", frame_rate_passes());
     json.field("benchmark_updates", g_benchmark_updates);
     json.field("display_period_ms", display_ms).field("step_period_ms", step_ms).field("step_slots", frame_rate_step_slots());
+    json.field("game_frame_counter", g_palette_main ? ld<u32>(g_palette_main + kFrameCounter) : 0u);  // the main loop's: it counts from the start of the loop, a few passes before the first present
     json.field("presents", presents).field("steps", steps).field("render_only_passes", g_render_only_passes.load()).field("seconds_first_to_last_present", seconds);
     json.field("steps_per_second", seconds > 0 ? static_cast<double>(steps) / seconds : 0.0).field("presents_per_second", seconds > 0 ? static_cast<double>(presents) / seconds : 0.0);
     json.key("passes_per_step").begin_object();
@@ -754,6 +784,7 @@ struct SimResult {
     std::vector<u32> passes_per_step;       // of the steps that completed
     std::vector<u32> steps_per_second;      // by second of simulated time
     std::vector<double> step_seconds;       // the time each update pass flipped at
+    std::vector<std::pair<double, bool>> updates;  // when each update pass began (ms), and whether its step kept the step clock's rhythm
     u64 restarts = 0, passes = 0, steps = 0;
     double elapsed = 0;
 };
@@ -766,7 +797,7 @@ SimResult simulate(double hz, u32 game_interval, const std::vector<SimPhase>& ph
     for (const SimPhase& p : phases) end += p.seconds * 1000.0;
     u64 last_slot = 0;
     std::vector<double> flip_ms;  // when each present flips
-    bool update = true;
+    bool update = true, kept = false;
     u32 in_step = 0;
     size_t phase = 0;
     u32 seed = 12345;
@@ -775,6 +806,7 @@ SimResult simulate(double hz, u32 game_interval, const std::vector<SimPhase>& ph
         while (phase + 1 < phases.size() && now >= phase_end) phase_end += phases[++phase].seconds * 1000.0;
         seed = seed * 1103515245u + 12345u;
         const double jitter = (static_cast<double>((seed >> 16) & 0x7fff) / 32767.0 - 0.5) * 0.1;  // +-5% on every pass
+        if (update) out.updates.emplace_back(now, kept);
         double asks = now + (update ? phases[phase].update_ms : 0.0);
         const size_t k = flip_ms.size();
         if (k >= depth) asks = std::max(asks, flip_ms[k - depth]);  // the flip `depth` presents ago has happened: fewer than `depth` are queued
@@ -798,6 +830,7 @@ SimResult simulate(double hz, u32 game_interval, const std::vector<SimPhase>& ph
             in_step = 0;
         }
         update = d.update;
+        kept = d.update && !d.restarted;
     }
     out.elapsed = now / 1000.0;
     return out;
@@ -815,6 +848,9 @@ double mean_of(const std::vector<u32>& v) {
     for (const u32 x : v) sum += x;
     return v.empty() ? 0.0 : sum / static_cast<double>(v.size());
 }
+
+// The time step the game makes of the time since its last one (main 0x2e7768 to 0x2e77f8): 60ths of a second, 2 to 4.
+u32 game_time_step(u64 ticks) { return static_cast<u32>(std::clamp<long>(std::lround(static_cast<double>(ticks) * 60.0 / static_cast<double>(guest_cntfrq())), 2, 4)); }
 
 }  // namespace
 
@@ -914,6 +950,48 @@ void frame_rate_selftest(const std::function<void(std::string_view, bool)>& chec
         for (size_t s = 8; s < r.steps_per_second.size(); ++s) busiest = std::max(busiest, r.steps_per_second[s]);
         check(std::format("frame rate scheduler: an update and render longer than a step slow the steps ({:.1f} per second for 40 ms of work, 30.0 before, {:.1f} after) and restart the due time, with no burst afterwards (at most {} in any second)", slow, after, busiest),
               std::fabs(before - 30.0) < 0.1 && slow > 24.0 && slow < 26.0 && r.restarts > 0 && std::fabs(after - 30.0) < 0.1 && busiest <= 31);
+    }
+    {
+        std::string apart;
+        const bool together = vk_interp_selftest(apart);
+        check(std::format("frame interpolation: a uniform and a model's pose follow one motion together from 50 to 240 Hz, stalls included{}", apart), together);
+    }
+    {  // the game's own time step: 2 at every rate while the machine keeps up, and the time the game counts stays the measured time
+        const u64 step = guest_cntfrq() / 30;
+        std::string failures;
+        u32 measured_wrong = 0;
+        for (const double hz : {40.0, 48.0, 50.0, 59.94, 60.0, 70.0, 72.0, 75.0, 95.0, 100.0, 144.0, 165.0, 240.0, 360.0}) {
+            const SimResult r = simulate(hz, 2, {{40, 4.0, 3.0}});
+            GameStepTime clock;
+            u64 last = 0, first = 0, now = 0, wrong = 0;
+            for (size_t i = 0; i < r.updates.size(); ++i) {
+                const u64 before = now;
+                now = static_cast<u64>(r.updates[i].first / 1000.0 * static_cast<double>(guest_cntfrq()));
+                const u64 time = clock.advance(now, r.updates[i].second ? step : 0);
+                if (i > 1) {
+                    wrong += game_time_step(time - last) != 2;
+                    measured_wrong += hz == 70.0 && game_time_step(now - before) != 2;
+                } else first = now;
+                last = time;
+            }
+            if (wrong || std::fabs(static_cast<double>(last) - static_cast<double>(now)) > 2.0 * static_cast<double>(step) || now - first < 38 * guest_cntfrq()) failures += std::format(" {} Hz: {} steps not 2, {} ticks off the measured time;", hz, wrong, static_cast<s64>(last - now));
+        }
+        check(std::format("frame rate: the game's time step is 2 60ths at every display rate from 40 to 360 Hz, and its clock stays with the measured time (at 70 Hz the measured time alone gives 3 in {} steps){}", measured_wrong, failures), failures.empty() && measured_wrong > 100);
+        // measured steps (30 Hz), kept ones, a restart and measured ones again: the clock only moves on, by what each step is worth; without kept steps it is the measured time
+        GameStepTime clock, plain;
+        bool same = true, smooth = true;
+        u64 now = 1000, last = clock.advance(now, 0);
+        plain.advance(now, 0);
+        for (u32 i = 0; i < 400; ++i) {
+            const bool on = i >= 100 && i < 300, restart = i == 200;
+            const u64 elapsed = restart ? 5 * step : step + (i % 2 ? step / 4 : 0) - (i % 2 ? 0 : step / 4);
+            now += elapsed;
+            const u64 time = clock.advance(now, on && !restart ? step : 0);
+            smooth &= time - last == (on && !restart ? step : elapsed);
+            last = time;
+            same &= plain.advance(now, 0) == now;
+        }
+        check("frame rate: the game's clock does not jump when the rate changes live, takes the measured time when the due time restarts, and is the measured time itself at 30 Hz", smooth && same && last > now - step && last < now + step);
     }
     {  // the game's present interval sets the step period
         const SimResult a = simulate(144.0, 2, {{20, 0.5, 0.5}}), b = simulate(144.0, 1, {{20, 0.5, 0.5}});

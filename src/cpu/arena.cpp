@@ -1,6 +1,7 @@
 #include "cpu/arena.h"
 #include "system/mods.h"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -379,14 +380,30 @@ bool in_own_image(u64 ip) {
     return ip >= begin && ip < end;
 }
 
+// The C runtime's own images: memcpy, memset and the string routines that native code runs on guest pointers are in these DLLs.
+struct ImageRange { u64 begin = 0, end = 0; };
+ImageRange g_c_runtime[4];
+void find_c_runtime() {
+    size_t k = 0;
+    for (const wchar_t* name : {L"vcruntime140.dll", L"ucrtbase.dll", L"vcruntime140d.dll", L"ucrtbased.dll"})
+        if (const u64 begin = reinterpret_cast<u64>(GetModuleHandleW(name)))
+            g_c_runtime[k++] = {begin, begin + reinterpret_cast<const IMAGE_NT_HEADERS*>(begin + reinterpret_cast<const IMAGE_DOS_HEADER*>(begin)->e_lfanew)->OptionalHeader.SizeOfImage};
+}
+// A guest pointer handed to the C runtime: inside the arena, or a null pointer with an offset. Other libraries use the same DLLs on memory of their own.
+bool guest_fault_in_c_runtime(u64 ip, u64 address) {
+    if (address >= 0x1'0000 && (address < layout::kArenaBase || address >= layout::kArenaEnd)) return false;
+    return std::ranges::any_of(g_c_runtime, [&](const ImageRange& r) { return ip >= r.begin && ip < r.end; });
+}
+
 LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ExceptionRecord->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     // First touch of demand memory: from generated code, or from the runtime and the C library copying into guest memory.
     if (demand_fault(info->ExceptionRecord->ExceptionInformation[1], info->ExceptionRecord->ExceptionInformation[0] == 1, info->ExceptionRecord->ExceptionInformation[0] == 8)) return EXCEPTION_CONTINUE_EXECUTION;
     // A fault raised by another module is not a guest fault: a library that commits memory on demand through its own
-    // handler (Unicorn does that for its translated-code buffer) must reach it.
-    if (!in_own_image(reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress))) return EXCEPTION_CONTINUE_SEARCH;
-    fault_stop(info->ExceptionRecord->ExceptionInformation[1], reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress),
+    // handler (Unicorn does that for its translated-code buffer) must reach it. The C runtime copying through a guest pointer is still the guest's fault.
+    const u64 ip = reinterpret_cast<u64>(info->ExceptionRecord->ExceptionAddress);
+    if (!in_own_image(ip) && !guest_fault_in_c_runtime(ip, info->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_SEARCH;
+    fault_stop(info->ExceptionRecord->ExceptionInformation[1], ip,
                info->ExceptionRecord->ExceptionInformation[0] == 8 ? "execute" : info->ExceptionRecord->ExceptionInformation[0] == 1 ? "write" : "read");
 }
 #else
@@ -544,6 +561,7 @@ void arena_install_fault_handler() {
     if (g_handler_installed) return;
     g_handler_installed = true;
 #ifdef _WIN32
+    find_c_runtime();
     AddVectoredExceptionHandler(1, vectored_handler);
 #else
     prepare_signal_reporter();

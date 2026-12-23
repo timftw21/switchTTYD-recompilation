@@ -7,7 +7,8 @@
 //   - the step clock is the game's: a step is due every n / 60 s of guest time (n: the interval the game set on the window, 2). That is r = n H / 60 slots of the display clock, which
 //     is 4 at 120 Hz, 4.8 at 144 Hz and 5.5 at 165 Hz;
 //   - a pass is either the update pass (pass index 0: every task of the main loop runs, then the render task, which presents) or a render-only pass (index 1, 2, ...: the call at main
-//     0x2e6e54 is hooked, cpu/dispatch_hook.h, and only the render task runs; the other tasks stay in the loop and answer "still running").
+//     0x2e6e54 is hooked, cpu/dispatch_hook.h, and only the render task runs; the other tasks stay in the loop and answer "still running");
+//   - the game's own frame counter (main 0x2520810) and the clock it measures its steps by (GameStepTime below) count steps too, not passes.
 // When the render task returns, the next pass is chosen (frame_schedule_next, below, a pure function): its planned display slot is the next free slot after this pass's flip (and after
 // now); it is the update pass when that slot is at or past the next step's due time minus half a slot, else a render-only pass. An update pass moves the due time on by one step period;
 // when its planned slot is more than a step period past the due time (the machine cannot keep up even with no render-only pass) the due time restarts from the planned slot, so the
@@ -74,6 +75,20 @@ bool frame_rate_supports_interpolation();  // prepare shader metadata and queue 
 // The window thread requests changes. The render task takes the latest values together before the next game step.
 void frame_rate_request(double hz);
 void resolution_scale_request(RenderScale scale);
+
+// ---- the time the game measures its steps by ---------------------------------------------------------------------------------------------------------------------------------------------
+// The game's time task (main 0x2e7750) asks nn::oe::GetProgramTotalActiveTime once per step, adds the difference from its last call to the play time and rounds it to 60ths of a second, at
+// least 2 and at most 4: the time step its scripts, text and fades run on. At 70 Hz a step is 2 or 3 slots, 28.6 or 42.9 ms, which that rounding makes 2 and 3 of them: 17% too fast. So a
+// step that keeps the step clock's rhythm adds exactly its period, whatever slot it was rounded to. Every other step adds the time that was measured: at 30 Hz, without a display clock, when
+// the due time restarted (the machine is behind, and the game makes up for it as on the console) and in the first step after a live change. Time only ever gets added, so a change of rate
+// cannot make the clock jump, and a clock that never saw a kept step is the measured time itself.
+struct GameStepTime {
+    bool started = false;
+    u64 measured = 0, time = 0;  // guest ticks: the measured time at the last call, and what the game was told
+    u64 advance(u64 now, u64 step_ticks);  // `now`: the measured active time, never less than before; `step_ticks`: frame_rate_step_ticks()
+};
+u64 frame_rate_step_ticks();                       // the step being run kept the step clock's rhythm: its period in guest ticks (the game's present interval in 60ths of a second); else 0
+bool frame_rate_is_time_task(const Context& c);    // the native call being made is the time task's (it returns to main 0x2e7764)
 
 // ---- what the rest of the program asks (safe from any thread, one atomic load each) ----------------------------------------------------------------------------------------------
 bool frame_rate_on();                 // H above 30: the hook is installed and the display clock is H Hz

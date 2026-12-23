@@ -21,8 +21,8 @@
 //   sampled/<name>.png            every texture the frame's draws sampled that the frame did not write (level 0)
 // Images are stored top row first, as the picture shows them (memory row 0 is the bottom of the picture with NVN's default lower-left origin).
 //
-// The probe: the pixel under the mouse when F9 was pressed (the centre otherwise), followed through every image that is the size of the picture or a scale of it: its value after each
-// command that changed it, and the chain of commands that made it (the owner of the pixel in the picture, the images that command sampled which the frame wrote, their owners, ...).
+// The probe: the pixel under the mouse when F9 was pressed (the centre otherwise), followed through every image that is the size of the picture or a scale of it (in the window's own
+// textures, which are wider than a 16:9 picture, the part the window shows: `picture` in capture.json): its value after each command that changed it, and the chain of commands that made it (the owner of the pixel in the picture, the images that command sampled which the frame wrote, their owners, ...).
 
 #include <string>
 #include <vector>
@@ -51,14 +51,14 @@ std::string vk_framecap_status();
 void vk_framecap_first_submit(VkQueueData& queue);
 void vk_framecap_submitting(VkQueueData& queue);
 u64 vk_framecap_completed_present();
-bool vk_framecap_busy();       // armed, recording or writing
+bool vk_framecap_busy();       // recording or writing (the run slows down for it: no hang, boot.cpp). Not armed: a run that waits for its capture's present can hang like any other
 bool vk_framecap_recording();  // the commands being recorded belong to the captured frame (the recording thread)
 bool vk_framecap_vertex_heads();  // the capture being recorded asked for the vertex and index buffer heads (FrameCaptureRequest::vertices)
 
 // ---- the hooks (the recording thread, under the submit lock) ------------------------------------------------------------------------------
 
 // vk_present, first thing: starts the capture at the present before the captured frame and ends it at the frame's own present.
-void vk_framecap_present(Context& c, VkQueueData& queue, NvnWindow& window, u32 index, u64 frame);
+void vk_framecap_present(Context& c, VkQueueData& queue, NvnWindow& window, u32 index, u64 frame, const u32* crop);  // the crop of this present (the game's texels)
 enum class FcCommand : u8 { Draw, ClearColor, ClearDepthStencil, ClearTexture, CopyToTexture, CopyOther, Dispatch, Update };
 // Around each command that does GPU work (vk_command): `color_index` is the target a colour clear clears.
 void vk_framecap_command_begin(VkQueueData& queue, FcCommand kind, const char* name, u32 color_index = 0);

@@ -5,7 +5,8 @@
 // pieces turn it from "the device was lost at present 249" into a command and a shader:
 //
 //  - Every draw and dispatch the back end records is noted in a ring of the last 4096 (its kind, the stages' hashes, the counts and the present it belongs to) and, when the device offers
-//    VK_NV_device_diagnostic_checkpoints, followed by a checkpoint whose marker is the note's number: after a loss the driver says which marker each pipeline stage reached last.
+//    VK_NV_device_diagnostic_checkpoints, preceded by a checkpoint whose marker is the note's number: after a loss the driver says which marker each pipeline stage reached last. The clears,
+//    copies and uploads between them are noted too, with the marker behind them.
 //  - VK_EXT_device_fault, when the device offers it, adds the fault's description and the addresses it names.
 //  - The guard of the shader (nvn.h, shader_guard): stages translated with a block budget that set a flag when an invocation spends it. The flag is a word of a host-visible buffer
 //    whose address the push constants carry (word 8 and 9); vk_diag_guard_check, called after every submit completes, stops the run naming the stage.
@@ -52,7 +53,7 @@ struct VkDiagCommand {
     u32 stage_storage_count[2] = {};
 };
 
-// Notes a command about to be recorded into `cb` (in the ring of notes, in the crash forensics file, and as the GPU breadcrumbs), and sets the driver's checkpoint that follows it when the run asked
+// Notes a command about to be recorded into `cb`, or a transfer just recorded (in the ring of notes, in the crash forensics file, and as the GPU breadcrumbs), and sets the driver's checkpoint when the run asked
 // for checkpoints (run --nv-diagnostics or --gpu-sync: a driver call per command); returns its number (1 on).
 u64 vk_diag_mark(VkCommandBuffer cb, const VkDiagCommand& command);
 // The same without the copy of a command that is about to be thrown away: begin returns the note's own place in the ring (its numbers and counts are reset, nothing else is: fill it,
@@ -121,7 +122,7 @@ bool vk_diag_gpu_sync_after_dispatch();   // after-dispatch mode: and after each
 u32 vk_diag_gpu_sync_timeout_ms();
 void vk_diag_gpu_sync_done();      // a wait ended in time: the commands up to the last one noted are known to have run
 [[noreturn]] void vk_diag_gpu_sync_timeout(u32 queue, u64 value, u64 reached, const char* where);
-bool vk_diag_gpu_hung();           // the sync report was made: the GPU is not waited for any more (vk_drain returns at once)
+bool vk_diag_gpu_hung();           // the sync report was made, or a device loss or an endless wait was noted: the GPU is not waited for any more (vk_drain returns at once)
 void vk_diag_gpu_sync_note_wait(u64 microseconds);
 
 // run --trace-commands (nvn.h): while the present is in the traced range, vk_diag_trace_on() is true; vk_diag_trace(seq) writes the command (after its detail was kept: vk_diag_detail) to

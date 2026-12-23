@@ -1,7 +1,7 @@
 // ttyd-tool cpu --unicorn-functions: whole functions, run by the translated code and by Unicorn executing the original
 // instructions from the mapped image, on the same random arguments. The functions are those the generator found to have
 // a pure static call closure (insn_tests.h); a sample of them (always including the C-library routines the smoke test
-// calls) runs. Registers, SP, FPCR, FPSR and every byte of the argument buffers, the stack and the TLS block are
+// calls and the functions with a folded instruction sequence) runs. Registers, SP, FPCR, FPSR and every byte of the argument buffers, the stack and the TLS block are
 // compared, and so are the stores a function makes into its modules' data and bss.
 
 #include <immintrin.h>
@@ -33,6 +33,10 @@ constexpr u64 kSentinelPage = 0x0000'3C5A'9D10'0000;       // a page only Unicor
 constexpr u64 kInstructionLimit = 2'000'000;               // per call under Unicorn
 constexpr size_t kFunctionSample = 4000;
 constexpr u32 kCasesPerFunction = 12;
+constexpr u32 kLinkedCases = 12;  // more inputs, of linked objects (fill_linked), for a function whose ordinary inputs all ended in unmapped memory
+// The functions a full run must complete a comparison for, of those it selects. It reaches 94 % (3,760 of 3,982, December 2026; the rest need module data the game
+// sets up or run past the limit). Inputs are deterministic, so that moves only with the sample: 90 % leaves room for another sample, not for a broken harness.
+constexpr u64 kComparedFloorPercent = 90;
 constexpr size_t kExamplesPerFunction = 3;
 constexpr size_t kFailingFunctionsListed = 200;
 
@@ -94,6 +98,17 @@ void fill_random(Rng& rng, u8* p, u64 size) {
     }
 }
 
+// Fills memory with what looks like linked objects: mostly pointers to other places in the argument buffers, small numbers and nulls. A function
+// that follows the pointers of its arguments finds mapped memory there, which random words almost never give it.
+u64 buffer_pointer(Rng& rng, u64 heap) { return heap + kMargin + 16 * rng.below(3 * kBufferSize / 16 - 64); }
+void fill_linked(Rng& rng, u64 heap) {
+    for (u64 k = 0; k < kHeapSize; k += 8) {
+        const u32 pick = rng.below(100);
+        const u64 value = pick < 60 ? buffer_pointer(rng, heap) : pick < 80 ? rng.below(65) : pick < 90 ? 0 : rng.next();
+        std::memcpy(host(heap + k), &value, 8);
+    }
+}
+
 u64 symbol_address(const GuestTables& tables, const char* name) {
     for (size_t i = 0; i < tables.symbol_count; ++i)
         if (std::strcmp(tables.symbols[i].name, name) == 0) return tables.symbols[i].address;
@@ -109,7 +124,7 @@ std::string function_name(u64 address) {
     return text;
 }
 
-// The smoke-test functions that qualify, then an even sample of the others, in address order. With a filter: the
+// The smoke-test functions that qualify and the folded ones, then an even sample of the others, in address order. With a filter: the
 // functions whose text matches, up to the sample size.
 std::vector<u64> choose_functions(const GuestTables& tables, const GuestTestTables& tests, const CheckFilter& filter) {
     std::set<u64> chosen;
@@ -122,6 +137,7 @@ std::vector<u64> choose_functions(const GuestTables& tables, const GuestTestTabl
     }
     for (const char* name : kSmokeFunctions)
         if (const u64 a = symbol_address(tables, name); a != 0 && std::binary_search(begin, end, a)) chosen.insert(a);
+    chosen.insert(tests.folded_functions, tests.folded_functions + tests.folded_function_count);
     const size_t n = tests.function_count;
     const size_t want = kFunctionSample > chosen.size() ? kFunctionSample - chosen.size() : 0;
     if (n <= want) {
@@ -176,8 +192,8 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
     std::vector<u8> after_heap(kHeapSize), after_stack(kStackSize), after_tls(kTlsSize);
     std::vector<FailingFunction> failing;
     std::map<std::string, u64> skipped_by;
-    std::vector<u64> limit_functions;
-    u64 functions_run = 0, cases = 0, result_mismatches = 0, flag_mismatches = 0, stray_writes = 0, rejected = 0, skipped = 0, limit_hits = 0, stores_checked = 0;
+    std::vector<u64> limit_functions, never_compared;
+    u64 functions_run = 0, linked_recovered = 0, cases = 0, result_mismatches = 0, flag_mismatches = 0, stray_writes = 0, rejected = 0, skipped = 0, limit_hits = 0, stores_checked = 0;
     CaseProfile report_profile;  // for describe_input: the argument registers and the first vector registers
     report_profile.x_used = 0xFF;
     report_profile.v_used = 0x3;
@@ -202,10 +218,12 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
         rng.next();
         FailingFunction record;
         record.address = address;
-        u64 compared = 0;
-        for (u32 n = 0; n < cases_per_function; ++n) {
+        u64 compared = 0, ordinary = 0;
+        for (u32 n = 0; n < cases_per_function || (ordinary == 0 && n < cases_per_function + kLinkedCases); ++n) {
             check_progress_set(std::format("function {} of {}: {} case {}", f + 1, chosen.size(), function_name(address), n));
-            fill_random(rng, host(heap), kHeapSize);
+            const bool linked = n >= cases_per_function;
+            if (linked) fill_linked(rng, heap);
+            else fill_random(rng, host(heap), kHeapSize);
             fill_random(rng, host(stack + kStackSize - 0x2000), 0x2000);
             fill_random(rng, host(tls), kTlsSize);
             std::memcpy(saved_heap.data(), host(heap), kHeapSize);
@@ -215,6 +233,8 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
             Context in{};
             for (int k = 0; k < 8; ++k) in.x[k] = pick_argument(rng, heap, stack);
             for (int k = 8; k < 31; ++k) in.x[k] = random_integer(rng);
+            if (linked)
+                for (int k = 0; k <= 8; ++k) in.x[k] = k == 8 || rng.chance(70) ? buffer_pointer(rng, heap) : rng.below(65);  // x8: where a structure is returned
             in.x[30] = kSentinelPage;
             in.sp = stack_top;
             in.nzcv = rng.below(16) << 28;
@@ -276,6 +296,7 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
             translated.jump_target = reference.jump_target;  // the pc is the sentinel on both sides; a translated function leaves other data there
 
             ++cases, ++compared;
+            ordinary += !linked;
             StateDiff diff;
             compare_states(reference, translated, diff);
             auto compare_region = [&](const char* name, const u8* now, const std::vector<u8>& want, u64 size) {
@@ -324,17 +345,27 @@ bool run_function_checks(Oracle& oracle, const GuestTables& tables, const GuestT
         }
         record.cases = compared;
         functions_run += compared != 0;
+        linked_recovered += compared != 0 && ordinary == 0;
+        if (compared == 0) never_compared.push_back(address);
         if (record.result_mismatches != 0 || record.flag_mismatches != 0 || !record.examples.empty()) failing.push_back(std::move(record));
     }
 
-    const bool ok = result_mismatches == 0 && flag_mismatches == 0 && stray_writes == 0 && rejected == 0 && functions_run > 0;
+    // A narrowed run looks at what it was asked for; the full one must have compared most of what it selected.
+    const u64 comparable = chosen.size() - native_skipped;
+    const bool enough = functions_run > 0 && (filter.narrowed() || functions_run * 100 >= comparable * kComparedFloorPercent);
+    const bool ok = result_mismatches == 0 && flag_mismatches == 0 && stray_writes == 0 && rejected == 0 && enough;
     result.key("functions").begin_object();
     result.field("narrowed", filter.narrowed());
     result.field("qualified", tests.function_count).field("selected", chosen.size()).field("ran", functions_run).field("cases", cases);
     result.field("cases_per_function", cases_per_function).field("instruction_limit", kInstructionLimit);
     result.field("result_mismatches", result_mismatches).field("flag_mismatches", flag_mismatches).field("stray_writes", stray_writes);
     result.field("oracle_rejected", rejected).field("skipped", skipped).field("instruction_limit_hits", limit_hits).field("global_stores_compared", stores_checked);
-    result.field("flag_cases_accepted", u64{0}).field("functions_replaced_by_native_code", native_skipped);
+    result.field("flag_cases_accepted", u64{0}).field("functions_replaced_by_native_code", native_skipped).field("folded_functions", tests.folded_function_count);
+    result.field("compared_on_linked_inputs_only", linked_recovered).field("never_compared", never_compared.size());
+    result.field("compared_percent_required", kComparedFloorPercent).field("compared_enough", enough);
+    result.key("never_compared_functions").begin_array();
+    for (const u64 a : never_compared) result.value(function_name(a));
+    result.end_array();
     result.key("accepted_flag_differences").begin_array().end_array();
     result.key("skipped_by").begin_object();
     for (const auto& [why, n] : skipped_by) result.field(why, n);

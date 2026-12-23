@@ -3,6 +3,7 @@
 #include "graphics/vk_queue.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -352,13 +353,15 @@ void begin_rendering(Context& c, VkQueueData& q) {
     }
 }
 
-// The rectangle a clear covers: the render area (the image's own size), or the first scissor, which is in the game's texels, times the scope's scale (internal resolution).
+// The rectangle a clear covers: the render area (the image's own size), or the first scissor, the one the draws use, which is in the game's texels, times the scope's scale (internal
+// resolution). The scissor is the queue's state: it stays through a change of targets and from one submit to the next, as on the console (sdk 0x47ace0 writes no scissor).
 VkClearRect clear_rect(const RecordState& r, VkRect2D area, RenderScale scale) {
     VkRect2D rect = area;
-    if (r.scissor_set) {
+    if (r.draw.scissor_set) {
+        const s32* scissor = r.draw.scissor[0];
         // (64-bit: the game's "no scissor" is 0, 0, 2147483647, 2147483647, which times the scale does not fit 32 bits)
-        const s64 x0 = std::max<s64>(scale.edge(r.scissor[0]), 0), y0 = std::max<s64>(scale.edge(r.scissor[1]), 0);
-        const s64 x1 = std::min<s64>(scale.edge(s64{r.scissor[0]} + r.scissor[2]), area.extent.width), y1 = std::min<s64>(scale.edge(s64{r.scissor[1]} + r.scissor[3]), area.extent.height);
+        const s64 x0 = std::max<s64>(scale.edge(scissor[0]), 0), y0 = std::max<s64>(scale.edge(scissor[1]), 0);
+        const s64 x1 = std::min<s64>(scale.edge(s64{scissor[0]} + scissor[2]), area.extent.width), y1 = std::min<s64>(scale.edge(s64{scissor[1]} + scissor[3]), area.extent.height);
         rect = {{static_cast<s32>(x0), static_cast<s32>(y0)}, {static_cast<u32>(std::max<s64>(x1 - x0, 0)), static_cast<u32>(std::max<s64>(y1 - y0, 0))}};
     }
     return {rect, 0, r.layers};
@@ -443,15 +446,23 @@ struct Sub {
     bool whole_level = false;
 };
 
-Sub subresource_for(const VkImageRec& img, const VkViewInfo& view, const Region& r) {
+// A region with no texels: the driver returns without a command (sdk 0x47c760, 0x44e430, 0x44d810 and 0x44df80 test the sizes first), so the callers do too, before any barrier. The height of a
+// 1D array's region is its number of layers, and its depth is not read.
+constexpr u32 kTarget1DArray = 3;
+bool empty_region(const NvnTexture& texture, const Region& r) { return r.w == 0 || r.h == 0 || (r.d == 0 && texture.target != kTarget1DArray); }
+
+Sub subresource_for(const VkImageRec& img, const VkViewInfo& view, Region r) {
     Sub s;
     const bool array = img.layers > 1 && img.type != VK_IMAGE_TYPE_3D;
     const u32 level = view.base_level;
     if (level >= img.levels) vk_stop("copy", std::format("level {} of a texture with {} levels", level, img.levels));
-    s.layers = {img.info.aspect, level, view.base_layer + (array ? static_cast<u32>(r.z) : 0), array ? static_cast<u32>(std::max(r.d, 1)) : 1};
+    const bool line = img.type == VK_IMAGE_TYPE_1D;
+    if (line) r.z = r.y, r.d = r.h;  // the layers of a 1D array are the region's y and height (the target 3 test of the driver's four functions), as they are the texture's height (img.layers)
+    if (r.w < 1 || r.h < 1 || (r.d < 1 && (array || img.type == VK_IMAGE_TYPE_3D))) vk_stop("copy", std::format("a copy region of {}x{}x{} texels", r.w, r.h, r.d));
+    s.layers = {img.info.aspect, level, view.base_layer + (array ? static_cast<u32>(r.z) : 0), array ? static_cast<u32>(r.d) : 1};
     s.offset = {r.x, r.y, array ? 0 : r.z};
-    s.extent = {static_cast<u32>(r.w), static_cast<u32>(r.h), array || img.type != VK_IMAGE_TYPE_3D ? 1u : static_cast<u32>(std::max(r.d, 1))};
-    if (img.type == VK_IMAGE_TYPE_1D) {
+    s.extent = {static_cast<u32>(r.w), static_cast<u32>(r.h), img.type != VK_IMAGE_TYPE_3D ? 1u : static_cast<u32>(r.d)};
+    if (line) {
         s.offset.y = 0;
         s.extent.height = 1;
     }
@@ -462,7 +473,7 @@ Sub subresource_for(const VkImageRec& img, const VkViewInfo& view, const Region&
     if (s.offset.x < 0 || s.offset.y < 0 || s.offset.z < 0 || s.extent.width == 0 || s.extent.height == 0 ||
         static_cast<u32>(s.offset.x) + s.extent.width > lw || static_cast<u32>(s.offset.y) + s.extent.height > lh || static_cast<u32>(s.offset.z) + s.extent.depth > ld)
         vk_stop("copy", std::format("a copy region {}x{}x{} at ({}, {}, {}) is outside level {} of the texture ({}x{}x{})", s.extent.width, s.extent.height, s.extent.depth, s.offset.x, s.offset.y, s.offset.z, level, lw, lh, ld));
-    if (array && s.layers.baseArrayLayer + s.layers.layerCount > img.layers) vk_stop("copy", "a copy region names layers past the end of the texture");
+    if ((array || line) && (r.z < 0 || s64{view.base_layer} + r.z + r.d > img.layers)) vk_stop("copy", std::format("a copy region names layers {}+{} of a texture with {}", s64{view.base_layer} + r.z, r.d, img.layers));
     const u32 bw = img.info.block_width, bh = img.info.block_height;
     if (img.info.astc) vk_stop("copy", "a copy to or from an ASTC texture (the image holds decoded texels, not the blocks the copy would move)");
     if (img.info.compressed) {
@@ -589,6 +600,16 @@ VkImageView storage_view(const Target& target) {
     return vk_texture_view(*target.texture, view);
 }
 
+// The Vulkan format a view of the texture has, as vk_texture_view resolves it: the view's own, else the texture's, which is not the image's when textures of two formats share one image.
+VkFormat resolved_format(const NvnTexture& texture, const VkViewInfo& view, const VkImageRec& img) {
+    const u32 format = view.format ? view.format : texture.format;
+    if (format == img.nvn_format) return img.format;
+    VkFormatInfo info;
+    std::string why;
+    if (!vk_format_info(format, info, why)) vk_stop("view format", why);
+    return info.astc ? img.format : info.format;
+}
+
 void write_storage_view(VkDescriptorSet set, VkImageView view) {
     VkDescriptorImageInfo image_info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -604,17 +625,19 @@ void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* v
     RecordState& r = *q.record;
     VkContext& v = vk();
     VkImageRec& img = vk_texture_image(*target.texture);
+    const VkFormat format = resolved_format(*target.texture, target.view, img);  // what the storage view is made with
     VkFormatProperties props;
-    vkGetPhysicalDeviceFormatProperties(v.physical, img.format, &props);
+    vkGetPhysicalDeviceFormatProperties(v.physical, format, &props);
     // The four words go to the shader as floats whatever the command's form, as the full-mask path passes them (Vulkan reads a normalized or float target's clear value as
     // float32: ClearColori and ClearColorui on such a target clear with those bit patterns, the hardware's 32-bit clear registers). An integer target would need an integer
     // image: not built.
-    if (vk_format_is_integer(img.format) || img.info.compressed || !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+    if (vk_format_is_integer(format) || img.info.compressed || !(img.usage & VK_IMAGE_USAGE_STORAGE_BIT) || !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
         vk_stop("ClearColor", std::format("a channel mask of 0x{:x} ({}) on a target of Vulkan format {}: the masked clear is built for float and normalized formats the device can store to", mask,
-                                          kind == Cmd::ClearColor ? "ClearColor" : kind == Cmd::ClearColori ? "ClearColori" : "ClearColorui", static_cast<int>(img.format)));
-    // (before the scope's own begin: the target's level size and scale, not the last scope's render area)
-    const VkClearRect rect = clear_rect(r, {{0, 0}, {std::max(img.width >> target.view.base_level, 1u), std::max(img.height >> target.view.base_level, 1u)}}, img.scale);
-    if (!rect.rect.extent.width || !rect.rect.extent.height || !rect.layerCount) return;
+                                          kind == Cmd::ClearColor ? "ClearColor" : kind == Cmd::ClearColori ? "ClearColori" : "ClearColorui", static_cast<int>(format)));
+    // (before the scope's own begin: the target's level size, scale and layers, not the last scope's)
+    VkClearRect rect = clear_rect(r, {{0, 0}, {std::max(img.width >> target.view.base_level, 1u), std::max(img.height >> target.view.base_level, 1u)}}, img.scale);
+    rect.layerCount = std::max(target.view.layer_count, 1u);
+    if (!rect.rect.extent.width || !rect.rect.extent.height) return;
     end_rendering(q);
     vk_texture_prepare(c, q, *target.texture, VkTexUse::RenderTarget, false);  // the image exists and has contents
     vk_queue_flush(q);
@@ -656,11 +679,12 @@ void survey_attachment_clear(const RecordState& r, const Target& t, SurveyUse us
     const VkImageRec& img = vk_texture_image(*t.texture);
     const s32 w = static_cast<s32>(std::max(img.nvn_width >> t.view.base_level, 1u)), h = static_cast<s32>(std::max(img.nvn_height >> t.view.base_level, 1u));  // the game's texels
     s32 x0 = 0, y0 = 0, x1 = w, y1 = h;
-    if (r.scissor_set) {
-        x0 = std::clamp(r.scissor[0], 0, w);
-        y0 = std::clamp(r.scissor[1], 0, h);
-        x1 = std::clamp(r.scissor[0] + r.scissor[2], x0, w);
-        y1 = std::clamp(r.scissor[1] + r.scissor[3], y0, h);
+    if (r.draw.scissor_set) {
+        const s32* scissor = r.draw.scissor[0];
+        x0 = std::clamp(scissor[0], 0, w);
+        y0 = std::clamp(scissor[1], 0, h);
+        x1 = static_cast<s32>(std::clamp<s64>(s64{scissor[0]} + scissor[2], x0, w));  // (64-bit: "no scissor" is 2147483647 wide)
+        y1 = static_cast<s32>(std::clamp<s64>(s64{scissor[1]} + scissor[3], y0, h));
     }
     vk_survey_clear(*t.texture, use, t.view, x0, y0, static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0), mask);
 }
@@ -709,6 +733,7 @@ void clear_texture(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     if ((at[18] & 0xF) != 0xF) vk_stop("ClearTexture", std::format("a channel mask of 0x{:x} (only RGBA, 0xF, is implemented)", at[18]));
     const VkViewInfo view = decode_view(c, at + 4, at[3] != 0);
     const Region region = *reinterpret_cast<const Region*>(at + 8);
+    if (empty_region(*tex, region)) return;
     if (vk_survey_on()) vk_survey_clear(*tex, SurveyUse::ClearTexture, view, region.x, region.y, static_cast<u32>(region.w), static_cast<u32>(region.h), at[18] & 0xF);
     end_rendering(q);
     VkCommandBuffer cb = vk_queue_cb(q);
@@ -722,12 +747,14 @@ void clear_texture(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     std::memcpy(value.float32, at + 14, 16);
     (void)kind;
     barrier_all(cb);
-    if (s.whole_level) {
+    // vkCmdClearColorImage encodes the colour in the image's format, which is another texture's when the two share the image: such a clear goes through a view of this texture's own format, as a
+    // rectangle does. (The format of the command's view is not read: the driver's function leaves it out of the view it makes, sdk 0x47c7d4.)
+    if (s.whole_level && resolved_format(*tex, {}, img) == img.format) {
         const VkImageSubresourceRange range{img.info.aspect, s.layers.mipLevel, 1, s.layers.baseArrayLayer, s.layers.layerCount};
         vkCmdClearColorImage(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
     } else {
-        if (img.type == VK_IMAGE_TYPE_3D) vk_stop("ClearTexture", "a partial clear of a 3D texture");
-        // a rectangle: render into the level with a clear of the region
+        if (img.type == VK_IMAGE_TYPE_3D) vk_stop("ClearTexture", "a partial clear of a 3D texture, or a clear of one that shares the image of a texture of another format");
+        // render into the level with a clear of the region
         VkViewInfo target;
         target.base_level = s.layers.mipLevel;
         target.level_count = 1;
@@ -768,6 +795,7 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     const u64 row_stride = at[17], image_stride = at[18];
     if (!tex) vk_stop("copy", "a buffer copy without a texture");
     if (flags != 0) vk_stop("copy", std::format("a buffer/texture copy with flags 0x{:x}: none are implemented", flags));
+    if (empty_region(*tex, region)) return;
     const VkViewInfo view = decode_view(c, view_at + 1, view_at[0] != 0);
     end_rendering(q);
     VkCommandBuffer cb = vk_queue_cb(q);
@@ -852,6 +880,23 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     if (to_texture && vk_dump_recording()) vk_dump_image(q, *tex, view, "copy-buffer-to-texture");
 }
 
+// The copies between colour textures whose formats differ, by the pair of NVN formats, for the report. The driver gives the 2D engine a format for each side (sdk 0x44e4a0 to 0x44e6e0 and
+// 0x44ea30), so the console converts the colour. Here a blit does, and a pair a blit cannot convert (a float and an integer format) moves the bits as they are.
+struct FormatPairCopies {
+    std::mutex lock;
+    std::map<std::pair<u32, u32>, std::array<u64, 2>> counts;  // converted, moved as they are
+} g_format_pairs;
+
+// Whether a blit converts between the two images as the views name them: both hold colour of one numeric type, in the format their own view has, and the device can.
+bool blit_converts(const VkImageRec& from, VkFormat from_format, const VkImageRec& to, VkFormat to_format) {
+    if (from_format != from.format || to_format != to.format) return false;  // a blit uses the images' own formats
+    if (vk_format_is_integer(from_format) != vk_format_is_integer(to_format) || vk_format_is_signed_integer(from_format) != vk_format_is_signed_integer(to_format)) return false;
+    VkFormatProperties source, target;
+    vkGetPhysicalDeviceFormatProperties(vk().physical, from_format, &source);
+    vkGetPhysicalDeviceFormatProperties(vk().physical, to_format, &target);
+    return (source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (target.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+}
+
 void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
     // src(2) view?(1+4) region(6) dst(2) view?(1+4) region(6) flags
     NvnTexture* src = texture_at(at + 1);
@@ -859,12 +904,13 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
     if (!src || !dst) vk_stop("CopyTextureToTexture", "a copy without a texture");
     // The flags, from the driver's own function (sdk 0x44e430): bit 0 (0x1) filters when the regions differ in size (stored as the blit's filter byte), 0x4 and 0x8
     // run the source region backwards in x and in y (the driver negates the width or the height: sdk 0x44e5dc), 0x10 the same in depth. A copy with any of those, or
-    // with regions of different sizes, is a blit; otherwise it is a plain image copy.
+    // with regions of different sizes, is a blit; otherwise it is a plain image copy, unless the two formats differ (FormatPairCopies).
     const u32 flags = at[27];
     constexpr u32 kLinear = 0x1, kFlipX = 0x4, kFlipY = 0x8, kKnownFlags = kLinear | kFlipX | kFlipY;
     if (flags & ~kKnownFlags) vk_stop("CopyTextureToTexture", std::format("a copy with flags 0x{:x}: only 0x1 (filter), 0x4 (flip x) and 0x8 (flip y) are implemented", flags));
     const VkViewInfo src_view = decode_view(c, at + 4, at[3] != 0), dst_view = decode_view(c, at + 17, at[16] != 0);
     const Region src_region = *reinterpret_cast<const Region*>(at + 8), dst_region = *reinterpret_cast<const Region*>(at + 21);
+    if (empty_region(*dst, dst_region)) return;  // (the driver looks at the destination's sizes only)
     end_rendering(q);
     VkCommandBuffer cb = vk_queue_cb(q);
     const VkImageRec& sp = vk_texture_image(*src);
@@ -873,8 +919,17 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
     // scaled image to a scaled one: the depth copy, the lighting output); otherwise it is a blit (a scaled image into an unscaled one: the thumbnails, flipped, are filtered downscales).
     const Sub ss = subresource_for(sp, src_view, src_region), ds = subresource_for(dp, dst_view, dst_region);
     const Sub ssv = scaled_sub(ss, sp), dsv = scaled_sub(ds, dp);
-    const bool same_size = ssv.extent.width == dsv.extent.width && ssv.extent.height == dsv.extent.height && src_region.d == dst_region.d;
-    const bool blit = (flags & (kFlipX | kFlipY)) != 0 || !same_size;
+    const bool same_size = ssv.extent.width == dsv.extent.width && ssv.extent.height == dsv.extent.height && ss.slices == ds.slices;
+    bool blit = (flags & (kFlipX | kFlipY)) != 0 || !same_size, converts = false;
+    const auto colour = [](const VkImageRec& image) { return !image.info.compressed && !image.info.depth && !image.info.stencil; };
+    if (!blit && colour(sp) && colour(dp)) {
+        const VkFormat from = resolved_format(*src, src_view, sp), to = resolved_format(*dst, dst_view, dp);
+        if (from != to) {
+            blit = converts = blit_converts(sp, from, dp, to);
+            std::lock_guard lock(g_format_pairs.lock);
+            ++g_format_pairs.counts[{src_view.format ? src_view.format : src->format, dst_view.format ? dst_view.format : dst->format}][converts ? 0 : 1];
+        }
+    }
     if (sp.image == dp.image) vk_stop("CopyTextureToTexture", "a copy between two textures that share one image (aliased memory): not implemented");
     if (!blit) {
         const bool same_class = sp.info.bytes == dp.info.bytes && sp.info.block_width == dp.info.block_width && sp.info.block_height == dp.info.block_height && sp.info.depth == dp.info.depth && sp.info.stencil == dp.info.stencil;
@@ -894,7 +949,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         vkGetPhysicalDeviceFormatProperties(vk().physical, dp.format, &to);
         if (vk_format_is_integer(sp.format) != vk_format_is_integer(dp.format) || vk_format_is_signed_integer(sp.format) != vk_format_is_signed_integer(dp.format))
             vk_stop("CopyTextureToTexture", "the blit formats have different numeric types");
-        if ((flags & kLinear) && !(from.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+        if ((flags & kLinear) && !converts && !(from.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
             vk_stop("CopyTextureToTexture", "the source format does not support linear filtering");
         if (!(from.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(to.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
             vk_stop("CopyTextureToTexture", std::format("the device cannot blit from NVN format {} to {}", src->format, dst->format));
@@ -903,6 +958,13 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         vk_survey_copy(*src, *dst, std::format("source level {} layers {}+{} {},{},{} {}x{}x{}; dest level {} layers {}+{} {},{},{} {}x{}x{}; flags 0x{:x}{}", ss.layers.mipLevel, ss.layers.baseArrayLayer, ss.layers.layerCount, ss.offset.x,
                                               ss.offset.y, ss.offset.z, ss.extent.width, ss.extent.height, ss.extent.depth, ds.layers.mipLevel, ds.layers.baseArrayLayer, ds.layers.layerCount, ds.offset.x, ds.offset.y,
                                               ds.offset.z, ds.extent.width, ds.extent.height, ds.extent.depth, flags, blit ? " (a blit)" : ""));
+    {  // what Vulkan can pair: arrays layer for layer, or (a plain copy) the slices of a 3D image with the layers of an array
+        const bool source_3d = sp.type == VK_IMAGE_TYPE_3D, target_3d = dp.type == VK_IMAGE_TYPE_3D;
+        const bool paired = source_3d == target_3d ? ss.layers.layerCount == ds.layers.layerCount
+                            : blit                 ? ss.slices == 1 && ds.slices == 1 && ss.layers.baseArrayLayer == 0 && ds.layers.baseArrayLayer == 0
+                                                   : ss.slices == ds.slices;
+        if (!paired) vk_stop("CopyTextureToTexture", std::format("a {} of {} layers or slices of texture {} to {} of texture {}: they do not pair up", blit ? "blit" : "copy", ss.slices, src->id, ds.slices, dst->id));
+    }
     vk_texture_prepare(c, q, *src, VkTexUse::Source, false);
     vk_texture_prepare(c, q, *dst, VkTexUse::Dest, ds.whole_level && dp.levels == 1);
     if (vk_framecap_recording()) vk_framecap_writes(q, *dst, dst_view);
@@ -915,8 +977,8 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         copy.srcOffset = ssv.offset;
         copy.dstSubresource = dsv.layers;
         copy.dstOffset = dsv.offset;
-        copy.extent = {ssv.extent.width, ssv.extent.height, std::max(ssv.extent.depth, 1u)};
-        copy.dstSubresource.layerCount = copy.srcSubresource.layerCount;
+        // Between a 3D image and an array the slices of one are the layers of the other: each side keeps its own layer count and the extent's depth is the number of slices.
+        copy.extent = {ssv.extent.width, ssv.extent.height, std::max(ssv.extent.depth, dsv.extent.depth)};
         VkCopyImageInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
         info.srcImage = si.image;
         info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -930,7 +992,6 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         VkImageBlit2 region{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
         region.srcSubresource = ssv.layers;
         region.dstSubresource = dsv.layers;
-        region.dstSubresource.layerCount = region.srcSubresource.layerCount;
         region.srcOffsets[0] = ssv.offset;
         region.srcOffsets[1] = {ssv.offset.x + static_cast<s32>(ssv.extent.width), ssv.offset.y + static_cast<s32>(ssv.extent.height), ssv.offset.z + static_cast<s32>(std::max(ssv.extent.depth, 1u))};
         region.dstOffsets[0] = dsv.offset;
@@ -949,7 +1010,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         VkFormatProperties source_properties;
         vkGetPhysicalDeviceFormatProperties(vk().physical, sp.format, &source_properties);
         const bool can_filter = (source_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
-        info.filter = (flags & kLinear) || ((sp.scale.scaled() || dp.scale.scaled()) && can_filter) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        info.filter = converts ? VK_FILTER_NEAREST : (flags & kLinear) || ((sp.scale.scaled() || dp.scale.scaled()) && can_filter) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         vkCmdBlitImage2(cb, &info);
     }
     barrier_all(cb);
@@ -1237,7 +1298,10 @@ void vk_queue_after_ordered(VkQueueData& q, u64 value, std::function<void()> fn)
 void vk_queue_after(VkQueueData& q, u64 value, std::function<void()> fn) {
     {
         std::lock_guard lock(q.action_lock);
-        if (value > timeline_value(q)) {
+        // At once only when nothing it must follow is outstanding. The GPU can have reached the value while the completion thread has yet to run (or is running) what was registered before
+        // this: a fence's signal that ran here then told the guest that a report recorded ahead of the fence was in memory before it was.
+        const bool earlier = q.running != 0 || (!q.actions.empty() && q.actions.begin()->first <= value);
+        if (earlier || value > timeline_value(q)) {
             q.actions.emplace(value, std::move(fn));
             q.action_cv.notify_one();
             return;
@@ -1372,7 +1436,6 @@ void vk_submit_begin(Context&, NvnQueue& nq) {
     r.depth = Target{};
     r.rendering = false;
     r.query_open = false;
-    r.scissor_set = false;
     q.submit_splits = 0;
     vk_framecap_first_submit(q);
     vk_diag_guard_check("submit");
@@ -1472,6 +1535,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         case Cmd::ClearTextureui: clear_texture(c, q, at, kind); break;
         case Cmd::ClearBuffer: {
             const u64 address = u64_at(at + 1), size = u64_at(at + 3);
+            if (size == 0) break;  // no command, as in the driver (sdk 0x4715e0)
             if (size % 4 != 0) vk_stop("ClearBuffer", "a size that is not a multiple of 4");
             end_rendering(q);
             const VkBufferRange range = vk_resolve(address, size, "ClearBuffer");
@@ -1486,6 +1550,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         }
         case Cmd::CopyBB: {
             const u64 src = u64_at(at + 1), dst = u64_at(at + 3), size = u64_at(at + 5);
+            if (size == 0) break;
             end_rendering(q);
             const VkBufferRange from = vk_resolve(src, size, "CopyBufferToBuffer"), to = vk_resolve(dst, size, "CopyBufferToBuffer");
             VkCommandBuffer cb = vk_queue_cb(q);
@@ -1512,6 +1577,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
         case Cmd::CopyTT: copy_texture_texture(c, q, at); break;
         case Cmd::Update: {  // address, buffer size, offset, size, then the data
             const u64 address = u64_at(at + 1), offset = u64_at(at + 5), size = u64_at(at + 7);
+            if (size == 0) break;
             if (size % 4 != 0 || offset % 4 != 0) vk_stop("UpdateUniformBuffer", "an offset or size that is not a multiple of 4");
             end_rendering(q);
             const VkBufferRange range = vk_resolve(address + offset, size, "UpdateUniformBuffer");
@@ -1712,7 +1778,7 @@ void vk_timing_report(JsonWriter& json) {
 
 void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 frame, const u32* crop) {
     VkQueueData& q = *nq.vk;
-    vk_framecap_present(c, q, window, index, frame);  // the frame capture: ends the captured frame (its picture and sampled textures) or starts the next one
+    vk_framecap_present(c, q, window, index, frame, crop);  // the frame capture: ends the captured frame (its picture and sampled textures) or starts the next one
     vk_gpu_timing_present(frame);
     perf_present(frame);
     vk_dump_sampled_flush(q);     // run --dump-targets: the textures the dumped frame sampled, then the frame's work is behind us
@@ -1939,7 +2005,7 @@ void vk_flip_copy(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u32 fl
 }
 
 void vk_drain() {
-    if (vk_diag_gpu_hung()) return;  // --gpu-sync found a command that does not finish: nothing is waited for any more
+    if (vk_diag_gpu_hung()) return;  // the device is lost, or a command does not finish: a wait here would stop the run a second time, inside its own report, and lose the report
     vk_recorder_drain_for_end();     // the recording thread has run every item it was given (a report written from its own stop skips this: it cannot wait for itself)
     for (u32 i = 0; i < vk_queue_count(); ++i)
         if (VkQueueData* q = vk_queue_registry(i)) vk_queue_finish(*q, 5'000'000'000ull);
@@ -1990,6 +2056,13 @@ void vk_queue_report(JsonWriter& json) {
     json.key("gpu_split").begin_object().field("what", "with the frame-rate enhancement a submit's open command buffer goes to the GPU at a rendering scope's end once it holds this many draws and dispatches, so the GPU runs the first part of a pass while the rest is recorded");
     json.field("first_draws", g_gpu_split_first).field("next_draws", g_gpu_split_next).field("splits", vk_counter(kVcSplitsForGpu)).field("command_ring_slots", kCommandRing);
     json.field("ring_waits_that_blocked", vk_counter(kVcCommandRingWaits)).field("ring_wait_ms", static_cast<double>(vk_counter(kVcCommandRingWaitUs)) / 1e3).end_object();
+    {
+        std::lock_guard lock(g_format_pairs.lock);
+        json.key("copies_between_formats").begin_object().field("what", "CopyTextureToTexture between colour textures of different formats at the same size, by the NVN formats: converted by a blit as the console converts, or moved as raw bits because a blit cannot convert the pair");
+        json.key("pairs").begin_array();
+        for (const auto& [pair, n] : g_format_pairs.counts) json.begin_object().field("from", pair.first).field("to", pair.second).field("converted", n[0]).field("moved_as_raw_bits", n[1]).end_object();
+        json.end_array().end_object();
+    }
     vk_timing_report(json);
     vk_gpu_frame_report(json);  // (run --gpu-frame-timing only)
     vk_dump_report(json);

@@ -89,8 +89,8 @@ struct GpuRecordField {
 constexpr GpuRecordField kGpuRecord[] = {
     {120, 4, 1, false, "timestamp ratio numerator: GPU timestamps are the virtual clock in nanoseconds (nvn_gpu_time_ns), so the ratio is 1:1 (sdk 0x44f560 multiplies by +120 and divides by +124)"},
     {124, 4, 1, false, "timestamp ratio denominator (see +120)"},
-    {172, 4, 2, true, "streaming multiprocessors: two on the GM20B (DeviceGetInteger cases 23, 24 and 55 answer from +172 and +180, sdk 0x454550; the count itself is the GPU's)"},
-    {180, 4, 64, true, "warps one multiprocessor holds: 64 on the GM20B"},
+    {172, 4, 128, false, "warps one multiprocessor holds: 128, as measured on a console (DeviceGetInteger cases 23, 24 and 55 answer from +172 and +180, sdk 0x454550; nvn_device.cpp has the source)"},
+    {180, 4, 2, false, "streaming multiprocessors: two on the GM20B, as measured on a console (see +172)"},
     {184, 4, 0, true, "low word of a 64-bit field the driver copies from the GPU description (sdk 0x463720); the queue-memory size adds it shifted by 10"},
     {200, 4, 0x10000, true, "alignment of a compressible texture's storage, the GPU's big page: 64 KiB on the GM20B (copied from the description at sdk 0x45809c)"},
     {248, 4, 1, false, "a flag the driver sets at start (strb #1, sdk 0x458088)"},
@@ -158,6 +158,18 @@ NVN_FN(TextureInitialize) {
         nvn_driver_value(c, "TextureBuilderGetSwizzle", {builder, reinterpret_cast<u64>(&swizzle[0]), reinterpret_cast<u64>(&swizzle[1]),
                                                          reinterpret_cast<u64>(&swizzle[2]), reinterpret_cast<u64>(&swizzle[3])});
         std::memcpy(texture->swizzle, swizzle, sizeof swizzle);
+    }
+    // The block shape a texture file declares (nn::gfx passes it on with nvnTextureBuilderSetPackagedTextureLayout, main 0x2043f8; the word is at +0x54 of the builder: bit 0 set, then the
+    // log2 of a block's GOBs down at bit 4, of its slices at bit 8 and of its GOBs across at bit 12). The driver lays the storage out with it in place of its own choice (sdk 0x45f024 to
+    // 0x45f04c). Every file of the game declares the driver's choice, which stays 0 here.
+    if (const u32 shape = *reinterpret_cast<const u16*>(builder + 0x54); (shape & 0xF) != 0) {
+        if (shape >> 12) nvn_unsupported(c, __func__, "a packaged texture layout with blocks more than one GOB across");
+        u32 block_width = 1, block_height = 1, bytes = 0, tall = 0, deep = 0;
+        nvn_format_block(texture->format, &block_width, &block_height, &bytes);
+        const bool three_d = texture->target == 2;
+        const u32 rows = texture->target == 3 ? 1 : texture->height;  // (the height of a 1D array is its layer count)
+        if (bytes) nvn_block_shape(three_d, three_d ? std::max(texture->depth, 1u) : (rows + block_height - 1) / block_height, &tall, &deep);
+        if (((shape >> 4) & 0xF) != tall || ((shape >> 8) & 0xF) != deep) texture->block_shape = shape;
     }
     texture->size = get("TextureBuilderGetStorageSize");
     texture->alignment = get("TextureBuilderGetStorageAlignment");
@@ -286,7 +298,8 @@ struct BlockLinear {
     // Mesa's nil_tiling_clamp, MIT, agrees). Before M4g every level took the driver's choice for its own size, which is up to half the height for
     // levels that are not much smaller than a block (a 1100 x 600 BC texture: level 1 has 10 GOB rows, a block of 16, which the old rule made 8), and
     // the texture's mips came out in stripes.
-    BlockLinear(u32 target, u32 width, u32 height, u32 texture_depth, const FormatBlock& block, u32 level = 0) {
+    // `shape`: the shape the texture's file declares, when it is not the driver's choice (NvnTexture::block_shape); the levels clamp it the same way.
+    BlockLinear(u32 target, u32 width, u32 height, u32 texture_depth, const FormatBlock& block, u32 level = 0, u32 shape = 0) {
         block_width = block.width;
         block_height = block.height;
         bytes = block.bytes;
@@ -295,6 +308,7 @@ struct BlockLinear {
         const u32 base_depth = three_d ? std::max(texture_depth, 1u) : 1;
         u32 tall_log2 = three_d ? 0 : block_log2(base_height_blocks + base_height_blocks / 2, false);
         u32 deep_log2 = three_d ? block_log2(base_depth + base_depth / 2, true) : 0;
+        if (shape) tall_log2 = (shape >> 4) & 0xF, deep_log2 = (shape >> 8) & 0xF;
         const u32 level_width = std::max(width >> level, 1u), level_height = std::max(height >> level, 1u);
         width_blocks = (level_width + block_width - 1) / block_width;
         height_blocks = (level_height + block_height - 1) / block_height;
@@ -355,12 +369,13 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
     }
     const NvnPool* pool = texture->pool;
     if (!pool || !pool->cpu_visible || pool->virtual_pool) nvn_unsupported(c, function, "texel access to a texture in memory the CPU cannot see");
-    // A texture the GPU has rendered or copied into lives in its image; the memory still holds what was there before. A read of it is read back from the image (below).
-    const bool from_image = !write && texture->vk && texture->vk->image && texture->vk->image->rendered;
+    // A texture the GPU has rendered or copied into lives in its image; the memory still holds what was there before, unless the CPU has written it since. A read of it is read back from the
+    // image (below).
+    const bool from_image = !write && vk_texture_image_is_newest(*texture);
     if (vk_survey_on()) vk_survey_use(*texture, write ? SurveyUse::CpuWriteTexels : SurveyUse::CpuReadTexels, std::format("region {},{},{} {}x{}x{}{}", region->x, region->y, region->z, region->width, region->height, region->depth, from_image ? " read from the image the GPU rendered or copied into" : ""));
     const FormatBlock format = format_block(texture->format);
     if (format.bytes == 0 || format.width == 0 || format.height == 0) nvn_unsupported(c, function, "texel access to a format without a texel size in the driver's table");
-    const BlockLinear layout(texture->target, texture->width, texture->height, texture->depth, format);
+    const BlockLinear layout(texture->target, texture->width, texture->height, texture->depth, format, 0, texture->block_shape);
     if (layout.storage_bytes() > texture->size) nvn_unsupported(c, function, "the block-linear rule needs more storage than the driver sized the texture with");
 
     // The region in blocks, as the driver rounds it (sdk 0x4606a0 to 0x46072c).
@@ -435,10 +450,10 @@ const u8* nvn_format_entry(u32 format) {
     if (format >= kFormatTableEntries) return nullptr;
     return *reinterpret_cast<const u8* const*>(nvn_sdk_base() + kFormatTableGotSlot) + 48ull * format;
 }
-bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, NvnBlockLinearLevel* out) {
+bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, NvnBlockLinearLevel* out, u32 shape) {
     const FormatBlock block = format_block(format);
     if (block.bytes == 0 || block.width == 0 || block.height == 0) return false;
-    const BlockLinear layout(target, width, height, depth, block, level);
+    const BlockLinear layout(target, width, height, depth, block, level, shape);
     out->width_blocks = layout.width_blocks;
     out->height_blocks = layout.height_blocks;
     out->depth = layout.depth;
@@ -449,9 +464,9 @@ bool nvn_block_linear_level(u32 target, u32 format, u32 width, u32 height, u32 d
     out->storage_bytes = layout.storage_bytes();
     return true;
 }
-u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, u64 x_bytes, u64 y, u64 z) {
+u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 level, u64 x_bytes, u64 y, u64 z, u32 shape) {
     const FormatBlock block = format_block(format);
-    return BlockLinear(target, width, height, depth, block, level).offset(x_bytes, y, z);
+    return BlockLinear(target, width, height, depth, block, level, shape).offset(x_bytes, y, z);
 }
 }  // namespace ttyd
 

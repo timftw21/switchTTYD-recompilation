@@ -32,24 +32,33 @@ namespace ttyd {
 namespace {
 
 constexpr u32 kHeaderBytes = 4096, kAreaBytes = 8192, kRecordsAt = kHeaderBytes + kAreaBytes;
-constexpr u32 kPoolsAt = kRecordsAt + kCrashRingRecords * kCrashRingRecordBytes, kPoolEntries = 1024, kPoolBytes = 32;
+constexpr u32 kPoolsAt = kRecordsAt + kCrashRingRecords * kCrashRingRecordBytes, kPoolEntries = 4096, kPoolBytes = 32;  // (the title screen alone has 1,047 pools)
 constexpr u32 kFileBytes = kPoolsAt + kPoolEntries * kPoolBytes;
 constexpr char kMagic[] = "TTYDCRASH1\n";
-constexpr u32 kUsedAt = 40;  // the header's count of bytes used in the crash area
+constexpr u32 kUsedAt = 40, kPoolsUnlistedAt = 44, kDroppedAt = 48;  // the header's counts: bytes used in the crash area, live pools the table has no room for, bytes of text the crash area had no room for
+// The crash area fills from the front, and the line that says how the process died is the last one written. So notes stop at the first limit, a loss or the clean end at the second, and
+// the rest is the unhandled exception's.
+enum class Line : u32 { Note = kAreaBytes - 3072, Fatal = kAreaBytes - 768, Last = kAreaBytes };
 
 u8* g_map = nullptr;
 std::atomic<u32> g_exceptions_logged{0};
 
-u32* used_counter() { return reinterpret_cast<u32*>(g_map + kUsedAt); }
+u32* header_word(u32 at) { return reinterpret_cast<u32*>(g_map + at); }
 
-// Appends `length` bytes of text to the crash area; what does not fit is dropped.
-void area_write(const char* text, size_t length) {
+// Appends one line to the crash area (its newline is added when the text has none). What does not fit under the line's limit is dropped, counted, and takes no room from a later line.
+void area_write(const char* text, size_t length, Line line) {
     if (!g_map || length == 0) return;
-    std::atomic_ref<u32> used(*used_counter());
-    const u32 at = used.fetch_add(static_cast<u32>(length));
-    if (at >= kAreaBytes) return;
-    const size_t room = std::min<size_t>(length, kAreaBytes - at);
-    std::memcpy(g_map + kHeaderBytes + at, text, room);
+    const size_t whole = length + (text[length - 1] != '\n');
+    const u32 limit = static_cast<u32>(line);
+    std::atomic_ref<u32> used(*header_word(kUsedAt)), dropped(*header_word(kDroppedAt));
+    u32 at = used.load(), room;
+    do {
+        room = at < limit ? static_cast<u32>(std::min<size_t>(whole, limit - at)) : 0;
+    } while (room && !used.compare_exchange_weak(at, at + room));
+    if (room < whole) dropped.fetch_add(static_cast<u32>(whole - room));
+    if (!room) return;
+    std::memcpy(g_map + kHeaderBytes + at, text, room - 1);
+    g_map[kHeaderBytes + at + room - 1] = '\n';  // a line that was cut still ends, so the next one starts on its own
 }
 
 #ifdef _WIN32
@@ -71,7 +80,7 @@ const char* exception_name(DWORD code) {
 }
 
 // One exception as a line of text. Stack only: no allocation, no lock, no C++ runtime beyond snprintf (this may run in a thread that is dying inside a driver).
-void log_exception(EXCEPTION_POINTERS* info, const char* how) {
+void log_exception(EXCEPTION_POINTERS* info, const char* how, Line importance) {
     const EXCEPTION_RECORD& r = *info->ExceptionRecord;
     const u64 at = reinterpret_cast<u64>(r.ExceptionAddress);
     char module[MAX_PATH] = "?";
@@ -96,7 +105,7 @@ void log_exception(EXCEPTION_POINTERS* info, const char* how) {
                                 static_cast<unsigned long long>(base ? at - base : 0), static_cast<unsigned long>(GetCurrentThreadId()), static_cast<unsigned long long>(vk_diag_commands_noted()),
                                 static_cast<unsigned long long>(c.Rax), static_cast<unsigned long long>(c.Rcx), static_cast<unsigned long long>(c.Rdx), static_cast<unsigned long long>(c.R8),
                                 static_cast<unsigned long long>(c.R9), static_cast<unsigned long long>(c.Rsp));
-    if (n > 0) area_write(line, std::min<size_t>(static_cast<size_t>(n), sizeof line - 1));
+    if (n > 0) area_write(line, std::min<size_t>(static_cast<size_t>(n), sizeof line - 1), importance);
     if (g_map) FlushViewOfFile(g_map, kFileBytes);
 }
 
@@ -104,7 +113,7 @@ void log_exception(EXCEPTION_POINTERS* info, const char* how) {
 // it did before. First-chance faults in libraries that handle them themselves are logged too (at most 32 lines); the fatal one is the last line, marked by the unhandled filter.
 LONG CALLBACK vectored(EXCEPTION_POINTERS* info) {
     if (!exception_name(info->ExceptionRecord->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
-    if (g_exceptions_logged.fetch_add(1) < 32) log_exception(info, "first-chance");
+    if (g_exceptions_logged.fetch_add(1) < 32) log_exception(info, "first-chance", Line::Note);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -112,14 +121,14 @@ LONG CALLBACK vectored(EXCEPTION_POINTERS* info) {
 DWORD WINAPI device_report_thread(LPVOID) {
     const std::string report = vk_diag_device_lost_report();
     const std::string line = "device report after the fatal exception (the driver may not have reported the loss yet):" + report + "\n";
-    area_write(line.data(), line.size());
+    area_write(line.data(), line.size(), Line::Fatal);
     std::fprintf(stderr, "%s", line.c_str());
     if (g_map) FlushViewOfFile(g_map, kFileBytes);
     return 0;
 }
 
 LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
-    log_exception(info, "UNHANDLED (the process dies)");
+    log_exception(info, "UNHANDLED (the process dies)", Line::Last);
     // A fault inside the graphics driver usually follows a GPU fault that the driver has not yet returned as VK_ERROR_DEVICE_LOST, so the device-lost report would never be made. When
     // the back end has noted commands, ask for it now, from another thread, waiting at most 3 s (a driver lock the dying thread holds would block it).
     static std::atomic<bool> asked{false};
@@ -127,7 +136,7 @@ LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
         if (HANDLE t = CreateThread(nullptr, 0, device_report_thread, nullptr, 0, nullptr)) {
             if (WaitForSingleObject(t, 3000) != WAIT_OBJECT_0) {
                 static const char timeout[] = "device report after the fatal exception: no answer from the driver within 3 s\n";
-                area_write(timeout, sizeof timeout - 1);
+                area_write(timeout, sizeof timeout - 1, Line::Last);
                 if (g_map) FlushViewOfFile(g_map, kFileBytes);
             }
             CloseHandle(t);
@@ -232,12 +241,14 @@ void crash_ring_pool(u64 base, u64 size, bool added) {
                 table[4 * i + 1] = base + size;
                 return;
             }
+        ++*header_word(kPoolsUnlistedAt);
     } else {
         for (u32 i = 0; i < kPoolEntries; ++i)
             if (table[4 * i] == base && table[4 * i + 1] != 0) {
                 table[4 * i + 1] = 0;
                 return;
             }
+        if (*header_word(kPoolsUnlistedAt)) --*header_word(kPoolsUnlistedAt);
     }
 }
 
@@ -252,8 +263,8 @@ void crash_ring_append(const char* text, bool to_stderr) {
         (void)ignored;
 #endif
     }
-    area_write(text, std::strlen(text));
-    if (g_map && std::strchr(text, '\n') == nullptr) area_write("\n", 1);
+    const std::string_view line(text);
+    area_write(text, line.size(), line.starts_with("DEVICE_LOST") || line.starts_with("device fault query") || line.starts_with("clean end") ? Line::Fatal : Line::Note);
 }
 
 void crash_ring_end(const char* text) {
@@ -269,7 +280,7 @@ void crash_ring_end(const char* text) {
 namespace {
 
 struct CrashFile {
-    u32 pid = 0, area_used = 0;
+    u32 pid = 0, area_used = 0, area_dropped = 0, pools_unlisted = 0;
     std::vector<std::string> area_lines;
     std::vector<std::pair<u64, std::string>> records;
     std::vector<std::pair<u64, u64>> pools;
@@ -283,12 +294,14 @@ bool parse_file(const fs::path& file, CrashFile& out, std::string& why) {
         why = e.what();
         return false;
     }
-    if (bytes.size() < kFileBytes || std::memcmp(bytes.data(), kMagic, sizeof kMagic - 1) != 0) {
+    if (bytes.size() < kPoolsAt || std::memcmp(bytes.data(), kMagic, sizeof kMagic - 1) != 0) {
         why = "not a crash forensics file";
         return false;
     }
     std::memcpy(&out.pid, &bytes[24], 4);
     std::memcpy(&out.area_used, &bytes[kUsedAt], 4);
+    std::memcpy(&out.pools_unlisted, &bytes[kPoolsUnlistedAt], 4);
+    std::memcpy(&out.area_dropped, &bytes[kDroppedAt], 4);
     const size_t used = std::min<size_t>(out.area_used, kAreaBytes);
     std::string area(reinterpret_cast<const char*>(&bytes[kHeaderBytes]), used);
     while (!area.empty() && area.back() == '\0') area.pop_back();
@@ -318,7 +331,7 @@ bool parse_file(const fs::path& file, CrashFile& out, std::string& why) {
         out.records.emplace_back(seq, std::string(reinterpret_cast<const char*>(slot + 8), strnlen(reinterpret_cast<const char*>(slot + 8), kCrashRingRecordBytes - 8)));
     }
     std::sort(out.records.begin(), out.records.end());
-    for (u32 i = 0; i < kPoolEntries; ++i) {
+    for (u32 i = 0; i < kPoolEntries && kPoolsAt + kPoolBytes * (i + 1) <= bytes.size(); ++i) {  // (an older build's file has a shorter table)
         u64 base, end;
         std::memcpy(&base, &bytes[kPoolsAt + kPoolBytes * i], 8);
         std::memcpy(&end, &bytes[kPoolsAt + kPoolBytes * i + 8], 8);
@@ -337,7 +350,7 @@ bool crash_ring_read(const fs::path& file, JsonWriter& json) {
         json.field("file", display(file)).field("readable", false).field("why", why);
         return false;
     }
-    json.field("file", display(file)).field("readable", true).field("process_id", f.pid).field("crash_area_bytes_used", f.area_used);
+    json.field("file", display(file)).field("readable", true).field("process_id", f.pid).field("crash_area_bytes_used", f.area_used).field("crash_area_bytes_dropped", f.area_dropped);
     bool ended_cleanly = false, died = false;
     for (const std::string& line : f.area_lines) {
         ended_cleanly |= line.starts_with("clean end");
@@ -352,6 +365,7 @@ bool crash_ring_read(const fs::path& file, JsonWriter& json) {
     json.key("commands").begin_array();
     for (const auto& [seq, text] : f.records) json.value(text);
     json.end_array();
+    json.field("live_pools_not_listed", f.pools_unlisted);  // alive too, but the table was full
     json.key("live_pools").begin_array();  // [base, end) of every pool that was alive at the end, in order of address: where a faulting address falls among them
     for (const auto& [base, end] : f.pools) json.begin_object().field("base", std::format("0x{:x}", base)).field("end", std::format("0x{:x}", end)).end_object();
     json.end_array();
@@ -375,6 +389,12 @@ bool crash_ring_read(const fs::path& file, JsonWriter& json) {
     crash_ring_pool(0x3000000, 0x20000, true);
     crash_ring_pool(0x9000000, 0x30000, true);
     crash_ring_pool(0x3000000, 1, false);  // freed: not in the file's table at the end
+    if (mode == "lost")  // more pools than the table holds, and one of those it had no room for freed again
+        for (u32 i = 0; i < kPoolEntries; ++i) crash_ring_pool(0x10000000 + u64{i} * 0x1000, 0x1000, true);
+    if (mode == "lost") crash_ring_pool(0x10000000 + u64{kPoolEntries - 1} * 0x1000, 1, false);
+    // Notes enough to fill the crash area: how the process died must still be in it.
+    const std::string note = "a note: " + std::string(290, 'n');
+    for (u32 i = 0; i < 40; ++i) crash_ring_append(note.c_str());
     if (mode == "own") {
         *static_cast<volatile int*>(reinterpret_cast<void*>(8)) = 1;  // a write to address 8 from this executable's own code
     } else if (mode == "other") {
@@ -417,6 +437,8 @@ void crash_ring_selftest(const fs::path& directory, const std::function<void(std
         const bool handled = parsed && contains(f, "UNHANDLED") && contains(f, "ACCESS_VIOLATION") && contains(f, is_other ? "write of 0x" : "write of 0x8 ") &&
                              contains(f, is_other ? "ucrtbase" : "ttyd-tool") && contains(f, "thread ") && contains(f, "last command noted");
         check(std::format("crash ring: the exception handler writes the fault's address, the module and offset and the thread into the file ({})", mode), handled);
+        check(std::format("crash ring: 40 long notes before the fault do not push the fatal line out of the file ({})", mode),
+              parsed && f.area_dropped > 0 && f.area_used <= kAreaBytes && std::any_of(f.area_lines.begin(), f.area_lines.end(), [](const std::string& line) { return line.starts_with("UNHANDLED"); }));
     }
     {
         const fs::path file = directory / "crash-selftest-lost.bin", err = directory / "crash-selftest-lost.err";
@@ -431,6 +453,7 @@ void crash_ring_selftest(const fs::path& directory, const std::function<void(std
         } catch (const std::exception&) {
         }
         check("crash ring: a device-lost report goes to the file and to stderr first", code == 0 && parsed && contains(f, "DEVICE_LOST") && stderr_text.find("DEVICE_LOST") != std::string::npos && contains(f, "clean end"));
+        check("crash ring: the pools the table has no room for are counted (4,096 entries, two of them taken before: two too many, one of those freed)", parsed && f.pools.size() == kPoolEntries && f.pools_unlisted == 1);
     }
     for (const char* mode : {"own", "other", "lost"}) {
         fs::remove(directory / std::format("crash-selftest-{}.bin", mode), ec);

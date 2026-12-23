@@ -4,9 +4,10 @@
 // How the values are known. The driver stores an enumeration's value as the game passes it (the state objects are packed words: the setters and getters at sdk 0x45c430 to
 // 0x45d5f0 are masks and shifts), so the numbers are NVN's own. Some are fixed by the driver's own defaults, which are the API's defaults: depth func LESS is 2, the alpha
 // test func ALWAYS is 8, the logic op COPY is 3, the blend factors ZERO and ONE are 1 and 2 with the equation ADD 1, the stencil op KEEP 1, front face CCW 1 and polygon mode
-// FILL 2 (sdk 0x45cf40, 0x45ccc0, 0x45d0d0, 0x45d2b0), the wrap mode REPEAT 1 and the filters LINEAR 1 (0x45c430). The others follow the order GL numbers the same values in,
-// which is how NVN lists them (the comparison functions run 1 to 8 from NEVER to ALWAYS, which the defaults agree with); the values a run uses are listed in the report
-// (`nvn.vulkan_backend.state_values`) so that one that does not mean what a table here says shows up as a picture that is wrong in a way a table row explains.
+// FILL 2 (sdk 0x45cf40, 0x45ccc0, 0x45d0d0, 0x45d2b0), the wrap mode REPEAT 1 and the filters LINEAR 1 (0x45c430). The blend factors are the ones nn::gfx's own table converts to
+// (main 0xd12f24). The others follow the order GL numbers the same values in, which is how NVN lists them (the comparison functions run 1 to 8 from NEVER to ALWAYS, which the
+// defaults agree with); the values a run uses are listed in the report (`nvn.vulkan_backend.state_values`) so that one that does not mean what a table here says shows up as a
+// picture that is wrong in a way a table row explains.
 // A value outside a table stops the run naming it.
 
 #include <volk.h>
@@ -25,16 +26,18 @@ inline bool compare_op(u32 v, VkCompareOp& out) {
 }
 
 // NVNblendFunc: 1 ZERO, 2 ONE, 3 SRC_COLOR, 4 ONE_MINUS_SRC_COLOR, 5 SRC_ALPHA, 6 ONE_MINUS_SRC_ALPHA, 7 DST_ALPHA, 8 ONE_MINUS_DST_ALPHA, 9 DST_COLOR, 10 ONE_MINUS_DST_COLOR,
-// 11 SRC_ALPHA_SATURATE, 12 SRC1_COLOR, 13 ONE_MINUS_SRC1_COLOR, 14 SRC1_ALPHA, 15 ONE_MINUS_SRC1_ALPHA, 16 CONSTANT_COLOR, 17 ONE_MINUS_CONSTANT_COLOR, 18 CONSTANT_ALPHA,
-// 19 ONE_MINUS_CONSTANT_ALPHA
+// 11 SRC_ALPHA_SATURATE, 0x61 CONSTANT_COLOR, 0x62 ONE_MINUS_CONSTANT_COLOR, 0x63 CONSTANT_ALPHA, 0x64 ONE_MINUS_CONSTANT_ALPHA (nn::gfx's table, main 0xd12f24; the driver makes
+// the hardware's 0xC001 to 0xC004 of the last four, sdk 0x47d960). 0x10 to 0x13 are SRC1_COLOR, ONE_MINUS_SRC1_COLOR, SRC1_ALPHA and ONE_MINUS_SRC1_ALPHA: no translated stage has a
+// second-source output, so they are refused (the draw stops the run naming them) instead of blending with an undefined colour.
 inline bool blend_factor(u32 v, VkBlendFactor& out) {
     static constexpr VkBlendFactor table[] = {
         VK_BLEND_FACTOR_ZERO,          VK_BLEND_FACTOR_ONE,           VK_BLEND_FACTOR_SRC_COLOR,       VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,   VK_BLEND_FACTOR_SRC_ALPHA,
         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_FACTOR_DST_COLOR,        VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
-        VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA,    VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
-        VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA};
-    if (v < 1 || v > 19) return false;
-    out = table[v - 1];
+        VK_BLEND_FACTOR_SRC_ALPHA_SATURATE};
+    static constexpr VkBlendFactor constant[] = {VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA};
+    if (v >= 1 && v <= 11) out = table[v - 1];
+    else if (v >= 0x61 && v <= 0x64) out = constant[v - 0x61];
+    else return false;
     return true;
 }
 

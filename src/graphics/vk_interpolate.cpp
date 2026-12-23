@@ -102,7 +102,7 @@ inline u64 mix(u64 a, u64 b) {
 
 enum class CameraLayout : u8 { ViewPair, Affine, Rigid };
 
-// What the layer remembers of one buffer of one draw: for each word, the content the game last wrote (cur), the value that was shown when it last changed (from) and the pass of
+// What the layer remembers of one buffer of one draw: for each word, the content the game last wrote (cur), the value its last change starts from (from) and the pass of
 // that change. The value shown at pass P is from + (cur - from) * min(1, (t[P] - t[changed] + d) / T): t[] is the display time (slot) a pass is planned to flip at, d the display
 // period (one slot) and T the step period (r slots, frame_rate.h). With passes in every slot, T = R d, this is (P - changed + 1) / R.
 struct Entry {
@@ -417,9 +417,11 @@ inline bool motion_over(const State& s, u64 since, double& x) {
     return x >= s.step_span - kSlotEpsilon;
 }
 
-void evict(State& s) {
+// What the pass before drew stays, however long ago that was: its motion goes on after a stall. A change of clock (`keep_last` false) leaves no time to count it from.
+void evict(State& s, bool keep_last) {
     const double limit = kEvictSteps * s.step_span + s.sample_lead * 0.5;
     const auto expired = [&](u64 pass) {
+        if (keep_last && pass + 1 == s.pass) return false;
         const double ago = time_since(s, pass);
         return ago < 0.0 || ago > limit;
     };
@@ -443,7 +445,7 @@ void begin_pass(State& s, u64 pass, u64 movie_epoch) {
         for (auto& stage : s.memo) for (Memo& memo : stage) memo = {};
         // Forget the old histories before publishing this pass's new time. A
         // renderer recovery or a movie ending need not have presented yet.
-        evict(s);
+        evict(s, false);
         ++s.counters.clock_basis_changes;
     }
     if (movie_epoch) {
@@ -490,7 +492,7 @@ void begin_pass(State& s, u64 pass, u64 movie_epoch) {
         std::sort(s.pools.begin(), s.pools.end());
         s.pool_generation = generation;
     }
-    if (s.pass_index == 0 && !basis_changed) evict(s);
+    if (s.pass_index == 0 && !basis_changed) evict(s, true);
     s.counters.entries_peak = std::max<u64>(s.counters.entries_peak, s.history.count);
     s.history_size.store(s.history.count, std::memory_order_relaxed);
 }
@@ -519,7 +521,8 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, std::span<cons
     Counters& c = s.counters;
     const u32 nread = all_words ? n : static_cast<u32>(words.size());
     const double since_last = time_since(s, e.last_seen);
-    if (e.words != n || e.data.empty() || since_last < 0.0 || since_last > s.step_span + s.sample_lead * 0.5) {  // new, or not seen for more than a step period: no history to move from
+    // New, or not seen for more than a step period: no history to move from. A stall between two passes is not a gap: the models drawn beside it go on from their last pose too (pose_endpoints).
+    if (e.words != n || e.data.empty() || since_last < 0.0 || (e.last_seen + 1 != pass && since_last > s.step_span + s.sample_lead * 0.5)) {
         if (!e.data.empty() && e.words == n) ++c.gap_resets;
         e.words = n;
         e.data.assign(3 * size_t{n}, 0);
@@ -601,20 +604,23 @@ bool process(State& s, Entry& e, const u32* now, u32 n, u32 pass, std::span<cons
     }
     const float inverse = 1.0f / static_cast<float>(s.step_span);
     if (nchanged) {
-        // a change that began at pass P (the words of one buffer mostly changed together): the fraction of its way the word was at in the pass this buffer was seen in last, or 1
+        // The new motion starts where the old one is at the time the new one is counted from, not where the last pass showed it. A step can end a fraction of a slot after its last pass (4
+        // passes in 4.8 slots at 144 Hz): starting from the value shown would then leave this buffer behind the models, which start each step from the pose before (sample_records).
+        double began = 0.0;
+        change_time(s, pass, began);
+        const double time_before = began - s.sample_lead;
+        // of a change that began at pass P (the words of one buffer mostly changed together): how far along its way the word is then, or that it has arrived
         u32 memo_pass = kSettled;
         double memo_x = 0.0;
         bool memo_over = true;
-        const double time_last = s.sample_time - since_last;
         for (u32 i = 0; i < nread; ++i) {
             const u32 w = word_at(i);
             const u32 b = now[w];
             if (cur[w] == b) continue;
-            // the value shown in the pass this buffer was seen in last
             if (changed[w] != memo_pass) {
                 memo_pass = changed[w];
                 double time_changed;
-                memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = time_last - time_changed + s.sample_lead) >= s.step_span - kSlotEpsilon;
+                memo_over = !change_time(s, memo_pass, time_changed) || (memo_x = time_before - time_changed + s.sample_lead) >= s.step_span - kSlotEpsilon;
             }
             u32 previous = cur[w];
             if (!memo_over && from[w] != cur[w] && plausible(from[w]) && plausible(cur[w])) {
@@ -1349,6 +1355,11 @@ void sample_producer(State& s, const InterpProducer& producer, u32 bank, u64 key
 
 }  // namespace
 
+// (The self-test's ring is plain memory.)
+static void flush_ring(const InterpRing& ring, u64 offset, u64 bytes) {
+    if (ring.allocation) vmaFlushAllocation(vk().vma, static_cast<VmaAllocation>(ring.allocation), offset, bytes);
+}
+
 VertexAnimationBlend vk_interp_vertex_animation(u32 count_bits, u32 frame_bits) {
     State& s = state();
     const float count = as_float(count_bits), frame = as_float(frame_bits);
@@ -1487,7 +1498,7 @@ InterpBank vk_interp_stream(const ParticleRewind& emitter, InterpStream stream, 
     }
     std::memcpy(ring.mapped + offset, s.scratch.data(), bytes);
     *ring.used = (offset + bytes + ring.alignment - 1) & ~(ring.alignment - 1);
-    vmaFlushAllocation(vk().vma, static_cast<VmaAllocation>(ring.allocation), offset, bytes);
+    flush_ring(ring, offset, bytes);
     ++s.counters.streams_blended;
     s.counters.bytes_written += bytes;
     return finish({true, offset - prefix});
@@ -1637,7 +1648,7 @@ InterpBank vk_interp_bank(u32 nvn_stage, u32 bank, const InterpBankLayout& layou
             std::memcpy(ring.mapped + offset, s.scratch.data(), size_t{n} * 4);
             if (bytes % 4) std::memcpy(ring.mapped + offset + size_t{n} * 4, reinterpret_cast<const u8*>(host) + size_t{n} * 4, bytes % 4);
             *ring.used = (offset + bytes + ring.alignment - 1) & ~(ring.alignment - 1);  // the next set of driver banks starts at an aligned offset too
-            vmaFlushAllocation(vk().vma, static_cast<VmaAllocation>(ring.allocation), offset, bytes);
+            flush_ring(ring, offset, bytes);
             value.blended = true;
             value.offset = offset;
             value.shown = reinterpret_cast<const u32*>(ring.mapped + offset);
@@ -1661,6 +1672,78 @@ double vk_interp_pass_slot() { return state().movie_epoch ? static_cast<double>(
 const u32* vk_interp_shown(u32 nvn_stage, u32 bank) {
     if (!vk_interp_on() || nvn_stage >= kStageCount || bank >= kBankCount) return nullptr;
     return state().shown[nvn_stage][bank];
+}
+
+bool vk_interp_selftest(std::string& detail) {
+    // One linear motion, seen through a uniform the layer knows nothing about (as the camera's words are) and through a model's pose: both must be where the motion is at the time of every pass.
+    std::vector<u8> memory(4096);
+    u64 used = 0;
+    InterpRing ring{memory.data(), &used, memory.size(), 256, nullptr, memory.data(), 0};
+    InterpBankLayout layout;
+    layout.indirect = true;
+    layout.indexed_lanes = 15;
+    layout.key = 1;
+    FramePassView view;
+    view.interpolating = true;
+    view.step_number = 1;
+    bool ok = true;
+    for (const double hz : {50.0, 60.0, 75.0, 100.0, 120.0, 144.0, 165.0, 240.0}) {
+        for (const bool stalls : {false, true}) {
+            FrameStepClock clock;
+            double shift = 0.0, apart = 0.0, off = 0.0;
+            vk_interp_reset_clock();
+            const u64 first = ++view.step_number;
+            view.pass_index = 0;
+            view.expected_slot = view.pass_slot = 1;
+            view.pass_anchor = view.update_anchor = 1.0;
+            view.step_slots = 2.0 * hz / 60.0;
+            for (u32 i = 0; i < 400; ++i) {
+                frame_rate_set_pass_view(&view);
+                const float value = static_cast<float>(view.step_number - first);
+                alignas(16) u32 words[4] = {as_bits(value), 0, 0, as_bits(1.0f)};
+                alignas(16) u32 shape[64] = {};
+                ShapePose pose;
+                for (u32 k : {0u, 5u, 10u}) pose.current[k] = pose.previous[k] = as_bits(1.0f);
+                pose.current[3] = words[0];
+                pose.previous[3] = as_bits(value - 1.0f);
+                std::copy(pose.current.begin(), pose.current.end(), shape);
+                InterpProducer model;
+                model.owner = 1;
+                model.shape = &pose;
+                ++ring.generation;
+                used = 0;
+                vk_interp_draw_begin(1, 2, 3, 0);
+                const auto shown = [&](const InterpBank& bank, u32 word) { return bank.blended ? static_cast<double>(as_float(reinterpret_cast<const u32*>(memory.data() + bank.offset)[word])) : static_cast<double>(value); };
+                const double uniform = shown(vk_interp_bank(0, 6, layout, 0x100 * (view.step_number & 1), words, sizeof words, ring, {}), 0);
+                const double posed = shown(vk_interp_bank(0, 10, layout, 0x1000 + 0x100 * (view.step_number & 1), shape, sizeof shape, ring, model), 3);
+                if (view.step_number - first >= 2) {
+                    const double expected = value - 1.0 + std::clamp((static_cast<double>(view.expected_slot) - view.update_anchor + 1.0) / view.step_slots, 0.0, 1.0);
+                    apart = std::max(apart, std::fabs(uniform - posed));
+                    off = std::max(off, std::fabs(uniform - expected));
+                }
+                const u64 last = view.expected_slot, late = stalls && i % 40 == 30 ? static_cast<u64>(1.5 * view.step_slots) + (i % 80 == 30 ? 4 : 1) : 0;
+                const FrameDecision d = frame_schedule_next(clock, last, last + late, view.step_slots);
+                ++view.pass_number;
+                view.expected_slot = view.pass_slot = d.slot;
+                if (d.update) {
+                    ++view.step_number;
+                    view.pass_index = 0;
+                    shift = static_cast<double>(d.slot) - d.anchor;
+                    view.pass_anchor = view.update_anchor = d.anchor;
+                } else {
+                    ++view.pass_index;
+                    view.pass_anchor = static_cast<double>(d.slot) - shift;
+                }
+            }
+            if (apart > 1e-3 || off > 1e-3) {
+                ok = false;
+                detail += std::format(" {} Hz{}: up to {:.3f} of a step between them, {:.3f} from the motion;", hz, stalls ? " with stalls" : "", apart, off);
+            }
+        }
+    }
+    frame_rate_set_pass_view(nullptr);
+    vk_interp_reset_clock();
+    return ok;
 }
 
 void vk_interp_report(JsonWriter& json) {

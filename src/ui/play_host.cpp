@@ -26,6 +26,7 @@
 #include "system/aspect_ratio.h"
 #include "system/platform_state.h"
 #include "system/render_resolution.h"
+#include "system/save_tree.h"
 #include "system/text_speed.h"
 #include "ui/game_font.h"
 
@@ -57,7 +58,8 @@ bool prepare_mod_build(const fs::path& root, const fs::path& settings, std::wstr
         return false;
     }
     // argv[0] has special quoting rules on Windows. Preserve the tail verbatim for ProcessStartInfo.
-    const wchar_t* args = GetCommandLineW();
+    const std::wstring line = command;
+    const wchar_t* args = line.c_str();
     bool quoted = false;
     while (*args && (quoted || (*args != L' ' && *args != L'\t'))) {
         if (*args == L'"') quoted = !quoted;
@@ -101,7 +103,7 @@ bool start_again(std::string& error, const fs::path& root, const fs::path& setti
         error = std::format("GetModuleFileName failed (error {})", GetLastError());
         return false;
     }
-    std::wstring command = GetCommandLineW();
+    std::wstring command = without_no_mods(GetCommandLineW());
     if (rebuild && !prepare_mod_build(root, settings, self, command, error)) return false;
     STARTUPINFOW startup{};
     startup.cb = sizeof startup;
@@ -126,6 +128,7 @@ bool start_again(std::string& error, const fs::path& root, const fs::path& setti
             at += args.back().size() + 1;
         }
     }
+    std::erase(args, "--no-mods");  // as on Windows (without_no_mods)
     if (args.empty()) {
         error = "/proc/self/cmdline could not be read";
         return false;
@@ -189,6 +192,20 @@ bool uses_hd_rumble(SDL_Gamepad* pad) {
 }
 
 }  // namespace
+
+#ifdef _WIN32
+std::wstring without_no_mods(std::wstring line) {
+    constexpr std::wstring_view option = L"--no-mods";
+    const auto space = [&](size_t at) { return at >= line.size() || line[at] == L' ' || line[at] == L'\t'; };
+    bool quoted = false;
+    for (size_t at = 0; at < line.size();) {
+        if (line[at] == L'"') quoted = !quoted;
+        if (!quoted && space(at) && line.compare(at + 1, option.size(), option) == 0 && space(at + 1 + option.size())) line.erase(at, option.size() + 1);
+        else ++at;
+    }
+    return line;
+}
+#endif
 
 PlayHostImpl::PlayHostImpl(Settings settings, fs::path settings_path, u32 supported_languages, std::vector<SettingsNote> notes)
     : settings_(std::move(settings)), settings_path_(std::move(settings_path)), supported_languages_(supported_languages), notes_(std::move(notes)) {
@@ -297,8 +314,8 @@ void PlayHostImpl::graphics_ready() {
 }
 
 void PlayHostImpl::game_starting() {
-    // The output is made here and opened later, for the game's own format: the renderer mixes six channels (a docked console's output), which the first quantum says, and the stream
-    // is opened in that format so that SDL converts it to the device's layout (5.1 to stereo for a stereo device). Until then a quantum is dropped, which is before the first sound.
+    // The output is made here and opened later, for the game's own format: the first quantum says which, the stereo mix of a console's stereo output,
+    // and the stream is opened in that format so that SDL converts it to the device's layout (nothing to do for a stereo device, the front pair of a 5.1 one). Until then a quantum is dropped, which is before the first sound.
     audio_ = std::make_unique<AudioOutput>();
     audio_set_output(&AudioOutput::sink, audio_.get());  // before the guest starts: the renderer's thread reads the pointer without a lock
     last_save_ = last_diagnostics_ = std::chrono::steady_clock::now();
@@ -331,6 +348,7 @@ void PlayHostImpl::open_audio_for_game() {
 
 void PlayHostImpl::handle_capture(const SDL_Event& event) {
     if (event.type == SDL_EVENT_KEY_DOWN) {
+        if (event.key.repeat) return;  // the Enter that started the rebinding can still be down
         if (event.key.scancode == SDL_SCANCODE_ESCAPE) ui_->deliver_capture({});
         else if (event.key.scancode < SDL_SCANCODE_COUNT && !key_names_[event.key.scancode].empty()) ui_->deliver_capture(key_names_[event.key.scancode]);
     } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
@@ -375,6 +393,8 @@ void PlayHostImpl::poll_events(bool& keep_running) {
                 pads_.erase(it);
             }
         }
+        // While a save finishes only the window itself still works: no hotkey, rebinding or click in the settings.
+        if (closing_ && (event.type < SDL_EVENT_WINDOW_FIRST || event.type > SDL_EVENT_WINDOW_LAST)) continue;
         if (ui_ && ui_->capturing() && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)) {
             handle_capture(event);  // the next key or pad input is the new binding's, not the overlay's or the game's
             continue;
@@ -678,8 +698,16 @@ void PlayHostImpl::run_script() {
 
 void PlayHostImpl::apply_settings(const Settings& s) {
     if (s.display.fullscreen != settings_.display.fullscreen) SDL_SetWindowFullscreen(window_, s.display.fullscreen);
-    if (!s.display.fullscreen && (s.display.window_width != settings_.display.window_width || s.display.window_height != settings_.display.window_height))
+    if (s.display.window_width != settings_.display.window_width || s.display.window_height != settings_.display.window_height) size_pending_ = true;
+    if (size_pending_ && !s.display.fullscreen) {  // SDL gives a fullscreen or maximized window no new size: it leaves those states first
+        SDL_SyncWindow(window_);
+        if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) {
+            SDL_RestoreWindow(window_);
+            SDL_SyncWindow(window_);
+        }
         SDL_SetWindowSize(window_, static_cast<int>(s.display.window_width), static_cast<int>(s.display.window_height));
+        size_pending_ = false;
+    }
     if (display_) display_->set_config({s.display.scaling, s.display.filter, s.display.vsync});
     if (audio_) {
         audio_->set_volume(s.audio.volume);
@@ -746,6 +774,7 @@ bool PlayHostImpl::pump() {
                 if (dirty_ && !settings_save(settings_path_, settings_)) fail("Could not save your settings. The Switch save was not imported.");
                 dirty_ = false;
                 fs_import_switch_save(*incoming);
+                save_imported_ = true;
                 restart_.store(true, std::memory_order_release);
             } catch (const std::exception& e) {
                 ui_->save_import_failed(e.what());
@@ -784,6 +813,14 @@ bool PlayHostImpl::pump() {
         last_diagnostics_ = now;
     }
     return true;
+}
+
+// The player closed the window while the game was writing its save. An imported save has replaced the one the game would finish, so nothing waits for that; a second close ends the wait.
+bool PlayHostImpl::pump_closing() {
+    closing_ = true;
+    bool keep_waiting = !save_imported_;
+    poll_events(keep_waiting);
+    return keep_waiting;
 }
 
 void PlayHostImpl::stopping(JsonWriter& report) {
@@ -900,9 +937,17 @@ std::string PlayHostImpl::request_perf_capture(u32 frames, const char* trigger) 
     return why.empty() ? std::format("performance capture of the next {} frames (F10 again ends it early)", request.frames) : "performance capture: " + why;
 }
 
+void PlayHostImpl::note_save_failures(u64 failures) {
+    if (failures == save_failures_) return;
+    save_failures_ = failures;
+    save_failure_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+}
+
 void PlayHostImpl::update_toasts() {
     if (!ui_) return;
+    note_save_failures(save_commit_failures());
     std::vector<std::string> lines;
+    if (std::chrono::steady_clock::now() < save_failure_until_) lines.push_back("Your save could not be written. Close any program using data/user/save, then save again.");
     if (!capture_note_.empty() && std::chrono::steady_clock::now() < capture_note_until_) lines.push_back(capture_note_);
     if (const std::string s = vk_framecap_status(); !s.empty()) lines.push_back("F9 frame capture: " + s);
     if (const std::string s = perf_status(); !s.empty()) lines.push_back("F10 performance capture: " + s);

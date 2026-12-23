@@ -108,6 +108,7 @@ struct Image {
     fs::path raw_png, owner_png;
     u32 first_writer = 0;
     bool presented = false;
+    u32 picture[4] = {};  // x, y, width, height of the picture in the image: a window's texture is wider than a 16:9 picture; else (and in a bundle that does not say) the whole image
     // loaded on demand
     bool loaded = false, load_failed = false;
     std::vector<u8> raw, owner;
@@ -196,7 +197,7 @@ int frame_pixel(const JsonValue& cap, std::map<std::string, Image>& images, cons
             result.end_array().field("ok", false).field("error", img.name + ": missing or inconsistent owner map or texel data");
             return 1;
         }
-        const u32 x = std::min<u32>(static_cast<u32>(u * img.width), img.width - 1), y = std::min<u32>(static_cast<u32>(v * img.height), img.height - 1);
+        const u32 x = img.picture[0] + std::min<u32>(static_cast<u32>(u * img.picture[2]), img.picture[2] - 1), y = img.picture[1] + std::min<u32>(static_cast<u32>(v * img.picture[3]), img.picture[3] - 1);
         const u64 at = u64{y} * img.width + x;
         u32 owner = img.owner[at * 2] | (u32{img.owner[at * 2 + 1]} << 8);
         result.begin_object().field("image", img.name).field("x", x).field("y", y).field("value", texel_text(img, x, y)).field("owner", owner);
@@ -205,6 +206,7 @@ int frame_pixel(const JsonValue& cap, std::map<std::string, Image>& images, cons
             // same): the last of them that shaded fragments is taken as the owner, marked as assumed.
             result.key("covered_by").begin_array();
             u32 assumed = 0;
+            bool covered = false;
             for (const JsonValue* c : commands)
                 if (const JsonValue* writes = member(*c, "writes"); writes && writes->is_array())
                     for (const JsonValue& w : writes->array) {
@@ -213,13 +215,15 @@ int frame_pixel(const JsonValue& cap, std::map<std::string, Image>& images, cons
                         const double rx = r->array[0].number, ry = r->array[1].number, rw = r->array[2].number, rh = r->array[3].number;
                         if (x < rx || x >= rx + rw || y < ry || y >= ry + rh) continue;
                         result.value(command_line(*c));
+                        covered = true;
                         const JsonValue* st = member(*c, "statistics");
-                        if (!st || st->number_or("fragment_invocations", 1) > 0) assumed = static_cast<u32>(c->number_or("index", 0));
+                        if (!st || !c->string_or("kind").starts_with("draw") || st->number_or("fragment_invocations", 1) > 0) assumed = static_cast<u32>(c->number_or("index", 0));  // (a dispatch shades no fragments)
                     }
             result.end_array();
             if (assumed == 0 || assumed > commands.size()) {
                 result.end_object();
-                end = "the texel was not changed in this frame and no command's region covers it: it holds what an earlier frame (or the start of this one) left";
+                end = covered ? "the texel was not changed in this frame and none of the draws whose region covers it (covered_by) shaded a fragment: it holds what an earlier frame (or the start of this one) left"
+                              : "the texel was not changed in this frame and no command's region covers it: it holds what an earlier frame (or the start of this one) left";
                 break;
             }
             owner = assumed;
@@ -325,6 +329,18 @@ int command_frame(const InstallPaths& paths, const CaptureToolOptions& options, 
             }
             img.texture = static_cast<u64>(texture);
             img.height *= slices;
+            img.picture[2] = img.width, img.picture[3] = img.height;
+            if (const JsonValue* p = member(e, "picture")) {
+                bool valid = p->is_array() && p->array.size() == 4;
+                for (size_t i = 0; valid && i < 4; ++i) {
+                    valid = p->array[i].is_number() && whole(p->array[i].number) && p->array[i].number <= UINT32_MAX;
+                    if (valid) img.picture[i] = static_cast<u32>(p->array[i].number);
+                }
+                if (!valid || !img.picture[2] || !img.picture[3] || u64{img.picture[0]} + img.picture[2] > img.width || u64{img.picture[1]} + img.picture[3] > img.height) {
+                    result.field("ok", false).field("error", "invalid capture image metadata");
+                    return 1;
+                }
+            }
             // the bundle records paths from the game's working directory; the file in the bundle's images folder wins, wherever the reader runs
             auto in_bundle = [&dir](const std::string& recorded) -> fs::path {
                 if (recorded.empty()) return {};

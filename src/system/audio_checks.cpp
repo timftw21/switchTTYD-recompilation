@@ -166,7 +166,8 @@ void audio_selftest(Context& c, u64 main_handle, u64 heap_base, u64 heap_size, c
     check("the first update succeeds", update() == 0);
     check("the memory pool is attached after one update", call(c, "_ZN2nn5audio20IsMemoryPoolAttachedEPKNS0_14MemoryPoolTypeE", {pool}) & 1);
     check("the wave buffer is appended and the voice set to play", (call(c, "_ZN2nn5audio16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE", {voice, wave}) & 1) &&
-                                                                   (call(c, "_ZN2nn5audio17SetVoicePlayStateEPNS0_9VoiceTypeENS1_9PlayStateE", {voice, kPlay}), true));
+                                                                   (call(c, "_ZN2nn5audio17SetVoicePlayStateEPNS0_9VoiceTypeENS1_9PlayStateE", {voice, kPlay}),
+                                                                    static_cast<u32>(call(c, "_ZN2nn5audio17GetVoicePlayStateEPKNS0_9VoiceTypeE", {voice})) == kPlay));
     check("a renderer that was not started is not in the loop", audio_stats().systems_registered == 0 && audio_stats().quanta == 0);
 
     // ---- run it: wait for the system event, update, read the circular sink ---------------------------------------------------------------------
@@ -194,7 +195,7 @@ void audio_selftest(Context& c, u64 main_handle, u64 heap_base, u64 heap_size, c
         return result;
     };
     const double t0 = now_ms();
-    check("StartAudioRenderer starts the loop", (call(c, "_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE", {handle, handle_data}), true));
+    check("StartAudioRenderer succeeds", static_cast<u32>(call(c, "_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE", {handle, handle_data})) == 0);
     check("the started system is in the loop", audio_stats().systems_registered == 1 && audio_stats().systems_started == 1);
     bool updates_ok = true, release_seen = false;
     u32 after_release = 0;
@@ -337,6 +338,7 @@ void audio_selftest(Context& c, u64 main_handle, u64 heap_base, u64 heap_size, c
             released[got] = buffer;
             released_at[got++] = now_ms() - start;
         }
+        check("no buffer is left in the output", call(c, "_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", {out}) == 0);
         check("the buffers came back in the order they were appended", got == 3 && released[0] == buffers[0] && released[1] == buffers[1] && released[2] == buffers[2]);
         check("the first buffer is released after its 100 ms, not before (95 to 150 ms)", released_at[0] >= 95 && released_at[0] < 150, std::format("{:.1f} ms", released_at[0]));
         check("the second after 200 ms and the third after 300 ms", released_at[1] >= 195 && released_at[1] < 250 && released_at[2] >= 295 && released_at[2] < 350,

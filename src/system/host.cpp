@@ -63,9 +63,37 @@ void host_park(std::atomic<u32>& word, u32 undesired, s64 timeout_ns) {
 }
 void host_unpark(std::atomic<u32>& word) { WakeByAddressAll(&word); }
 
-void host_sleep_ns(u64 nanoseconds) { std::this_thread::sleep_for(std::chrono::nanoseconds(nanoseconds)); }
+namespace {
+// The timer one thread sleeps on, made at its first sleep and closed when the thread ends. An ordinary sleep wakes at the system's timer tick; a high-resolution timer does not wait for it.
+struct SleepTimer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    SleepTimer() = default;
+    SleepTimer(const SleepTimer&) = delete;
+    ~SleepTimer() { if (handle) CloseHandle(handle); }
+};
+}  // namespace
+
+void host_sleep_ns(u64 nanoseconds) {
+    thread_local const SleepTimer timer;
+    const auto start = std::chrono::steady_clock::now();
+    for (u64 slept = 0; slept < nanoseconds; slept = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count())) {
+        const u64 left = nanoseconds - slept;
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<s64>(left / 100 + 1);  // relative, in 100 ns units: never short
+        if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0) {
+            std::this_thread::sleep_for(std::chrono::nanoseconds(left));  // Windows before 10 1803 has no such timer
+            return;
+        }
+    }
+}
 void host_yield() { SwitchToThread(); }
-void host_fine_timer() { timeBeginPeriod(1); }
+void host_fine_timer() {
+    timeBeginPeriod(1);
+    // Windows 11 can ignore that request for a process the user cannot see or hear (a headless run, a covered window), and every sleep and timed wait then takes a 15.6 ms step. This asks it not to.
+    // An older Windows refuses the setting and always honours the request.
+    PROCESS_POWER_THROTTLING_STATE state{PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0};
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+}
 
 void host_thread_suspend(const HostThread& thread) { SuspendThread(thread.handle); }
 void host_thread_resume(const HostThread& thread) { ResumeThread(thread.handle); }

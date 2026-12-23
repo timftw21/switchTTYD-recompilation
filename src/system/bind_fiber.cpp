@@ -133,7 +133,7 @@ TTYD_NATIVE(_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizo
     } else {
         // a fiber that has not run: its frame is the one FiberImplByHorizon::Initialize wrote
         t_fresh = {&c, target_slot};
-        void* const created = CreateFiberEx(64 * 1024, 4 * 1024 * 1024, FIBER_FLAG_FLOAT_SWITCH, fiber_start, nullptr);
+        void* const created = CreateFiberEx(64 * 1024, kHostStackBytes, FIBER_FLAG_FLOAT_SWITCH, fiber_start, nullptr);
         if (!created) guest_stop(c, StopReason::ThreadLimit, c.x[30], GetLastError(), "a host fiber could not be created for a new nn::os fiber");
         SwitchToFiber(created);
     }

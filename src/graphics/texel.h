@@ -29,6 +29,8 @@ void decode_one(VkFormat format, const Desc& desc, const u8* texel, float out[4]
 bool bc_format(VkFormat format);
 void decode_bc(VkFormat format, u32 block_bytes, const u8* data, u32 width, u32 height, std::vector<float>& out, u32& channels);
 u8 preview_byte(float value, Kind kind, bool float_format);
+// Whether the preview of a format shows v / (1 + v) (preview_byte's `float_format`): the float formats except the float depth ones, whose stored depth is shown.
+bool preview_as_float(VkFormat format, const Desc& desc);
 // A float format whose texels can hold NaN or infinity (the half and single float formats and B10G11R11).
 bool can_hold_nan(VkFormat format);
 const char* format_name(VkFormat format);  // the Vulkan name without VK_FORMAT_ for the formats the game's images use; "VkFormat <n>" otherwise (static or thread-local storage)

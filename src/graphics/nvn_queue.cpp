@@ -8,7 +8,8 @@
 // Facts from the driver (sdk, translated):
 //   nvnSyncInitialize (0x45d8b0) keeps the device and returns true; nvnSyncWait (0x45dcc0) returns NVNsyncWaitResult: 0 when the sync is
 //   signalled at the call (0x45dd7c), 1 when it became signalled during the wait (0x45decc and 0x45dedc), 2 when the time ran out (0x45de68,
-//   0x45de9c), 3 on an error (the value it starts with). Its timeout is in nanoseconds, converted to microseconds against the driver's clock
+//   0x45de9c), 3 on an error (the value it starts with), which is also the answer, at once, for a sync nothing has ever fenced (type 0 of the
+//   table at 0xb38639, what nvnSyncInitialize leaves). Its timeout is in nanoseconds, converted to microseconds against the driver's clock
 //   (0x45dd94 to 0x45ddb0); ~0 means no limit (adds x20, #1 tests for it, 0x45ddb4), and a timeout of 0 answers 2 after the one check.
 //   nvnEventInitialize (0x4553f0): the event is a 32-bit word at the pool's CPU address plus the builder's offset (the pool must be
 //   CPU-visible); nvnEventGetValue reads it, nvnEventSignal (0x455480) adds the value for mode 1 and stores it otherwise
@@ -280,12 +281,20 @@ NVN_FN(SyncFinalize) {
 }
 
 // NVNsyncWaitResult nvnSyncWait(const NVNsync*, uint64_t timeoutNs): 0 already signalled at the call, 1 signalled during the wait, 2 the
-// time ran out (the driver's codes, see the top). The thread waits on the sync's event, so a signal wakes it at once; a sync nothing will
-// ever fence waits for its whole time, or for ever with ~0 (the run's hang watchdog ends such a run, as it would on a GPU that never gets there).
+// time ran out, 3 the sync was never fenced (the driver's codes, see the top). The thread waits on the sync's event, so a signal wakes it at once.
 NVN_FN(SyncWait) {
     NvnSync* sync = nvn_object_at<NvnSync>(arg(c, 0));
     const std::shared_ptr<NvnSyncState> state = sync->state;
     if (state->signaled.load(std::memory_order_acquire)) return set_result(c, 0);
+    const auto fenced = [&] {
+        std::lock_guard lock(state->fence_lock);
+        return state->epoch != 0;  // every fence, the acquire's and a stream's included, begins one
+    };
+    if (!fenced()) {
+        vk_recorder_drain_other();  // a fence inside a submitted stream begins its epoch when the recording thread walks the stream (nothing to wait for without that thread)
+        if (!fenced()) return set_result(c, 3);
+        if (state->signaled.load(std::memory_order_acquire)) return set_result(c, 0);
+    }
     const u64 timeout = arg(c, 1);
     constexpr u64 kLongest = u64{1} << 60;  // ~0 is no limit; so is anything longer than this (36 years: the host clock cannot add it to now)
     const s64 wait_ns = timeout >= kLongest ? -1 : static_cast<s64>(timeout);

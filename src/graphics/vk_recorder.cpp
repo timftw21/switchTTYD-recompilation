@@ -394,6 +394,7 @@ u64 vk_recorder_flip_copy(Context& c, const FramePassView& view, NvnQueue& queue
 }
 
 u64 vk_recorder_present(Context& c, const FramePassView& view, NvnQueue& queue, NvnWindow& window, u32 index, u64 frame, const PresentNote& note) {
+    perf_game_present(frame);
     return enqueue(Kind::Present, c, &view, [&](Item& it) {
         it.queue = &queue;
         it.window = &window;

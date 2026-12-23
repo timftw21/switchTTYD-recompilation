@@ -283,8 +283,8 @@ void exec(const Word& word, Group& g, Global& global, bool flush = false) {
                 float v;
                 switch (code) {
                     case 0: v = a[i] + b[i]; break;
-                    case 1: v = b[i] - a[i]; break;
-                    case 2: v = a[i] - b[i]; break;
+                    case 1: v = a[i] - b[i]; break;
+                    case 2: v = b[i] - a[i]; break;
                     default: v = b[i]; break;
                 }
                 set_reg(g.lane[i], rd, std::bit_cast<u32>(flushed(v, flush)));
@@ -612,6 +612,33 @@ Program fswz_program(Rng& r) {
     return p;
 }
 
+// The quad's derivatives as the compiler writes them (and the game's one stage with FSWZADD): the neighbour's value by SHFL.BFLY, then FSWZADD with the mask 0x99 (across) or 0xa5 (down).
+// The model is the derivative itself, right minus left and lower minus upper in every lane of the quad, and not a reading of the two-bit codes.
+Program quad_derivative(Rng&) {
+    Program p;
+    p.name = "SHFL and FSWZADD (derivative)";
+    p.floats = true;
+    p.float_mask = (1u << 13) | (1u << 15);
+    auto neighbour = [](u32 rd, u32 distance) {
+        return Word{K::Shfl, enc(MxOp::SHFL) | rd | (u64{4} << 8) | (u64{distance} << 20) | (u64{1} << 28) | (u64{1} << 29) | (u64{3} << 30) | (u64{31} << 34) | (u64{7} << 48) | (u64{7} << 16)};
+    };
+    auto combine = [](u32 rd, u32 ra, u32 mask) { return Word{K::Fswz, enc(MxOp::FSWZADD) | rd | (u64{ra} << 8) | (u64{4} << 20) | (u64{mask} << 28) | (u64{7} << 16)}; };
+    p.words = {neighbour(12, 1), combine(13, 12, 0x99), neighbour(14, 2), combine(15, 14, 0xA5)};
+    p.init = [](Rng& rr, u32, u32, Lane& l, const Global&) { l.r[4] = std::bit_cast<u32>(static_cast<float>(rr.below(2048)) - 1024.0f); };
+    p.model = [](Group& g, Global&, bool) {
+        float v[kLanes];
+        for (u32 i = 0; i < kLanes; ++i) v[i] = std::bit_cast<float>(g.lane[i].r[4]);
+        for (u32 i = 0; i < kLanes; ++i) {
+            u32* r = g.lane[i].r;
+            r[12] = std::bit_cast<u32>(v[i ^ 1]);
+            r[13] = std::bit_cast<u32>(v[i | 1] - v[i & ~1u]);
+            r[14] = std::bit_cast<u32>(v[i ^ 2]);
+            r[15] = std::bit_cast<u32>(v[i | 2] - v[i & ~2u]);
+        }
+    };
+    return p;
+}
+
 // ---- warp operations in divergent code ---------------------------------------------------------------------------------------------------------------------
 //
 // The model of Maxwell's active mask, for the programs below: an instruction is run by the lanes that are active and whose guard holds; a branch splits the active lanes into
@@ -789,10 +816,10 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
         std::string validation;         // the SPIR-V validator's message for the first of its modules that it rejects
     };
     std::map<std::string, Tally> by_program;
-    u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0, total_flush_only = 0;
+    u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0, total_flush_only = 0, total_invalid = 0;
     // (The overlap programs come last: the programs before them draw the same random cases as before M4e, whatever is added; see the note in the M4e report on the divergent programs.)
     const std::function<Program(Rng&)> makers[] = {shared_roundtrip, local_roundtrip, global_roundtrip, atoms_distinct, atoms_shared, s2r_program, shfl_program, vote_program, fswz_program,
-                                                       divergent_guarded, divergent_if, divergent_if_else, divergent_exit, divergent_nested, global_overlap, shared_overlap, local_overlap, constant_overlap};
+                                                       divergent_guarded, divergent_if, divergent_if_else, divergent_exit, divergent_nested, global_overlap, shared_overlap, local_overlap, constant_overlap, quad_derivative};
     for (const auto& make : makers) {
         for (u32 module = 0; module < kModules; ++module) {
             Program program = make(rng);
@@ -838,7 +865,10 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
             if (program.divergent) {  // the module as the validator sees it (a check module was not validated before M4f): the first message of each form is in the report
                 std::string message;
                 bool available = false;
-                if (spirv_available_and_invalid(tr.spirv, message, available) && tally.validation.empty()) tally.validation = message;
+                if (spirv_available_and_invalid(tr.spirv, message, available)) {
+                    ++total_invalid;
+                    if (tally.validation.empty()) tally.validation = message;
+                }
             }
             if (program.divergent && !variant.dispatcher && tr.iface.tier == FlowTier::Dispatcher) {  // the structured form must be the structurizer's
                 ++tally.declined;
@@ -950,9 +980,9 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
     for (const auto& [name, t] : by_program)
         if (name.find("lanes not held together") != std::string::npos) shown_differences += t.mismatches;
     total_mismatches -= shown_differences;
-    const bool ok = total_cases != 0 && total_mismatches == 0 && total_declined == 0 && total_refused == 0;
+    const bool ok = total_cases != 0 && total_mismatches == 0 && total_declined == 0 && total_refused == 0 && total_invalid == 0;
     result.field("mode", "check_mem").field("ok", ok);
-    result.field("programs", by_program.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_declined).field("modules_the_driver_refused", total_refused);
+    result.field("programs", by_program.size()).field("cases_compared", total_cases).field("mismatching_cases", total_mismatches).field("modules_the_translator_declined", total_declined).field("modules_the_driver_refused", total_refused).field("modules_the_validator_rejected", total_invalid);
     result.field("cases_that_differ_in_the_form_that_does_not_hold_the_lanes_together", shown_differences);
     result.field("device_offers_maximal_reconvergence", vk().maximal_reconvergence).field("device_offers_subgroup_uniform_control_flow", vk().subgroup_uniform_control_flow);
     result.field("cases_matching_only_the_device_flush_behaviour", total_flush_only);
@@ -970,7 +1000,7 @@ int command_shader_check_mem(const InstallPaths&, const ShaderOptions& options, 
         result.end_object();
     }
     result.end_array();
-    std::println(stderr, "shader check-mem: {} programs, {} cases, {} mismatches, {} modules declined, {} refused by the driver", by_program.size(), total_cases, total_mismatches, total_declined, total_refused);
+    std::println(stderr, "shader check-mem: {} programs, {} cases, {} mismatches, {} modules declined, {} refused by the driver, {} rejected by the validator", by_program.size(), total_cases, total_mismatches, total_declined, total_refused, total_invalid);
     return ok ? 0 : 1;
 }
 

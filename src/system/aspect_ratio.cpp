@@ -549,16 +549,22 @@ void fade_model(Context& c) {
 
 // The iris fade (fade::FadeSubModel again: 0x231164 when it starts, 0x231e7c on each tick) puts its centre on Mario's screen position, which it makes from the NDC like the converters above
 // (the two call sites are in that table) and clamps to 100 .. 1820 across the 0 .. 1920 canvas, 100 inside each edge. At 21:9 the canvas reaches 320 further each way: before the fmaxnm
-// (0x2313c0, 0x2320f4: s1 is 100) and the fminnm (0x2313c8, 0x2320fc: s3 is 1820) the limits become -220 and 2140.
+// (0x2313c0, 0x2320f4: s1 is 100) and the fminnm (0x2313c8, 0x2320fc: s3 is 1820) the limits become -220 and 2140. The instruction after the fminnm clamps the centre's y with the same s1
+// (100 .. 980 of 1080), so the right limit's point, where x is done with it, puts the game's 100 back.
 void iris_limit(Context& c, Point point, unsigned vector_register, float game, float wide_limit) {
     if (!wide() || float_of(c.v[vector_register][0]) != game) return;
     set_float(c.v[vector_register], wide_limit);
     g_changed[point].fetch_add(1, std::memory_order_relaxed);
 }
-void iris_left_start(Context& c) { iris_limit(c, kIrisLeftStart, 1, 100.0f, 100.0f - kEdgeShift); }
-void iris_right_start(Context& c) { iris_limit(c, kIrisRightStart, 3, 1820.0f, 1820.0f + kEdgeShift); }
-void iris_left_place(Context& c) { iris_limit(c, kIrisLeftPlace, 1, 100.0f, 100.0f - kEdgeShift); }
-void iris_right_place(Context& c) { iris_limit(c, kIrisRightPlace, 3, 1820.0f, 1820.0f + kEdgeShift); }
+constexpr float kIrisLeft = 100.0f, kIrisRight = 1820.0f;
+void iris_right(Context& c, Point point) {
+    iris_limit(c, point, 3, kIrisRight, kIrisRight + kEdgeShift);
+    if (wide() && float_of(c.v[1][0]) == kIrisLeft - kEdgeShift) set_float(c.v[1], kIrisLeft);  // (only the left point makes that value)
+}
+void iris_left_start(Context& c) { iris_limit(c, kIrisLeftStart, 1, kIrisLeft, kIrisLeft - kEdgeShift); }
+void iris_right_start(Context& c) { iris_right(c, kIrisRightStart); }
+void iris_left_place(Context& c) { iris_limit(c, kIrisLeftPlace, 1, kIrisLeft, kIrisLeft - kEdgeShift); }
+void iris_right_place(Context& c) { iris_right(c, kIrisRightPlace); }
 
 // ---- the sides of a 16:9 picture -------------------------------------------------------------------------------------------------------------------------------------------
 

@@ -4,10 +4,11 @@
 // the GPU and the GPU's bytes read by the CPU, no copy: the pool is the guest's own memory) and the initial contents of a CPU_NO_ACCESS pool; the GPU
 // deswizzle of block-linear textures against the CPU rule (1, 2, 4, 8 and 16 bytes per texel, 8 and 16 byte BC blocks, 2D with mip levels, an array, 3D);
 // the write watch (a texture is uploaded again after the CPU wrote its memory and not otherwise); clears, copies with strides, fills and updates that
-// execute on the GPU and read back; the order of syncs and reports on the timelines of two queues; and the PNG writer.
+// execute on the GPU and read back, across layers, dimensions and formats too; the order of syncs, reports and completion actions on the timelines of two queues; and the PNG writer.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdlib>
@@ -107,27 +108,58 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             if (std::find(v.extensions.begin(), v.extensions.end(), name) == v.extensions.end()) missing += std::format(" {}", name);
         check("every required extension is enabled", missing.empty(), missing);
         check("the features the renderer needs are enabled (timeline semaphores, buffer device address, descriptor indexing, dynamic rendering, synchronization2, shader objects)",
-              v.features.size() >= 15, std::format("{} features listed", v.features.size()));
+              v.features_missing.empty() && [&] {
+                  for (const char* name : {"timelineSemaphore", "bufferDeviceAddress", "descriptorIndexing", "dynamicRendering", "synchronization2", "shaderObject"})
+                      if (std::find(v.features.begin(), v.features.end(), name) == v.features.end()) return false;
+                  return true;
+              }(),
+              [&] {
+                  std::string text = std::format("{} enabled in the structs the device was made with; without:", v.features.size());
+                  for (const std::string& name : v.features_missing) text += " " + name;
+                  return v.features_missing.empty() ? text + " none" : text;
+              }());
         const auto problems = vk_format_table_problems();
         std::string text;
         for (const auto& [id, why] : problems) text += std::format(" format {}: {};", id, why);
         check("every row of the NVN format table agrees with the driver's own table (bytes, bits, sRGB, normalized)", problems.empty(), text);
         u32 astc_found = 0, astc_ok = 0;
         std::string not_astc, other_blocks;
-        for (u32 id = 81; id < 160; ++id) {
+        for (u32 id = 81; id <= 160; ++id) {
             const u8* entry = nvn_format_entry(id);
             if (!entry || entry[16] == 0 || (entry[8] <= 1 && entry[9] <= 1)) continue;
-            if (entry[16] != 16) {  // an ASTC block is 16 bytes; the 8-byte 4x4 entries past ASTC (ids 157 and 159, EAC-sized) are not ASTC and the game's textures are not asked to use them
-                other_blocks += std::format(" {}", id);
+            VkFormatInfo info;
+            std::string why;
+            const bool mapped = vk_format_info(id, info, why);
+            if (id < 121 || id > 148) {  // the 4x4 entries past ASTC (ids 157 to 160, of 8 and 16 bytes) are other formats, which the game cannot name
+                other_blocks += std::format(" {}{}", id, mapped ? " (taken!)" : "");
+                if (mapped) not_astc += std::format(" {} is not ASTC and is taken", id);
                 continue;
             }
             ++astc_found;
-            VkFormatInfo info;
-            std::string why;
-            if (vk_format_info(id, info, why) && info.astc) ++astc_ok;
+            if (mapped && info.astc) ++astc_ok;
             else not_astc += std::format(" {}({}x{}, {} bytes: {})", id, entry[8], entry[9], entry[16], why);
         }
-        check("ASTC formats are recognized and map to the RGBA8 image the decode fills", astc_found == astc_ok, std::format("{} of {} 16-byte block formats past BC;{} (8-byte 4x4 entries, not ASTC:{})", astc_ok, astc_found, not_astc, other_blocks));
+        check("the 28 ASTC formats are recognized and map to the RGBA8 image the decode fills, and no other block format past BC is taken", astc_found == 28 && astc_ok == astc_found && not_astc.empty(),
+              std::format("{} of {};{} (other blocks:{})", astc_ok, astc_found, not_astc, other_blocks));
+    }
+
+    // ---- the blend factors: the 19 values nn::gfx's own table converts to (main 0xd12f24) -------------------------------------------------------------------------------------
+    {
+        constexpr std::pair<u32, VkBlendFactor> factors[] = {
+            {1, VK_BLEND_FACTOR_ZERO}, {2, VK_BLEND_FACTOR_ONE}, {3, VK_BLEND_FACTOR_SRC_COLOR}, {4, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR}, {5, VK_BLEND_FACTOR_SRC_ALPHA}, {6, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
+            {7, VK_BLEND_FACTOR_DST_ALPHA}, {8, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA}, {9, VK_BLEND_FACTOR_DST_COLOR}, {10, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR}, {11, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE},
+            {0x61, VK_BLEND_FACTOR_CONSTANT_COLOR}, {0x62, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR}, {0x63, VK_BLEND_FACTOR_CONSTANT_ALPHA}, {0x64, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA}};
+        constexpr VkBlendFactor second_source[] = {VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA};
+        std::string wrong;
+        for (u32 value = 0; value < 256; ++value) {
+            VkBlendFactor got = VK_BLEND_FACTOR_MAX_ENUM;
+            const bool taken = nvn::blend_factor(value, got);
+            const auto row = std::find_if(std::begin(factors), std::end(factors), [&](const auto& f) { return f.first == value; });
+            // 0x10 to 0x13 name the second source: refused by name (no translated stage writes one), or that factor and no other
+            const bool right = row != std::end(factors) ? taken && got == row->second : value >= 0x10 && value <= 0x13 ? !taken || got == second_source[value - 0x10] : !taken;
+            if (!right) wrong += std::format(" 0x{:02x}: {}", value, taken ? std::format("Vulkan's {}", static_cast<int>(got)) : std::string("refused"));
+        }
+        check("the blend factors are the values nn::gfx converts to: 1 to 11 and 0x61 to 0x64, the second source at 0x10 to 0x13, and no other value is one", wrong.empty(), wrong);
     }
 
     // ---- the anisotropic-filtering enhancement's rule (nvn_enums.h effective_anisotropy), and that the device makes the samplers it gives ---------------------------------------
@@ -696,6 +728,196 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         call(c, "TextureFinalize", {m.storage});
     }
 
+    // ---- the textures the game does not make: declared block shapes, GPU writes in memory the CPU sees, linear targets, 1D arrays, views and images of shared memory ----------------
+    {
+        VkQueueData& vq = *nvn_object_at<NvnQueue>(queue)->vk;
+        u8* const memory = bytes_at(texture_memory);
+        const auto finalize = [&](std::initializer_list<Made> list) {
+            for (const Made& m : list)
+                if (m.texture) call(c, "TextureFinalize", {m.storage});
+        };
+        const auto at_start = [&](u32 target, u32 format, u32 w, u32 h, u32 flags, u32 stride = 0) {  // at the start of the CPU-visible texture pool
+            u64 start = 0;
+            return make_texture(pool_texture, start, target, format, w, h, 1, 1, flags, stride);
+        };
+        const auto gpu_read = [&](const Made& m, s32 w, s32 h) {
+            std::memset(bytes_at(data_b + kOutput), 0xCD, static_cast<size_t>(w * h * 4));
+            run([&] {
+                call(c, "CommandBufferSetCopyRowStride", {cmd, 0});
+                call(c, "CommandBufferSetCopyImageStride", {cmd, 0});
+                set_view_level(0);
+                set_region({0, 0, 0, w, h, 1});
+                call(c, "CommandBufferCopyTextureToBuffer", {cmd, m.storage, view_storage, region_storage, gpu_b + kOutput, 0});
+            });
+            const u32* out = reinterpret_cast<const u32*>(data_b + kOutput);
+            return std::vector<u32>(out, out + w * h);
+        };
+        const u64 cpu_side = data_a + 0x60000;
+        const auto cpu_read = [&](const Made& m, s32 w, s32 h) {
+            std::memset(bytes_at(cpu_side), 0xCD, static_cast<size_t>(w * h * 4));
+            set_region({0, 0, 0, w, h, 1});
+            call(c, "TextureReadTexels", {m.storage, 0, region_storage, cpu_side});
+            const u32* out = reinterpret_cast<const u32*>(cpu_side);
+            return std::vector<u32>(out, out + w * h);
+        };
+        {
+            // 32x40 RGBA8 is two GOBs across and five down: the driver picks blocks of four GOBs, this file declares eight. Both need 8 KiB, so nothing but the order of the GOBs differs.
+            const u64 packaged = storage(16);
+            const auto declared = [&](u32 tall_log2) {
+                Made m = at_start(1, 37, 32, 40, 0);  // (it leaves the builder as it was set)
+                finalize({m});
+                *reinterpret_cast<u32*>(packaged) = tall_log2;
+                call(c, "TextureBuilderSetPackagedTextureLayout", {texture_builder, packaged});
+                m.size = call(c, "TextureBuilderGetStorageSize", {texture_builder});
+                m.texture = call(c, "TextureInitialize", {m.storage, texture_builder}) == 1 ? nvn_object_at<NvnTexture>(m.storage) : nullptr;
+                return m;
+            };
+            const Made usual = declared(2);
+            check("a file that declares the driver's own block shape leaves the texture as it is without one", usual.texture && usual.texture->block_shape == 0);
+            finalize({usual});
+            const Made tall = declared(3);
+            std::string detail = "the texture did not initialize";
+            if (tall.texture) {
+                fill_random(memory + tall.offset, tall.size, 91);
+                const std::vector<u32> gpu = gpu_read(tall, 32, 40), cpu = cpu_read(tall, 32, 40);
+                detail.clear();
+                for (u32 y = 0; y < 40 && detail.empty(); ++y)
+                    for (u32 x = 0; x < 32 && detail.empty(); ++x) {
+                        u32 want;  // eight GOBs down each column, then the next column; inside a GOB as in a texture of one
+                        std::memcpy(&want, memory + tall.offset + (x / 16 * 8 + y / 8) * 512 + nvn_block_linear_offset(1, 37, 16, 8, 1, 0, x % 16 * 4, y % 8, 0), 4);
+                        if (gpu[y * 32 + x] != want || cpu[y * 32 + x] != want) detail = std::format("texel ({}, {}): GPU 0x{:08x}, ReadTexels 0x{:08x}, expected 0x{:08x}", x, y, gpu[y * 32 + x], cpu[y * 32 + x], want);
+                    }
+            }
+            check("a texture whose file declares another block height than the driver's choice is read with it, by the GPU and by ReadTexels", detail.empty(), detail);
+            finalize({tall});
+        }
+        {
+            Made m = at_start(1, 37, 16, 16, 0);
+            bool rendered = m.texture != nullptr, marked = rendered, copied = rendered, newer = rendered;
+            if (m.texture) {
+                fill_random(memory + m.offset, m.size, 92);
+                const u64 targets = storage(16);
+                *reinterpret_cast<u64*>(targets) = m.storage;
+                const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+                std::memcpy(bytes_at(color_storage), red, sizeof red);
+                run([&] {
+                    call(c, "CommandBufferSetRenderTargets", {cmd, 1, targets, 0, 0, 0});
+                    call(c, "CommandBufferClearColor", {cmd, 0, color_storage, 0xF});
+                    call(c, "CommandBufferSetRenderTargets", {cmd, 0, 0, 0, 0, 0});
+                });
+                const std::vector<u32> after = gpu_read(m, 16, 16);
+                rendered = std::all_of(after.begin(), after.end(), [](u32 p) { return p == 0xFF0000FFu; });
+                finalize({m});
+                m = at_start(1, 37, 16, 16, 0);
+                gpu_read(m, 16, 16);  // uploaded and clean: a dispatch that writes it still has to say so
+                marked = vk_texture_needs_prepare(*m.texture, VkTexUse::Dest);
+                vk_texture_prepare(c, vq, *m.texture, VkTexUse::Dest, false);
+                marked &= vk_texture_image(*m.texture).rendered && !vk_texture_needs_prepare(*m.texture, VkTexUse::Dest);
+                vk_queue_flush(vq);
+                vk_queue_finish(vq);
+                std::vector<u32> by_gpu(256), by_cpu(256);
+                for (u32 i = 0; i < 256; ++i) by_gpu[i] = 0x11000000u + i, by_cpu[i] = 0x22000000u + i;
+                const auto gpu_write = [&] {
+                    std::memcpy(bytes_at(data_a + 0x28000), by_gpu.data(), 1024);
+                    run([&] {
+                        call(c, "CommandBufferSetCopyRowStride", {cmd, 0});
+                        call(c, "CommandBufferSetCopyImageStride", {cmd, 0});
+                        set_region({0, 0, 0, 16, 16, 1});
+                        call(c, "CommandBufferCopyBufferToTexture", {cmd, gpu_a + 0x28000, m.storage, 0, region_storage, 0});
+                    });
+                };
+                gpu_write();
+                copied = cpu_read(m, 16, 16) == by_gpu;
+                std::memcpy(bytes_at(cpu_side + 0x1000), by_cpu.data(), 1024);
+                set_region({0, 0, 0, 16, 16, 1});
+                call(c, "TextureWriteTexels", {m.storage, 0, region_storage, cpu_side + 0x1000});
+                newer = cpu_read(m, 16, 16) == by_cpu && gpu_read(m, 16, 16) == by_cpu;
+                gpu_write();
+                copied &= cpu_read(m, 16, 16) == by_gpu;
+            }
+            check("a target in memory the CPU sees keeps what was rendered when it is read next", rendered);
+            check("the first GPU write into a clean texture the CPU can read is noted, and only the first", marked);
+            check("ReadTexels gives what the GPU copied into a texture", copied);
+            check("ReadTexels and the GPU give what WriteTexels wrote after the GPU's copy", newer);
+            finalize({m});
+        }
+        {
+            const Made linear = at_start(1, 37, 8, 8, 0x40, 64);
+            bool rows = linear.texture != nullptr;
+            if (rows) {
+                fill_random(memory + linear.offset, linear.size, 93);
+                const std::vector<u32> got = gpu_read(linear, 8, 8);
+                for (u32 y = 0; y < 8; ++y) rows &= std::memcmp(&got[y * 8], memory + linear.offset + y * 64, 32) == 0;
+            }
+            check("a linear texture that is a render target (flag 0x40 alone) is read row by row", rows);
+            finalize({linear});
+        }
+        {
+            const Made lines = at_start(3, 37, 16, 4, 0);
+            bool layers = lines.texture != nullptr;
+            if (layers) {
+                const VkImageRec& image = vk_texture_image(*lines.texture);
+                layers = image.layers == 4 && image.nvn_height == 1 && call(c, "TextureGetHeight", {lines.storage}) == 4;
+                fill_random(memory + lines.offset, lines.size, 94);
+                const std::vector<u32> got = gpu_read(lines, 16, 4);
+                for (u32 layer = 0; layer < 4; ++layer)
+                    for (u32 x = 0; x < 16; ++x) layers &= std::memcmp(&got[layer * 16 + x], memory + lines.offset + layer * 512 + nvn_block_linear_offset(1, 37, 16, 1, 1, 0, x * 4, 0, 0), 4) == 0;
+            }
+            check("a 1D array has as many layers as its height, one GOB apart, and the getter keeps the height", layers);
+            finalize({lines});
+        }
+        {
+            const Made astc = at_start(1, 128, 16, 16, 0);
+            bool distinct = astc.texture != nullptr;
+            if (distinct) {
+                VkViewInfo own, unorm, srgb;
+                own.sampled = unorm.sampled = srgb.sampled = true;
+                unorm.format = 128;
+                srgb.format = 142;
+                distinct = vk_texture_view(*astc.texture, own) == vk_texture_view(*astc.texture, unorm) && vk_texture_view(*astc.texture, own) != vk_texture_view(*astc.texture, srgb);
+            }
+            check("the UNORM and sRGB views of an ASTC texture are different views", distinct);
+            finalize({astc});
+        }
+        {
+            u64 start = 0;
+            const Made srgb = make_texture(pool_target, start, 1, 56, 16, 16, 1, 1, 0x8);
+            start = 0;
+            const Made unorm = make_texture(pool_target, start, 1, 37, 16, 16, 1, 1, 0x8);
+            bool storage_use = srgb.texture && unorm.texture;
+            if (storage_use) {
+                const VkImageRec& image = vk_texture_image(*srgb.texture);  // made as sRGB
+                storage_use = &vk_texture_image(*unorm.texture) == &image && (image.usage & VK_IMAGE_USAGE_STORAGE_BIT);
+                vk_texture_view(*srgb.texture, VkViewInfo{});
+                vk_texture_view(*unorm.texture, VkViewInfo{});
+            }
+            check("an image first made as an sRGB target can be bound as a UNORM storage image", storage_use);
+            finalize({srgb, unorm});
+        }
+        {
+            const Made large = at_start(1, 37, 64, 64, 0);
+            u64 inside = 0x1000, apart = 0x10000;
+            const Made small = make_texture(pool_texture, inside, 1, 37, 16, 16, 1, 1, 0), other = make_texture(pool_texture, apart, 1, 37, 16, 16, 1, 1, 0);
+            bool counted = large.texture && small.texture && other.texture;
+            if (counted) {
+                vk_texture_image(*large.texture);
+                const u64 before = vk_counter(kVcAliasUnserved);
+                vk_texture_image(*other.texture);
+                counted = vk_counter(kVcAliasUnserved) == before;
+                vk_texture_image(*small.texture);
+                counted &= vk_counter(kVcAliasUnserved) == before + 1;
+            }
+            check("an image made over part of another live image's memory is counted once, and one beside it is not", counted);
+            finalize({large, small, other});
+        }
+        {
+            texel::Desc depth, color;
+            const bool described = texel::describe(VK_FORMAT_D32_SFLOAT, depth) && texel::describe(VK_FORMAT_R32_SFLOAT, color);
+            check("the preview of a float depth format shows the stored depth, that of a float colour format v / (1 + v)",
+                  described && texel::preview_byte(1.0f, depth.kind, texel::preview_as_float(VK_FORMAT_D32_SFLOAT, depth)) == 255 && texel::preview_byte(1.0f, color.kind, texel::preview_as_float(VK_FORMAT_R32_SFLOAT, color)) == 128);
+        }
+    }
+
     // ---- clears and copies that execute on the GPU, read back -----------------------------------------------------------------------------------
     {
         constexpr u32 kSize = 64;
@@ -744,6 +966,21 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             for (u32 y = 0; y < kSize; ++y)
                 for (u32 x = 0; x < kSize; ++x) scissor_ok &= pixels[y * kSize + x] == (x >= 8 && x < 24 && y >= 8 && y < 24 ? green_value : red_value);
             check("a clear under a scissor changes only the scissor's rectangle", scissor_ok);
+            // The scissor is the queue's state: a change of targets and a new submit leave it, for the clears as for the draws.
+            for (const bool white : {true, false}) {
+                const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                std::memcpy(bytes_at(color_storage), white ? ones : green, 16);
+                run([&] {
+                    call(c, "CommandBufferSetRenderTargets", {cmd, 1, targets, 0, 0, 0});
+                    call(c, "CommandBufferClearColor", {cmd, 0, color_storage, 0xF});
+                });
+                if (!white) break;  // (the rectangle is green again for the checks below)
+                read_texture(rt, pixels);
+                bool kept = true;
+                for (u32 y = 0; y < kSize; ++y)
+                    for (u32 x = 0; x < kSize; ++x) kept &= pixels[y * kSize + x] == (x >= 8 && x < 24 && y >= 8 && y < 24 ? 0xFFFFFFFFu : red_value);
+                check("SetRenderTargets and a new submit keep the scissor", kept);
+            }
             // ClearTexture with a region, no render targets needed.
             const u32 blue_bits[4] = {0, 0, 0x3F800000u, 0x3F800000u};  // 0, 0, 1.0f, 1.0f
             std::memcpy(bytes_at(color_storage), blue_bits, 16);
@@ -809,6 +1046,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             Made depth = make_texture(pool_target, target_next, 1, 52, kSize, kSize, 1, 1, 0x8);
             if (depth.texture) {
                 run([&] {
+                    call(c, "CommandBufferSetScissor", {cmd, 0, 0, kSize, kSize});
                     call(c, "CommandBufferSetRenderTargets", {cmd, 0, 0, 0, depth.storage, 0});
                     call(c, "CommandBufferClearDepthStencil", {cmd, 1, 0, 0}, {0.5f});
                 });
@@ -864,10 +1102,252 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 }
                 check(std::format("packed depth/stencil format {} preserves both components and row padding", format), correct);
             }
-            check("a texture that was rendered into is never uploaded from memory over what the GPU wrote", vk_texture_image(*rt.texture).rendered && vk_counter(kVcClears) > clears_before);
+            // The CPU writes the memory behind a target the GPU has rendered into: the target keeps what was rendered.
+            read_texture(rt, pixels);
+            const std::vector<u32> rendered = pixels;
+            fill_random(bytes_at(target_memory + rt.offset), rt.size, 23);
+            const u64 target_uploads = vk_counter(kVcUploads);
+            read_texture(rt, pixels);
+            check("a texture that was rendered into is never uploaded from memory over what the GPU wrote",
+                  vk_texture_image(*rt.texture).rendered && vk_counter(kVcClears) > clears_before && pixels == rendered && vk_counter(kVcUploads) == target_uploads,
+                  std::format("{} upload(s) after the CPU wrote behind it", vk_counter(kVcUploads) - target_uploads));
         }
         if (rt.texture) call(c, "TextureFinalize", {rt.storage});
         if (rt2.texture) call(c, "TextureFinalize", {rt2.storage});
+    }
+
+    // ---- two textures in one CPU-visible pool, asked about in one refresh of the bindless arrays --------------------------------------------------
+    {
+        Made first = make_texture(pool_texture, texture_next, 1, 37, 64, 64, 1, 1, 0), second = make_texture(pool_texture, texture_next, 1, 37, 64, 64, 1, 1, 0);
+        bool clean = false, dirty = false;
+        if (first.texture && second.texture) {
+            fill_random(bytes_at(texture_memory + first.offset), first.size, 31);
+            fill_random(bytes_at(texture_memory + second.offset), second.size, 32);
+            run([&] {
+                set_view_level(0);
+                set_region({0, 0, 0, 64, 64, 1});
+                call(c, "CommandBufferSetCopyRowStride", {cmd, 0});
+                call(c, "CommandBufferSetCopyImageStride", {cmd, 0});
+                for (const Made& m : {first, second}) call(c, "CommandBufferCopyTextureToBuffer", {cmd, m.storage, view_storage, region_storage, gpu_b + kOutput, 0});
+            });
+            bytes_at(texture_memory + second.offset)[0] ^= 0x5A;
+            const VkPoolSyncCoalesce coalesce;
+            clean = !vk_texture_needs_prepare(*first.texture, VkTexUse::Source);
+            dirty = vk_texture_needs_prepare(*second.texture, VkTexUse::Source);
+        }
+        check("two textures in one CPU-visible pool, asked about in one coalesced refresh: the one the CPU rewrote needs an upload, the other does not", clean && dirty, std::format("first clean {}, second needs one {}", clean, dirty));
+        for (const Made& m : {first, second})
+            if (m.texture) call(c, "TextureFinalize", {m.storage});
+    }
+
+    // ---- clears and copies across layers, dimensions and formats, read back ------------------------------------------------------------------------
+    {
+        const u64 target_list = storage(16), view_list = storage(16), layer_view = storage(64), second_region = storage(32);
+        const auto set_color = [&](float red, float green, float blue, float alpha) {
+            const float value[4] = {red, green, blue, alpha};
+            std::memcpy(bytes_at(color_storage), value, sizeof value);
+        };
+        const auto tight_copies = [&] {
+            call(c, "CommandBufferSetCopyRowStride", {cmd, 0});
+            call(c, "CommandBufferSetCopyImageStride", {cmd, 0});
+            set_view_level(0);
+        };
+        const auto upload = [&](const Made& m, const Region& r, const std::vector<u32>& texels) {
+            std::memcpy(bytes_at(data_a + 0x20000), texels.data(), texels.size() * 4);
+            run([&] {
+                tight_copies();
+                set_region(r);
+                call(c, "CommandBufferCopyBufferToTexture", {cmd, gpu_a + 0x20000, m.storage, view_storage, region_storage, 0});
+            });
+        };
+        const auto read = [&](const Made& m, const Region& r) {
+            const size_t texels = static_cast<size_t>(r.w) * static_cast<size_t>(r.h) * static_cast<size_t>(r.d);
+            std::memset(bytes_at(data_b + kOutput), 0xCD, texels * 4);
+            run([&] {
+                tight_copies();
+                set_region(r);
+                call(c, "CommandBufferCopyTextureToBuffer", {cmd, m.storage, view_storage, region_storage, gpu_b + kOutput, 0});
+            });
+            std::vector<u32> out(texels);
+            std::memcpy(out.data(), bytes_at(data_b + kOutput), texels * 4);
+            return out;
+        };
+        const auto pattern = [](size_t texels, u32 seed) {
+            std::vector<u32> out(texels);
+            for (size_t i = 0; i < texels; ++i) out[i] = seed + static_cast<u32>(i) * 0x00010203u;
+            return out;
+        };
+        const auto finalize = [&](std::initializer_list<Made> list) {
+            for (const Made& m : list)
+                if (m.texture) call(c, "TextureFinalize", {m.storage});
+        };
+        {  // a clear with a channel mask covers its own target's layers, not the last scope's
+            Made one = make_texture(pool_target, target_next, 1, 37, 16, 16, 1, 1, 0x8), three = make_texture(pool_target, target_next, 4, 37, 16, 16, 3, 1, 0x8);
+            bool correct = one.texture && three.texture;
+            std::string detail;
+            if (correct) {
+                run([&] {
+                    set_view_level(0);
+                    set_region({0, 0, 0, 16, 16, 3});
+                    set_color(0, 0, 0, 1);
+                    call(c, "CommandBufferClearTexture", {cmd, three.storage, view_storage, region_storage, color_storage, 0xF});
+                    call(c, "CommandBufferSetScissor", {cmd, 0, 0, 16, 16});
+                    reinterpret_cast<u64*>(target_list)[0] = one.storage;
+                    call(c, "CommandBufferSetRenderTargets", {cmd, 1, target_list, 0, 0, 0});
+                    call(c, "CommandBufferClearColor", {cmd, 0, color_storage, 0xF});  // a scope of one layer
+                    call(c, "TextureViewSetDefaults", {layer_view});
+                    call(c, "TextureViewSetLevels", {layer_view, 0, 1});
+                    call(c, "TextureViewSetLayers", {layer_view, 0, 3});
+                    reinterpret_cast<u64*>(target_list)[0] = three.storage;
+                    reinterpret_cast<u64*>(view_list)[0] = layer_view;
+                    call(c, "CommandBufferSetRenderTargets", {cmd, 1, target_list, view_list, 0, 0});
+                    set_color(1, 0, 0, 0);
+                    call(c, "CommandBufferClearColor", {cmd, 0, color_storage, 0x7});
+                });
+                const std::vector<u32> out = read(three, {0, 0, 0, 16, 16, 3});
+                for (u32 layer = 0; layer < 3; ++layer) detail += std::format(" layer {}: 0x{:08x}", layer, out[layer * 256]);
+                correct = std::all_of(out.begin(), out.end(), [](u32 p) { return p == 0xFF0000FFu; });
+            }
+            check("ClearColor with a channel mask clears every layer of its target, whatever the scope before had, and leaves the masked channel", correct, detail);
+            finalize({one, three});
+        }
+        {  // a copy between formats of one size converts the colour
+            Made from = make_texture(pool_target, target_next, 1, 37, 16, 16, 1, 1, 0x8), to = make_texture(pool_target, target_next, 1, 63, 16, 16, 1, 1, 0x8);
+            texel::Desc desc;
+            bool correct = from.texture && to.texture && texel::describe(VK_FORMAT_B10G11R11_UFLOAT_PACK32, desc);
+            std::string detail;
+            if (correct) {
+                run([&] {
+                    set_view_level(0);
+                    set_region({0, 0, 0, 16, 16, 1});
+                    set_color(0.5f, 0.25f, 1, 1);
+                    call(c, "CommandBufferClearTexture", {cmd, from.storage, view_storage, region_storage, color_storage, 0xF});
+                    call(c, "CommandBufferCopyTextureToTexture", {cmd, from.storage, 0, region_storage, to.storage, 0, region_storage, 0});
+                });
+                for (const u32 pixel : read(to, {0, 0, 0, 16, 16, 1})) {
+                    float rgb[4] = {};
+                    texel::decode_one(VK_FORMAT_B10G11R11_UFLOAT_PACK32, desc, reinterpret_cast<const u8*>(&pixel), rgb);
+                    if (detail.empty()) detail = std::format("({:.3f}, {:.3f}, {:.3f})", rgb[0], rgb[1], rgb[2]);
+                    correct &= std::abs(rgb[0] - 0.5f) < 0.02f && std::abs(rgb[1] - 0.25f) < 0.02f && std::abs(rgb[2] - 1.0f) < 0.02f;
+                }
+            }
+            check("CopyTextureToTexture from RGBA8 to R11G11B10F at the same size converts the colour (0.5, 0.25, 1)", correct, detail);
+            finalize({from, to});
+        }
+        {  // the slices of a 3D texture and the layers of an array
+            Made volume = make_texture(pool_target, target_next, 2, 37, 8, 8, 4, 1, 0x8), array = make_texture(pool_target, target_next, 4, 37, 8, 8, 5, 1, 0x8);
+            bool to_array = volume.texture && array.texture, to_volume = to_array;
+            if (to_array) {
+                const std::vector<u32> slices = pattern(8 * 8 * 4, 0x11000000u), layers = pattern(8 * 8 * 5, 0x77000000u);
+                upload(volume, {0, 0, 0, 8, 8, 4}, slices);
+                upload(array, {0, 0, 0, 8, 8, 5}, layers);
+                const auto copy = [&](const Made& from, const Region& source, const Made& to, const Region& dest) {
+                    set_region(source);
+                    *reinterpret_cast<Region*>(second_region) = dest;
+                    run([&] { call(c, "CommandBufferCopyTextureToTexture", {cmd, from.storage, 0, region_storage, to.storage, 0, second_region, 0}); });
+                };
+                std::vector<u32> want = layers;
+                std::copy_n(slices.begin() + 64, 128, want.begin() + 128);  // slices 1 and 2 into layers 2 and 3
+                copy(volume, {0, 0, 1, 8, 8, 2}, array, {0, 0, 2, 8, 8, 2});
+                to_array = read(array, {0, 0, 0, 8, 8, 5}) == want;
+                want = slices;
+                std::copy_n(layers.begin(), 128, want.begin() + 128);  // layers 0 and 1 into slices 2 and 3
+                copy(array, {0, 0, 0, 8, 8, 2}, volume, {0, 0, 2, 8, 8, 2});
+                to_volume = read(volume, {0, 0, 0, 8, 8, 4}) == want;
+            }
+            check("CopyTextureToTexture pairs the slices of a 3D texture with the layers of an array, in both directions", to_array && to_volume, std::format("to the array {}, to the 3D texture {}", to_array, to_volume));
+            finalize({volume, array});
+        }
+        {  // the layers of a 1D array are its regions' y and height
+            Made lines = make_texture(pool_target, target_next, 3, 37, 16, 4, 1, 1, 0x8);  // 4 layers: the builder's height (sdk 0x45edd8)
+            bool correct = lines.texture != nullptr && vk_texture_image(*lines.texture).layers == 4;
+            if (correct) {
+                std::vector<u32> want = pattern(16 * 4, 0x22000000u);
+                const std::vector<u32> middle = pattern(16 * 2, 0x99000000u);
+                upload(lines, {0, 0, 0, 16, 4, 1}, want);
+                upload(lines, {0, 1, 0, 16, 2, 1}, middle);
+                std::copy(middle.begin(), middle.end(), want.begin() + 16);
+                correct = read(lines, {0, 0, 0, 16, 4, 1}) == want;
+            }
+            check("copies to and from a 1D array take the layers from the region's y and height", correct);
+            finalize({lines});
+        }
+        {  // nothing to do is nothing done
+            Made m = make_texture(pool_target, target_next, 1, 37, 8, 8, 1, 1, 0x8), other = make_texture(pool_target, target_next, 1, 37, 8, 8, 1, 1, 0x8);
+            bool correct = m.texture && other.texture;
+            if (correct) {
+                const std::vector<u32> texels = pattern(64, 0x33000000u);
+                upload(m, {0, 0, 0, 8, 8, 1}, texels);
+                upload(other, {0, 0, 0, 8, 8, 1}, pattern(64, 0x44000000u));
+                u32* words = reinterpret_cast<u32*>(data_b + 0x3F000);
+                words[0] = 0x600DF00D;
+                const u32 update = 0xBADBAD;
+                set_color(1, 1, 1, 1);
+                run([&] {
+                    tight_copies();
+                    for (const Region& r : {Region{0, 0, 0, 0, 8, 1}, Region{0, 0, 0, 8, 0, 1}, Region{0, 0, 0, 8, 8, 0}}) {
+                        set_region(r);
+                        call(c, "CommandBufferClearTexture", {cmd, m.storage, view_storage, region_storage, color_storage, 0xF});
+                        call(c, "CommandBufferCopyBufferToTexture", {cmd, gpu_a, m.storage, view_storage, region_storage, 0});
+                        call(c, "CommandBufferCopyTextureToBuffer", {cmd, m.storage, view_storage, region_storage, gpu_b + 0x3F000, 0});
+                        call(c, "CommandBufferCopyTextureToTexture", {cmd, other.storage, 0, region_storage, m.storage, 0, region_storage, 0});
+                    }
+                    call(c, "CommandBufferClearBuffer", {cmd, gpu_b + 0x3F000, 0, 0xBADBAD});
+                    call(c, "CommandBufferCopyBufferToBuffer", {cmd, gpu_a, gpu_b + 0x3F000, 0});
+                    call(c, "CommandBufferUpdateUniformBuffer", {cmd, gpu_b + 0x3F000, 0x100, 0, 0, reinterpret_cast<u64>(&update)});
+                });
+                correct = words[0] == 0x600DF00D && read(m, {0, 0, 0, 8, 8, 1}) == texels;
+            }
+            check("clears and copies of an empty region, and fills, copies and updates of no bytes, do nothing", correct);
+            finalize({m, other});
+        }
+        {  // two textures of one memory share an image: a clear of the second is in the second's format
+            u64 at = target_next;
+            Made unorm = make_texture(pool_target, at, 1, 37, 16, 16, 1, 1, 0x8);
+            at = target_next;
+            Made srgb = make_texture(pool_target, at, 1, 56, 16, 16, 1, 1, 0x8);
+            target_next = at;
+            bool correct = unorm.texture && srgb.texture && unorm.offset == srgb.offset;
+            u32 first_pixel = 0;
+            if (correct) {
+                const VkImageRec* image = &vk_texture_image(*unorm.texture);
+                correct = &vk_texture_image(*srgb.texture) == image;
+                run([&] {
+                    set_view_level(0);
+                    set_region({0, 0, 0, 16, 16, 1});
+                    set_color(0.5f, 0, 1, 1);
+                    call(c, "CommandBufferClearTexture", {cmd, srgb.storage, view_storage, region_storage, color_storage, 0xF});
+                });
+                const std::vector<u32> out = read(unorm, {0, 0, 0, 16, 16, 1});
+                first_pixel = out[0];
+                correct &= std::all_of(out.begin(), out.end(), [](u32 p) { return (p & 0xFF) >= 187 && (p & 0xFF) <= 188 && (p & 0xFFFFFF00u) == 0xFFFF0000u; });
+            }
+            check("ClearTexture of a whole sRGB texture that shares a UNORM texture's image stores the sRGB code (0.5 is 188)", correct, std::format("pixel 0 is 0x{:08x}", first_pixel));
+            finalize({unorm, srgb});
+        }
+    }
+
+    // ---- the completion actions of a value the GPU has already reached run in the order they were registered -------------------------------------
+    {
+        VkQueueData& vq = *nvn_object_at<NvnQueue>(queue)->vk;
+        run([&] { call(c, "CommandBufferClearBuffer", {cmd, gpu_b + 0x3F000, 4, 1}); });
+        const u64 value = vk_queue_completed(vq);
+        std::atomic<u32> next{0}, first_at{~0u}, second_at{~0u};
+        std::atomic<bool> started{false}, release{false};
+        vk_queue_after_ordered(vq, value, [&] {  // a report being written
+            started = true;
+            while (!release) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            first_at = next++;
+        });
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!started && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        vk_queue_after(vq, value, [&] { second_at = next++; });  // the fence behind it
+        const bool waited = second_at == ~0u;
+        release = true;
+        while ((first_at == ~0u || second_at == ~0u) && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        call(c, "QueueFinish", {queue});
+        check("a fence registered while the report before it is still being written signals after it, though the GPU has passed both", started && waited && first_at == 0 && second_at == 1,
+              std::format("the report ran as number {}, the fence as number {}", first_at.load(), second_at.load()));
     }
 
     // ---- syncs and reports on the timelines ---------------------------------------------------------------------------------------------------
@@ -919,7 +1399,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
               *reinterpret_cast<const u32*>(data_b + 0x30040) == 9 && nvn_object_at<NvnSync>(sync3)->state->signaled.load() && gpu_waits >= 1, std::format("{} GPU wait(s) recorded", gpu_waits));
         const u64 sync_ok = storage(128);
         call(c, "SyncInitialize", {sync_ok, device});
-        check("nvnSyncWait on a sync nobody fenced times out (2) and nvnQueueFinish returns with nothing in flight", call(c, "SyncWait", {sync_ok, 10'000'000}) == 2 && (call(c, "QueueFinish", {queue}), true));
+        check("nvnSyncWait on a sync nobody fenced fails without waiting (3, sdk 0x45df14) and nvnQueueFinish returns with nothing in flight", call(c, "SyncWait", {sync_ok, 10'000'000}) == 3 && (call(c, "QueueFinish", {queue}), true));
 
         auto state = nvn_object_at<NvnSync>(sync3)->state;
         u64 old;
