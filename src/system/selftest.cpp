@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -729,6 +730,44 @@ void test_platform(Context& c) {
     *reinterpret_cast<u32*>(heap + kOut + 128) = 0x10001;  // the right device's handle
     native(c, "_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", {heap + kOut + 132, heap + kOut + 128});
     check("hid: a right-hand vibration device reports position 2", *reinterpret_cast<s32*>(heap + kOut + 132) == 1 && *reinterpret_cast<s32*>(heap + kOut + 136) == 2);
+    {  // rumble on conventional motors, polled every 5 ms as in play
+        const u64 handles = heap + kOut + 160, values = heap + kOut + 176;
+        const u32 left = platform_config().docked ? 3u : 4u | (0x20u << 8);
+        reinterpret_cast<u32*>(handles)[0] = left;
+        reinterpret_cast<u32*>(handles)[1] = left | 0x10000u;
+        auto now = std::chrono::steady_clock::now();
+        const auto play = [&](float low, float high) {  // one 5 ms sample of both actuators at their resonances
+            for (u32 side = 0; side < 2; ++side) {
+                float* const value = reinterpret_cast<float*>(values) + 4 * side;
+                value[0] = low, value[1] = 160.0f, value[2] = high, value[3] = 320.0f;
+            }
+            native(c, "_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", {handles, values, 2});
+            now += std::chrono::milliseconds(5);
+            return hid_take_rumble(now).standard;
+        };
+        const auto share = [](u16 motor) { return motor / 65535.0; };
+        for (u32 i = 0; i < 20; ++i) play(0, 0);
+        const double first = share(play(0, 0.15f).high);
+        double weakest = 1.0;
+        u32 commands = 0;
+        NpadRumble::Motors last{};
+        for (u32 i = 0; i < 2000; ++i) {  // ten seconds of a held rumble that wavers by a tenth and has a silent sample in every ten
+            const auto motors = play(0.05f, i % 10 == 9 ? 0.0f : 0.15f + 0.015f * static_cast<float>(i % 3 - 1.0));
+            weakest = std::min(weakest, share(motors.high));
+            commands += motors != last;
+            last = motors;
+        }
+        check("hid: a held rumble keeps its strength for as long as it lasts, with no boost for a faint one", std::fabs(first - 0.15) < 1e-3 && weakest > 0.13, std::format("{:.3f} at the start, {:.3f} at the weakest", first, weakest));
+        check("hid: a held rumble that wavers takes at most 25 commands a second", commands <= 250, std::format("{} in ten seconds", commands));
+        for (u32 i = 0; i < 200; ++i) play(0, 0.15f);
+        weakest = share(play(0, 0).high);
+        for (u32 i = 0; i < 20; ++i) weakest = std::min(weakest, share(play(0, 0.15f).high));
+        check("hid: one silent sample inside a constant rumble does not reach the motors", weakest > 0.13, std::format("{:.3f} at the weakest", weakest));
+        const auto hit = play(1.0f, 1.0f);
+        check("hid: a hit goes out at once, softened", share(hit.low) > 0.3 && share(hit.low) < 0.4 && hit.low == hit.high, std::format("{:.3f} and {:.3f}", share(hit.low), share(hit.high)));
+        for (u32 i = 0; i < 25; ++i) last = play(0, 0);
+        check("hid: the motors stop with the rumble", last == NpadRumble::Motors{});
+    }
 
     // fs: the RomFS.
     native(c, "_ZN2nn2fs8MountRomEPKcPvm", {put(0x400, "contents"), 0, 0});

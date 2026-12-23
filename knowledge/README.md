@@ -193,14 +193,26 @@ build, including a scene outside the training run.
   pads it averages squared amplitudes across both sides and all samples
   since the last poll, then takes the square root in each band. To approximate
   the [Joy-Con's 160 and 320 Hz resonances](https://www.andrews-cooper.com/tech-talks/ac-teardowns-inside-the-nintendo-switch-joy-con),
-  each octave away halves the amplitude before averaging. Both outputs are
-  divided by `1 + low + high` to soften strong effects while keeping their
-  balance. A boost of up to 15% for faint cues fades linearly to zero as
-  `low + high` reaches 0.15. These are tuning choices. In a replay of 349
-  active sample pairs from handheld play, the boost raised the number that
-  survived [SDL's 8-bit DS4 conversion](https://github.com/libsdl-org/SDL/blob/release-3.4.14/src/joystick/hidapi/SDL_hidapi_ps4.c#L823-L835)
-  from 272 to 285. All 25 stops and the virtual Switch Pro's original values
-  were preserved. Physical vibration strength was not measured.
+  each octave away halves the amplitude before averaging. Up to a combined
+  level `x = low + high` of 0.4 the motors get exactly that. Above it both are
+  scaled so that their sum is `0.4 + (x - 0.4) / (1 + 3 (x - 0.4))`, which
+  keeps their balance and holds the strongest one-shot effect at 0.60.
+- **Held rumble (2026-12-22).** Until then both outputs were divided by
+  `1 + low + high` at every level, so moderate, steady rumble was cut too.
+  The SDK sends new values every 5 ms for as long as an effect lasts, and
+  each one became a command to the pad, 187 a second on average. Of the bank's 333
+  tracks 55 loop. In a model of a motor that follows its drive with a 60 ms
+  time constant, two of them (115 and 116) stayed below a tenth of full
+  strength for up to 9.5 s at a stretch, so a held rumble could die away. Now a rise of more
+  than a quarter goes out at once, at least 10 ms after the last command, and
+  everything else is averaged for 50 ms. These are the gaps SDL's own driver
+  leaves an Xbox pad over
+  [USB and Bluetooth](https://github.com/libsdl-org/SDL/blob/release-3.4.14/src/joystick/hidapi/SDL_hidapi_xboxone.c#L542).
+  In the same model the loops spend 3.5% of their time below a tenth instead
+  of 15%, the longest quiet stretch is 0.8 s and is in the effect itself, and
+  a loop takes about 36 commands a second. A boost for faint cues was removed.
+  Switch pads still get the original peaks. These are tuning choices, and
+  the strength of real motors was not measured.
 - **NVN function table:** the driver's lookup (sdk 0x455010, behind both
   `nvnBootstrapLoader` and `nvnDeviceGetProcAddress`) binary-searches a sorted
   table of 534 names (strings at sdk 0xb34373, offsets at 0xb37cdc, function

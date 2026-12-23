@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <utility>
@@ -67,6 +68,11 @@ float band_power(float amplitude, float frequency, float resonance) {
     return level * level;
 }
 
+struct MotorLevels {
+    float low = 0, high = 0;
+    NpadRumble::Motors motors() const { return {motor_strength(low), motor_strength(high)}; }
+};
+
 struct RumbleWindow {
     NpadRumble::Motors peak;
     float low_power = 0, high_power = 0;
@@ -79,18 +85,50 @@ struct RumbleWindow {
         high_power += band_power(value.amplitude_high, value.frequency_high, 320.0f);
         ++samples;
     }
+    void add(const RumbleWindow& other) {
+        low_power += other.low_power;
+        high_power += other.high_power;
+        samples += other.samples;
+    }
 
-    NpadRumble output() const {
-        // Keep the original peaks for Switch pads. For conventional motors take the RMS over both sides and all
-        // samples since the poll. A shared gain preserves the balance and softens strong hits more than quiet cues.
+    // The drive for conventional motors: the RMS over both sides and all samples of the window. A shared gain
+    // softens strong hits and keeps the balance. It starts at a combined level of 0.4: a gain that also lowers
+    // moderate levels takes a held rumble below what a motor needs to keep turning, and the rumble dies away.
+    MotorLevels levels() const {
         const float low = std::sqrt(low_power / samples);
         const float high = std::sqrt(high_power / samples);
-        // Give faint cues up to 15% more drive before the pad rounds to motor steps. Fade the boost to zero
-        // at a combined level of 0.15 so hard hits keep the same strength and silence stays silent.
-        const float level = low + high;
-        const float boost = std::max(0.0f, 0.15f - level);
-        const float gain = (1.0f + boost) / (1.0f + level);
-        return {peak, {motor_strength(low * gain), motor_strength(high * gain)}};
+        constexpr float kSoftFrom = 0.4f;
+        const float level = low + high, over = level - kSoftFrom;
+        const float gain = over > 0.0f ? (kSoftFrom + over / (1.0f + 3.0f * over)) / level : 1.0f;
+        return {low * gain, high * gain};
+    }
+};
+
+// What the conventional motors were last told. The game changes its values every 5 ms for as long as a rumble
+// lasts. A motor cannot follow that, and pads take far fewer commands (SDL's own drivers leave 10 ms between two
+// to an Xbox pad over USB and 50 ms over Bluetooth). So a clear rise goes out at once, and everything else is
+// averaged for 50 ms, which also carries the motor over the short gaps inside an effect.
+struct MotorDrive {
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds kRiseGap{10}, kHold{50};
+    RumbleWindow held;  // since held_at
+    MotorLevels sent;
+    Clock::time_point held_at{}, sent_at{};
+
+    static bool rises(float now, float before) { return now > before * 1.25f + 0.02f; }
+
+    NpadRumble::Motors take(const RumbleWindow& fresh, Clock::time_point now) {
+        held.add(fresh);
+        const MotorLevels latest = fresh.levels();
+        const bool rise = now - sent_at >= kRiseGap && (rises(latest.low, sent.low) || rises(latest.high, sent.high));
+        if (rise || now - held_at >= kHold) {
+            const MotorLevels next = rise ? latest : held.levels();
+            if (next.motors() != sent.motors()) sent_at = now;
+            sent = next;
+            held = {};
+            held_at = now;
+        }
+        return sent.motors();
     }
 };
 
@@ -106,7 +144,8 @@ struct Hid {
     u64 start_tick = 0;  // CNTPCT when InitializeNpad ran
     std::atomic<u64> state_reads{0}, vibration_devices_initialized{0}, vibration_sends{0}, vibration_values{0};
     VibrationValue vibration[2]{};
-    RumbleWindow rumble;
+    RumbleWindow rumble;  // since the last poll
+    MotorDrive drive;
 } g_hid;
 
 void sample_rumble() {
@@ -162,10 +201,11 @@ void hid_set_npad_values(const NpadValues& values) {
     g_hid.pending = values;
 }
 
-NpadRumble hid_take_rumble() {
+NpadRumble hid_take_rumble(std::chrono::steady_clock::time_point now) {
     std::lock_guard lock(g_hid.lock);
     if (!g_hid.rumble.samples) sample_rumble();  // the last request stays in effect until the SDK changes it
-    return std::exchange(g_hid.rumble, {}).output();
+    const RumbleWindow fresh = std::exchange(g_hid.rumble, {});
+    return {fresh.peak, g_hid.drive.take(fresh, now)};  // Switch pads get the original peaks
 }
 
 void hid_report(JsonWriter& json) {

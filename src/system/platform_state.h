@@ -2,6 +2,7 @@
 // What the native bindings keep, for the run report and for step 5's input and settings (DESIGN.txt sections 3 and 11).
 // Each family has its own state in its own bind_<family>.cpp; this header names the few entry points other code uses.
 
+#include <chrono>
 #include <vector>
 
 #include "common/json.h"
@@ -35,7 +36,8 @@ struct NpadRumble {
     Motors hd, standard;  // the same effect for Switch actuators and conventional motors
     bool operator==(const NpadRumble&) const = default;
 };
-NpadRumble hid_take_rumble();  // current strength, including pulses since the last host poll
+// The strength to give a pad now, including pulses since the last host poll. For conventional motors it changes at most every 10 ms, and every 50 ms unless the rumble gets clearly stronger.
+NpadRumble hid_take_rumble(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 // nv:: (bind_nv.cpp): the allocator and the memory the game gave the graphics driver (recorded, never used: NVN is native).
 struct GraphicsAllocation {
