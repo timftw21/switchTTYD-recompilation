@@ -158,7 +158,6 @@ struct Tx {
     u32 tess_in_var(u32 location);                  // the per-vertex input of a generic location: vec4[32] (gl_MaxPatchVertices)
     u32 patch_vertices_value();                     // gl_PatchVerticesIn
     bool op_isberd(const MxInst& i);
-    u32 infer_tess_domain();                        // 1 triangles, 2 quads, 3 isolines, 0 when the code does not say (see the definition)
     std::map<u32, u32> tess_in;                     // location -> variable
     u32 tess_coord_in = 0, patch_vertices_in = 0;
     bool handle_regs[255] = {}, next_write_is_handle = false, reading_handle = false;
@@ -235,7 +234,7 @@ struct Tx {
     void flow_block_start(u32 block);          // flow_test: the block counter and the path hash (a stage that does not end within its budget ends there, in both emitters alike)
     void alu_test_timeout_exit();              // flow_test: the short epilogue of a stage that ran out of budget (the sink, the timeout flag and the path hash)
     void guard_block_start(u32 block);         // options.hang_guard: spends one unit of the invocation's block budget; at zero, flags the stage in the host's buffer and returns
-    u32 guard_var = 0;                         // the invocation's remaining budget (0: the guard is off)
+    u32 guard_var = 0, checked_uniform_banks = 0;                         // the invocation's remaining budget (0: the guard is off)
     u32 guard_word_pointer(u32 byte_offset_id);  // a word of the guard's host-visible buffer (its address is in the push constants)
     // The global memory guard: a bool, true when the 64-bit address range [address, address + bytes) is in one of the stage's storage ranges or in a live pool; false after it has
     // reported the access (kind 1 load, 2 store) in the buffer. `instruction_offset` is the instruction's offset in the blob.

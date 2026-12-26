@@ -179,7 +179,9 @@ u32 Tx::bank_variable(u32 bank) {
         m.member_decorate(bank_block, 0, spv::Decoration::Offset, {0});
     }
     const u32 var = m.global_variable(m.type_pointer(spv::StorageClass::Uniform, bank_block), spv::StorageClass::Uniform);
-    const u32 set = 1 + static_cast<u32>(stage.kind);
+    // CheckGpu always binds the test banks at set 6. A branch test preserves the source kind for the
+    // control flow decision, but like every other test it executes with a compute entry point.
+    const u32 set = 1 + static_cast<u32>(options.alu_test ? ShaderKind::Compute : stage.kind);
     m.decorate(var, spv::Decoration::DescriptorSet, {set});
     m.decorate(var, spv::Decoration::Binding, {bank});
     bank_var[bank] = var;
@@ -188,6 +190,8 @@ u32 Tx::bank_variable(u32 bank) {
 }
 
 u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
+    // sdk 0x46dab0 and 0x46db50 set c0[0x644] to the base instance. It is also draw parameter 5.
+    if (stage.kind == ShaderKind::Vertex && bank == 0 && byte_offset == 0x644 && !options.alu_test) return render_param(5);
     if (bank == 1) {
         result.iface.reads_c1 = true;
         u32 v = 0;
@@ -224,6 +228,13 @@ u32 Tx::cbuf_word_dynamic(u32 bank, u32 byte_offset_id) {
 }
 
 u32 Tx::bank_load(u32 bank, u32 byte_offset_id) {
+    // A declared bank need not be read. Check the first executed load per bank in this block.
+    if (options.hang_guard && bank >= 3 && bank < 18 && !(checked_uniform_banks & (1u << bank))) {
+        const u32 expired = bank_load(2, cu(kExpiredUniformMask));
+        const u32 removed = ine(and_(expired, cu(1u << bank)), c0);
+        bounds_note(band(removed, guard()), 9, cu(bank), byte_offset_id);
+        if (!inst->predicated()) checked_uniform_banks |= 1u << bank;
+    }
     const u32 var = bank_variable(bank);
     const u32 index = shr(byte_offset_id, c2);
     const u32 ptr = m.op(spv::Op::OpAccessChain, m.type_pointer(spv::StorageClass::Uniform, t_u32), {var, c0, index});
@@ -372,6 +383,8 @@ u32 Tx::particle_sample(u32 current, u32 component, bool velocity) {
 // ALD [address]: one 32-bit word of an attribute (vertex stage inputs, and the system values both stages read).
 u32 Tx::input_component(u32 address) {
     const u32 current = native_input_component(address);
+    // Maxwell counts instances within a draw. Vulkan's InstanceIndex already includes firstInstance.
+    if (stage.kind == ShaderKind::Vertex && address == 0x2f8) return isub(current, render_param(5));
     const auto& particle = options.particle;
     const u32 position = 0x80 + 16 * particle.position;
     if (particle.bank && particle.position < 32 && address >= position && address < position + 12) {
@@ -668,7 +681,7 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
 
 // ---- the push constant block (render parameters) -----------------------------------------------------------------------------------------------
 
-// RenderParameters word `index` (0 alpha function, 1 alpha reference bits, 2 render target height bits, 3 y flip bits, 6 the run's resolution scale, 7 the pass scale, 10 the sub-dispatch offset) as a uint.
+// RenderParameters word `index` (0 alpha function, 1 alpha reference bits, 2 render target height bits, 3 y flip bits, 4 base vertex, 5 base instance, 6 the run's resolution scale, 7 the pass scale, 10 the sub-dispatch offset) as a uint.
 u32 Tx::render_param(u32 index) {
     if (!render_params) {
         // Every stage declares the common parameters through word 10. Vertex

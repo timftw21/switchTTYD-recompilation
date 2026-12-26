@@ -2036,6 +2036,8 @@ u64 check_barriers(CheckGpu& gpu, const ShaderOptions& options, JsonWriter& resu
                 words.push_back(stg128_word(22, 16));                 // [R22:R23] = R16..R19
                 ShaderStage stage;
                 stage.kind = ShaderKind::Compute;
+                stage.group = {8, 8, 1};
+                stage.shared_bytes = 4 * 256;  // initial values and one block of results per barrier
                 for (u32 k = 0; k < words.size(); ++k) stage.code.insts.push_back(mx_decode(words[k], inst_offset(k)));
                 stage.code.insts.push_back(mx_decode(kExitWord, inst_offset(static_cast<u32>(words.size()))));
                 TranslateOptions topt;

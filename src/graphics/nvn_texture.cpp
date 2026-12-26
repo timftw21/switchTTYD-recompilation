@@ -77,8 +77,8 @@ void nvn_textures_for_each(const std::function<void(const NvnTexture&)>& visit) 
 }
 // The device fields the driver's translated code reads for texture sizes and alignments (sdk 0x45e530, 0x45e8c0, 0x45ed90, 0x45e654, 0x457c94), for the
 // queue-memory size (0x45a290) and for the timestamp conversion (0x44f560), as the Switch's GM20B and its driver leave them. The driver fills
-// them from the GPU service's description when the device starts (sdk 0x457fc0); that description is hardware, not something the binary holds, so each
-// value says whether the binary establishes it or it is an assumption, and why. nvn_checks.cpp's poison probe shows the sizing code reads no other word.
+// the returned record at device +8 (sdk 0x4536ac..0x4537d0). Thus a store at +N in the record builder (0x457f04) supplies
+// device offset N+8. The game binary identifies a field without necessarily establishing the hardware's value.
 struct GpuRecordField {
     u32 offset;
     u32 size;     // 4 or 8 bytes (a byte field is stored as 4: the driver reads it with a byte load and the rest is zero)
@@ -89,32 +89,34 @@ struct GpuRecordField {
 constexpr GpuRecordField kGpuRecord[] = {
     {120, 4, 1, false, "timestamp ratio numerator: GPU timestamps are the virtual clock in nanoseconds (nvn_gpu_time_ns), so the ratio is 1:1 (sdk 0x44f560 multiplies by +120 and divides by +124)"},
     {124, 4, 1, false, "timestamp ratio denominator (see +120)"},
-    {172, 4, 128, false, "warps one multiprocessor holds: 128, as measured on a console (DeviceGetInteger cases 23, 24 and 55 answer from +172 and +180, sdk 0x454550; nvn_device.cpp has the source)"},
+    {172, 4, 128, false, "compute scratch scaling factor: 128, as measured on a console (DeviceGetInteger cases 23, 24 and 55 answer from +172 and +180, sdk 0x454550; nvn_device.cpp has the source)"},
     {180, 4, 2, false, "streaming multiprocessors: two on the GM20B, as measured on a console (see +172)"},
-    {184, 4, 0, true, "low word of a 64-bit field the driver copies from the GPU description (sdk 0x463720); the queue-memory size adds it shifted by 10"},
-    {200, 4, 0x10000, true, "alignment of a compressible texture's storage, the GPU's big page: 64 KiB on the GM20B (copied from the description at sdk 0x45809c)"},
-    {248, 4, 1, false, "a flag the driver sets at start (strb #1, sdk 0x458088)"},
-    {252, 4, 0x1000, true, "alignment the queue-memory size rounds to: 4 KiB"},
+    {184, 4, 0, true, "queue-size term from the GPU description's +0xf0 pointer, word +8 (sdk 0x458078, 0x453730), shifted by 10"},
+    {200, 4, 0x10000, false, "64 KiB page size measured as DeviceGetInteger case 58 (sdk 0x458094, 0x4536d8 and 0x454614)"},
+    {248, 4, 1, true, "nonzero enables queue alignment, GPU description +0x2a8 (sdk 0x4580ec, 0x453700, 0x45a304)"},
+    {252, 4, 0x1000, true, "queue alignment, GPU description +0x2ac (sdk 0x4580f4, 0x453700, 0x45a310)"},
     {2448, 8, 0, false, "the GPU service object NvRmGpuDeviceChooseKind is called with; the native binding ignores it, but the driver's code needs it non-null (set below)"},
     {6664, 4, 0, false, "compared with 0x76165656 (a debug override that turns compression off, sdk 0x45e5f0); a retail device has no override"},
     {6668, 4, 0, false, "compared with 0x76165656 (see +6664)"},
-    {6908, 4, 0, true, "bit 8 clear selects the smaller constant of the queue-memory size (sdk 0x45a2f8)"},
+    {6908, 4, 0, false, "device builder flags without debug overrides (sdk 0x454040..0x4540a8), bit 8 selects the queue-size constant"},
     {6936, 4, 0, false, "cleared by the driver at start (sdk 0x454118), read as a byte; zero"},
     {6940, 4, 1, true, "whether the GPU service offers compressible kinds at all: yes on the GM20B (the driver asks NvRmGpuDeviceChooseKind)"},
 };
 
-void nvn_fill_gpu_record(u64 device_storage) {
+void nvn_fill_gpu_record(u64 device_storage, u32 flags) {
     for (const GpuRecordField& field : kGpuRecord) {
         if (field.offset == 2448) *reinterpret_cast<u64*>(device_storage + field.offset) = device_storage;  // any non-null value
+        else if (field.offset == 6908) *reinterpret_cast<u32*>(device_storage + field.offset) = flags;
         else if (field.size == 8) *reinterpret_cast<u64*>(device_storage + field.offset) = field.value;
         else *reinterpret_cast<u32*>(device_storage + field.offset) = static_cast<u32>(field.value);
     }
 }
 
 void nvn_gpu_record_report(JsonWriter& json) {
+    const auto* device = nvn_device();
     json.key("gpu_record").begin_array();
     for (const GpuRecordField& field : kGpuRecord)
-        json.begin_object().field("device_offset", field.offset).field("value", field.value).field("status", field.assumed ? "assumed" : "established").field("basis", field.basis).end_object();
+        json.begin_object().field("device_offset", field.offset).field("value", field.offset == 6908 && device ? device->flags : field.value).field("status", field.assumed ? "assumed" : "established").field("basis", field.basis).end_object();
     json.end_array();
 }
 
@@ -140,7 +142,7 @@ NVN_FN(TextureInitialize) {
     NvnPool* pool = pool_storage ? nvn_object_at<NvnPool>(pool_storage) : nullptr;
     if (!pool) return set_result(c, 0);
     auto* texture = new NvnTexture();
-    texture->pool = pool;
+    texture->pool = pool->shared_from_this();
     texture->offset = get("TextureBuilderGetMemoryOffset");
     texture->target = static_cast<u32>(get("TextureBuilderGetTarget"));
     texture->format = static_cast<u32>(get("TextureBuilderGetFormat"));
@@ -174,7 +176,7 @@ NVN_FN(TextureInitialize) {
     texture->size = get("TextureBuilderGetStorageSize");
     texture->alignment = get("TextureBuilderGetStorageAlignment");
     // The driver refuses a texture that does not fit its pool or sits at an offset the layout cannot have.
-    if (texture->alignment == 0 || (texture->offset % texture->alignment) != 0 || texture->offset + texture->size > pool->size) {
+    if (texture->alignment == 0 || (texture->offset % texture->alignment) != 0 || texture->offset > pool->size || texture->size > pool->size - texture->offset) {
         delete texture;
         return set_result(c, 0);
     }
@@ -367,12 +369,10 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
         if (nvn_driver_value(c, "TextureViewGetTarget", {view, reinterpret_cast<u64>(&value)}) & 1)
             if (static_cast<u32>(value) != texture->target) nvn_unsupported(c, function, "texel access through a view of another target");
     }
-    const NvnPool* pool = texture->pool;
+    const NvnPool* pool = texture->pool.get();
     if (!pool || !pool->cpu_visible || pool->virtual_pool) nvn_unsupported(c, function, "texel access to a texture in memory the CPU cannot see");
-    // A texture the GPU has rendered or copied into lives in its image; the memory still holds what was there before, unless the CPU has written it since. A read of it is read back from the
-    // image (below).
-    const bool from_image = !write && vk_texture_image_is_newest(*texture);
-    if (vk_survey_on()) vk_survey_use(*texture, write ? SurveyUse::CpuWriteTexels : SurveyUse::CpuReadTexels, std::format("region {},{},{} {}x{}x{}{}", region->x, region->y, region->z, region->width, region->height, region->depth, from_image ? " read from the image the GPU rendered or copied into" : ""));
+    // GPU writes to a CPU-visible pool are stored in the same tiled bytes before its fence signals.
+    if (vk_survey_on()) vk_survey_use(*texture, write ? SurveyUse::CpuWriteTexels : SurveyUse::CpuReadTexels, std::format("region {},{},{} {}x{}x{}", region->x, region->y, region->z, region->width, region->height, region->depth));
     const FormatBlock format = format_block(texture->format);
     if (format.bytes == 0 || format.width == 0 || format.height == 0) nvn_unsupported(c, function, "texel access to a format without a texel size in the driver's table");
     const BlockLinear layout(texture->target, texture->width, texture->height, texture->depth, format, 0, texture->block_shape);
@@ -394,17 +394,6 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
     const s64 row_bytes = static_cast<s64>(width_blocks * format.bytes);
     if (row_stride == 0) row_stride = row_bytes;
     if (image_stride == 0) image_stride = row_stride * static_cast<s64>(height_blocks);
-
-    if (from_image) {  // the texels the GPU wrote, after all the work submitted so far (the game has waited for it, as it must before reading on the console)
-        std::string why;
-        if (!vk_texture_read_region(*texture, static_cast<u32>(x0), static_cast<u32>(y0), static_cast<u32>(region->z), static_cast<u32>(width_blocks), static_cast<u32>(height_blocks),
-                                    static_cast<u32>(region->depth), format.bytes, reinterpret_cast<u8*>(data), row_stride, image_stride, why)) {
-            static thread_local std::string text;  // the stop keeps the pointer
-            text = std::format("a CPU read of texels of a texture the GPU rendered or copied into: {}", why);
-            nvn_unsupported(c, function, text.c_str());
-        }
-        return;
-    }
 
     u8* const storage = reinterpret_cast<u8*>(pool->memory + texture->offset);
     for (u64 slice = 0; slice < static_cast<u32>(region->depth); ++slice) {
@@ -485,16 +474,31 @@ NVN_FN(TextureInvalidateTexels) {}
 
 namespace {
 
-// bool nvnTexturePoolInitialize(NVNtexturePool*, const NVNmemoryPool*, ptrdiff_t offset, int numDescriptors) and the sampler pool's: the driver
-// keeps the arguments and returns true (sdk 0x4600d0); the descriptors are written when something is registered.
+// Unlike TexturePoolInitialize (sdk 0x4600d0), SamplerPoolInitialize (0x45c8a0) writes two descriptors before any registration.
+// Both use the builder defaults with edge clamping. The constants at sdk 0xa9e630 and 0xa9e640 select 1x and 2x anisotropy.
+void initialize_pool_samplers(Context& c, NvnDescriptorPool& pool) {
+    alignas(8) u8 builder[48] = {};
+    const u64 address = reinterpret_cast<u64>(builder);
+    nvn_driver_value(c, "SamplerBuilderSetDevice", {address, pool.pool ? pool.pool->device : 0});
+    nvn_driver_value(c, "SamplerBuilderSetDefaults", {address});
+    constexpr u32 clamp_to_edge = 7;
+    nvn_driver_value(c, "SamplerBuilderSetWrapMode", {address, clamp_to_edge, clamp_to_edge, clamp_to_edge});
+    for (u32 id = 0; id < std::min(pool.count, 2u); ++id) {
+        c.v[0] = V128{std::bit_cast<u32>(static_cast<float>(id + 1)), 0};
+        nvn_driver_value(c, "SamplerBuilderSetMaxAnisotropy", {address});
+        nvn_descriptor_write(pool, id, 0, 0, builder, sizeof builder);
+    }
+}
+
 void initialize_descriptor_pool(Context& c, NvnKind kind) {
     const u64 storage = arg(c, 0);
     auto* pool = new NvnDescriptorPool(kind);
     const u64 memory_pool = arg(c, 1);
-    pool->pool = memory_pool ? nvn_object_at<NvnPool>(memory_pool) : nullptr;
+    pool->pool = memory_pool ? nvn_object_at<NvnPool>(memory_pool)->shared_from_this() : nullptr;
     pool->offset = arg(c, 2);
     pool->count = arg32(c, 3);
     pool->entries.resize(pool->count);
+    if (kind == NvnKind::SamplerPool) initialize_pool_samplers(c, *pool);
     nvn_register_object(*pool, storage);
     std::memset(reinterpret_cast<void*>(storage), 0, 16);
     nvn_set_object(storage, pool);

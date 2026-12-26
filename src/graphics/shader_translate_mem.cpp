@@ -122,6 +122,8 @@ u32 Tx::image_of(u32 dim, u32 handle) {
 }
 
 u32 Tx::sampled_image_of(u32 dim, u32 handle) {
+    if (const auto at = c2_static_offsets.find(handle); at != c2_static_offsets.end() && at->second >= 0x20 && at->second < 0x120 && (at->second - 0x20) % 8 == 0)
+        result.iface.sampler_slots |= 1u << ((at->second - 0x20) / 8);
     const u32 image = image_of(dim, handle);
     if (!sampler_var) {
         const u32 array = m.type_runtime_array(m.type_sampler());
@@ -210,9 +212,8 @@ u32 Tx::local_ptr(u32 byte_address) {
 
 u32 Tx::shared_ptr(u32 byte_address) {
     if (!shared_var) {
-        // The size of the workgroup's shared memory is not in the program (the control sections are all alike and a compute blob has no header): a specialization constant,
-        // id 3, in bytes divided by four; 8192 words (32 KiB, what Vulkan guarantees) by default. The check tools use a fixed 1024.
-        shared_words = options.alu_test ? cu(1024) : m.spec_constant_u32(8192, 3);
+        if (!options.alu_test && !stage.shared_bytes) note_unsupported("a shared memory access with no declared allocation");
+        shared_words = cu(options.alu_test ? 1024u : std::max(1u, stage.shared_bytes / 4));
         const u32 array = m.type_array(t_u32, shared_words);
         shared_var = m.global_variable(m.type_pointer(spv::StorageClass::Workgroup, array), spv::StorageClass::Workgroup);
         interface_ids.push_back(shared_var);
@@ -310,6 +311,7 @@ void op_ldg(Tx& t, const MxInst& i) {
 }
 
 void op_stg(Tx& t, const MxInst& i) {
+    t.result.iface.writes_global = true;
     // STG.E.<size> [Ra + imm24], Rd: the data registers start at Rd (bits 0..7).
     if (!t.bits_ok(i, span(20, 24) | span(45, 6))) return;
     const u32 words = size_words(t, i);
@@ -998,6 +1000,7 @@ u32 Tx::clamp_index(u32 index, u32 last, u32 kind) {
 }
 
 void Tx::flow_block_start(u32 block) {
+    checked_uniform_banks = 0;
     if (guard_var) guard_block_start(block);
     if (!options.flow_test) return;
     const u32 left = m.op(spv::Op::OpLoad, t_u32, {test_budget_var});

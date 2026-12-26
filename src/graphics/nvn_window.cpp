@@ -81,7 +81,9 @@ std::set<NvnWindow*> g_held_windows;
 u32 nvn_window_interval(const NvnWindow& window) {
     if (frame_rate_on()) return 1;
     const u32 forced = nvn_options().present_interval;
-    return std::max<u32>(forced ? forced : window.present_interval, 1);
+    // libnx nwindowSetSwapInterval: the compositor enforces a minimum of one refresh below three configured buffers.
+    const u32 interval = forced ? forced : window.present_interval;
+    return !interval && window.texture_count < 3 ? 1 : interval;
 }
 
 namespace {
@@ -653,8 +655,8 @@ std::chrono::steady_clock::time_point nvn_window_present(NvnWindow& window, u32 
     PendingFlips& pending = g_pending[&window];
     const u32 interval = nvn_window_interval(window);
     const u64 previous = pending.count ? pending.vblank[pending.count - 1] : pending.last_flip;
-    const u64 target = g_display.paced ? std::max(now + 1, previous + interval) : now;
-    if (g_display.paced && now + 1 > previous + interval && previous != 0) ++g_display.late_flips;  // the vblank this flip was due at is past
+    const u64 target = !g_display.paced ? now : interval == 0 ? std::max(now, previous) : std::max(now + 1, previous + interval);
+    if (g_display.paced && interval && now + 1 > previous + interval && previous != 0) ++g_display.late_flips;
     if (flip != ~0u) {  // the frame-rate enhancement: the ring image `flip` flips, and the game's texture is free at once
         if (vk_display_active()) {
             // The frame is known now (the copy is recorded: the present is on the game's thread), or, with the recording thread, when the recorder publishes it (nvn_window_flip_publish).
@@ -845,7 +847,8 @@ NVN_FN(WindowInitialize) {
     const u32 active = static_cast<u32>(nvn_driver_value(c, "WindowBuilderGetNumActiveTextures", {builder}));
     window->active_count = active ? active : window->texture_count;
     window->present_interval = static_cast<u32>(nvn_driver_value(c, "WindowBuilderGetPresentInterval", {builder}));
-    if (!window->textures[0]) {
+    if (window->texture_count < 2 || window->active_count < 2 || window->active_count > window->texture_count ||
+        std::any_of(window->textures, window->textures + window->texture_count, [](const NvnTexture* texture) { return !texture; })) {
         delete window;
         return set_result(c, 0);
     }
@@ -907,7 +910,9 @@ NVN_FN(WindowGetNumTextures) { set_result(c, nvn_object_at<NvnWindow>(arg(c, 0))
 NVN_FN(WindowGetNumActiveTextures) { set_result(c, nvn_object_at<NvnWindow>(arg(c, 0))->active_count); }
 NVN_FN(WindowSetNumActiveTextures) {
     NvnWindow* window = nvn_object_at<NvnWindow>(arg(c, 0));
-    window->active_count = std::min<u32>(arg32(c, 1), window->texture_count);
+    const u32 active = arg32(c, 1);
+    if (active < 2 || active > window->texture_count) nvn_unsupported(c, __func__, "active texture count outside the configured swap chain");
+    window->active_count = active;
 }
 
 // The game asks once per present (main 0x204750, its present wrapper 0x204714) and sets the interval only when it differs from the one its graphics manager holds (+0x7448: 2).

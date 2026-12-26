@@ -455,7 +455,7 @@ bool astc_decode_block(const u8* block, u32 bw, u32 bh, bool srgb, u8* rgba, Ast
         u32 c16[4];
         for (u32 i = 0; i < 4; ++i) c16[i] = bits_at(block, 64 + 16 * i, 16);
         u8 c8[4];
-        for (u32 i = 0; i < 4; ++i) c8[i] = static_cast<u8>(srgb && i < 3 ? c16[i] >> 8 : (c16[i] + 128) / 257);
+        for (u32 i = 0; i < 4; ++i) c8[i] = static_cast<u8>(srgb ? c16[i] >> 8 : (c16[i] + 128) / 257);
         for (u32 t = 0; t < texels; ++t) std::memcpy(rgba + t * 4, c8, 4);
         in.valid = true;
         return true;
@@ -564,7 +564,7 @@ bool astc_decode_block(const u8* block, u32 bw, u32 bh, bool srgb, u8* rgba, Ast
                 const u32 c0 = linear_rgb ? (static_cast<u32>(e0[part].c[ch]) << 8) | 0x80 : static_cast<u32>(e0[part].c[ch]) * 257;
                 const u32 c1 = linear_rgb ? (static_cast<u32>(e1[part].c[ch]) << 8) | 0x80 : static_cast<u32>(e1[part].c[ch]) * 257;
                 const u32 v = (c0 * (64 - w) + c1 * w + 32) >> 6;
-                out[ch] = static_cast<u8>(linear_rgb ? v >> 8 : (v + 128) / 257);
+                out[ch] = static_cast<u8>(srgb ? v >> 8 : (v + 128) / 257);
             }
         }
     }
@@ -777,6 +777,8 @@ void astc_selftest(const std::function<void(std::string_view, bool)>& check) {
         bool same = true;
         for (u32 t = 0; t < 36; ++t) same &= out[t * 4] == (0x1234 + 128) / 257 && out[t * 4 + 1] == 255 && out[t * 4 + 2] == 0 && out[t * 4 + 3] == (0x8000 + 128) / 257;
         check("astc: a void extent is one colour, 16 bits rounded to 8", ok && info.void_extent && same);
+        w.put(112, 16, 0x00FF);
+        check("astc: an sRGB void extent uses the high byte of alpha", astc_decode_block(w.bytes, 6, 6, true, out, &info) && out[3] == 0);
         w.put(10, 1, 0);
         check("astc: reserved void-extent bits give the error colour", !astc_decode_block(w.bytes, 6, 6, false, out, &info) && out[0] == 255 && out[1] == 0 && out[2] == 255);
         w.put(10, 1, 1);

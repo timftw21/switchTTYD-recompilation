@@ -3,7 +3,7 @@
 //
 // `ttyd-tool shader --translate` writes data/local/shaders/<sha256 of the blob>.spv for each of the game's distinct stages and index.tsv, one row per stage: its kind, the
 // interface the translator found, the size of the blob and the FNV-1a hash of its first 128 bytes (the identity nvn_program.cpp gives a stage the game sets), the compute
-// workgroup size from the BNSH reflection, and the bytes of the driver's banks c0 and c2 it reads.
+// workgroup size checked against BNSH reflection, and the bytes of the driver's banks c0 and c2 it reads.
 //
 // A stage the game sets (nvnProgramSetShaders: the GPU address of its code) uses the head hash to find candidate sizes and verifies the whole blob's SHA-256 at every registration.
 // The device-specific pack is prepared before the guest runs. Draws can only load native binaries.
@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include "common/file.h"
+#include "common/sha256.h"
 #include "graphics/shader_create.h"
 #include "graphics/shader_translate.h"
 #include "graphics/vk_device.h"
@@ -22,7 +23,7 @@ struct ShaderRow {
     ShaderKind kind = ShaderKind::Vertex;
     u64 blob_bytes = 0;
     u64 head = 0;              // FNV-1a of the blob's first 128 bytes
-    u32 group[3] = {0, 0, 0};  // compute: the workgroup size (BNSH reflection)
+    u32 group[3] = {0, 0, 0};  // compute: the workgroup size (NVN control record)
     u32 banks = 0;             // bit b: constant bank b is read
     std::vector<u32> c0, c2;   // the byte offsets of the driver's banks the stage reads (a register offset too when `*_indirect`)
     bool c0_indirect = false, c2_indirect = false;
@@ -34,10 +35,13 @@ struct ShaderRow {
     bool vertex_animation = false;
     ParticleShaderInputs particle;
     u32 input_locations = 0;   // vertex: bit n is generic attribute n read by the stage
+    bool writes_global = false;
+    u32 sampler_slots = 0;
     u32 depth_compare_slots = 0;
     std::string module_hash;
-    std::vector<u8> binary;  // deflated native code
-    u32 native_bytes = 0;
+    u64 binary_offset = 0;
+    u32 compressed_bytes = 0, native_bytes = 0;
+    Sha256::Digest binary_digest{};
     mutable std::string load_error;
     mutable std::atomic<bool> queued{false}, ready{false};
     mutable VkShaderEXT object = VK_NULL_HANDLE;

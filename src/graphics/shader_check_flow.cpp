@@ -138,10 +138,8 @@ int command_shader_check_flow(const InstallPaths& paths, const ShaderOptions& op
 
     // Translates one multi-block stage into its two test modules, decides from the record whether they need running, and sends them to the compile threads.
     auto prepare = [&](const ShaderBlob& blob, const ShaderStage& stage, const TranslateResult& base) {
-        // the stage as a compute module: its own kind only decides things the flow test replaces
+        // alu_test supplies a compute entry point. Keep the original stage kind for control flow, including pixel BRX switches.
         ShaderStage module_stage = stage;
-        module_stage.kind = ShaderKind::Compute;
-        module_stage.has_sph = false;
         if (const char* stop = std::getenv("TTYD_FLOW_STOP")) {  // a debugging aid: the stage cut off before instruction number `stop` (an EXIT put there), to find where two forms part
             const size_t at = std::strtoul(stop, nullptr, 0);
             if (at < module_stage.code.insts.size()) {
@@ -165,6 +163,11 @@ int command_shader_check_flow(const InstallPaths& paths, const ShaderOptions& op
         const auto t0 = Clock::now();
         test.a = translate_shader(module_stage, structured);
         test.dispatcher_only = test.a.ok && test.a.iface.tier == FlowTier::Dispatcher;
+        if (test.a.ok && test.a.iface.tier != base.iface.tier && !std::getenv("TTYD_FLOW_STOP")) {
+            ++t.declined;
+            if (t.problems.size() < 20) t.problems.push_back(std::format("{}: the flow test selected a different control flow tier from the game", blob.hash.substr(0, 12)));
+            return;
+        }
         if (!test.dispatcher_only) test.b = translate_shader(module_stage, dispatcher);
         t.translate_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
         if (!test.a.ok || (!test.dispatcher_only && !test.b.ok)) {

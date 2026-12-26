@@ -45,14 +45,10 @@
 //       the game binds any). Outputs: location = generic slot, vec4 float. Fragment inputs and outputs the same way; outputs location = render target. A fragment
 //       input's interpolation is the program header's own word (the SPH's imap: perspective, screen-linear or constant per component; the IPA modes of the code agree).
 //
-//   Compute stages. The workgroup size and the shared memory size are not in a compute blob (it has no program header) and not in the control section the game passes to
-//   nvnProgramSetShaders (all 861 alike): they are specialization constants of the module, ids 0, 1 and 2 (x, y, z; 8 by 8 by 1 until M4 says otherwise) and id 3 (the shared
-//   memory in words; 8192, 32 KiB, what Vulkan guarantees). M4 sets them when it makes the shader object. Where they are: the BNSH stage record (the 0x100 bytes the census
-//   keeps) holds the workgroup size in its words 48, 49 and 50 (byte 0xC0) for 519 of the 861 compute stages (16 by 16 by 1 for 506, 32 by 1 by 1 for 13; every one of the 506
-//   reads the thread id's y and none of the 13 does); the other 342 records have zeros there (329 of them read the thread id's y), their size is somewhere else in the BNSH
-//   (reflection data that the census does not parse yet): M4 reads it from the BNSH of the program it is given. The shared memory size is in no word of the record that
-//   differs between stages in a way that tracks the code's shared accesses (unresolved). Subgroup size: 32 is required (VK_EXT_subgroup_size_control, set on
-//   the shader object by ShaderObjectCreator), because SHFL, VOTE, FSWZADD and the lane masks of S2R are written for Maxwell's warp of 32.
+//   Compute stages. The NVN control record holds x, y and z at +0x748, after its common 288-byte header.
+//   Shared storage is the byte count at +0x754. Each shader gets those dimensions and that allocation.
+//   The offline reader checks every size against BNSH reflection. Subgroup size 32 is required for
+//   Maxwell's SHFL, VOTE, FSWZADD and the lane masks of S2R (set on the shader object by ShaderObjectCreator).
 //   Which lanes are active. A warp operation is run by the lanes that reach it with their guard true, and by no others (a guarded SHFL or VOTE sits in a branch of its own); a
 //   shuffle from a lane that is not running gives an unspecified value, as on the hardware. The lanes that diverged at a branch must be one subgroup again where the paths meet,
 //   as Maxwell's reconvergence stack makes them: a module that uses SHFL or VOTE asks for SPV_KHR_maximal_reconvergence (`TranslateOptions::maximal_reconvergence`, on by default;
@@ -83,10 +79,9 @@
 //   Normalized TEX/TEXS samples retain the hardware derivatives and constant offsets in
 //   image texels. Native-resolution runs use the original coordinates.
 //
-// Vertex id and instance id. Maxwell's ALD of attribute 0x2fc (the vertex id) and 0x2f8 (the instance id) are the values the hardware counts from the draw's
-// first vertex and first instance. The translator reads Vulkan's VertexIndex and InstanceIndex for them, which agree with Maxwell for a draw without a base
-// vertex and a base instance of 0. What a base vertex or base instance does to Maxwell's values is not settled here (the translator does not subtract
-// anything): M4 decides it from the draws the game makes (a base value of 0 everywhere makes the question moot).
+// Maxwell ALD 0x2fc reads the vertex id. ALD 0x2f8 reads the zero-based instance within the draw, so remove
+// firstInstance from Vulkan's InstanceIndex. Reads of c0[0x644] get the base separately from push word 5.
+// The native draws observed so far used vertex and instance bases of zero.
 
 #include <array>
 #include <span>
@@ -101,7 +96,7 @@ namespace ttyd {
 // The translator's version, in the key of the records of work done on its modules (shader_record.h) and in the key of the runtime's cache of driver binaries (vk_shaders.cpp
 // cache_key). That cache names a binary by the game's stage hash, not by the module's content, so change the version with EVERY change of what a module contains, not only
 // with a change of meaning no module shows: under an old version a run keeps using the binaries of the old modules (M4l's fix ran in no game run until m4m.1 for that reason).
-inline constexpr const char* kShaderTranslatorVersion = "aot.13";  // aot.13: TLD4 with four offsets takes texel i0j0 at each, TMML's mask names its levels, FSWZADD's two subtractions were swapped, a pixel stage's BRX is structured (the quads meet again at its merge); and encodings no stage of the game has: TEXS mode 5's operand order, .PO, .X with a negation, .SAT of a negated operand, BFE.S32 past bit 31, LOP's false predicate, immediate RRO and SHF, partial colour masks, IPA's offset. aot.12: sample GPU particle positions and both bracketing vertex animation frames. aot.11: sample emitter clocks without a displacement attribute. aot.10: decode and re-encode vertex rotations. aot.9: sample particle direction using the previous GPU streams and match birth ticks. aot.7: separate particle position and clock intervals. aot.6: fractional texel mapping and logical view sizes. aot.5: particle vertices sample position and emitter time with push word 13. aot.4: the vertex-animation stages blend sampled poses using push words 11 and 12. aot.3: internal resolution scaling (RESOLUTION SCALING in the header comment): texel fetches, size queries, surface stores, gather offsets and FragCoord convert between the game's units and the images of a scaled run through the type table's bit 8 and push constant words 6, 7 and 10, which every module's push constant block now declares (11 words); a constant texel offset of TLD, TLDS and TLDB is folded into the coordinate, no longer an operand; the results are the same at a scale of 1. aot.2: initialize vertex output components to (0, 0, 0, 1). aot.1: draw formats are data in the installed modules. m4n.3: Maxwell ALU and surface instruction encodings; m4n.2: predicate texture accesses as well as their results; m4n.1: preserve loop exit arms and post-loop joins in structured control flow; m4m.1: (M4m) an invocation that leaves through a conditional EXIT with barriers ahead stays, marked dead, and executes the stage's own barriers with the others in uniform control flow (structured form; no barrier copies in divergent control flow); (M4l) a TXQ of an image handle (bank 2 at 0x120 + 8 i) queries the storage image through the image half of the type table, not the sampled arrays, which hold nothing under an image id (every such size was 0); m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
+inline constexpr const char* kShaderTranslatorVersion = "aot.14";  // aot.14: recover NVN stage parameters, sampler use, base instance and surviving SYNC arms. aot.13: TLD4 with four offsets takes texel i0j0 at each, TMML's mask names its levels, FSWZADD's two subtractions were swapped, a pixel stage's BRX is structured (the quads meet again at its merge); and encodings no stage of the game has: TEXS mode 5's operand order, .PO, .X with a negation, .SAT of a negated operand, BFE.S32 past bit 31, LOP's false predicate, immediate RRO and SHF, partial colour masks, IPA's offset. aot.12: sample GPU particle positions and both bracketing vertex animation frames. aot.11: sample emitter clocks without a displacement attribute. aot.10: decode and re-encode vertex rotations. aot.9: sample particle direction using the previous GPU streams and match birth ticks. aot.7: separate particle position and clock intervals. aot.6: fractional texel mapping and logical view sizes. aot.5: particle vertices sample position and emitter time with push word 13. aot.4: the vertex-animation stages blend sampled poses using push words 11 and 12. aot.3: internal resolution scaling (RESOLUTION SCALING in the header comment): texel fetches, size queries, surface stores, gather offsets and FragCoord convert between the game's units and the images of a scaled run through the type table's bit 8 and push constant words 6, 7 and 10, which every module's push constant block now declares (11 words); a constant texel offset of TLD, TLDS and TLDB is folded into the coordinate, no longer an operand; the results are the same at a scale of 1. aot.2: initialize vertex output components to (0, 0, 0, 1). aot.1: draw formats are data in the installed modules. m4n.3: Maxwell ALU and surface instruction encodings; m4n.2: predicate texture accesses as well as their results; m4n.1: preserve loop exit arms and post-loop joins in structured control flow; m4m.1: (M4m) an invocation that leaves through a conditional EXIT with barriers ahead stays, marked dead, and executes the stage's own barriers with the others in uniform control flow (structured form; no barrier copies in divergent control flow); (M4l) a TXQ of an image handle (bank 2 at 0x120 + 8 i) queries the storage image through the image half of the type table, not the sampled arrays, which hold nothing under an image id (every such size was 0); m4j.1: SHF.L gives the high word of the funnel (Mesa NAK SM50, PTX shf.l): all 1,357 of the game's SHF.L Rx, RZ, 7, Rx were 0, now Rx << 7; the 32-bit funnel clamps at 32; m4i.1: a conditional EXIT in a stage with barriers executes the barriers the rest of the workgroup still has ahead before it returns (Maxwell counts an exited invocation as arrived; Vulkan waits for it: the GPU hang in the curtain scene's reduction stage 01f7b49eaaee); m4h.1: SUST takes its image handle from register Rc (39..46) when bit 51 is clear, as all the game's SUSTs do (envytools gm107.c), not from bank 2 at the register number's offset; m4f.2: FADD's and FMNMX's negations of A and B (bits 48 and 45) were swapped, FFMA32I's sat, neg product and neg C bits were misplaced (envytools gm107.c); m4f.1: constant bank 1 starts behind the epilogue group when the last EXIT's group ends at a boundary (395 stages); m4e.1: every source is read before any destination is written (LDG, LDS, LDL, LDC, ALD); m4d.1: bounds hardening of untrusted texture indices and of dynamic local and shared memory accesses
 
 // The size of the descriptor arrays of set 0 (shader_create.cpp, vk_draw.cpp): the last element of each is reserved, never written by the runtime and kept a null descriptor, and
 // an untrusted index at or past it is sent there (Tx::clamp_index). The runtime stops a run that binds a texture under the reserved id.
@@ -118,6 +113,7 @@ enum class ShaderKind : u8 { Vertex, TessControl, TessEval, Geometry, Pixel, Com
 inline constexpr u32 kShaderKindCount = 6;
 const char* shader_kind_name(ShaderKind kind);
 
+enum class TessSpacing : u8 { Equal, FractionalOdd, FractionalEven };
 enum class FlowTier : u8 { Straight, Structured, Dispatcher };  // Straight: one block, no branches (counted with Structured in reports)
 const char* flow_tier_name(FlowTier tier);
 
@@ -129,6 +125,10 @@ struct ShaderStage {
     std::vector<u8> constants;  // bank 1: the blob's bytes after the code and its padding
     MxSph sph;
     bool has_sph = false;
+    std::array<u32, 3> group{};
+    u32 shared_bytes = 0;
+    TessSpacing tess_spacing = TessSpacing::Equal;
+    bool tess_point_mode = false, tess_clockwise = false;
     u32 code_start = 0;         // the code's offset in the blob (what reports add to an instruction offset to name it in the blob)
 };
 
@@ -145,6 +145,8 @@ struct Unsupported {
     u32 count = 0;
 };
 struct ShaderInterface {
+    bool writes_global = false;
+    u32 sampler_slots = 0;  // direct c2 texture slots whose shader instructions actually read a sampler
     u32 depth_compare_slots = 0;  // statically bound sampled slots used with a comparison reference
     std::vector<ShaderAttribute> inputs, outputs;
     u32 banks_used = 0;      // bit b: constant bank b is read (other than bank 1)
@@ -161,7 +163,6 @@ struct ShaderInterface {
     bool requires_maximal_reconvergence = false;  // the module needs VK_KHR_shader_maximal_reconvergence (the dispatcher's lockstep does): a device without it cannot take the module
     bool writes_position = false, writes_point_size = false, writes_layer = false, writes_viewport = false, reads_vertex_id = false, reads_instance_id = false;
     u32 clip_distances = 0;  // bit i: clip distance i is written
-    u32 tess_domain = 0;     // tessellation evaluation: 1 triangles, 2 quads, 3 isolines (inferred from the code: the files do not carry it; shader_translate_tess.cpp)
     u32 color_targets = 0;   // pixel: bit i: render target i is written
     FlowTier tier = FlowTier::Straight;
     std::string tier_reason; // why the structurizer did not take it (empty when it did)
@@ -184,6 +185,7 @@ std::vector<u32> shader_passthrough_tess_control(u32 patch_vertices, u32 locatio
 // The draw writes these per-stage words after the last NVN handle in bank 2.
 inline constexpr u32 kVertexFormatWords = 0x320;
 inline constexpr u32 kUnsignedTextureMask = 0x3a0, kSignedTextureMask = 0x3a4;
+inline constexpr u32 kExpiredUniformMask = 0x3a8;  // --shader-guard, one bit per constant bank
 
 // vat.bfsha's vertex stages share this material layout and sampler assignment.
 inline constexpr u32 kVatBank = 6, kVatCountWord = 5, kVatFrameWord = 6;

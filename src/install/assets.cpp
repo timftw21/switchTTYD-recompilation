@@ -117,7 +117,7 @@ std::vector<u8> unpack_zstd(std::span<const u8> in, const std::string& path, boo
 // (the format type in the high byte, the data type below it), +0x24 width, +0x28 height, +0x2C depth, +0x30 array length. A record that does not
 // check out is counted as bad and skipped.
 void parse_bntx(std::span<const u8> data, u64 at, FileFacts& facts) {
-    const bool standalone = facts.extension.starts_with("bntx");
+    const bool standalone = at == 0;
     data = data.subspan(at);
     if (data.size() < 0x30 || load<u32>(data, 0x20) != 0x2020584E) {
         ++facts.bntx_bad;

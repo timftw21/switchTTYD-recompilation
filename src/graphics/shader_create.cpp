@@ -116,12 +116,12 @@ VkPushConstantRange ShaderObjectCreator::push_range() const { return state_->pus
 
 VkPipelineLayout ShaderObjectCreator::pipeline_layout() const { return state_->pipeline_layout; }
 
-bool ShaderObjectCreator::compile(ShaderKind kind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error, const ShaderSpecialization* spec) const {
-    return create(kind, VK_SHADER_CODE_TYPE_SPIRV_EXT, spirv.data(), spirv.size() * 4, shader, error, spec);
+bool ShaderObjectCreator::compile(ShaderKind kind, const std::vector<u32>& spirv, VkShaderEXT& shader, std::string& error) const {
+    return create(kind, VK_SHADER_CODE_TYPE_SPIRV_EXT, spirv.data(), spirv.size() * 4, shader, error);
 }
 
 bool ShaderObjectCreator::compile_binary(ShaderKind kind, const void* data, u64 bytes, VkShaderEXT& shader, std::string& error) const {
-    return create(kind, VK_SHADER_CODE_TYPE_BINARY_EXT, data, bytes, shader, error, nullptr);
+    return create(kind, VK_SHADER_CODE_TYPE_BINARY_EXT, data, bytes, shader, error);
 }
 
 bool ShaderObjectCreator::binary_of(VkShaderEXT shader, std::vector<u8>& out) const {
@@ -137,7 +137,7 @@ bool ShaderObjectCreator::binary_of(VkShaderEXT shader, std::vector<u8>& out) co
     }
 }
 
-bool ShaderObjectCreator::create(ShaderKind kind, VkShaderCodeTypeEXT code_type, const void* code, u64 bytes, VkShaderEXT& shader, std::string& error, const ShaderSpecialization* spec) const {
+bool ShaderObjectCreator::create(ShaderKind kind, VkShaderCodeTypeEXT code_type, const void* code, u64 bytes, VkShaderEXT& shader, std::string& error) const {
     // Every stage uses the same seven set layouts, in the same order, with the same push constant range, so that a vertex and a pixel stage drawn together have compatible
     // layouts for every set (shader_translate.h: M4 binds with this one pipeline layout): set 0 the global arrays, set 1 + stage the banks of that stage.
     std::array<VkDescriptorSetLayout, 1 + kShaderKindCount> layouts{};
@@ -153,21 +153,6 @@ bool ShaderObjectCreator::create(ShaderKind kind, VkShaderCodeTypeEXT code_type,
     info.codeSize = bytes;
     info.pCode = code;
     info.pName = "main";
-    // A compute stage's workgroup size and shared memory are specialization constants (shader_translate.h: ids 0 to 2 the size, 3 the shared memory in words).
-    VkSpecializationMapEntry entries[4];
-    u32 values[4] = {};
-    VkSpecializationInfo specialization{};
-    if (spec && kind == ShaderKind::Compute && code_type == VK_SHADER_CODE_TYPE_SPIRV_EXT) {
-        for (u32 i = 0; i < 4; ++i) {
-            entries[i] = {i, i * 4, 4};
-            values[i] = i < 3 ? spec->group[i] : spec->shared_words;
-        }
-        specialization.mapEntryCount = 4;
-        specialization.pMapEntries = entries;
-        specialization.dataSize = sizeof values;
-        specialization.pData = values;
-        info.pSpecializationInfo = &specialization;
-    }
     // A compute shader runs 32 invocations to a subgroup, as Maxwell's warp does (the shuffles, votes and lane masks of SHFL, VOTE and S2R assume it).
     VkShaderRequiredSubgroupSizeCreateInfoEXT subgroup{VK_STRUCTURE_TYPE_SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
     subgroup.requiredSubgroupSize = 32;

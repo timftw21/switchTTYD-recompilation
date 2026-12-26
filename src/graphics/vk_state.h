@@ -32,6 +32,7 @@ struct Target {
 struct BufferRange {
     u64 address = 0, size = 0;
     bool bound = false;
+    bool expired = false;  // distinguish a removed mapping from a slot the game never set
 };
 
 // Optional metadata recorded with a vertex c10 bind. The recorder can run
@@ -110,6 +111,7 @@ struct DrawState {
     float depth_bounds[2] = {0.0f, 1.0f};
     bool depth_clamp = false, rasterizer_discard = false;
     bool conservative_raster = false;
+    bool subpixel_bias = false;
     float conservative_dilate = 0.0f;  // pixels, as SetConservativeRasterDilate takes them
     bool primitive_restart = false;
     u32 primitive_restart_index = 0;
@@ -120,6 +122,13 @@ struct DrawState {
     u32 attrib_count = 0;
     VertexStreamState stream[32];
     u32 stream_count = 0;
+
+    bool writes_color(u32 slot) const { return !rasterizer_discard && slot < 8 && ((channel_mask >> (4 * slot)) & 15) != 0; }
+    bool writes_depth() const { return !rasterizer_discard && (depth_stencil[0] & 3) == 3; }
+    bool writes_stencil() const {
+        const auto changes = [&](u32 face) { return stencil_write_mask[face] && ((depth_stencil[1] >> (face ? 20 : 4)) & 0xfff) != 0x111; };
+        return !rasterizer_discard && (depth_stencil[0] & 4) && (changes(0) || changes(1));
+    }
 
     // SetRenderTargets, with targets of width by height of the game's texels.
     void targets_set(u32 width, u32 height) {
@@ -147,7 +156,12 @@ struct DrawState {
 struct RecordState {
     std::vector<Target> colors;
     Target depth;
+    std::vector<NvnTexture*> storage_writes;
+    std::vector<std::pair<VkBufferRange, u64>> storage_aliases;
     bool rendering = false;
+    bool overlapping_targets = false;
+    u32 attachment_writes = 0;  // possible writes in the open rendering scope
+    u32 feedback = 0;  // attachments isolated for this draw, colour bits 0..7 and depth/stencil bit 8
     RenderScale pass_scale;       // the internal resolution factor of the rendering scope's attachments (all attachments of a scope have one): N when they are scaled images, else 1; push constant word 7
     bool query_open = false;  // an occlusion query is active in the rendering scope (the samples-passed counter, vk_queue.cpp)
     u32 query_slot = 0;

@@ -31,14 +31,15 @@ float small_float(u32 bits, u32 exponent_bits, u32 mantissa_bits) {
     return std::ldexp(1.0f + static_cast<float>(mantissa) / static_cast<float>(1u << mantissa_bits), static_cast<int>(exponent) - 15);
 }
 
-void bc4_block(const u8* b, float out[16]) {
-    const float r0 = b[0] / 255.0f, r1 = b[1] / 255.0f;
+void bc4_block(const u8* b, float out[16], bool snorm = false) {
+    const auto endpoint = [&](u8 value) { return snorm ? std::max(-1.0f, static_cast<s8>(value) / 127.0f) : value / 255.0f; };
+    const float r0 = endpoint(b[0]), r1 = endpoint(b[1]);
     float palette[8] = {r0, r1};
-    if (b[0] > b[1]) {
+    if (r0 > r1) {
         for (int i = 1; i < 7; ++i) palette[1 + i] = ((7 - i) * r0 + i * r1) / 7.0f;
     } else {
         for (int i = 1; i < 5; ++i) palette[1 + i] = ((5 - i) * r0 + i * r1) / 5.0f;
-        palette[6] = 0.0f;
+        palette[6] = snorm ? -1.0f : 0.0f;
         palette[7] = 1.0f;
     }
     u64 bits = 0;
@@ -214,15 +215,19 @@ void decode(VkFormat f, const Desc& d, const u8* data, u64 pixels, std::vector<f
 bool bc_format(VkFormat f) {
     switch (f) {
         case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-        case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: case VK_FORMAT_BC4_UNORM_BLOCK: case VK_FORMAT_BC5_UNORM_BLOCK: return true;
+        case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: case VK_FORMAT_BC4_SNORM_BLOCK: case VK_FORMAT_BC5_SNORM_BLOCK: case VK_FORMAT_BC4_UNORM_BLOCK: case VK_FORMAT_BC5_UNORM_BLOCK: return true;
         default: return false;
     }
 }
 
+bool bc_signed(VkFormat f) { return f == VK_FORMAT_BC4_SNORM_BLOCK || f == VK_FORMAT_BC5_SNORM_BLOCK; }
+
 void decode_bc(VkFormat f, u32 block_bytes, const u8* data, u32 width, u32 height, std::vector<float>& out, u32& channels) {
     out.assign(u64{width} * height * 4, 0.0f);
     const u32 bw = (width + 3) / 4, bh = (height + 3) / 4;
-    const bool bc4 = f == VK_FORMAT_BC4_UNORM_BLOCK, bc5 = f == VK_FORMAT_BC5_UNORM_BLOCK, bc3 = block_bytes == 16 && !bc5;
+    const bool bc4 = f == VK_FORMAT_BC4_UNORM_BLOCK || f == VK_FORMAT_BC4_SNORM_BLOCK;
+    const bool bc5 = f == VK_FORMAT_BC5_UNORM_BLOCK || f == VK_FORMAT_BC5_SNORM_BLOCK;
+    const bool bc3 = block_bytes == 16 && !bc5;
     channels = bc4 ? 1 : bc5 ? 2 : 4;
     for (u32 by = 0; by < bh; ++by)
         for (u32 bx = 0; bx < bw; ++bx) {
@@ -230,10 +235,10 @@ void decode_bc(VkFormat f, u32 block_bytes, const u8* data, u32 width, u32 heigh
             float rgb[16][3] = {}, a[16], g[16];
             bool clear[16] = {};
             std::fill(a, a + 16, 1.0f);
-            if (bc4) bc4_block(block, a);
+            if (bc4) bc4_block(block, a, bc_signed(f));
             else if (bc5) {
-                bc4_block(block, a);
-                bc4_block(block + 8, g);
+                bc4_block(block, a, bc_signed(f));
+                bc4_block(block + 8, g, bc_signed(f));
             } else {
                 if (bc3) bc4_block(block, a);
                 bc1_block(block + (bc3 ? 8 : 0), rgb, clear, bc3);
@@ -266,6 +271,7 @@ u8 preview_byte(float v, Kind kind, bool float_format) {
         return static_cast<u8>(std::lround(std::clamp(t, 0.0f, 1.0f) * 255.0f));
     }
     if (kind == Kind::Uint || kind == Kind::Sint) return static_cast<u8>(std::clamp(v, 0.0f, 255.0f));
+    if (kind == Kind::Snorm) v = 0.5f * (v + 1.0f);
     return static_cast<u8>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
 }
 

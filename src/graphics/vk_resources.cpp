@@ -3,6 +3,7 @@
 #include "graphics/vk_resources.h"
 
 #include "diagnostics/crash_ring.h"
+#include "graphics/capture.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_lifetime.h"
@@ -40,10 +41,10 @@ const char* const kCounterNames[kVcCount] = {
     "pools_imported", "pool_bytes_imported", "pools_device_local", "pool_bytes_device_local", "pools_shader_code_not_created", "pool_initial_bytes_copied",
     "submits", "splits", "clears", "buffer_fills", "copies_buffer_to_buffer", "copies_buffer_to_texture", "copies_texture_to_buffer", "copies_texture_to_texture",
     "uniform_updates", "barriers", "render_passes", "draws_not_rendered", "dispatches_not_rendered", "state_commands_recorded",
-    "images_created", "images_shared_by_address", "aliasing_not_served", "astc_textures", "astc_blocks_decoded", "texture_uploads", "texture_upload_bytes", "texture_uploads_skipped_clean",
+    "images_created", "images_shared_by_address", "overlapping_image_pairs", "astc_textures", "astc_blocks_decoded", "texture_uploads", "texture_upload_bytes", "texture_uploads_skipped_clean",
     "write_watch_checks", "write_watch_dirty_pages", "screenshots", "reports_written", "fences_signalled", "gpu_waits_recorded", "draws_executed", "dispatches_executed",
     "occlusion_scopes", "occlusion_resets", "occlusion_reports", "occlusion_reports_nonzero", "occlusion_samples_reported",
-    "texel_reads_from_gpu_images", "command_buffers_split_for_descriptor_room", "command_buffers_split_to_start_the_gpu", "command_ring_waits_that_blocked", "command_ring_wait_us",
+    "image_stores_to_pool", "command_buffers_split_for_descriptor_room", "command_buffers_split_to_start_the_gpu", "command_ring_waits_that_blocked", "command_ring_wait_us",
 };
 static_assert(std::size(kCounterNames) == kVcCount);
 
@@ -273,6 +274,7 @@ u64 vk_counter(VkCounterId id) { return g_counters[id].load(std::memory_order_re
 const char* vk_counter_name(VkCounterId id) { return kCounterNames[id]; }
 
 VkPoolData& vk_pool_data(NvnPool& pool) {
+    if (pool.finalized_by) vk_stop("memory pool", std::format("a resource still references finalized pool {} (caller 0x{:x})", pool.id, pool.finalized_by));
     // The common case takes no lock: the pool's data was found complete by an earlier call (below), and nothing but vk_pool_destroy takes it back (it clears this under the lock).
     if (VkPoolData* ready = pool.vk_ready.load(std::memory_order_acquire)) return *ready;
     std::lock_guard lock(g_pool_lock);
@@ -338,7 +340,7 @@ bool vk_resolve_if_mapped(u64 gpu_address, u64 size, const char* what, VkBufferR
     if (!pool) return false;
     if (vk_lifetime_on()) vk_lifetime_pool_resolved(*pool, gpu_address, size, what);  // run --lifetime-check: a finalized pool is a use after the end of its life
     const u64 offset = gpu_address - pool->gpu_base;
-    if (offset + size > pool->size) vk_stop(what, std::format("the range 0x{:x}+0x{:x} runs past the end of its memory pool", gpu_address, size));
+    if (offset > pool->size || size > pool->size - offset) vk_stop(what, std::format("the range 0x{:x}+0x{:x} runs past the end of its memory pool", gpu_address, size));
     VkPoolData& d = vk_pool_data(*pool);
     out = {d.buffer, offset, &d};
     return true;
@@ -504,9 +506,13 @@ u64 sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unused]] u64
 }
 }  // namespace
 
-void vk_pool_gpu_write(const VkBufferRange& range, u64 size) {
+void vk_pool_gpu_write(VkQueueData& q, const VkBufferRange& range, u64 size) {
     if (!size) return;
     auto& d = *range.pool;
+    if (d.host_visible) {
+        vk_barrier_readback(q.cb);
+        if (capture_full()) capture_gpu_write(q, d.address + range.offset, size);
+    }
     std::lock_guard lock(g_pool_lock);
     const u64 version = g_write_version.fetch_add(1, std::memory_order_acq_rel) + 1;
     const u64 last = (range.offset + size - 1) / kPage;  // vk_resolve checked the entire range

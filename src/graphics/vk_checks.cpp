@@ -122,6 +122,17 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         std::string text;
         for (const auto& [id, why] : problems) text += std::format(" format {}: {};", id, why);
         check("every row of the NVN format table agrees with the driver's own table (bytes, bits, sRGB, normalized)", problems.empty(), text);
+        // RGB formats need a shared alignment for word addressing and texel addressing even on devices without RGB images.
+        std::string rgb_error;
+        for (const u32 format : {25u, 29u, 34u}) {
+            VkTextureLayout layout;
+            if (!vk_texture_layout(1, format, 7, 9, 1, 4, layout, rgb_error)) break;
+            const u32 bytes = nvn_format_entry(format)[16];
+            for (const auto& level : layout.levels)
+                if (level.staging_offset % bytes || level.staging_offset % 4 || level.pitch_words * 4 % bytes || level.pitch_words * 4 < level.width * bytes)
+                    rgb_error = std::format("format {} width {}", format, level.width);
+        }
+        check("RGB rows and mip starts align to both texels and words", rgb_error.empty(), rgb_error);
         u32 astc_found = 0, astc_ok = 0;
         std::string not_astc, other_blocks;
         for (u32 id = 81; id <= 160; ++id) {
@@ -445,6 +456,7 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         if (correct) {
             u8* original = bytes_at((host_visible ? texture_memory : none_memory) + m.offset);
             if (host_visible) fill_random(original, m.size, 17);
+            const std::vector<u8> initial(original, original + m.size);
             const float red[4]{1, 0, 0, 1};
             std::memcpy(bytes_at(color_storage), red, sizeof red);
             run([&] {
@@ -461,9 +473,19 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             });
             const u8* out = bytes_at(data_b + kOutput);
             for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 32; ++x)
-                correct &= out[y * 32 + x] == original[nvn_block_linear_offset(1, 37, 8, 8, 1, 0, x, y, 0)];
+                correct &= out[y * 32 + x] == initial[nvn_block_linear_offset(1, 37, 8, 8, 1, 0, x, y, 0)];
             const auto* mip = reinterpret_cast<const u32*>(out + 256);
             correct &= std::all_of(mip, mip + 16, [](u32 pixel) { return pixel == 0xFF0000FF; });
+            if (host_visible) {
+                original[0] ^= 1;  // edit level 0 after the GPU wrote level 1
+                std::memset(bytes_at(data_b + kOutput + 256), 0, 64);
+                run([&] {
+                    set_view_level(1);
+                    set_region({0, 0, 0, 4, 4, 1});
+                    call(c, "CommandBufferCopyTextureToBuffer", {cmd, m.storage, view_storage, region_storage, gpu_b + kOutput + 256, 0});
+                });
+                correct &= std::all_of(mip, mip + 16, [](u32 pixel) { return pixel == 0xFF0000FF; });
+            }
             call(c, "TextureFinalize", {m.storage});
         }
         check(host_visible ? "first mip clear preserves both levels in a CPU-visible pool" : "first mip clear preserves both levels in a device-local pool", correct);
@@ -828,17 +850,24 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 };
                 gpu_write();
                 copied = cpu_read(m, 16, 16) == by_gpu;
+                // A one-texel edit must leave the other 255 GPU-written texels intact, including those on the same write-watch page.
+                std::memcpy(bytes_at(cpu_side + 0x1000), by_cpu.data(), 4);
+                set_region({0, 0, 0, 1, 1, 1});
+                call(c, "TextureWriteTexels", {m.storage, 0, region_storage, cpu_side + 0x1000});
+                auto mixed = by_gpu;
+                mixed[0] = by_cpu[0];
+                newer = cpu_read(m, 16, 16) == mixed && gpu_read(m, 16, 16) == mixed;
                 std::memcpy(bytes_at(cpu_side + 0x1000), by_cpu.data(), 1024);
                 set_region({0, 0, 0, 16, 16, 1});
                 call(c, "TextureWriteTexels", {m.storage, 0, region_storage, cpu_side + 0x1000});
-                newer = cpu_read(m, 16, 16) == by_cpu && gpu_read(m, 16, 16) == by_cpu;
+                newer &= cpu_read(m, 16, 16) == by_cpu && gpu_read(m, 16, 16) == by_cpu;
                 gpu_write();
                 copied &= cpu_read(m, 16, 16) == by_gpu;
             }
             check("a target in memory the CPU sees keeps what was rendered when it is read next", rendered);
             check("the first GPU write into a clean texture the CPU can read is noted, and only the first", marked);
             check("ReadTexels gives what the GPU copied into a texture", copied);
-            check("ReadTexels and the GPU give what WriteTexels wrote after the GPU's copy", newer);
+            check("ReadTexels and the GPU preserve untouched texels across partial and full WriteTexels after the GPU's copy", newer);
             finalize({m});
         }
         {
@@ -895,19 +924,33 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             finalize({srgb, unorm});
         }
         {
-            const Made large = at_start(1, 37, 64, 64, 0);
-            u64 inside = 0x1000, apart = 0x10000;
-            const Made small = make_texture(pool_texture, inside, 1, 37, 16, 16, 1, 1, 0), other = make_texture(pool_texture, apart, 1, 37, 16, 16, 1, 1, 0);
+            u64 start = 0, inside = 0x1000, apart = 0x10000;
+            const Made large = make_texture(pool_none, start, 1, 37, 64, 64, 1, 1, 0);
+            const Made small = make_texture(pool_none, inside, 1, 37, 16, 16, 1, 1, 0), other = make_texture(pool_none, apart, 1, 37, 16, 16, 1, 1, 0);
             bool counted = large.texture && small.texture && other.texture;
             if (counted) {
-                vk_texture_image(*large.texture);
-                const u64 before = vk_counter(kVcAliasUnserved);
+                const auto clear = [&](const Made& m, s32 side, float green) {
+                    const float color[4] = {1.0f - green, green, 0.0f, 1.0f};
+                    std::memcpy(bytes_at(color_storage), color, sizeof color);
+                    set_region({0, 0, 0, side, side, 1});
+                    run([&] { call(c, "CommandBufferClearTexture", {cmd, m.storage, 0, region_storage, color_storage, 0xF}); });
+                };
+                run([&] { call(c, "CommandBufferClearBuffer", {cmd, gpu_none, large.size, 0x12345678}); });
+                clear(large, 1, 1.0f);
+                auto pixels = gpu_read(large, 64, 64);
+                counted &= pixels[0] == 0xff00ff00 && std::count(pixels.begin(), pixels.end(), 0x12345678u) == 4095;
+                clear(large, 64, 0.0f);
+                const u64 before = vk_counter(kVcOverlappingImages);
                 vk_texture_image(*other.texture);
-                counted = vk_counter(kVcAliasUnserved) == before;
+                counted &= vk_counter(kVcOverlappingImages) == before;
                 vk_texture_image(*small.texture);
-                counted &= vk_counter(kVcAliasUnserved) == before + 1;
+                counted &= vk_counter(kVcOverlappingImages) == before + 1;
+                counted &= gpu_read(small, 16, 16) == std::vector<u32>(256, 0xff0000ff);
+                clear(small, 1, 1.0f);
+                pixels = gpu_read(large, 64, 64);
+                counted &= std::count(pixels.begin(), pixels.end(), 0xff0000ffu) == 4095 && std::count(pixels.begin(), pixels.end(), 0xff00ff00u) == 1;
             }
-            check("an image made over part of another live image's memory is counted once, and one beside it is not", counted);
+            check("a partial clear preserves device-local bytes and differently shaped overlapping images see each other's writes", counted);
             finalize({large, small, other});
         }
         {
@@ -1065,15 +1108,15 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 check("ClearDepthStencil clears a D32F depth target to 0.5 on the GPU", false, "the depth texture did not initialize");
             }
             // Use a GPU clear as an independent reference for the order of the two packed components.
-            for (u32 format : {53u, 54u}) {
+            for (u32 format : {51u, 53u, 54u}) {
                 Made ds = make_texture(pool_target, target_next, 1, format, 5, 3, 1, 1, 0x8);
                 bool correct = ds.texture != nullptr;
                 if (correct) {
-                    const u32 words = format == 53 ? 1 : 2;
+                    const u32 words = format != 54 ? 1 : 2;
                     auto* input = reinterpret_cast<u32*>(bytes_at(data_a + 0x38000));
                     auto* out = reinterpret_cast<u32*>(bytes_at(data_b + kOutput));
                     for (u32 i = 0; i < 21; ++i) {
-                        input[i * words] = format == 53 ? (0x12340000 + i * 257) : std::bit_cast<u32>(float(i) / 32);
+                        input[i * words] = format == 51 ? (0x12340000 + i * 256) : format == 53 ? (0x12340000 + i * 257) : std::bit_cast<u32>(float(i) / 32);
                         if (words == 2) input[i * words + 1] = 13 + i;
                     }
                     std::fill_n(out, 21 * words, 0xCDCDCDCDu);
@@ -1087,12 +1130,12 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                     };
                     run([&] {
                         call(c, "CommandBufferSetRenderTargets", {cmd, 0, 0, 0, ds.storage, 0});
-                        call(c, "CommandBufferClearDepthStencil", {cmd, 1, 0x59, 0xFF}, {1.0f});
+                        call(c, "CommandBufferClearDepthStencil", {cmd, 1, 0x59, format == 51 ? 0u : 0xFFu}, {1.0f});
                         transfer(false);
                     });
                     for (u32 i = 0; i < 21; ++i) {
                         bool padding = i % 7 >= 5;
-                        correct &= out[i * words] == (padding ? 0xCDCDCDCDu : format == 53 ? 0xFFFFFF59u : 0x3F800000u);
+                        correct &= out[i * words] == (padding ? 0xCDCDCDCDu : format == 51 ? 0xFFFFFF00u : format == 53 ? 0xFFFFFF59u : 0x3F800000u);
                         if (words == 2) correct &= out[i * words + 1] == (padding ? 0xCDCDCDCDu : 0x59u);
                     }
                     run([&] { transfer(true); transfer(false); });
@@ -1100,17 +1143,15 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                         correct &= std::equal(input + i * words, input + (i + 1) * words, out + i * words);
                     call(c, "TextureFinalize", {ds.storage});
                 }
-                check(std::format("packed depth/stencil format {} preserves both components and row padding", format), correct);
+                check(std::format("packed depth/stencil format {} preserves depth, any stencil and row padding", format), correct);
             }
-            // The CPU writes the memory behind a target the GPU has rendered into: the target keeps what was rendered.
+            // Compressible is a layout hint. It does not suppress a write through a CPU-visible mapping.
             read_texture(rt, pixels);
-            const std::vector<u32> rendered = pixels;
-            fill_random(bytes_at(target_memory + rt.offset), rt.size, 23);
-            const u64 target_uploads = vk_counter(kVcUploads);
+            auto mixed = pixels;
+            mixed[0] ^= 0x11223344u;
+            std::memcpy(bytes_at(target_memory + rt.offset), mixed.data(), 4);
             read_texture(rt, pixels);
-            check("a texture that was rendered into is never uploaded from memory over what the GPU wrote",
-                  vk_texture_image(*rt.texture).rendered && vk_counter(kVcClears) > clears_before && pixels == rendered && vk_counter(kVcUploads) == target_uploads,
-                  std::format("{} upload(s) after the CPU wrote behind it", vk_counter(kVcUploads) - target_uploads));
+            check("editing the first texel of a CPU-visible compressible target preserves the other rendered pixels", pixels == mixed);
         }
         if (rt.texture) call(c, "TextureFinalize", {rt.storage});
         if (rt2.texture) call(c, "TextureFinalize", {rt2.storage});

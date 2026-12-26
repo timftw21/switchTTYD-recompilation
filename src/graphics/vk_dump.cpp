@@ -78,7 +78,7 @@ void write_entry(Entry& e, Desc d, VkFormat f, const u8* data, bool flip, u32 bl
     std::vector<float> values;
     if (block_bytes) {
         decode_bc(f, block_bytes, data, e.width, e.height, values, d.channels);
-        d.kind = Kind::Unorm;
+        d.kind = texel::bc_signed(f) ? Kind::Snorm : Kind::Unorm;
     } else {
         decode(f, d, data, pixels, values);
     }
@@ -232,8 +232,15 @@ void vk_dump_image(VkQueueData& q, NvnTexture& texture, const VkViewInfo& view, 
     entry.vk_format = std::format("{}", static_cast<u32>(img.format));
     const bool blocks = img.info.compressed && !img.info.astc;  // (an ASTC texture's image holds its decoded texels)
     const u32 block_bytes = blocks && bc_format(img.format) ? img.info.bytes : 0;
-    if ((blocks && !block_bytes) || (!blocks && !describe(img.format, desc))) {
+    VkPreviewImage preview;
+    if (img.samples != VK_SAMPLE_COUNT_1_BIT) {
+        entry.problem = "multisample readback requires a resolve";
+    } else if (blocks && !block_bytes && vk_preview_blit(vk_queue_cb(q), img, entry.level, entry.layer, preview)) {
+        describe(preview.format, desc);
+    } else if ((blocks && !block_bytes) || (!blocks && !describe(img.format, desc))) {
         entry.problem = std::format("the Vulkan format {} is not decoded by the dump", static_cast<u32>(img.format));
+    }
+    if (!entry.problem.empty()) {
         std::lock_guard lock(g_lock);
         g_entries.push_back(std::move(entry));
         return;
@@ -245,29 +252,22 @@ void vk_dump_image(VkQueueData& q, NvnTexture& texture, const VkViewInfo& view, 
     gpu_use_note(img.use, q, q.open_value);
     VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
     VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
-    copy.imageSubresource = {aspect, entry.level, entry.layer, 1};
+    copy.imageSubresource = {aspect, preview.image ? 0u : entry.level, preview.image ? 0u : entry.layer, 1};
     copy.imageExtent = {entry.width, entry.height, 1};
     VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-    info.srcImage = img.image;
+    info.srcImage = preview.image ? preview.image : img.image;
     info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     info.dstBuffer = readback.buffer;
     info.regionCount = 1;
     info.pRegions = &copy;
     vk_barrier_all(cb);
     vkCmdCopyImageToBuffer2(cb, &info);
-    VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep.memoryBarrierCount = 1;
-    dep.pMemoryBarriers = &host;
-    vkCmdPipelineBarrier2(cb, &dep);
+    vk_barrier_readback(cb);
     g_in_flight.fetch_add(bytes);
     g_bytes_total.fetch_add(bytes);
     const bool flip = vk_origin_lower_left();
-    const VkFormat format = img.format;
+    vk_preview_release(q, preview);
+    const VkFormat format = preview.image ? preview.format : img.format;
     vk_queue_after(q, q.open_value, [readback, entry, desc, format, flip, bytes, block_bytes]() mutable {
         vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);
         write_entry(entry, desc, format, static_cast<const u8*>(readback.mapped), flip, block_bytes);
@@ -289,15 +289,7 @@ void vk_dump_buffer(VkQueueData& q, VkBuffer buffer, u64 offset, u64 bytes, cons
     vk_barrier_all(cb);
     const VkBufferCopy region{offset, 0, bytes};
     vkCmdCopyBuffer(cb, buffer, readback.buffer, 1, &region);
-    VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep.memoryBarrierCount = 1;
-    dep.pMemoryBarriers = &host;
-    vkCmdPipelineBarrier2(cb, &dep);
+    vk_barrier_readback(cb);
     g_in_flight.fetch_add(bytes);
     vk_queue_after(q, q.open_value, [readback, label, bytes]() mutable {
         vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);

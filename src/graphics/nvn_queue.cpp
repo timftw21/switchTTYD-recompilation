@@ -14,7 +14,7 @@
 //   nvnEventInitialize (0x4553f0): the event is a 32-bit word at the pool's CPU address plus the builder's offset (the pool must be
 //   CPU-visible); nvnEventGetValue reads it, nvnEventSignal (0x455480) adds the value for mode 1 and stores it otherwise
 //   a command handle has bit 0 set, its length above bit 48 and its address in between (nvnQueueSubmitCommands, 0x45c0d0)
-//   nvnQueueGetError returns 0 (no error) when the GPU raised none, which it cannot here
+//   nvnQueueGetError returns 0 when the queue has no error. A Vulkan failure stops the run at the failing call.
 
 #include "diagnostics/perf.h"
 #include "graphics/capture.h"
@@ -101,7 +101,7 @@ void nvn_sync_wait_report(JsonWriter& json) {
 void nvn_queue_submit_body(Context& c, NvnQueue& queue, u32 count, const u64* handles) {
     std::lock_guard lock(g_submit_lock);
     ++queue.submits;
-    if (capture_counting()) ++capture_stats().submits;
+    if (capture_counting()) capture_submit(queue.id);
     vk_submit_begin(c, queue);
     for (u32 i = 0; i < count; ++i) nvn_commands_submit(c, queue, handles[i]);
     vk_submit_end(c, queue);
@@ -110,10 +110,7 @@ void nvn_queue_submit_body(Context& c, NvnQueue& queue, u32 count, const u64* ha
 void nvn_queue_fence_body(NvnQueue& queue, NvnSync& sync, u64 epoch) {
     std::lock_guard lock(g_submit_lock);
     vk_queue_fence_sync(queue, sync, epoch);
-    if (capture_counting()) {
-        ++capture_stats().fences;
-        ++capture_stats().syncs_signalled;
-    }
+    if (capture_counting()) ++capture_stats().fences;
 }
 
 void nvn_queue_wait_body(Context& c, NvnQueue& queue, NvnSync& sync) {
@@ -142,7 +139,6 @@ void nvn_queue_present_body(Context& c, NvnQueue& queue, NvnWindow& window, u32 
         std::lock_guard lock(g_submit_lock);
         vk_present(c, queue, window, index, frame, crop);
     }
-    nvn_pools_retire(frame);
 }
 
 bool nvn_reconfigure_display(bool rate_changed, bool switch_ring, RenderScale scale) {
@@ -163,6 +159,7 @@ void nvn_sync_signal(NvnSyncState& state, u64 epoch) {
     if (epoch && epoch != state.epoch) return;
     if (state.signaled.exchange(true, std::memory_order_acq_rel)) return;
     state.signal_order = ++g_signal_order;
+    if (capture_counting() && state.fenced_by.load(std::memory_order_relaxed) != 2) capture_signal();
     event_signal(*state.event);  // wakes every thread waiting in nvnSyncWait
 }
 
@@ -211,17 +208,19 @@ NVN_FN(QueueFlush) {
     }
     nvn_queue_flush_body(*queue);
 }
-
-// NVNqueueGetErrorResult nvnQueueGetError(NVNqueue*, NVNqueueErrorInfo*): none
-NVN_FN(QueueGetError) { set_result(c, 0); }
-
-NVN_FN(QueueGetTotalCommandMemoryUsed) { set_result(c, nvn_object_at<NvnQueue>(arg(c, 0))->command_memory_used); }
-NVN_FN(QueueGetTotalControlMemoryUsed) { set_result(c, nvn_object_at<NvnQueue>(arg(c, 0))->control_memory_used); }
-NVN_FN(QueueGetTotalComputeMemoryUsed) { set_result(c, 0); }
-NVN_FN(QueueResetMemoryUsageCounts) {
-    NvnQueue* queue = nvn_object_at<NvnQueue>(arg(c, 0));
-    queue->command_memory_used = queue->control_memory_used = 0;
+NVN_FN(QueueGetError) {
+    VkQueueData& queue = *nvn_object_at<NvnQueue>(arg(c, 0))->vk;
+    u64 value;
+    vk_check(vkGetSemaphoreCounterValue(vk().device, queue.timeline, &value), "vkGetSemaphoreCounterValue (QueueGetError)");
+    set_result(c, 0);
 }
+
+// SDK 0x45c160..0x45c1d0 measures the driver's queue allocations, including pending chunks and compute work.
+// The portable stream's word count measures something different. Never let a caller size a queue from it.
+NVN_FN(QueueGetTotalCommandMemoryUsed) { nvn_unsupported(c, __func__, "the SDK queue's internal command allocations are unavailable"); }
+NVN_FN(QueueGetTotalControlMemoryUsed) { nvn_unsupported(c, __func__, "the SDK queue's queued control records are unavailable"); }
+NVN_FN(QueueGetTotalComputeMemoryUsed) { nvn_unsupported(c, __func__, "the SDK queue's compute allocation counter is unavailable"); }
+NVN_FN(QueueResetMemoryUsageCounts) { nvn_unsupported(c, __func__, "the SDK queue's allocation counters are unavailable"); }
 
 // void nvnQueueFenceSync(NVNqueue*, NVNsync*, NVNsyncCondition, int flags): the sync signals when the work submitted so far has completed (a queue with
 // nothing in flight signals it at once)
@@ -313,7 +312,7 @@ NVN_FN(EventInitialize) {
     NvnPool* pool = pool_storage ? nvn_object_at<NvnPool>(pool_storage) : nullptr;
     if (!pool || !pool->cpu_visible || pool->virtual_pool || offset + 4 > pool->size) return set_result(c, 0);
     auto* event = new NvnEvent();
-    event->pool = pool;
+    event->pool = pool->shared_from_this();
     event->offset = offset;
     event->value = reinterpret_cast<u32*>(pool->memory + offset);
     nvn_register_object(*event, storage);
@@ -412,7 +411,6 @@ NVN_FN(QueuePresentTexture) {
         std::lock_guard lock(g_submit_lock);
         vk_present(c, *queue, *window, index, frame, window->crop);  // the texture is free again when the GPU work so far completes; a screenshot of it, when one is asked for
     }
-    nvn_pools_retire(frame);
     run_presented(frame);
     if (frame >= nvn_options().frames) run_end_frames_done(frame);
 }

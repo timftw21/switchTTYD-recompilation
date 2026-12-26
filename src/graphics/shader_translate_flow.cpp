@@ -1415,6 +1415,11 @@ bool Structurizer::emit_terminator(int n) {
     else if (et) merge = node.f;
     else if (ef) merge = node.t;
     else merge = ipdom_[static_cast<size_t>(n)] >= 0 && ipdom_[static_cast<size_t>(n)] < static_cast<int>(nodes_.size()) ? ipdom_[static_cast<size_t>(n)] : -1;
+    // A guarded SYNC can join several surviving paths even when another arm exits the shader before the join.
+    // The exit prevents an ordinary postdominator. Use the resolved SSY target if this selection owns the join,
+    // so neighboring pixels reach its implicit-LOD samples together. Nested selections still get their own labels.
+    if (merge < 0 && !et && !ef && g.op == MxOp::SYNC && preds_fwd_[static_cast<size_t>(node.t)].size() > 1 && dominates(n, node.t))
+        merge = node.t;
     const u32 merge_label = t.m.new_id();
     const bool dt = direct_arm(n, node.t, merge), df = direct_arm(n, node.f, merge);
     const u32 lt = dt ? entry_label(node.t) : t.m.new_id(), lf = df ? entry_label(node.f) : t.m.new_id();
@@ -1715,11 +1720,7 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
         m.capability(spv::Capability::Int64);
         t.guard_var = m.local_variable(t.p_func_u32, t.cu(options.hang_guard));
     }
-    t.prepare_outputs();
-    if (stage.kind == ShaderKind::TessEval) {
-        result.iface.tess_domain = t.infer_tess_domain();
-        if (!result.iface.tess_domain) t.note_unsupported("a tessellation evaluation stage whose domain the code does not show (no 1 - x - y of the two coordinates it reads)");
-    }
+    if (!options.alu_test) t.prepare_outputs();
 
     if (structured) {
         Resolved resolved;
@@ -1796,19 +1797,17 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
         m.entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
         m.execution_mode(main_fn, spv::ExecutionMode::LocalSize, {32, 1, 1});
     } else if (stage.kind == ShaderKind::Compute) {
-        // The workgroup size is not in the program (shader_translate.h): three specialization constants, ids 0, 1 and 2 (x, y, z), 8 x 8 x 1 until M4 says otherwise.
-        const u32 size = m.spec_constant_composite(m.type_vector(m.u32_type(), 3), {m.spec_constant_u32(8, 0), m.spec_constant_u32(8, 1), m.spec_constant_u32(1, 2)});
-        m.decorate(size, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::WorkgroupSize)});
+        m.execution_mode(main_fn, spv::ExecutionMode::LocalSize, {stage.group[0], stage.group[1], stage.group[2]});
         m.entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
     } else if (stage.kind == ShaderKind::TessEval) {
-        // The domain comes from the code (infer_tess_domain); the spacing and the winding of the generated primitives are GLSL's defaults (equal spacing, counter-clockwise): the
-        // files do not carry them (shader_translate_tess.cpp).
+        // shader_blob_to_stage checked the domain and decoded the driver parameters.
         m.capability(spv::Capability::Tessellation);
         m.entry_point(spv::ExecutionModel::TessellationEvaluation, main_fn, "main", iface);
-        const u32 domain = result.iface.tess_domain;
-        m.execution_mode(main_fn, domain == 2 ? spv::ExecutionMode::Quads : domain == 3 ? spv::ExecutionMode::Isolines : spv::ExecutionMode::Triangles);
-        m.execution_mode(main_fn, spv::ExecutionMode::SpacingEqual);
-        m.execution_mode(main_fn, spv::ExecutionMode::VertexOrderCcw);
+        m.execution_mode(main_fn, spv::ExecutionMode::Triangles);
+        m.execution_mode(main_fn, stage.tess_spacing == TessSpacing::FractionalOdd ? spv::ExecutionMode::SpacingFractionalOdd :
+                                  stage.tess_spacing == TessSpacing::FractionalEven ? spv::ExecutionMode::SpacingFractionalEven : spv::ExecutionMode::SpacingEqual);
+        m.execution_mode(main_fn, stage.tess_clockwise ? spv::ExecutionMode::VertexOrderCw : spv::ExecutionMode::VertexOrderCcw);
+        if (stage.tess_point_mode) m.execution_mode(main_fn, spv::ExecutionMode::PointMode);
     } else {
         m.entry_point(pixel ? spv::ExecutionModel::Fragment : spv::ExecutionModel::Vertex, main_fn, "main", iface);
         if (pixel) {

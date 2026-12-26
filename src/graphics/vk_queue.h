@@ -7,8 +7,7 @@
 // report stays in it and is written when the whole command buffer is done), so each of them has a timeline
 // value of its own; the completion thread waits for the queue's timeline to reach those values, in order, and then runs what was registered for
 // them: it signals the NvnSync (and its kernel event, which wakes the guest threads waiting in nvnSyncWait), writes a report's value and
-// timestamp into the guest's memory (the GPU does not write it: the completion thread does, with the guest clock nvn_gpu_time_ns, so a report's
-// timestamp is consistent with the time the game reads), hands a screenshot to the PNG writer, and destroys what a finalized object left behind.
+// the GPU timestamp taken at the report command into guest memory, hands a screenshot to the PNG writer and destroys what a finalized object left behind.
 //
 // Images are always in VK_IMAGE_LAYOUT_GENERAL, so only memory and execution barriers are needed between commands. Every command that reads or
 // writes memory is surrounded by a full memory barrier (conservative: M4 narrows it where a draw's hazards are known).
@@ -44,6 +43,7 @@ void vk_defer_destroy(GpuUse& use, std::function<void()> destroy, const char* wh
 
 struct RecordState;  // vk_queue.cpp: the render targets, scissors and viewports the commands in a submit set
 struct VkOcclusion;  // vk_queue.cpp: the queries behind the samples-passed counter
+struct VkReportClock;
 
 struct VkQueueData {
     u32 index = 0;
@@ -66,6 +66,7 @@ struct VkQueueData {
     u32 open_slot = 0;                         // the ring slot of the open command buffer
     RecordState* record = nullptr;
     VkOcclusion* occlusion = nullptr;
+    VkReportClock* reports = nullptr;
     void* draw_data = nullptr;                 // the descriptor pools and constant-bank rings of the ring's command buffers (vk_draw.cpp)
     u32 running = 0;                           // completion actions being run (under action_lock)
     // completion
@@ -77,6 +78,9 @@ struct VkQueueData {
     std::atomic<bool> stop{false};
     std::thread completion;
 };
+
+void vk_barrier_all(VkCommandBuffer cb);
+void vk_barrier_readback(VkCommandBuffer cb);
 
 // In-place image passes for masked clears and the sides of fixed-aspect pictures.
 void vk_image_passes_init();
@@ -105,6 +109,7 @@ void vk_queue_finish(VkQueueData& queue, u64 timeout_ns = ~u64{0});
 void vk_finish_for_resize();  // drain commands and account for samples at the previous scale
 VkQueueData* vk_queue_registry(u32 index);
 u32 vk_queue_count();
+u32 vk_unbind_pool(const NvnPool& pool);  // caller holds the submit lock
 
 // ---- called by the NVN front end --------------------------------------------------------------------------------------------------------
 

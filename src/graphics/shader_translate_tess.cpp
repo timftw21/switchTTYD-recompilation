@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <bit>
 #include <format>
-#include <set>
 
 #include "graphics/shader_translate.h"
 #include "graphics/shader_translate_internal.h"
@@ -91,27 +90,6 @@ bool Tx::op_isberd(const MxInst& i) {
     st_reg(i.rd(), number);
     next_write_is_handle = false;
     return true;
-}
-
-// The domain. The files carry no tessellation state: the domain, the spacing and the winding of a draw come from the method words the driver sets when a program is bound, and
-// the two stages the game has say nothing of them in their program headers. What the code does show: a triangle's third coordinate is not an input of the hardware, the stage
-// computes it as 1 - x - y of the two it reads (the sum of the two registers an ALD of 0x2f0 and 0x2f4 loaded, then a FADD of 1.0 to it). A stage that does that is a triangle
-// domain; any other stage is declined (0), not guessed at. The spacing (equal) and the winding (counter-clockwise) are GLSL's defaults.
-u32 Tx::infer_tess_domain() {
-    std::set<u32> x_regs, y_regs, sums;
-    for (const MxInst& i : stage.code.insts) {
-        if (!i.known() || i.op != MxOp::ALD || mx_bits(i.word, 31, 1) != 0 || mx_bits(i.word, 32, 1) == 0) continue;
-        const u32 words = static_cast<u32>(mx_bits(i.word, 47, 2)) + 1, address = static_cast<u32>(mx_bits(i.word, 20, 10));
-        for (u32 w = 0; w < words; ++w) {
-            if (address + 4 * w == 0x2f0) x_regs.insert(i.rd() + w);
-            if (address + 4 * w == 0x2f4) y_regs.insert(i.rd() + w);
-        }
-    }
-    for (const MxInst& i : stage.code.insts)
-        if (i.known() && i.op == MxOp::FADD && i.form == MxForm::Reg && ((x_regs.count(i.ra()) && y_regs.count(i.rb())) || (y_regs.count(i.ra()) && x_regs.count(i.rb())))) sums.insert(i.rd());
-    for (const MxInst& i : stage.code.insts)
-        if (i.known() && i.op == MxOp::FADD && i.form == MxForm::Imm && sums.count(i.ra()) && (i.imm20_float_bits() & 0x7FFFFFFFu) == 0x3F800000u) return 1;
-    return 0;
 }
 
 // ---- the pass-through tessellation control stage ------------------------------------------------------------------------------------------------------------

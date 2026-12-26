@@ -72,7 +72,7 @@ void nvn_sync_wait_report(JsonWriter& json);
 // Signals a sync (nvn_queue.cpp): its work is complete. The Vulkan back end calls it from a completion thread when the fence's timeline value is reached.
 void nvn_sync_signal(NvnSyncState& state, u64 epoch = 0);
 // Writes the GPU description the driver's translated sizing code reads into the game's device storage (nvn_texture.cpp).
-void nvn_fill_gpu_record(u64 device_storage);
+void nvn_fill_gpu_record(u64 device_storage, u32 flags);
 void nvn_gpu_record_report(JsonWriter& json);  // each field of it with its value and whether the binary establishes it or it is assumed
 void nvn_device_report(JsonWriter& json);       // the device section of the report: the queries the game made and where each answer came from
 u64 nvn_function_calls(u32 index);

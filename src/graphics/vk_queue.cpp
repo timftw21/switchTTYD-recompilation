@@ -10,7 +10,9 @@
 #include <optional>
 #include <span>
 
+#include "common/time_scale.h"
 #include "diagnostics/perf.h"
+#include "graphics/capture.h"
 #include "graphics/frame_rate.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_internal.h"
@@ -42,6 +44,7 @@ VkQueueData* g_queues[kMaxVkQueues] = {};
 u32 g_queue_count = 0;
 
 constexpr u32 kOcclusionSlots = 16384;
+constexpr u32 kReportSlots = 4096;
 
 }  // namespace
 
@@ -61,6 +64,16 @@ struct VkOcclusion {
     // Count scaled samples separately so converting back to guest pixels rounds the total only once.
     bool slot_scaled[16384] = {};
     u64 scaled_sum = 0;
+};
+
+// The report's second word is the time at the GPU command, even if the completion thread reads it much later.
+// The recording side refreshes the correspondence between the two clocks. Each query keeps its own origin.
+struct VkReportClock {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    u64 issued = 0;
+    std::atomic<u64> retired{0};
+    u64 device_ticks = 0, guest_ns = 0;
+    u64 last_ns = 0;  // ordered completion thread only
 };
 
 namespace {
@@ -254,8 +267,19 @@ void end_rendering(VkQueueData& q) {
     }
     vkCmdEndRendering(q.cb);
     barrier_all(q.cb);
+    if (r.feedback) {
+        for (u32 i = 0; i < r.colors.size(); ++i)
+            if (r.feedback & r.attachment_writes & (1u << i)) vk_feedback_copy(q.cb, *r.colors[i].texture, r.colors[i].view, true);
+        if (r.feedback & r.attachment_writes & (1u << 8)) vk_feedback_copy(q.cb, *r.depth.texture, r.depth.view, true);
+        barrier_all(q.cb);
+        r.feedback = 0;
+    }
     vk_draw_save_particles(q);
     r.rendering = false;
+    for (u32 i = 0; i < r.colors.size(); ++i)
+        if (r.attachment_writes & (1u << i)) vk_texture_written(q, *r.colors[i].texture);
+    if (r.attachment_writes & (1u << 8)) vk_texture_written(q, *r.depth.texture);
+    r.attachment_writes = 0;
     if (vk_dump_recording()) {  // run --dump-targets: what the scope drew
         for (const Target& t : r.colors)
             if (t.texture) vk_dump_image(q, *t.texture, t.view, "scope-color");
@@ -264,9 +288,12 @@ void end_rendering(VkQueueData& q) {
 }
 
 // Begins dynamic rendering into the render targets the last SetRenderTargets set (contents kept), preparing their images first.
-void begin_rendering(Context& c, VkQueueData& q) {
+void begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0) {
     RecordState& r = *q.record;
-    if (r.rendering) return;
+    if (r.rendering && !feedback && !r.feedback) return;
+    end_rendering(q);
+    r.feedback = feedback;
+    r.overlapping_targets = false;
     if (r.colors.empty() && !r.depth.texture) vk_stop("render targets", "a clear needs render targets and none are set");
     vk_queue_cb(q);
     if (r.colors.size() > 8) vk_stop("render targets", std::format("{} colour targets in one rendering scope (Vulkan's dynamic rendering here takes 8, as NVN does)", r.colors.size()));
@@ -280,6 +307,7 @@ void begin_rendering(Context& c, VkQueueData& q) {
     RenderScale scale;
     const NvnTexture* scaled_by = nullptr;
     auto fit = [&](const VkImageRec& img, const VkViewInfo& v, const NvnTexture& texture) {
+        r.overlapping_targets |= img.overlapping;
         width = std::min(width, std::max(img.width >> v.base_level, 1u));
         height = std::min(height, std::max(img.height >> v.base_level, 1u));
         layers = std::max(v.layer_count, 1u);
@@ -297,7 +325,12 @@ void begin_rendering(Context& c, VkQueueData& q) {
             const VkImageRec& img = vk_texture_image(*t.texture);
             VkViewInfo v = t.view;
             v.attachment = true;
-            a.imageView = vk_texture_view(*t.texture, v);
+            const bool separate = (feedback & (1u << color_count)) != 0;
+            if (separate) {
+                vk_feedback_copy(q.cb, *t.texture, v, false);
+                vk_framecap_separate_attachment(*t.texture, v);
+            }
+            a.imageView = vk_texture_view(*t.texture, v, separate);
             a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -310,7 +343,12 @@ void begin_rendering(Context& c, VkQueueData& q) {
         const VkImageRec& img = vk_texture_image(*r.depth.texture);
         VkViewInfo v = r.depth.view;
         v.attachment = true;
-        const VkImageView view = vk_texture_view(*r.depth.texture, v);
+        const bool separate = (feedback & (1u << 8)) != 0;
+        if (separate) {
+            vk_feedback_copy(q.cb, *r.depth.texture, v, false);
+            vk_framecap_separate_attachment(*r.depth.texture, v);
+        }
+        const VkImageView view = vk_texture_view(*r.depth.texture, v, separate);
         for (VkRenderingAttachmentInfo* a : {&depth, &stencil}) {
             a->imageView = view;
             a->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -331,10 +369,11 @@ void begin_rendering(Context& c, VkQueueData& q) {
     info.pColorAttachments = colors.data();
     info.pDepthAttachment = has_depth ? &depth : nullptr;
     info.pStencilAttachment = has_stencil ? &stencil : nullptr;
+    if (feedback) barrier_all(q.cb);
     const bool query = occlusion_slot(q);
     vkCmdBeginRendering(q.cb, &info);
     if (query) {
-        vkCmdBeginQuery(q.cb, q.occlusion->pool, r.query_slot, vk().occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        vkCmdBeginQuery(q.cb, q.occlusion->pool, r.query_slot, VK_QUERY_CONTROL_PRECISE_BIT);
         r.query_open = true;
     }
     r.rendering = true;
@@ -444,6 +483,13 @@ struct Sub {
     VkExtent3D extent{};
     u32 slices = 1;  // slices of a 3D image or layers of an array
     bool whole_level = false;
+    VkViewInfo view(VkViewInfo v) const {
+        v.base_level = layers.mipLevel;
+        v.level_count = 1;
+        v.base_layer = layers.baseArrayLayer;
+        v.layer_count = layers.layerCount;
+        return v;
+    }
 };
 
 // A region with no texels: the driver returns without a command (sdk 0x47c760, 0x44e430, 0x44d810 and 0x44df80 test the sizes first), so the callers do too, before any barrier. The height of a
@@ -672,6 +718,7 @@ void masked_clear(Context& c, VkQueueData& q, const Target& target, const u32* v
     });
     vk_check(vkFreeDescriptorSets(v.device, m.pool, 1, &set), "vkFreeDescriptorSets (masked clear)");
     vk_count(kVcClears);
+    vk_texture_written(q, *target.texture);
 }
 
 // run --texture-survey: a clear of an attachment (the scissor's rectangle inside the target's level, or all of it).
@@ -703,27 +750,36 @@ void clear_attachment(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     std::memcpy(a.clearValue.color.float32, at + 2, 16);  // the same 16 bytes read as floats, signed or unsigned integers by the form of the command
     (void)kind;
     const VkClearRect rect = clear_rect(r);
-    if (rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(q.cb, 1, &a, 1, &rect);
+    if (rect.rect.extent.width && rect.rect.extent.height) {
+        vkCmdClearAttachments(q.cb, 1, &a, 1, &rect);
+        r.attachment_writes |= 1u << index;
+    }
     vk_count(kVcClears);
 }
+
+// Bit 0 selects depth, bit 1 selects stencil. Only the low byte of each argument is defined.
+u32 clear_depth_stencil_mask(const u32* at) { return ((at[2] & 0xff) ? 1u : 0u) | ((at[4] & 0xff) ? 2u : 0u); }
 
 void clear_depth_stencil(Context& c, VkQueueData& q, const u32* at) {
     RecordState& r = *q.record;
     if (!r.depth.texture) vk_stop("ClearDepthStencil", "no depth target is set");
-    const bool depth = (at[2] & 0xFF) != 0;  // a bool: the caller defines only its low byte
+    const u32 mask = clear_depth_stencil_mask(at);
     const u32 stencil_mask = at[4] & 0xFF;  // the game passes 0xffffffff for "every bit"; the stencil buffer has 8
     if (stencil_mask != 0 && stencil_mask != 0xFF) vk_stop("ClearDepthStencil", std::format("a stencil mask of 0x{:x} (only none or all bits are implemented)", at[4]));
-    if (vk_survey_on()) survey_attachment_clear(r, r.depth, SurveyUse::ClearDepth, (depth ? 1u : 0u) | (stencil_mask ? 2u : 0u));
+    if (vk_survey_on()) survey_attachment_clear(r, r.depth, SurveyUse::ClearDepth, mask);
     begin_rendering(c, q);
     const VkImageRec& img = vk_texture_image(*r.depth.texture);
     VkClearAttachment a{};
-    a.aspectMask = (depth && img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil_mask && img.info.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    a.aspectMask = ((mask & 1) && img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((mask & 2) && img.info.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     if (!a.aspectMask) return;
     float depth_value;
     std::memcpy(&depth_value, &at[1], 4);
     a.clearValue.depthStencil = {depth_value, at[3] & 0xFF};
     const VkClearRect rect = clear_rect(r);
-    if (rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(q.cb, 1, &a, 1, &rect);
+    if (rect.rect.extent.width && rect.rect.extent.height) {
+        vkCmdClearAttachments(q.cb, 1, &a, 1, &rect);
+        r.attachment_writes |= 1u << 8;
+    }
     vk_count(kVcClears);
 }
 
@@ -741,7 +797,7 @@ void clear_texture(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     if (probe.info.depth || probe.info.stencil || probe.info.compressed) vk_stop("ClearTexture", "a depth, stencil or compressed texture (nvnCommandBufferClearTexture clears colour)");
     const Sub s = subresource_for(probe, view, region);
     vk_texture_prepare(c, q, *tex, VkTexUse::Dest, s.whole_level && probe.levels == 1);
-    if (vk_framecap_recording()) vk_framecap_writes(q, *tex, view);
+    if (vk_framecap_recording()) vk_framecap_writes(q, *tex, s.view(view));
     VkImageRec& img = vk_texture_image(*tex);
     VkClearColorValue value{};
     std::memcpy(value.float32, at + 14, 16);
@@ -782,6 +838,7 @@ void clear_texture(Context& c, VkQueueData& q, const u32* at, Cmd kind) {
     }
     barrier_all(cb);
     vk_count(kVcClears);
+    vk_texture_written(q, *tex);
     if (vk_dump_recording()) vk_dump_image(q, *tex, view, "clear-texture");
 }
 
@@ -800,6 +857,7 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     end_rendering(q);
     VkCommandBuffer cb = vk_queue_cb(q);
     const VkImageRec& probe = vk_texture_image(*tex);
+    if (probe.samples != VK_SAMPLE_COUNT_1_BIT) vk_stop("copy", "a buffer/texture copy requires a single-sample image");
     if (view.format && view.format != tex->format) {
         VkFormatInfo copy_format;
         std::string why;
@@ -810,6 +868,8 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     const Sub s = subresource_for(probe, view, region);
     const BufferLayout layout = buffer_layout(probe, s, row_stride, image_stride);
     const VkBufferRange range = vk_resolve(address, layout.required, to_texture ? "CopyBufferToTexture" : "CopyTextureToBuffer");
+    if (capture_full() && to_texture) capture_reference(address, layout.required);
+    vk_texture_sync_buffer(q, range, layout.required);
     // Vulkan: a buffer offset is a multiple of the texel block's size (and of 4 for depth and stencil formats; the 4 for every format is only for transfer-only queues).
     if (range.offset % probe.info.bytes != 0 || ((probe.info.depth || probe.info.stencil) && range.offset % 4 != 0))
         vk_stop("copy", std::format("a buffer address (pool offset 0x{:x}) that is not a multiple of the {}-byte texel block of NVN format {}", range.offset, probe.info.bytes, tex->format));
@@ -818,7 +878,7 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
                       std::format("level {} layers {}+{} region {},{},{} {}x{}x{} buffer pool {} cpu_visible {}", s.layers.mipLevel, s.layers.baseArrayLayer, s.layers.layerCount, s.offset.x, s.offset.y, s.offset.z, s.extent.width,
                                   s.extent.height, s.extent.depth, range.pool->pool ? range.pool->pool->id : 0, range.pool->host_visible));
     vk_texture_prepare(c, q, *tex, to_texture ? VkTexUse::Dest : VkTexUse::Source, to_texture && s.whole_level && probe.levels == 1);
-    if (to_texture && vk_framecap_recording()) vk_framecap_writes(q, *tex, view);
+    if (to_texture && vk_framecap_recording()) vk_framecap_writes(q, *tex, s.view(view));
     VkImageRec& img = vk_texture_image(*tex);
     note_range(q, range);
     barrier_all(cb);
@@ -829,52 +889,9 @@ void copy_buffer_texture(Context& c, VkQueueData& q, const u32* at, bool to_text
     copy.imageSubresource = s.layers;
     copy.imageOffset = s.offset;
     copy.imageExtent = s.extent;
-    if (img.scale.scaled()) {
-        // Internal resolution: the memory is the game's, at its size. The buffer's data goes through a 1x scratch image (the game's regions), which is blitted up into the scaled image, or the
-        // scaled image's region is blitted down into it first and the data read from there.
-        const VkImage scratch = vk_scaled_scratch(cb, &q, img);  // (stops by name for a depth or stencil image)
-        if (to_texture) {
-            VkCopyBufferToImageInfo2 info{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
-            info.srcBuffer = range.buffer;
-            info.dstImage = scratch;
-            info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-            info.regionCount = 1;
-            info.pRegions = &copy;
-            vkCmdCopyBufferToImage2(cb, &info);
-            barrier_all(cb);
-            vk_scaled_transfer_blit(cb, img, scratch, s.layers, s.offset, s.extent, true);
-            vk_scale_stats().transfers_up.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            vk_scaled_transfer_blit(cb, img, scratch, s.layers, s.offset, s.extent, false);
-            barrier_all(cb);
-            VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-            info.srcImage = scratch;
-            info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-            info.dstBuffer = range.buffer;
-            info.regionCount = 1;
-            info.pRegions = &copy;
-            vkCmdCopyImageToBuffer2(cb, &info);
-            vk_scale_stats().transfers_down.fetch_add(1, std::memory_order_relaxed);
-        }
-    } else if (img.info.depth && img.info.stencil) vk_copy_depth_stencil(q, img, range.pool->address + range.offset, copy, to_texture);
-    else if (to_texture) {
-        VkCopyBufferToImageInfo2 info{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
-        info.srcBuffer = range.buffer;
-        info.dstImage = img.image;
-        info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        info.regionCount = 1;
-        info.pRegions = &copy;
-        vkCmdCopyBufferToImage2(cb, &info);
-    } else {
-        VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-        info.srcImage = img.image;
-        info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        info.dstBuffer = range.buffer;
-        info.regionCount = 1;
-        info.pRegions = &copy;
-        vkCmdCopyImageToBuffer2(cb, &info);
-    }
-    if (!to_texture) vk_pool_gpu_write(range, layout.required);
+    vk_texture_buffer_copy(q, img, range.buffer, range.pool->address, {&copy, 1}, to_texture);
+    if (!to_texture) vk_pool_gpu_write(q, range, layout.required);
+    else vk_texture_written(q, *tex);
     vk_count(to_texture ? kVcCopiesBufferTexture : kVcCopiesTextureBuffer);
     barrier_all(cb);
     if (to_texture && vk_dump_recording()) vk_dump_image(q, *tex, view, "copy-buffer-to-texture");
@@ -931,6 +948,8 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         }
     }
     if (sp.image == dp.image) vk_stop("CopyTextureToTexture", "a copy between two textures that share one image (aliased memory): not implemented");
+    if (sp.samples != dp.samples) vk_stop("CopyTextureToTexture", "different sample counts require a resolve");
+    if (blit && sp.samples != VK_SAMPLE_COUNT_1_BIT) vk_stop("CopyTextureToTexture", "a blit requires single-sample images");
     if (!blit) {
         const bool same_class = sp.info.bytes == dp.info.bytes && sp.info.block_width == dp.info.block_width && sp.info.block_height == dp.info.block_height && sp.info.depth == dp.info.depth && sp.info.stencil == dp.info.stencil;
         if (!same_class) vk_stop("CopyTextureToTexture", std::format("a copy from NVN format {} to {}: the formats are not the same size class", src->format, dst->format));
@@ -967,7 +986,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
     }
     vk_texture_prepare(c, q, *src, VkTexUse::Source, false);
     vk_texture_prepare(c, q, *dst, VkTexUse::Dest, ds.whole_level && dp.levels == 1);
-    if (vk_framecap_recording()) vk_framecap_writes(q, *dst, dst_view);
+    if (vk_framecap_recording()) vk_framecap_writes(q, *dst, ds.view(dst_view));
     const VkImageRec& si = vk_texture_image(*src);
     const VkImageRec& di = vk_texture_image(*dst);
     barrier_all(cb);
@@ -1014,6 +1033,7 @@ void copy_texture_texture(Context& c, VkQueueData& q, const u32* at) {
         vkCmdBlitImage2(cb, &info);
     }
     barrier_all(cb);
+    vk_texture_written(q, *dst);
     vk_count(kVcCopiesTextureTexture);
     if (vk_dump_recording()) vk_dump_image(q, *dst, dst_view, "copy-texture-to-texture");
 }
@@ -1057,6 +1077,35 @@ void reset_counter(VkQueueData& q, u32 type) {
     vk_count(kVcOcclusionResets);
 }
 
+auto record_report_time(VkQueueData& q) {
+    VkReportClock& clock = *q.reports;
+    VkContext& v = vk();
+    if (!v.timestamp_bits || !v.calibrated_timestamps) vk_stop("report", "GPU reports require queue timestamps and VK_KHR_calibrated_timestamps or VK_EXT_calibrated_timestamps");
+    if (clock.issued - clock.retired.load(std::memory_order_acquire) >= kReportSlots) vk_stop("report", "too many GPU reports awaiting retirement");
+    const VkCommandBuffer cb = vk_queue_cb(q);
+    const u64 now = nvn_gpu_time_ns();
+    if (!clock.issued || now - clock.guest_ns >= u64{time_scale_milli()} * 1'000'000) {
+        VkCalibratedTimestampInfoKHR domain{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR};
+        domain.timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+        u64 deviation;
+        vk_check(v.calibrated_timestamps(v.device, 1, &domain, &clock.device_ticks, &deviation), "vkGetCalibratedTimestamps (reports)");
+        clock.guest_ns = now + (nvn_gpu_time_ns() - now) / 2;
+    }
+    const u32 slot = static_cast<u32>(clock.issued++ % kReportSlots);
+    vkCmdResetQueryPool(cb, clock.pool, slot, 1);
+    vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, clock.pool, slot);
+    return [&clock, slot, ticks = clock.device_ticks, ns = clock.guest_ns] {
+        u64 time;
+        vk_check(vkGetQueryPoolResults(vk().device, clock.pool, slot, 1, sizeof time, &time, sizeof time, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults (report)");
+        clock.retired.fetch_add(1, std::memory_order_release);
+        const u64 mask = ~u64{0} >> (64 - vk().timestamp_bits);
+        const double elapsed = static_cast<double>((time - ticks) & mask) * vk().timestamp_period;
+        // The GPU stamp follows the calibration. Rounding at a calibration boundary must not reverse queue order.
+        clock.last_ns = std::max(clock.last_ns, ns + static_cast<u64>(elapsed * time_scale_milli() / 1000.0));
+        return clock.last_ns;
+    };
+}
+
 void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
     const bool samples = !value_form && first == 1 && !nvn_options().zero_counters;
     if (!(first == 16 || value_form || samples || nvn_options().zero_counters)) vk_stop("report", "a counter that counts rendering has no value here");
@@ -1064,6 +1113,7 @@ void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
     if (!host) vk_stop("report", "a report address that is not in any memory pool");
     end_rendering(q);
     if (samples) q.occlusion->on = true;  // a report before any reset counts from here: the scopes before it are not known
+    const auto timestamp = record_report_time(q);
     // A samples-passed report stays in the open command buffer: the scopes before it are retired as a group of their own, and the report is written behind them when the
     // command buffer is done (NVN makes a report visible only after a flush; a submit always ends with one here). Ending the command buffer at each report cost a submit per
     // report, and a burst of reports went round the ring of command buffers and waited for the frame's work. Other reports (a value or a timestamp) still end it, so their
@@ -1077,8 +1127,8 @@ void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
         vk_count(kVcSplits);
     }
     VkOcclusion* counter = q.occlusion;
-    auto write = [host, value_form, first, samples, counter] {
-        u64 report[2] = {value_form ? u64{first} : 0, nvn_gpu_time_ns()};
+    auto write = [host, value_form, first, samples, counter, timestamp] {
+        u64 report[2] = {value_form ? u64{first} : 0, timestamp()};
         if (samples) {
             const u64 total = occlusion_total(*counter);
             report[0] = total;
@@ -1091,8 +1141,7 @@ void report_later(VkQueueData& q, bool value_form, u32 first, u64 address) {
         std::memcpy(host, report, sizeof report);
         vk_count(kVcReports);
     };
-    if (samples) vk_queue_after_ordered(q, value, std::move(write));  // behind the retirement of the command buffer's scopes, on the thread that owns the sum
-    else vk_queue_after(q, value, std::move(write));
+    vk_queue_after_ordered(q, value, std::move(write));  // in timestamp order and after the retirement of the preceding scopes
 }
 
 }  // namespace
@@ -1176,11 +1225,25 @@ void vk_extend_sides(VkQueueData& q) {
     vkCmdBindDescriptorSets(q.cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.layout, 0, 1, &slot.set, 0, nullptr);
     vkCmdDispatch(q.cb, (side + 7) / 8, (height + 7) / 8, 2);
     barrier_all(q.cb);
+    vk_texture_written(q, *target.texture);
 }
 
 void vk_end_rendering(VkQueueData& q) { end_rendering(q); }
-void vk_begin_rendering(Context& c, VkQueueData& q) { begin_rendering(c, q); }
+void vk_begin_rendering(Context& c, VkQueueData& q, u32 feedback) { begin_rendering(c, q, feedback); }
 void vk_barrier_all(VkCommandBuffer cb) { barrier_all(cb); }
+
+void vk_barrier_readback(VkCommandBuffer cb) {
+    VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    // Readback also reads the source. Order subsequent GPU writes after that transfer.
+    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &host;
+    vkCmdPipelineBarrier2(cb, &dep);
+}
 
 void gpu_use_note(GpuUse& use, const VkQueueData& queue, u64 value) {
     if (vk_lifetime_on()) vk_lifetime_use_noted(use, queue.index, value);  // run --lifetime-check: a use of an object whose destruction is scheduled stops the run by name
@@ -1224,6 +1287,33 @@ u32 vk_queue_count() {
     return g_queue_count;
 }
 
+// NVN bindings persist across draws. Closing a mapping invalidates even a slot no shader currently reads.
+// This changes future bindings only. Submitted descriptors keep referring to the original buffer.
+u32 vk_unbind_pool(const NvnPool& pool) {
+    u32 cleared = 0;
+    auto invalidate = [&](BufferRange& range) {
+        if (!range.bound || range.address - pool.gpu_base >= pool.size) return false;
+        range = {.expired = true};
+        ++cleared;
+        return true;
+    };
+    std::lock_guard lock(g_registry_lock);
+    for (u32 i = 0; i < g_queue_count; ++i) {
+        if (!g_queues[i]) continue;
+        DrawState& draw = g_queues[i]->record->draw;
+        for (auto& range : draw.vertex_buffer) invalidate(range);
+        for (auto& stage : draw.stage) {
+            for (auto& range : stage.storage) invalidate(range);
+            for (u32 slot = 0; slot < std::size(stage.uniform); ++slot) {
+                if (!invalidate(stage.uniform[slot])) continue;
+                if (slot == 7) stage.shape = {};
+                if (slot == 9 || slot == 10) stage.batch[slot - 9] = {};
+            }
+        }
+    }
+    return cleared;
+}
+
 void vk_queue_create(NvnQueue& nq) {
     VkContext& v = vk();
     std::lock_guard lock(g_registry_lock);
@@ -1259,6 +1349,10 @@ void vk_queue_create(NvnQueue& nq) {
     queries.queryType = VK_QUERY_TYPE_OCCLUSION;
     queries.queryCount = kOcclusionSlots;
     vk_check(vkCreateQueryPool(v.device, &queries, nullptr, &q->occlusion->pool), "vkCreateQueryPool (occlusion)");
+    q->reports = new VkReportClock();
+    queries.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    queries.queryCount = kReportSlots;
+    vk_check(vkCreateQueryPool(v.device, &queries, nullptr, &q->reports->pool), "vkCreateQueryPool (reports)");
     g_queues[index] = q;
     g_queue_count = std::max(g_queue_count, index + 1);
     nq.vk = q;
@@ -1268,6 +1362,8 @@ void vk_queue_create(NvnQueue& nq) {
 void vk_queue_destroy(NvnQueue& nq) {
     VkQueueData* q = nq.vk;
     if (!q) return;
+    vk_queue_flush(*q);
+    vk_texture_release_queue(*q);
     vk_queue_flush(*q);
     vk_queue_finish(*q, 5'000'000'000ull);
     q->stop.store(true);
@@ -1279,6 +1375,9 @@ void vk_queue_destroy(NvnQueue& nq) {
     vkDestroyCommandPool(v.device, q->pool, nullptr);
     vkDestroyQueryPool(v.device, q->occlusion->pool, nullptr);
     delete q->occlusion;
+    vkDestroyQueryPool(v.device, q->reports->pool, nullptr);
+    delete q->reports;
+    q->reports = nullptr;
     delete q->record;
     q->nvn = nullptr;
     q->record = nullptr;
@@ -1497,7 +1596,8 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             case Cmd::ClearBuffer: label = "fill buffer"; break;
             default: label = "update uniform buffer"; break;
         }
-        vk_framecap_command_begin(q, fc, label, kind == Cmd::ClearColor || kind == Cmd::ClearColori || kind == Cmd::ClearColorui ? at[1] : 0);
+        const u32 mask = fc == FcCommand::ClearColor ? at[6] & 15 : fc == FcCommand::ClearDepthStencil ? clear_depth_stencil_mask(at) : 0;
+        vk_framecap_command_begin(q, fc, label, fc == FcCommand::ClearColor ? at[1] : 0, mask);
     }
     const u32 timing = work && !captured ? vk_gpu_timing_begin(q) : ~0u;
     switch (kind) {
@@ -1539,11 +1639,12 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             if (size % 4 != 0) vk_stop("ClearBuffer", "a size that is not a multiple of 4");
             end_rendering(q);
             const VkBufferRange range = vk_resolve(address, size, "ClearBuffer");
+            vk_texture_sync_buffer(q, range, size);
             VkCommandBuffer cb = vk_queue_cb(q);
             note_range(q, range);
             barrier_all(cb);
             vkCmdFillBuffer(cb, range.buffer, range.offset, size, at[5]);
-            vk_pool_gpu_write(range, size);
+            vk_pool_gpu_write(q, range, size);
             barrier_all(cb);
             vk_count(kVcFills);
             break;
@@ -1553,6 +1654,9 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             if (size == 0) break;
             end_rendering(q);
             const VkBufferRange from = vk_resolve(src, size, "CopyBufferToBuffer"), to = vk_resolve(dst, size, "CopyBufferToBuffer");
+            if (capture_full()) capture_reference(src, size);
+            vk_texture_sync_buffer(q, from, size);
+            vk_texture_sync_buffer(q, to, size);
             VkCommandBuffer cb = vk_queue_cb(q);
             note_range(q, from);
             note_range(q, to);
@@ -1567,7 +1671,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             info.pRegions = &region;
             barrier_all(cb);
             vkCmdCopyBuffer2(cb, &info);
-            vk_pool_gpu_write(to, size);
+            vk_pool_gpu_write(q, to, size);
             barrier_all(cb);
             vk_count(kVcCopiesBufferBuffer);
             break;
@@ -1581,6 +1685,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
             if (size % 4 != 0 || offset % 4 != 0) vk_stop("UpdateUniformBuffer", "an offset or size that is not a multiple of 4");
             end_rendering(q);
             const VkBufferRange range = vk_resolve(address + offset, size, "UpdateUniformBuffer");
+            vk_texture_sync_buffer(q, range, size);
             VkCommandBuffer cb = vk_queue_cb(q);
             note_range(q, range);
             barrier_all(cb);
@@ -1588,7 +1693,7 @@ void vk_command(Context& c, NvnQueue& nq, u32 opcode, std::string_view name, con
                 const u64 n = std::min<u64>(65536, size - done);
                 vkCmdUpdateBuffer(cb, range.buffer, range.offset + done, n, reinterpret_cast<const u8*>(at + 9) + done);
             }
-            vk_pool_gpu_write(range, size);
+            vk_pool_gpu_write(q, range, size);
             barrier_all(cb);
             vk_count(kVcUniformUpdates);
             break;
@@ -1812,6 +1917,7 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     end_rendering(q);
     vk_texture_prepare(c, q, *texture, VkTexUse::Source, false);
     VkImageRec& img = vk_texture_image(*texture);
+    if (img.samples != VK_SAMPLE_COUNT_1_BIT) vk_stop("screenshot", "multisample readback requires a resolve");
     // the crop is the game's (NVN texels); the window image is `img.scale` times larger (internal resolution)
     const u32 x = std::min(img.scale.pixels(crop[0]), img.width), y = std::min(img.scale.pixels(crop[1]), img.height);
     const u32 w = std::min(img.scale.span(crop[0], crop[2]), img.width - x), h = std::min(img.scale.span(crop[1], crop[3]), img.height - y);
@@ -1831,15 +1937,7 @@ void vk_present(Context& c, NvnQueue& nq, NvnWindow& window, u32 index, u64 fram
     copy_info.pRegions = &copy;
     barrier_all(cb);
     vkCmdCopyImageToBuffer2(cb, &copy_info);
-    VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};  // the copy's writes to the host
-    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep.memoryBarrierCount = 1;
-    dep.pMemoryBarriers = &host;
-    vkCmdPipelineBarrier2(cb, &dep);
+    vk_barrier_readback(cb);
     const u64 value = vk_queue_flush(q);
     vk_count(kVcSplits);
     vk_count(kVcScreenshots);
@@ -2030,7 +2128,7 @@ void vk_frame_report(JsonWriter& json) {
         if (const u64 delta = now - g_last_counters[id]) {
             const VkCounterId c = static_cast<VkCounterId>(id);
             if (c == kVcPoolsImported || c == kVcPoolBytesImported || c == kVcPoolsDevice || c == kVcPoolBytesDevice || c == kVcPoolInitialBytes || c == kVcPoolsShaderCodeDeferred || c == kVcImagesCreated ||
-                c == kVcImagesShared || c == kVcAstcImages || c == kVcFences || c == kVcWriteWatchChecks || c == kVcWriteWatchDirtyPages || c == kVcReports || c == kVcUploadsSkippedClean || c == kVcAliasUnserved ||
+                c == kVcImagesShared || c == kVcAstcImages || c == kVcFences || c == kVcWriteWatchChecks || c == kVcWriteWatchDirtyPages || c == kVcReports || c == kVcUploadsSkippedClean || c == kVcOverlappingImages ||
                 c == kVcStateCommands || delta > 0)
                 json.field(vk_counter_name(c), delta);
         }
@@ -2052,7 +2150,7 @@ void vk_queue_report(JsonWriter& json) {
     for (u32 id = 0; id < kVcCount; ++id) json.field(vk_counter_name(static_cast<VkCounterId>(id)), vk_counter(static_cast<VkCounterId>(id)));
     json.end_object();
     json.key("samples_passed_counter").begin_object().field("served_by", nvn_options().zero_counters ? "run --counters zero (reports say 0)" : "occlusion queries, one per rendering scope after the first reset");
-    json.field("precise_queries", vk().occlusion_precise).field("ring_slots", kOcclusionSlots).end_object();
+    json.field("precise_queries", true).field("ring_slots", kOcclusionSlots).end_object();
     json.key("gpu_split").begin_object().field("what", "with the frame-rate enhancement a submit's open command buffer goes to the GPU at a rendering scope's end once it holds this many draws and dispatches, so the GPU runs the first part of a pass while the rest is recorded");
     json.field("first_draws", g_gpu_split_first).field("next_draws", g_gpu_split_next).field("splits", vk_counter(kVcSplitsForGpu)).field("command_ring_slots", kCommandRing);
     json.field("ring_waits_that_blocked", vk_counter(kVcCommandRingWaits)).field("ring_wait_ms", static_cast<double>(vk_counter(kVcCommandRingWaitUs)) / 1e3).end_object();

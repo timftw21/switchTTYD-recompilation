@@ -174,7 +174,8 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
     }
 
     // ---- the device -------------------------------------------------------------------------------------------------------------------
-    check("device: nvnDeviceInitialize succeeds", call(c, "DeviceInitialize", {device, device_builder}) == 1);
+    check("device: nvnDeviceInitialize preserves the builder flags used by queue sizing",
+          call(c, "DeviceInitialize", {device, device_builder}) == 1 && *reinterpret_cast<const u32*>(device + 6908) == 5);
     const u64 out = storage(64);
     auto info = [&](u32 which) {
         call(c, "DeviceGetInteger", {device, which, out});

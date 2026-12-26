@@ -27,6 +27,7 @@ void decode(VkFormat format, const Desc& desc, const u8* data, u64 pixels, std::
 void decode_one(VkFormat format, const Desc& desc, const u8* texel, float out[4]);
 // BC1, BC3, BC4 and BC5 (the ones decoded on the CPU; the others are read through a blit, vk_framecap.cpp).
 bool bc_format(VkFormat format);
+bool bc_signed(VkFormat format);
 void decode_bc(VkFormat format, u32 block_bytes, const u8* data, u32 width, u32 height, std::vector<float>& out, u32& channels);
 u8 preview_byte(float value, Kind kind, bool float_format);
 // Whether the preview of a format shows v / (1 + v) (preview_byte's `float_format`): the float formats except the float depth ones, whose stored depth is shown.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <map>
 // Vulkan memory for NVN memory pools (DESIGN.txt section 4, step 4 M2): zero-copy where the CPU may see the pool, device-local where it may not.
@@ -31,10 +32,10 @@ enum VkCounterId : u32 {
     kVcPoolsImported, kVcPoolBytesImported, kVcPoolsDevice, kVcPoolBytesDevice, kVcPoolsShaderCodeDeferred, kVcPoolInitialBytes,
     kVcSubmits, kVcSplits, kVcClears, kVcFills, kVcCopiesBufferBuffer, kVcCopiesBufferTexture, kVcCopiesTextureBuffer, kVcCopiesTextureTexture,
     kVcUniformUpdates, kVcBarriers, kVcRenderPasses, kVcDrawsNotRendered, kVcDispatchesNotRendered, kVcStateCommands,
-    kVcImagesCreated, kVcImagesShared, kVcAliasUnserved, kVcAstcImages, kVcAstcBlocks, kVcUploads, kVcUploadBytes, kVcUploadsSkippedClean,
+    kVcImagesCreated, kVcImagesShared, kVcOverlappingImages, kVcAstcImages, kVcAstcBlocks, kVcUploads, kVcUploadBytes, kVcUploadsSkippedClean,
     kVcWriteWatchChecks, kVcWriteWatchDirtyPages, kVcScreenshots, kVcReports, kVcFences, kVcGpuWaits, kVcDraws, kVcDispatches,
     kVcOcclusionScopes, kVcOcclusionResets, kVcOcclusionReports, kVcOcclusionReportsNonzero, kVcOcclusionSamples,
-    kVcReadbacks, kVcSplitsForDescriptors, kVcSplitsForGpu, kVcCommandRingWaits, kVcCommandRingWaitUs,
+    kVcImageStores, kVcSplitsForDescriptors, kVcSplitsForGpu, kVcCommandRingWaits, kVcCommandRingWaitUs,
     kVcCount
 };
 void vk_count(VkCounterId id, u64 n = 1);
@@ -52,6 +53,12 @@ struct VkPoolData {
     bool contents_pending = false;          // a shader-code pool's device-local buffer that has not been given the guest's bytes (nothing has used the pool as data)
     u64 upload_value = 0;                   // completion of the last queued write of the initial contents
     GpuUse use;
+    // Conservative envelope of render targets and GPU-written images, maintained under the submit lock.
+    u64 image_begin = ~u64{0}, image_end = 0;
+    void note_image(u64 offset, u64 bytes) {
+        image_begin = std::min(image_begin, offset);
+        image_end = std::max(image_end, offset + bytes);
+    }
     // Most recent observed CPU or recorded GPU buffer write to each 4 KiB page.
     std::vector<u64> page_version;
     u64 latest_version = 0;  // the highest of page_version (under g_pool_lock): vk_pool_written_since answers a version at or past it without looking at the pages
@@ -81,7 +88,7 @@ bool vk_resolve_if_mapped(u64 gpu_address, u64 size, const char* what, VkBufferR
 
 // Updates page versions from Windows write-watch or the observed Linux range and returns the current version.
 u64 vk_pool_sync_writes(VkPoolData& data, u64 offset = 0, u64 size = ~u64{0});
-void vk_pool_gpu_write(const VkBufferRange& range, u64 size);
+void vk_pool_gpu_write(VkQueueData& queue, const VkBufferRange& range, u64 size);
 // The epoch of what vk_texture_needs_prepare's verdicts depend on (starts at 1): every GPU write into pool memory that vk_pool_gpu_write records (a page version of a device-local pool
 // changes only with one) and every change vk_texture_prepare makes to an image's state (vk_texture.cpp) counts one. A verdict taken at one epoch holds while the epoch is the same.
 extern std::atomic<u64> g_vk_texture_state_epoch;

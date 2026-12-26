@@ -50,6 +50,7 @@ enum class Phase : u8 { Idle, Armed, Recording, Writing };
 struct ImageKey {
     u64 texture = 0;
     u32 level = 0, layer = 0;
+    bool stencil = false;
     auto operator<=>(const ImageKey&) const = default;
 };
 
@@ -78,6 +79,7 @@ struct Write {
     Region region;
     NvnTexture* texture = nullptr;  // alive while its command is recorded
     s32 slot = -1;                  // its 16 words in the stats buffer (the GPU diff's result)
+    bool separate_attachment = false;
 };
 
 // An image the frame writes, on the GPU: its contents as the last command left them (`shadow`, the whole level) and the command that last changed each texel (`owner`, a word per
@@ -100,6 +102,15 @@ const u32 kDiffSpirv[] =
 #include "capture_diff.comp.spv.inc"
     ;
 
+struct SampledView {
+    u64 texture;
+    VkImageSubresourceRange range;
+    bool contains(const ImageKey& key) const {
+        return texture == key.texture && key.stencil == (range.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) && key.level >= range.baseMipLevel && key.level - range.baseMipLevel < range.levelCount &&
+               key.layer >= range.baseArrayLayer && key.layer - range.baseArrayLayer < range.layerCount;
+    }
+};
+
 struct CommandRec {
     u32 index = 0;
     std::string kind;
@@ -109,9 +120,11 @@ struct CommandRec {
     std::vector<FcUniform> uniforms;
     std::vector<Write> writes;
     std::vector<u64> sampled;                         // texture ids
-    std::vector<std::pair<u32, u32>> sampled_levels;  // beside `sampled`: the first level and the count its view covers
+    std::vector<SampledView> sampled_views;  // separate ranges, even when two views name the same texture
+    bool samples(const ImageKey& key) const {
+        return std::any_of(sampled_views.begin(), sampled_views.end(), [&](const SampledView& view) { return view.contains(key); });
+    }
     s32 stats_query = -1, time_query = -1;
-    bool stencil = false;  // a draw that can change the stencil plane, which is not read back (a depth and stencil image's depth is)
 };
 
 struct PassRec {
@@ -163,7 +176,7 @@ struct Recording {
     std::vector<PassRec> passes;
     std::map<ImageKey, ImageInfo> images;  // every image a command wrote (tracked or not)
     std::set<ImageKey> baselined;
-    std::map<u64, NvnTexture*> sampled;    // by texture id
+    std::map<ImageKey, NvnTexture*> sampled;
     s32 current = -1;
     VkQueryPool stats_pool = VK_NULL_HANDLE, time_pool = VK_NULL_HANDLE;
     u32 stats_used = 0, time_used = 0;
@@ -330,6 +343,7 @@ struct SampledOut {
     ImageInfo info;
     std::string png, problem;
     bool all_zero = false, uniform = false;
+    u64 nan = 0, inf = 0;
     double min[4] = {}, max[4] = {}, mean[4] = {};
     u32 channels = 0;
 };
@@ -361,10 +375,6 @@ ImageState& image_state(const ImageInfo& info) {
     s.info = info;
     s.output.name = image_name(info);
     s.decodable = texel::describe(info.format, s.desc);
-    if (info.aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
-        s.desc = texel::Desc{1, 1, 8, texel::Kind::Uint, false};
-        s.decodable = true;
-    }
     std::tie(s.probe_x, s.probe_y) = probe_texel(info, g_w.probe_u, g_w.probe_v, g_w.flip);
     s.probe_in = info.slices == 1 && info.probe_history;
     return s;
@@ -526,7 +536,9 @@ void writer_sampled(Job& job) {
     const fs::path path = g_w.dir / "sampled" / (image_name(job.info) + ".png");
     if (texel::bc_format(format)) {
         u32 channels = 0, decoded_band = ~0u;
-        const u32 block = (format == VK_FORMAT_BC1_RGB_UNORM_BLOCK || format == VK_FORMAT_BC1_RGB_SRGB_BLOCK || format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || format == VK_FORMAT_BC1_RGBA_SRGB_BLOCK || format == VK_FORMAT_BC4_UNORM_BLOCK) ? 8 : 16;
+        const u32 block = (format == VK_FORMAT_BC1_RGB_UNORM_BLOCK || format == VK_FORMAT_BC1_RGB_SRGB_BLOCK || format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || format == VK_FORMAT_BC1_RGBA_SRGB_BLOCK || format == VK_FORMAT_BC4_UNORM_BLOCK || format == VK_FORMAT_BC4_SNORM_BLOCK) ? 8 : 16;
+        bool first = true;
+        const bool snorm = texel::bc_signed(format);
         const u64 block_row_bytes = u64{(info.width + 3) / 4} * block;
         vk_png_write_rows(path, info.width, info.height, 3, 2, [&](u32 y, std::span<u8> rgb) {
             const u32 from = g_w.flip ? info.height - 1 - y : y, band = from / 4;
@@ -534,24 +546,38 @@ void writer_sampled(Job& job) {
                 texel::decode_bc(format, block, bytes + band * block_row_bytes, info.width, std::min(4u, info.height - 4 * band), values, channels);
                 decoded_band = band;
             }
-            for (u32 x = 0; x < info.width; ++x)
+            for (u32 x = 0; x < info.width; ++x) {
+                const float* v = values.data() + 4 * ((from % 4) * info.width + x);
+                for (u32 c = 0; c < channels; ++c) {
+                    out.min[c] = first ? v[c] : std::min<double>(out.min[c], v[c]);
+                    out.max[c] = first ? v[c] : std::max<double>(out.max[c], v[c]);
+                    out.mean[c] += v[c];
+                }
+                first = false;
                 for (u32 c = 0; c < 3; ++c)
-                    rgb[3*x+c] = texel::preview_byte(values[4 * ((from % 4) * info.width + x) + (channels == 1 ? 0 : c)], texel::Kind::Unorm, false);
+                    rgb[3*x+c] = c >= channels && channels > 1 ? 0 : texel::preview_byte(v[channels == 1 ? 0 : c], snorm ? texel::Kind::Snorm : texel::Kind::Unorm, false);
+            }
         });
         out.channels = channels;
         out.png = display(path);
-    } else if (texel::describe(format, desc)) {
+    } else if (info.aspect == VK_IMAGE_ASPECT_STENCIL_BIT || texel::describe(format, desc)) {
+        if (info.aspect == VK_IMAGE_ASPECT_STENCIL_BIT) desc = {1, 1, 8, texel::Kind::Uint, false};
         info.bpt = desc.bytes;
-        write_preview(path, info, desc, bytes, g_w.flip, out.min, out.max, out.mean);
+        write_preview(path, info, desc, bytes, g_w.flip, out.min, out.max, out.mean, &out.nan, &out.inf);
         out.channels = desc.channels;
         out.png = display(path);
-        bool uniform = job.bytes >= desc.bytes;
-        for (u64 i = desc.bytes; uniform && i + desc.bytes <= job.bytes; i += desc.bytes) uniform = std::memcmp(bytes, bytes + i, desc.bytes) == 0;
-        out.uniform = uniform && !std::all_of(bytes, bytes + desc.bytes, [](u8 b) { return b == 0; });
     } else {
         out.problem = std::format("the format {} is not decoded", texel::format_name(format));
     }
-    out.all_zero = std::all_of(bytes, bytes + job.bytes, [](u8 b) { return b == 0; });
+    if (out.channels) {
+        out.all_zero = out.uniform = !out.nan && !out.inf;
+        for (u32 c = 0; c < out.channels; ++c) {
+            if (texel::bc_format(format)) out.mean[c] /= double(info.width) * info.height;
+            out.all_zero &= out.min[c] == 0 && out.max[c] == 0;
+            out.uniform &= out.min[c] == out.max[c];
+        }
+        out.uniform &= !out.all_zero;
+    }
     g_w.sampled.push_back(std::move(out));
 }
 
@@ -667,19 +693,6 @@ void start_writer() {
 
 // ---- recording ----------------------------------------------------------------------------------------------------------------------------
 
-void host_barrier(VkCommandBuffer cb) {
-    VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    // Readback also reads the source image. Order subsequent GPU writes after that transfer.
-    host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep.memoryBarrierCount = 1;
-    dep.pMemoryBarriers = &host;
-    vkCmdPipelineBarrier2(cb, &dep);
-}
-
 VkPipeline g_diff_pipeline = VK_NULL_HANDLE;
 VkPipelineLayout g_diff_layout = VK_NULL_HANDLE;
 
@@ -735,7 +748,7 @@ void capture_completed(const std::shared_ptr<Recording>& rec) {
 void seal_page(VkQueueData& q) {
     if (!g_rec || g_rec->page_queue != &q) return;
     Recording& rec = *g_rec;
-    host_barrier(q.cb);
+    vk_barrier_readback(q.cb);
     Job job;
     job.type = JobType::Page;
     job.page = rec.pages[rec.next_page];
@@ -804,7 +817,7 @@ void readback_rows(VkQueueData& q, Job job, u64 row_bytes, u32 rows, u32 slices,
             y += range.rows;
         }
     }
-    host_barrier(vk_queue_cb(q));
+    vk_barrier_readback(vk_queue_cb(q));
 }
 
 void record_buffer_readback(VkQueueData& q, VkBuffer source, u64 bytes, Job job) {
@@ -821,14 +834,15 @@ Region crop_region(const VkImageRec& img, const u32* crop) {
     return {x, y, std::min(crop[2] ? img.scale.span(crop[0], crop[2]) : img.width, img.width - x), std::min(crop[3] ? img.scale.span(crop[1], crop[3]) : img.height, img.height - y)};
 }
 
-ImageInfo info_of(NvnTexture& t, const VkViewInfo& view) {
+ImageInfo info_of(NvnTexture& t, const VkViewInfo& view, bool stencil) {
     VkImageRec& img = vk_texture_image(t);
     ImageInfo info;
     info.key.texture = t.id;
     info.key.level = std::min(view.base_level, img.levels - 1);
     info.key.layer = img.type == VK_IMAGE_TYPE_3D ? 0 : std::min(view.base_layer, img.layers - 1);
+    info.key.stencil = stencil;
     info.nvn_format = view.format ? view.format : t.format;
-    info.format = img.format;
+    info.format = stencil ? VK_FORMAT_S8_UINT : img.format;
     info.width = std::max(img.width >> info.key.level, 1u);
     info.height = std::max(img.height >> info.key.level, 1u);
     info.slices = img.type == VK_IMAGE_TYPE_3D ? std::max(img.depth >> info.key.level, 1u) : 1;
@@ -839,12 +853,11 @@ ImageInfo info_of(NvnTexture& t, const VkViewInfo& view) {
     info.layers = img.layers;
     info.target = t.target;
     info.scale = img.scale.factor();
-    info.aspect = img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : img.info.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    info.aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     texel::Desc desc;
     if (img.samples != VK_SAMPLE_COUNT_1_BIT) info.why_not = "multisampled: not read back";
     else if (img.info.compressed) info.why_not = "block-compressed: not read back";
-    else if (info.aspect == VK_IMAGE_ASPECT_STENCIL_BIT) info.bpt = 1;
-    else if (texel::describe(img.format, desc)) info.bpt = desc.bytes;
+    else if (texel::describe(info.format, desc)) info.bpt = desc.bytes;
     else info.why_not = std::format("the format {} is not read back", texel::format_name(img.format));
     info.tracked = info.bpt != 0;
     constexpr u32 kDisplay = 1;  // NVNtextureFlags: a window's texture
@@ -886,10 +899,10 @@ Region intersect(Region a, s64 x0, s64 y0, s64 x1, s64 y1) {
 }
 
 // Notes that the current command writes `rg` of the texture's view; the first write of an image in the frame reads it whole first (what the frame started from).
-void note_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, const Region* limit) {
+void note_layer_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, const Region* limit, bool stencil) {
     Recording& rec = *g_rec;
     if (rec.current < 0) return;
-    const ImageInfo info = info_of(t, view);
+    const ImageInfo info = info_of(t, view, stencil);
     rec.images.emplace(info.key, info);
     CommandRec& cmd = rec.commands[static_cast<size_t>(rec.current)];
     for (const Write& w : cmd.writes)
@@ -932,6 +945,18 @@ void note_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, const Reg
             job.info = info;
             rec.snapshots.push_back(std::move(job));
         }
+    }
+}
+
+void note_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, const Region* limit, VkImageAspectFlags writes = ~0u) {
+    const auto range = vk_texture_range(t, view);
+    const auto aspects = range.aspectMask & writes;
+    VkViewInfo layer = view;
+    layer.layer_count = 1;
+    for (u32 i = 0; i < range.layerCount; ++i) {
+        layer.base_layer = range.baseArrayLayer + i;
+        if (aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)) note_layer_write(q, t, layer, limit, false);
+        if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) note_layer_write(q, t, layer, limit, true);
     }
 }
 
@@ -1004,8 +1029,8 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
     rec.batch_diff_bytes += bytes;
 }
 
-// The texture at the end of the frame: level 0 (layer 0, slice 0) as a read-back; formats the CPU does not decode go through a blit into RGBA8 (or RGBA16F).
-void record_sampled(VkQueueData& q, NvnTexture& t) {
+// One exposed level and array layer (or volume slice), at the end of the frame.
+void record_sampled(VkQueueData& q, NvnTexture& t, ImageKey key) {
     Recording& rec = *g_rec;
     VkImageRec& img = vk_texture_image(t);
     // (10240, not 4096: a 4x internal resolution makes the game's 1600 by 900 targets 6400 by 3600, and its 21:9 output, the window's images included, 10240 by 4320)
@@ -1014,11 +1039,11 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
         return;
     }
     ImageInfo info;
-    info.key.texture = t.id;
+    info.key = key;
     info.nvn_format = t.format;
-    info.format = img.format;
-    info.width = img.width;
-    info.height = img.height;
+    info.format = key.stencil ? VK_FORMAT_S8_UINT : img.format;
+    info.width = std::max(1u, img.width >> key.level);
+    info.height = std::max(1u, img.height >> key.level);
     info.slices = 1;
     info.texture_width = t.width;
     info.texture_height = t.height;
@@ -1027,90 +1052,42 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
     info.layers = img.layers;
     info.target = t.target;
     info.scale = img.scale.factor();
-    info.aspect = img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : img.info.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    info.aspect = key.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     Job job;
     job.type = JobType::Sampled;
     job.info = info;
     texel::Desc desc;
     VkCommandBuffer cb = vk_queue_cb(q);
     gpu_use_note(img.use, q, q.open_value);
-    VkImage temp_image = VK_NULL_HANDLE;
-    VmaAllocation temp_allocation = nullptr;
+    VkPreviewImage preview;
     VkImage source = img.image;
     u64 bytes = 0;
     if (img.info.compressed && texel::bc_format(img.format)) {
-        bytes = u64{(img.width + 3) / 4} * ((img.height + 3) / 4) * img.info.bytes;
-    } else if (!img.info.compressed && (info.aspect == VK_IMAGE_ASPECT_STENCIL_BIT || texel::describe(img.format, desc))) {
-        bytes = u64{img.width} * img.height * (info.aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : desc.bytes);
+        bytes = u64{(info.width + 3) / 4} * ((info.height + 3) / 4) * img.info.bytes;
+    } else if ((!img.info.compressed || img.info.astc) && texel::describe(info.format, desc)) {
+        bytes = u64{info.width} * info.height * desc.bytes;
     } else {
-        // a blit into an image the CPU decodes
-        const bool hdr = img.format == VK_FORMAT_BC6H_UFLOAT_BLOCK || img.format == VK_FORMAT_BC6H_SFLOAT_BLOCK;
-        const VkFormat to = hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : img.info.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-        VkFormatProperties props{};
-        vkGetPhysicalDeviceFormatProperties(vk().physical, img.format, &props);
-        if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || info.aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+        if (!vk_preview_blit(cb, img, key.level, key.layer, preview)) {
             ++rec.sampled_skipped;
             return;
         }
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D;
-        ci.format = to;
-        ci.extent = {img.width, img.height, 1};
-        ci.mipLevels = 1;
-        ci.arrayLayers = 1;
-        ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        VmaAllocationCreateInfo ai{};
-        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(vk().vma, &ci, &ai, &temp_image, &temp_allocation, nullptr) != VK_SUCCESS) {
-            ++rec.sampled_skipped;
-            return;
-        }
-        VkImageMemoryBarrier2 to_general{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        to_general.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        to_general.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        to_general.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-        to_general.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        to_general.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        to_general.srcQueueFamilyIndex = to_general.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        to_general.image = temp_image;
-        to_general.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        dep.imageMemoryBarrierCount = 1;
-        dep.pImageMemoryBarriers = &to_general;
-        vkCmdPipelineBarrier2(cb, &dep);
-        vk_barrier_all(cb);
-        VkImageBlit2 blit{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {static_cast<s32>(img.width), static_cast<s32>(img.height), 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {static_cast<s32>(img.width), static_cast<s32>(img.height), 1};
-        VkBlitImageInfo2 bi{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
-        bi.srcImage = img.image;
-        bi.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bi.dstImage = temp_image;
-        bi.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bi.regionCount = 1;
-        bi.pRegions = &blit;
-        bi.filter = VK_FILTER_NEAREST;
-        vkCmdBlitImage2(cb, &bi);
-        source = temp_image;
-        job.decoded_format = to;
-        info.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        bytes = u64{img.width} * img.height * (hdr ? 8 : 4);
+        source = preview.image;
+        job.decoded_format = preview.format;
+        bytes = u64{info.width} * info.height * (preview.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
     }
-    const u32 block_height = img.info.compressed && source == img.image ? 4u : 1u;
-    const u32 rows = (img.height + block_height - 1) / block_height;
+    const u32 block_height = img.info.compressed && !img.info.astc && source == img.image ? 4u : 1u;
+    const u32 rows = (info.height + block_height - 1) / block_height;
     const u32 byte_alignment = block_height == 4 ? img.info.bytes : job.decoded_format != VK_FORMAT_UNDEFINED ?
-                               (job.decoded_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u) : static_cast<u32>(bytes / (u64{img.width} * rows));
+                               (job.decoded_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u) : static_cast<u32>(bytes / (u64{info.width} * rows));
     readback_rows(q, std::move(job), bytes / rows, rows, 1, std::lcm(4u, byte_alignment),
                   [&](VkCommandBuffer copy_cb, PageRange dst, u32, u32 y) {
         VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
         copy.bufferOffset = dst.offset;
-        copy.imageSubresource = {info.aspect, 0, 0, 1};
+        const bool volume = img.type == VK_IMAGE_TYPE_3D;
+        copy.imageSubresource = {info.aspect, preview.image ? 0u : key.level, (preview.image || volume) ? 0u : key.layer, 1};
+        if (volume && !preview.image) copy.imageOffset.z = static_cast<s32>(key.layer);
         copy.imageOffset.y = static_cast<s32>(y * block_height);
-        copy.imageExtent = {img.width, std::min(dst.rows * block_height, img.height - y * block_height), 1};
+        copy.imageExtent = {info.width, std::min(dst.rows * block_height, info.height - y * block_height), 1};
         VkCopyImageToBufferInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
         ci.srcImage = source;
         ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1120,7 +1097,7 @@ void record_sampled(VkQueueData& q, NvnTexture& t) {
         vkCmdCopyImageToBuffer2(copy_cb, &ci);
     });
     gpu_use_note(img.use, q, q.open_value);
-    if (temp_image) vk_queue_after(q, q.open_value, [temp_image, temp_allocation] { vmaDestroyImage(vk().vma, temp_image, temp_allocation); });
+    vk_preview_release(q, preview);
     ++rec.sampled_written;
 }
 
@@ -1230,20 +1207,26 @@ void end_recording(Context& c, VkQueueData& q, NvnWindow& window, u32 index, con
             record_readback(q, *texture, info, picture, job);
         }
     }
-    // the textures the frame sampled and did not write
-    std::set<u64> written;
-    for (const auto& [key, info] : rec.images) written.insert(key.texture);
+    // Give each sampled texture a preview before spending the remaining budget on more levels and layers.
+    std::vector<ImageKey> first, remaining;
+    u64 previous = ~u64{0};
+    for (const auto& [key, pointer] : rec.sampled) {
+        if (rec.images.contains(key)) continue;
+        (previous == key.texture ? remaining : first).push_back(key);
+        previous = key.texture;
+    }
+    first.insert(first.end(), remaining.begin(), remaining.end());
     u32 count = 0;
-    for (const auto& [id, pointer] : rec.sampled) {
-        if (written.count(id)) continue;
+    for (const ImageKey& key : first) {
+        NvnTexture* pointer = rec.sampled.at(key);
         if (++count > 300) {
             ++rec.sampled_skipped;
             continue;
         }
         // A sampled texture can be finalized before present. Hold it until its last copy has a timeline value.
         const auto hold = nvn_texture_hold();
-        if (nvn_texture_is_live_held(pointer) && pointer->id == id) {
-            record_sampled(q, *pointer);
+        if (nvn_texture_is_live_held(pointer) && pointer->id == key.texture) {
+            record_sampled(q, *pointer, key);
         } else {
             ++rec.sampled_skipped;
         }
@@ -1286,9 +1269,16 @@ void write_finish(Recording& rec, const u32* words) {
     const VkContext& v = vk();
     // the queries (every command buffer of the frame has completed)
     std::vector<u64> stats(u64{rec.stats_used} * kStatValues, 0), times(rec.time_used, 0);
-    if (rec.stats_pool && rec.stats_used)
-        vkGetQueryPoolResults(v.device, rec.stats_pool, 0, rec.stats_used, stats.size() * sizeof(u64), stats.data(), kStatValues * sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    if (rec.time_pool && rec.time_used) vkGetQueryPoolResults(v.device, rec.time_pool, 0, rec.time_used, times.size() * sizeof(u64), times.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    const VkResult stats_status = rec.stats_pool && rec.stats_used
+        ? vkGetQueryPoolResults(v.device, rec.stats_pool, 0, rec.stats_used, stats.size() * sizeof(u64), stats.data(), kStatValues * sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+        : VK_NOT_READY;
+    const VkResult time_status = rec.time_pool && rec.time_used
+        ? vkGetQueryPoolResults(v.device, rec.time_pool, 0, rec.time_used, times.size() * sizeof(u64), times.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+        : VK_NOT_READY;
+    for (CommandRec& c : rec.commands) {
+        if (stats_status != VK_SUCCESS) c.stats_query = -1;
+        if (time_status != VK_SUCCESS) c.time_query = -1;
+    }
     const u64 mask = v.timestamp_bits >= 64 ? ~u64{0} : (u64{1} << v.timestamp_bits) - 1;
     auto gpu_us = [&](const CommandRec& c) -> double {
         if (c.time_query < 0) return -1;
@@ -1354,11 +1344,11 @@ void write_finish(Recording& rec, const u32* words) {
     std::set<u64> feedback_seen, early_seen;  // one report per texture
     for (const CommandRec& c : rec.commands) {
         const bool draw = c.type == FcCommand::Draw;
-        for (size_t k = 0; k < c.sampled.size(); ++k) {
-            const u64 t = c.sampled[k];
-            const auto [first_level, level_count] = k < c.sampled_levels.size() ? c.sampled_levels[k] : std::pair<u32, u32>{0, 1};
-            for (const Write& w : c.writes) {  // the same texture and a level the view covers (a mip chain that reads level n and writes n + 1 is not a loop)
-                if (w.key.texture != t || w.key.level < first_level || w.key.level >= first_level + level_count || !feedback_seen.insert(t).second) continue;
+        for (const auto& view : c.sampled_views) {
+            const u64 t = view.texture;
+            const u32 first_level = view.range.baseMipLevel, level_count = view.range.levelCount;
+            for (const Write& w : c.writes) {
+                if (w.separate_attachment || !view.contains(w.key) || !feedback_seen.insert(t).second) continue;
                 // a view of that level alone is a loop; a view of several levels is usually a mip chain that reads one level and writes the next (worth knowing only)
                 anomalies.push_back({level_count == 1 ? 2 : 3, "feedback",
                                      level_count == 1 ? std::format("command #{} ({}) samples level {} of texture {} while it can write that level (a feedback loop: undefined on the GPU unless no texel it writes is read)", c.index, c.kind, w.key.level, t)
@@ -1367,12 +1357,9 @@ void write_finish(Recording& rec, const u32* words) {
             }
             const auto it = writers_of_texture.find(t);
             if (it != writers_of_texture.end() && !it->second.empty() && it->second.front() > c.index && early_seen.insert(t).second)
-                anomalies.push_back({3, "read_before_write", std::format("command #{} ({}) samples texture {} before the frame's first write to it (#{}): it reads what an earlier frame left", c.index, c.kind, t, it->second.front()), c.index});
+                anomalies.push_back({3, "read_before_write", std::format("command #{} ({}) samples texture {} before its first measured change this frame (#{})", c.index, c.kind, t, it->second.front()), c.index});
         }
-        // (the stencil plane is not read back: a draw that can write it and had something to rasterize may have changed that alone, and is marked in the list of commands instead)
-        const u64* counted = c.stats_query >= 0 ? &stats[static_cast<size_t>(c.stats_query) * kStatValues] : nullptr;
-        const bool stencil_unknown = c.stencil && !(counted && counted[1] > 0 && counted[4] == 0);
-        if (draw && changed_by[c.index] == 0 && !stencil_unknown) {
+        if (draw && changed_by[c.index] == 0) {
             bool all_read = !c.writes.empty();
             for (const Write& w : c.writes) {
                 const auto img = rec.images.find(w.key);
@@ -1395,7 +1382,7 @@ void write_finish(Recording& rec, const u32* words) {
     for (const SampledOut& s : g_w.sampled)
         if (s.all_zero)
             anomalies.push_back({u64{s.info.width} * s.info.height <= 16 ? 3 : 2, "zero_texture",
-                                 std::format("texture {} ({} {}x{}) is sampled and every byte of its level 0 is zero: never uploaded or never drawn?", s.texture, texel::format_name(s.info.format), s.info.width, s.info.height), 0});
+                                 std::format("texture {} ({} {}x{}, level {}, layer {}) has zero in every decoded channel", s.texture, texel::format_name(s.info.format), s.info.width, s.info.height, s.info.key.level, s.info.key.layer), 0});
     std::stable_sort(anomalies.begin(), anomalies.end(), [](const Anomaly& a, const Anomaly& b) { return a.severity < b.severity; });
 
     // the probe: its history in each image and the chain of commands that made it
@@ -1441,7 +1428,7 @@ void write_finish(Recording& rec, const u32* words) {
             double best = 1e9;
             for (const u64 t : c.sampled)
                 for (const auto& [k, other] : g_w.images) {
-                    if (k == key || k.texture != t || k.level != 0 || other.writers.empty() || other.writers.front() >= c.index) continue;  // not the image itself (a draw that samples its own target)
+                    if (k == key || k.texture != t || !c.samples(k) || other.writers.empty() || other.writers.front() >= c.index) continue;  // not the image itself (a draw that samples its own target)
                     const double ratio = std::fabs(std::log((static_cast<double>(other.info.width) / other.info.height) / (static_cast<double>(s.info.width) / s.info.height)));
                     if (ratio < best) {
                         best = ratio;
@@ -1449,8 +1436,8 @@ void write_finish(Recording& rec, const u32* words) {
                     }
                 }
             if (!next) {
-                const bool self = std::find(c.sampled.begin(), c.sampled.end(), key.texture) != c.sampled.end();
-                chain_end = self ? std::format("its owner samples the image it draws into ({}): the value it read is that image's own earlier contents (a feedback loop; see the problems)", s.output.name)
+                const bool self = c.samples(key);
+                chain_end = self ? std::format("the command that last changed this texel sampled an earlier value of the same image ({})", s.output.name)
                             : c.type == FcCommand::CopyToTexture ? std::format("its owner is a {}: the value is the copy's source (an upload from memory the CPU or a decoder wrote, or another texture)", c.kind)
                             : c.type == FcCommand::ClearTexture || c.type == FcCommand::ClearColor || c.type == FcCommand::ClearDepthStencil ? std::format("its owner is a {}: the value is the clear value", c.kind)
                             : c.sampled.empty() ? "its owner samples no texture: the value comes from the shaders, the vertices and the uniform buffers"
@@ -1487,7 +1474,10 @@ void write_finish(Recording& rec, const u32* words) {
         }
     }
     j.end_array();
-    j.key("device").begin_object().field("name", v.properties.deviceName).field("pipeline_statistics", rec.stats_pool != VK_NULL_HANDLE).field("timestamps", rec.time_pool != VK_NULL_HANDLE).end_object();
+    j.key("device").begin_object().field("name", v.properties.deviceName).field("pipeline_statistics", stats_status == VK_SUCCESS).field("timestamps", time_status == VK_SUCCESS);
+    if (rec.stats_used) j.field("statistics_result", static_cast<s32>(stats_status));
+    if (rec.time_used) j.field("timestamps_result", static_cast<s32>(time_status));
+    j.end_object();
     if (!g_w.presented_png.empty()) j.key("presented").begin_object().field("png", g_w.presented_png).field("width", g_w.presented_w).field("height", g_w.presented_h).field("window_texture", rec.window_key.texture).end_object();
     j.key("probe").begin_object().field("u", g_w.probe_u).field("v", g_w.probe_v);
     if (g_w.presented_w) j.field("picture_x", static_cast<u32>(g_w.probe_u * g_w.presented_w)).field("picture_y", static_cast<u32>(g_w.probe_v * g_w.presented_h));
@@ -1530,6 +1520,8 @@ void write_finish(Recording& rec, const u32* words) {
         j.begin_object().field("index", c.index).field("kind", c.kind).field("pass", c.pass);
         const double us = gpu_us(c);
         if (us >= 0) j.field("gpu_us", us);
+        else if (c.type == FcCommand::Draw || c.type == FcCommand::Dispatch) j.field("gpu_time_unavailable", true);
+        if (c.stats_query < 0 && (c.type == FcCommand::Draw || c.type == FcCommand::Dispatch)) j.field("statistics_unavailable", true);
         if (c.stats_query >= 0) {
             const u64* st = &stats[static_cast<size_t>(c.stats_query) * kStatValues];
             j.key("statistics").begin_object();
@@ -1537,12 +1529,13 @@ void write_finish(Recording& rec, const u32* words) {
             j.end_object();
         }
         j.field("texels_changed", changed_by[c.index]);
-        if (c.stencil) j.field("stencil", "the draw can write the stencil plane, which is not read back: texels_changed does not count it");
         j.key("writes").begin_array();
         const auto results = g_w.results.find(c.index);
         for (const Write& w : c.writes) {
             const auto img = rec.images.find(w.key);
             j.begin_object().field("image", img != rec.images.end() ? image_name(img->second) : std::format("t{}", w.key.texture));
+            if (w.key.stencil) j.field("aspect", "stencil");
+            if (w.separate_attachment) j.field("separate_attachment", true);
             if (img != rec.images.end() && !img->second.tracked) {
                 j.field("not_read_back", img->second.why_not);
             } else {
@@ -1615,8 +1608,21 @@ void write_finish(Recording& rec, const u32* words) {
         j.begin_object().field("texture", s.texture).field("format", texel::format_name(s.info.format)).field("nvn_format", s.info.nvn_format).field("width", s.info.width).field("height", s.info.height);
         j.field("texture_size", std::format("{}x{}x{}, {} levels, {} layers, NVN target {}", s.info.texture_width, s.info.texture_height, s.info.texture_depth, s.info.levels, s.info.layers, s.info.target));
         j.field("scale", s.info.scale);  // the internal-resolution factor: width and height above are the image's, texture_size the NVN texture's
+        j.field("level", s.info.key.level).field("layer_or_slice", s.info.key.layer);
+        if (texel::bc_signed(s.info.format)) j.field("preview_range", "signed channels from -1 to 1 mapped to 0 through 255");
+        if (s.channels) {
+            auto values = [&](const char* name, const double* channels) {
+                j.key(name).begin_array();
+                for (u32 c = 0; c < s.channels; ++c) j.value(channels[c]);
+                j.end_array();
+            };
+            values("min", s.min);
+            values("max", s.max);
+            values("mean", s.mean);
+        }
         if (!s.png.empty()) j.field("png", s.png);
         if (!s.problem.empty()) j.field("problem", s.problem);
+        if (s.nan || s.inf) j.field("nan_channels", s.nan).field("infinite_channels", s.inf);
         if (s.all_zero) j.field("all_zero", true);
         if (s.uniform) j.field("one_value", true);
         j.end_object();
@@ -1702,7 +1708,6 @@ void write_finish(Recording& rec, const u32* words) {
                     if (r.key == w.key) changed += r.changed;
             t += std::format("  -> t{} {}", w.key.texture, img != rec.images.end() && !img->second.tracked ? std::string("(not read)") : std::format("{} texels", changed));
         }
-        if (c.stencil) t += " (and stencil, not read)";
         if (!c.sampled.empty()) {
             t += "  reads";
             for (size_t i = 0; i < c.sampled.size() && i < 6; ++i) t += std::format(" t{}", c.sampled[i]);
@@ -1791,7 +1796,7 @@ void vk_framecap_present(Context& c, VkQueueData& q, NvnWindow& window, u32 inde
     if (wanted == 0 || frame + 1 >= wanted) start_recording(q, frame, crop);
 }
 
-void vk_framecap_command_begin(VkQueueData& q, FcCommand kind, const char* name, u32 color_index) {
+void vk_framecap_command_begin(VkQueueData& q, FcCommand kind, const char* name, u32 color_index, u32 clear_mask) {
     if (!g_rec) return;
     Recording& rec = *g_rec;
     CommandRec cmd;
@@ -1826,22 +1831,19 @@ void vk_framecap_command_begin(VkQueueData& q, FcCommand kind, const char* name,
             const s32* sc = d.scissor[0];
             limit = intersect(limit, scale.edge(sc[0]), scale.edge(sc[1]), scale.edge(s64{sc[0]} + sc[2]), scale.edge(s64{sc[1]} + sc[3]));
         }
-        auto bits = [](u32 word, u32 low, u32 count) { return (word >> low) & ((1u << count) - 1u); };
         for (size_t i = 0; i < r.colors.size(); ++i) {
             if (!r.colors[i].texture) continue;
             if (kind == FcCommand::ClearDepthStencil) break;
-            if (kind == FcCommand::ClearColor && i != color_index) continue;
-            if (kind == FcCommand::Draw && bits(d.channel_mask, 4 * static_cast<u32>(i), 4) == 0) continue;
+            if (kind == FcCommand::ClearColor && (i != color_index || !clear_mask)) continue;
+            if (kind == FcCommand::Draw && !d.writes_color(static_cast<u32>(i))) continue;
             note_write(q, *r.colors[i].texture, r.colors[i].view, &limit);
         }
-        if (r.depth.texture) {
-            const bool depth_writes = bits(d.depth_stencil[0], 0, 1) && bits(d.depth_stencil[0], 1, 1);
-            const bool stencil_writes = bits(d.depth_stencil[0], 2, 1) && (d.stencil_write_mask[0] || d.stencil_write_mask[1]);
-            if (kind == FcCommand::Draw && stencil_writes && vk_texture_image(*r.depth.texture).info.stencil) {
-                const auto changes = [&](u32 face) { return d.stencil_write_mask[face] && bits(d.depth_stencil[1], face ? 20 : 4, 12) != 0x111; };  // an operation of the face that is not KEEP (1)
-                rec.commands.back().stencil = changes(0) || changes(1);
-            }
-            if (kind == FcCommand::ClearDepthStencil || (kind == FcCommand::Draw && (depth_writes || stencil_writes))) note_write(q, *r.depth.texture, r.depth.view, &limit);
+        if (r.depth.texture && kind != FcCommand::ClearColor) {
+            const bool clear = kind == FcCommand::ClearDepthStencil;
+            const bool depth = clear ? (clear_mask & 1) != 0 : d.writes_depth();
+            const bool stencil = clear ? (clear_mask & 2) != 0 : d.writes_stencil();
+            if (depth || stencil)
+                note_write(q, *r.depth.texture, r.depth.view, &limit, (depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0));
         }
     }
 }
@@ -1858,21 +1860,27 @@ void vk_framecap_detail(std::string json, std::vector<FcUniform> uniforms) {
     c.uniforms = std::move(uniforms);
 }
 
-void vk_framecap_sampled(NvnTexture& texture, u32 base_level, u32 level_count) {
+void vk_framecap_separate_attachment(NvnTexture& texture, const VkViewInfo& view) {
+    if (!g_rec || g_rec->current < 0) return;
+    for (Write& w : g_rec->commands[static_cast<size_t>(g_rec->current)].writes)
+        if (w.key.texture == texture.id && w.key.level == view.base_level && w.key.layer >= view.base_layer &&
+            w.key.layer - view.base_layer < std::max(view.layer_count, 1u)) w.separate_attachment = true;
+}
+
+void vk_framecap_sampled(NvnTexture& texture, const VkViewInfo& view) {
     if (!g_rec) return;
-    g_rec->sampled.emplace(texture.id, &texture);
+    const VkImageRec& img = vk_texture_image(texture);
+    auto range = vk_texture_range(texture, view);
+    if (img.info.depth && img.info.stencil) range.aspectMask = view.ds_mode == 1 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    const u32 base_level = range.baseMipLevel, level_count = range.levelCount;
+    for (u32 level = base_level; level < base_level + level_count; ++level) {
+        const u32 layers = img.type == VK_IMAGE_TYPE_3D ? std::max(1u, img.depth >> level) : range.layerCount;
+        for (u32 i = 0; i < layers; ++i) g_rec->sampled.emplace(ImageKey{texture.id, level, range.baseArrayLayer + i, range.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT}, &texture);
+    }
     if (g_rec->current < 0) return;
     CommandRec& c = g_rec->commands[static_cast<size_t>(g_rec->current)];
-    const auto it = std::find(c.sampled.begin(), c.sampled.end(), texture.id);
-    if (it == c.sampled.end()) {
-        c.sampled.push_back(texture.id);
-        c.sampled_levels.emplace_back(base_level, std::max(level_count, 1u));
-    } else {  // the same texture through two views: the levels of both
-        auto& [first, count] = c.sampled_levels[static_cast<size_t>(it - c.sampled.begin())];
-        const u32 last = std::max(first + count, base_level + std::max(level_count, 1u));
-        first = std::min(first, base_level);
-        count = last - first;
-    }
+    if (std::find(c.sampled.begin(), c.sampled.end(), texture.id) == c.sampled.end()) c.sampled.push_back(texture.id);
+    c.sampled_views.push_back({texture.id, range});
 }
 
 void vk_framecap_query_begin(VkCommandBuffer cb) {

@@ -230,22 +230,6 @@ u32 SpvModule::constant_composite(u32 type, const std::vector<u32>& members) {
     return composites_[key] = id;
 }
 
-// A 32-bit unsigned specialization constant (default `value`, specialization id `spec_id`): not deduplicated, never folded with a plain constant.
-u32 SpvModule::spec_constant_u32(u32 value, u32 spec_id) {
-    const u32 id = new_id();
-    emit_to(globals_, spv::Op::OpSpecConstant, {u32_type(), id, value});
-    decorate(id, spv::Decoration::SpecId, {spec_id});
-    return id;
-}
-
-u32 SpvModule::spec_constant_composite(u32 type, const std::vector<u32>& members) {
-    const u32 id = new_id();
-    std::vector<u32> words{type, id};
-    words.insert(words.end(), members.begin(), members.end());
-    emit_to(globals_, spv::Op::OpSpecConstantComposite, words);
-    return id;
-}
-
 u32 SpvModule::constant_null(u32 type) {
     std::vector<u32> key{0xFFFFFFFFu, type};
     if (const auto it = composites_.find(key); it != composites_.end()) return it->second;

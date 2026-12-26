@@ -75,7 +75,10 @@ struct SurveyCommand {
     std::vector<SurveyBinding> bindings;
     // draw state (the state that depends on the size of a target)
     u32 mode = 0;
-    u32 count = 0, instances = 1;
+    u32 count = 0, instances = 1, base_instance = 0;
+    s32 base_vertex = 0;
+    u32 channel_mask = 0;
+    bool writes_depth = false, writes_stencil = false;
     bool indexed = false;
     float viewport[4] = {}, depth_range[2] = {};
     s32 scissor[4] = {};

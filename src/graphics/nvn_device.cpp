@@ -15,8 +15,8 @@ namespace {
 
 NvnDevice* g_device = nullptr;
 
-// The answers of nvnDeviceGetInteger that the driver reads from its device record, which it fills from the GPU service when the device
-// starts (sdk 0x463718 copies two of them from the GPU's description). The binary holds the way each answer is used, not its value. The values
+// The driver copies the GPU properties into the device starting at +8 (sdk 0x4536ac..0x4537d0).
+// The binary shows where each property comes from. The values
 // here, and those of cases 23, 24 and 55 below, are what a console answered to every case (Super Mario Odyssey's NVN on a Switch):
 // https://github.com/open-ead/nnheaders/blob/master/include/nvn/nvn_DeviceConstantsNX.h. The report lists the ones the game asked for.
 struct HardwareProperty {
@@ -78,7 +78,7 @@ NVN_FN(DeviceInitialize) {
     nvn_register_object(*device, storage);
     std::memset(reinterpret_cast<void*>(storage), 0, 8);
     nvn_set_object(storage, device, 8);
-    nvn_fill_gpu_record(storage);
+    nvn_fill_gpu_record(storage, flags);
     g_device = device;
     set_result(c, 1);
 }
@@ -99,7 +99,7 @@ NVN_FN(DeviceGetInteger) {
         case 1: value = 15; source = "driver constant (movz w0, #15)"; break;  // API minor version
         // The scratch memory scale factors: the minimum, the recommended one and, in case 55, the compute minimum.
         case 23: value = static_cast<s32>(device->sm_count); source = "GPU record +180 (measured on a console: multiprocessors)"; break;
-        case 24: value = static_cast<s32>(device->sm_count * device->warps_per_sm); source = "GPU record +172 * +180 (measured on a console)"; break;
+        case 24: value = static_cast<s32>(device->sm_count * device->compute_scratch_scale); source = "GPU record +172 * +180 (measured on a console)"; break;
         case 40: case 41: case 42: case 46: case 47: case 50: case 66: case 67: case 68:
         case 72: case 73: case 74: case 75: case 76: case 87:
             value = 1;  // constant 1 (movz w0, #1): capabilities every Switch driver has
@@ -107,7 +107,7 @@ NVN_FN(DeviceGetInteger) {
             break;
         case 48: value = 16; source = "driver constant (movz w0, #16)"; break;
         case 49: value = 5; source = "driver constant (movz w0, #5)"; break;
-        case 55: value = static_cast<s32>(device->warps_per_sm); source = "GPU record +172 (measured on a console: warps per multiprocessor)"; break;
+        case 55: value = static_cast<s32>(device->compute_scratch_scale); source = "GPU record +172 (measured on a console: compute scratch memory scale)"; break;
         default:
             if (which > 98) break;
             if (answers_from_static_table(which)) {
@@ -126,7 +126,7 @@ NVN_FN(DeviceGetInteger) {
                 }
             if (!known && which == 98) {
                 static thread_local char text[96];
-                std::snprintf(text, sizeof text, "DeviceGetInteger(which=%u): a hardware property with no value yet", which);
+                std::snprintf(text, sizeof text, "DeviceGetInteger(which=%u): the hardware field at +188 has no verified value", which);
                 nvn_unsupported(c, __func__, text);
             }
             break;  // the remaining cases (90, and anything above 98) answer 0

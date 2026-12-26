@@ -39,7 +39,7 @@ void main() {
     uint quartet = group * 64 + gl_LocalInvocationID.x;
     uint first = quartet * 4;
     if (first >= p.count) return;
-    uint stencils = p.toImage != 0 ? 0 : p.stencil.w[quartet];
+    uint stencils = p.toImage != 0 || uint64_t(p.stencil) == 0 ? 0 : p.stencil.w[quartet];
     for (uint lane = 0; lane < min(4u, p.count - first); ++lane) {
         uint i = first + lane;
         uint y = i / p.width;
@@ -64,5 +64,5 @@ void main() {
             }
         }
     }
-    if (p.toImage != 0) p.stencil.w[quartet] = stencils;
+    if (p.toImage != 0 && uint64_t(p.stencil) != 0) p.stencil.w[quartet] = stencils;
 }

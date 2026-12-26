@@ -13,6 +13,8 @@
 namespace ttyd {
 
 struct NvnOptions;
+struct ShaderRow;
+bool vk_draw_samples_target(VkQueueData& q, const ShaderRow& pixel);
 
 // Records what a state command sets (BindProgram, BindUniformBuffer, BindTexture, SetViewport, BindBlendState and the rest).
 void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view name, const u32* at, u32 words);
@@ -64,7 +66,6 @@ bool vk_origin_lower_left();
 
 // From vk_queue.cpp: recording helpers the draws share.
 void vk_end_rendering(VkQueueData& q);
-void vk_begin_rendering(Context& c, VkQueueData& q);
-void vk_barrier_all(VkCommandBuffer cb);
+void vk_begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0);
 
 }  // namespace ttyd

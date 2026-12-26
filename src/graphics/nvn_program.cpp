@@ -2,12 +2,10 @@
 //
 // nvnProgramSetShaders gets, for each stage, a 16-byte NVNshaderData: the GPU address of the stage's code and the guest address of its
 // control section (nvnProgramSetShadersExt has 24 bytes per stage, the same pair first; sdk 0x458800 and 0x458c90). The control section
-// opens with {u32 magic 0x98761234, u32 version 1, u32 stage type 5..16, u32 size = 0x120, ...} (sdk 0x458230 reads the version and the type,
-// the BNSH files hold the rest): in this game it is the same 288 bytes for every stage of a type, so it does not tell shaders apart.
+// starts with a 288-byte header (magic, version, type and header size at +12). The control record continues past that
+// header. The offline translator reads its execution parameters using the length at BNSH stage offset +0x1c.
 //
-// Identity: the control section's hash and the hash of the first 128 bytes of the code (the shader program header, 0x50 bytes, and the first
-// instructions). The code's own length is not in the control section (it is the same 288 bytes for every stage here), and the driver never
-// needs it (the GPU runs from the address), so the identity the game's calls give does not use one. nvn_shader_matches_report matches the
+// Identity here uses the header and the first 128 bytes of the code. nvn_shader_matches_report matches the
 // identities against the BNSH files of knowledge/shader_files.tsv by looking for the same 128 bytes in the unpacked files, once, when the run
 // ends; the BNSH's own record of each code blob gives its size, which tells apart a head that several variations share with different code.
 
@@ -59,8 +57,8 @@ NvnShaderStage describe_stage(Context& c, u64 code_address, u64 control) {
     const u32* words = reinterpret_cast<const u32*>(control);
     if (words[0] != 0x98761234 || words[1] != 1) nvn_unsupported(c, "nvnProgramSetShaders", "a control section with another magic or version than the driver knows (0x98761234, 1)");
     stage.stage = words[2];
-    stage.control_size = words[3];
-    stage.control_hash = fnv1a(words, stage.control_size);
+    if (words[3] != 0x120) nvn_unsupported(c, "nvnProgramSetShaders", "unexpected control header size");
+    stage.control_hash = fnv1a(words, words[3]);
     stage.code_size = kIdentityBytes;
     const u8* code = static_cast<const u8*>(nvn_gpu_memory(code_address, kIdentityBytes));
     stage.code_hash = code ? fnv1a(code, kIdentityBytes) : 0;
@@ -161,7 +159,7 @@ u64 nvn_programs_live() {
 // Looks for each shader the game set in the BNSH files of knowledge/shader_files.tsv, where step 1 found them: the first 128 bytes of the
 // code must appear in a BNSH of the file (16-byte aligned: the search keys on the first 32 bytes, then compares all 128). Every place the
 // head is found counts (an occurrence: one variation's code blob). The BNSH's own record of the blob gives its size, so the whole code is
-// hashed, and the record's control section must be the 288 bytes the game passed. A head that occurs where the code after it differs is
+// hashed, and the record's control section must be the same header the game passed. A head that occurs where the code after it differs is
 // ambiguous: the game's memory (the whole code at the address it set) then says which occurrence is the stage's. The full list goes to
 // data/local/captures/latest/shader-matches.json; the report keeps the counts and the first few.
 void nvn_shader_matches_report(JsonWriter& json) {
@@ -204,7 +202,7 @@ void nvn_shader_matches_report(JsonWriter& json) {
                                 found.code_size = record->second.code_size;
                                 found.code_hash = fnv1a(begin + at, found.code_size);
                                 match.codes.emplace(found.code_size, found.code_hash);
-                                // The control section the record names: the 288 bytes (its own size word, +12) the game passed.
+                                // Compare the header, whose size is at +12.
                                 u32 control_size;
                                 std::memcpy(&control_size, begin + record->second.control + 12, 4);
                                 found.control_found = control_size >= 24 && control_size <= 0x1000 && record->second.control + control_size <= size &&
@@ -283,7 +281,7 @@ void nvn_shader_matches_report(JsonWriter& json) {
     json.field("bnsh_code_records", records_seen).field("records_with_two_sizes", records_conflicting).field("stages_whose_head_has_no_record", unsized_heads);
     json.field("stages_found_in_several_places", several).field("ambiguous", ambiguous.size()).field("ambiguous_settled_by_whole_code", ambiguous_resolved);
     json.field("stages_whose_whole_code_equals_a_bnsh_code", whole_code_matched).field("stages_whose_code_is_in_several_variations", shared_code);
-    json.field("identity", "FNV-1a of the first 128 bytes of the code and of the 288-byte control section; the whole code (the BNSH record's size) tells apart a head that repeats").field("full_list", display(list_path));
+    json.field("identity", "FNV-1a of the first 128 bytes of the code and of the 288-byte control header; the whole code (the BNSH record's size) tells apart a head that repeats").field("full_list", display(list_path));
     if (!error.empty()) json.field("error", error);
     json.key("ambiguous_first").begin_array();  // a head with several different codes after it
     for (size_t k = 0; k < ambiguous.size() && k < 5; ++k) {

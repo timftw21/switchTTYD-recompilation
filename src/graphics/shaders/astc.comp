@@ -423,7 +423,7 @@ void parse_block() {
         uint c[4];
         for (uint i = 0u; i < 4u; ++i) {
             uint c16 = bits_at(64u + 16u * i, 16u);
-            c[i] = (p.srgb != 0u && i < 3u) ? (c16 >> 8u) : (c16 + 128u) / 257u;
+            c[i] = p.srgb != 0u ? (c16 >> 8u) : (c16 + 128u) / 257u;
         }
         s_constant = pack8(c[0], c[1], c[2], c[3]);
         s_status = 1u;
@@ -597,7 +597,7 @@ void main() {
                 uint c0 = linear_rgb ? ((e0 << 8u) | 0x80u) : e0 * 257u;
                 uint c1 = linear_rgb ? ((e1 << 8u) | 0x80u) : e1 * 257u;
                 uint v = (c0 * (64u - w) + c1 * w + 32u) >> 6u;
-                out_channel[ch] = linear_rgb ? (v >> 8u) : (v + 128u) / 257u;
+                out_channel[ch] = p.srgb != 0u ? (v >> 8u) : (v + 128u) / 257u;
             }
             code = pack8(out_channel[0], out_channel[1], out_channel[2], out_channel[3]);
         }

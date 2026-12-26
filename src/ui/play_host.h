@@ -69,6 +69,10 @@ public:
     void exiting() override;
 
 private:
+    // A worker can end the run during a pump. Finish that pump and exclude later ones
+    // before shutdown touches the window's state or closes the game's audio stream.
+    std::mutex pump_lock_;
+    bool stopped_ = false;
     std::atomic<bool> restart_{false};
     bool save_imported_ = false;  // a Switch save has replaced the committed one: nothing of this session's save may follow
     bool closing_ = false;        // pump_closing: a save is finishing before the run ends
@@ -120,7 +124,6 @@ private:
     void open_audio_for_game();       // the main thread's loop: opens the output for the format the game's renderer mixes (the first quantum names it)
 
     std::map<SDL_JoystickID, SDL_Gamepad*> pads_;
-    std::mutex pad_lock_;  // stopping can run on a guest thread while the main thread handles hotplug or rumble
     NpadRumble last_rumble_;
     std::chrono::steady_clock::time_point refresh_rumble_{};
     std::string rumble_error_;
@@ -150,7 +153,6 @@ private:
     bool save_failed_ = false;
     std::chrono::steady_clock::time_point last_save_{}, last_diagnostics_{};
     u64 pumps_ = 0, events_ = 0;
-    bool stopped_ = false;
 };
 
 #ifdef _WIN32

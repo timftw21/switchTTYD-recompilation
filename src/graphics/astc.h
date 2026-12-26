@@ -6,9 +6,9 @@
 // interpolation), with no third-party decoder in it. `shader`-style checks decode synthetic blocks with both and compare every byte (vk_checks.cpp), and the
 // self-test (ttyd-tool selftest) checks the tables of this file against the properties the specification gives them.
 //
-// The output of a texel is 8 bits per channel, rounded from the specification's 16-bit result: UNORM is (c16 + 128) / 257, and sRGB takes the top byte of
-// the red, green and blue interpolation (the endpoints expand as (c << 8) | 0x80, as the specification says for the sRGB decode mode) and the UNORM rounding for
-// alpha. A block the specification calls invalid (a reserved block mode, too few bits for the endpoints, a dual plane with four partitions, a weight grid
+// UNORM is rounded to 8 bits as (c16 + 128) / 257. In sRGB mode use the high byte of all four channels, including alpha in a void-extent block.
+// RGB endpoints expand as (c << 8) | 0x80 and alpha endpoints as c * 257.
+// A block the specification calls invalid (a reserved block mode, too few bits for the endpoints, a dual plane with four partitions, a weight grid
 // that does not fit) and a block that uses a high dynamic range endpoint mode decode to the error colour, opaque magenta: this is an LDR-only decoder.
 
 #include <functional>

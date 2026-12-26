@@ -8,11 +8,14 @@
 #include <format>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <set>
+#include <span>
 #include <tuple>
 
 #include "diagnostics/perf.h"
 #include "graphics/astc.h"
+#include "graphics/capture.h"
 #include "graphics/nvn_enums.h"
 #include "graphics/nvn_internal.h"
 #include "graphics/vk_diag.h"
@@ -36,8 +39,9 @@ const u32 kDeswizzleSpirv[] =
 struct DeswizzlePush {
     u64 source, destination;
     u32 pitch_words, row_words, height, depth, gob_columns, blocks_down, gobs_tall, gobs_deep, source_layer_words, destination_layer_words;
+    u32 write_back, tail_mask;
 };
-static_assert(sizeof(DeswizzlePush) == 56);
+static_assert(sizeof(DeswizzlePush) == 64);
 
 // The ASTC decode compute shader (src/graphics/shaders/astc.comp; the CPU reference is astc_reference.cpp).
 const u32 kAstcSpirv[] =
@@ -74,7 +78,7 @@ constexpr u32 kFirstAstcId = 121, kLastAstcId = 148;  // 14 footprints, UNORM th
 
 // kNorm is the driver's flag at +19 of the format entry: set for the unsigned normalized formats and clear for the signed ones (the self-test found the ten
 // SNORM rows clear), so the SNORM rows carry no flag.
-constexpr u8 kSrgb = 1, kNorm = 2, kDepth = 4, kStencil = 8, kUnchecked = 16;
+constexpr u8 kSrgb = 1, kNorm = 2, kDepth = 4, kStencil = 8;
 struct FormatRow {
     u32 id;
     VkFormat vk;
@@ -104,8 +108,8 @@ constexpr FormatRow kFormats[] = {
     COLOR(43, VK_FORMAT_R16G16B16A16_SNORM, 8, 16, 16, 16, 16, 0), COLOR(44, VK_FORMAT_R16G16B16A16_UINT, 8, 16, 16, 16, 16, 0), COLOR(45, VK_FORMAT_R16G16B16A16_SINT, 8, 16, 16, 16, 16, 0),
     COLOR(46, VK_FORMAT_R32G32B32A32_SFLOAT, 16, 32, 32, 32, 32, 0), COLOR(47, VK_FORMAT_R32G32B32A32_UINT, 16, 32, 32, 32, 32, 0), COLOR(48, VK_FORMAT_R32G32B32A32_SINT, 16, 32, 32, 32, 32, 0),
     {49, VK_FORMAT_S8_UINT, 1, {0, 0, 0, 0, 0, 8}, kStencil}, {50, VK_FORMAT_D16_UNORM, 2, {0, 0, 0, 0, 16, 0}, kDepth},
-    {51, VK_FORMAT_X8_D24_UNORM_PACK32, 4, {0, 0, 0, 0, 24, 0}, kDepth | kUnchecked}, {52, VK_FORMAT_D32_SFLOAT, 4, {0, 0, 0, 0, 32, 0}, kDepth},
-    {53, VK_FORMAT_D24_UNORM_S8_UINT, 4, {0, 0, 0, 0, 24, 8}, kDepth | kStencil}, {54, VK_FORMAT_D32_SFLOAT_S8_UINT, 8, {0, 0, 0, 0, 32, 8}, kDepth | kStencil | kUnchecked},
+    {51, VK_FORMAT_X8_D24_UNORM_PACK32, 4, {0, 0, 0, 0, 24, 0}, kDepth}, {52, VK_FORMAT_D32_SFLOAT, 4, {0, 0, 0, 0, 32, 0}, kDepth},
+    {53, VK_FORMAT_D24_UNORM_S8_UINT, 4, {0, 0, 0, 0, 24, 8}, kDepth | kStencil}, {54, VK_FORMAT_D32_SFLOAT_S8_UINT, 8, {0, 0, 0, 0, 32, 8}, kDepth | kStencil},
     COLOR(56, VK_FORMAT_R8G8B8A8_SRGB, 4, 8, 8, 8, 8, kSrgb | kNorm),
     COLOR(61, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 10, 10, 10, 2, kNorm), COLOR(62, VK_FORMAT_A2B10G10R10_UINT_PACK32, 4, 10, 10, 10, 2, 0),
     COLOR(63, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, 11, 11, 10, 0, 0),
@@ -148,10 +152,9 @@ std::string verify_row(const FormatRow& row) {
     const u32 want_w = block ? 4 : 1;
     if (entry[8] != want_w || entry[9] != want_w) return std::format("the block is {}x{} texels in the driver's table, {}x{} here", entry[8], entry[9], want_w, want_w);
     if (entry[16] != row.bytes) return std::format("the driver's table has {} bytes per block, this table {}", entry[16], row.bytes);
-    if (!(row.flags & kUnchecked))
-        for (int i = 0; i < 6; ++i)
-            if (entry[10 + i] != row.bits[i]) return std::format("channel {} has {} bits in the driver's table, {} here", "RGBADS"[i], entry[10 + i], row.bits[i]);
-    if (!(row.flags & (kDepth | kStencil | kUnchecked)) && ((entry[18] != 0) != ((row.flags & kSrgb) != 0))) return "the driver's table and this one disagree about sRGB";
+    for (int i = 0; i < 6; ++i)
+        if (entry[10 + i] != row.bits[i]) return std::format("channel {} has {} bits in the driver's table, {} here", "RGBADS"[i], entry[10 + i], row.bits[i]);
+    if (!(row.flags & (kDepth | kStencil)) && ((entry[18] != 0) != ((row.flags & kSrgb) != 0))) return "the driver's table and this one disagree about sRGB";
     if (!(row.flags & (kDepth | kStencil)) && ((entry[19] != 0) != ((row.flags & kNorm) != 0))) return "the driver's table and this one disagree about normalized types";
     return {};
 }
@@ -357,8 +360,11 @@ bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth,
         g.source_offset = source;
         g.source_bytes = b.storage_bytes;
         g.row_words = static_cast<u32>((u64{b.width_blocks} * bytes + 3) / 4);
-        g.pitch_words = g.row_words;
-        staging = (staging + 15) & ~u64{15};
+        // The shader addresses words, Vulkan addresses whole texels. Both the pitch and the level start must satisfy both.
+        const u32 words_per_group = std::lcm(bytes, 4u) / 4;
+        g.pitch_words = (g.row_words + words_per_group - 1) / words_per_group * words_per_group;
+        const u64 alignment = std::lcm(bytes, 16u);
+        staging = (staging + alignment - 1) / alignment * alignment;
         g.staging_offset = staging;
         g.staging_bytes = u64{g.pitch_words} * 4 * b.height_blocks * g.depth * out.layers;
         staging += g.staging_bytes;
@@ -379,11 +385,10 @@ namespace {
 
 using ImageKey = std::tuple<const NvnPool*, u64, u32, u32, u32, u32, u32, u32, u32, u32>;  // pool, offset, target, width, height, depth, levels, samples, layout flags, row stride or block shape
 std::mutex g_registry_lock;
-std::map<ImageKey, VkImageRec*> g_registry;
+std::multimap<ImageKey, VkImageRec*> g_registry;
 std::set<VkImageRec*> g_screen_targets;  // includes independent format aliases, once per image
-std::mutex g_read_lock;  // CPU readbacks share a scratch image and must finish before resizing it
 
-ImageKey key_of(const NvnTexture& t) { return {t.pool, t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits, (t.flags & kFlagLinear) ? t.stride : t.block_shape}; }
+ImageKey key_of(const NvnTexture& t) { return {t.pool.get(), t.offset, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.flags & kFlagLayoutBits, (t.flags & kFlagLinear) ? t.stride : t.block_shape}; }
 
 std::array<u32, 10> view_key(const VkViewInfo& v, VkFormat format, VkImageViewType type, VkImageAspectFlags aspect) {
     return {v.base_level, v.level_count, v.base_layer, v.layer_count, static_cast<u32>(type), static_cast<u32>(format), static_cast<u32>(aspect),
@@ -525,25 +530,16 @@ void allocate_image(VkImageRec* img, const NvnTexture& t, RenderScale scale) {
     vk_count(kVcImagesCreated);
 }
 
-// An image is being made for `t` (under g_registry_lock): counts it when another live image holds some of the same memory. Each has its own copy of those bytes, so what the GPU writes into the
-// one is not seen through the other.
-void count_overlap(const NvnTexture& t) {
-    static u64 largest = 0;  // the largest texture made so far: how far before `t` one that reaches into it can begin
-    static u32 noted = 0;
-    const NvnTexture* other = nullptr;
-    const auto at = g_registry.lower_bound(ImageKey{t.pool, t.offset, 0, 0, 0, 0, 0, 0, 0, 0});
-    for (auto it = at; it != g_registry.end() && std::get<0>(it->first) == t.pool && std::get<1>(it->first) < t.offset + t.size && !other; ++it) other = it->second->users.front();
-    for (auto it = at; it != g_registry.begin() && !other;) {
-        --it;
-        if (std::get<0>(it->first) != t.pool || std::get<1>(it->first) + largest <= t.offset) break;
-        if (const NvnTexture* before = it->second->users.front(); before->offset + before->size > t.offset) other = before;
+// Search only this pool's records whose starting addresses can reach the requested range. The registry lock protects the records and their users.
+u64 g_largest_texture = 0;
+template <class F>
+void overlapping_images(const NvnPool* pool, u64 offset, u64 size, F visit) {
+    const u64 start = offset > g_largest_texture ? offset - g_largest_texture : 0;
+    for (auto it = g_registry.lower_bound(ImageKey{pool, start, 0, 0, 0, 0, 0, 0, 0, 0});
+         it != g_registry.end() && std::get<0>(it->first) == pool && std::get<1>(it->first) < offset + size; ++it) {
+        NvnTexture& texture = *it->second->users.front();
+        if (texture.offset + texture.size > offset) visit(*it->second, texture);
     }
-    largest = std::max(largest, t.size);
-    if (!other) return;
-    vk_count(kVcAliasUnserved);
-    if (noted++ < 8)
-        note(std::format("texture {} (target {}, format {}, {}x{}x{}, {} bytes at offset 0x{:x}) shares memory with texture {} (target {}, format {}, {}x{}x{}, {} bytes at 0x{:x}) of another shape: each has an image of its own", t.id, t.target, t.format, t.width,
-                         t.height, t.depth, t.size, t.offset, other->id, other->target, other->format, other->width, other->height, other->depth, other->size, other->offset));
 }
 
 VkImageRec* ensure(NvnTexture& t) {
@@ -554,7 +550,8 @@ VkImageRec* ensure(NvnTexture& t) {
     if (!vk_format_info(t.format, info, why)) texture_stop(t, why);
     std::lock_guard lock(g_registry_lock);
     const ImageKey key = key_of(t);
-    if (const auto it = g_registry.find(key); it != g_registry.end()) {
+    const auto [first, last] = g_registry.equal_range(key);
+    for (auto it = first; it != last; ++it) {
         VkImageRec* shared = it->second;
         if (shared->nvn_format == t.format || (shared->info.bytes == info.bytes && shared->info.block_width == info.block_width && shared->info.block_height == info.block_height &&
                                                    shared->info.depth == info.depth && shared->info.stencil == info.stencil && !info.astc && !shared->info.astc)) {
@@ -563,14 +560,14 @@ VkImageRec* ensure(NvnTexture& t) {
             vk_count(kVcImagesShared);
             return shared;
         }
-        vk_count(kVcAliasUnserved);
-        note(std::format("texture {} (format {}) is at the address of texture {} (format {}): another class of format, so it gets an image of its own", t.id, t.format, shared->users.empty() ? 0 : shared->users[0]->id, shared->nvn_format));
-        d.image = create_image(t, info);
-        return d.image;
     }
-    count_overlap(t);
     d.image = create_image(t, info);
-    g_registry[key] = d.image;
+    overlapping_images(t.pool.get(), t.offset, t.size, [&](VkImageRec& other, NvnTexture&) {
+        other.overlapping = d.image->overlapping = true;
+        vk_count(kVcOverlappingImages);
+    });
+    g_largest_texture = std::max(g_largest_texture, t.size);
+    g_registry.emplace(key, d.image);
     return d.image;
 }
 
@@ -584,6 +581,7 @@ void free_image(VkImage image, VmaAllocation allocation, u64 scaled_bytes) {
 
 void destroy_image(VkImageRec* img) {
     for (auto& [k, view] : img->views) vkDestroyImageView(vk().device, view, nullptr);
+    if (img->feedback) vmaDestroyImage(vk().vma, img->feedback, img->feedback_allocation);
     free_image(img->image, img->allocation, img->scale.scaled() ? img->bytes : 0);
     delete img;
 }
@@ -604,7 +602,7 @@ void barrier_all(VkCommandBuffer cb) {
 
 VkImageSubresourceRange whole(const VkImageRec& img) { return {img.info.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}; }
 
-void init_layout(VkCommandBuffer cb, VkImageRec& img) {
+void init_layout(VkCommandBuffer cb, VkImageRec& img, VkImage image = VK_NULL_HANDLE) {
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
     b.srcAccessMask = 0;
@@ -613,7 +611,7 @@ void init_layout(VkCommandBuffer cb, VkImageRec& img) {
     b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = img.image;
+    b.image = image ? image : img.image;
     b.subresourceRange = whole(img);
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = 1;
@@ -621,21 +619,16 @@ void init_layout(VkCommandBuffer cb, VkImageRec& img) {
     vkCmdPipelineBarrier2(cb, &dep);
 }
 
-void clear_zero(VkCommandBuffer cb, VkImageRec& img) {
-    const VkImageSubresourceRange range = whole(img);
-    if (img.info.depth || img.info.stencil) {
-        VkClearDepthStencilValue zero{0.0f, 0};
-        vkCmdClearDepthStencilImage(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
-    } else {
-        VkClearColorValue zero{};
-        vkCmdClearColorImage(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
-    }
+// Transfer between the tiled pool and an image, using the same level geometry in both directions.
+// A scaled image uses a native-sized intermediate, so the game's memory layout is independent of display resolution.
+void record_transfer(VkQueueData& q, VkImageRec& img, NvnTexture& t, VkPoolData& pool, bool upload) {
+    VkCommandBuffer cb = vk_queue_cb(q);
+    const u64 value = vk_queue_open_value(q);
+    gpu_use_note(img.use, q, value);
+    gpu_use_note(pool.use, q, value);
+    if (img.samples != VK_SAMPLE_COUNT_1_BIT) texture_stop(t, "a multisample image cannot transfer through a single-sample buffer");
+    if (!upload && img.info.astc) texture_stop(t, "writing a decoded image back to ASTC blocks requires encoding");
     barrier_all(cb);
-}
-
-// `target`: the image the texels go into: the texture's own image, or for a scaled one its 1x scratch image (record_upload_scaled), which has the game's size, layout and levels.
-void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& img, NvnTexture& t, VkPoolData& pool, VkImage target) {
-    VkContext& v = vk();
     const u32 bytes = img.info.bytes, block_width = img.info.block_width, block_height = img.info.block_height;
     if (t.flags & kFlagLinear) {
         if (img.info.astc) texture_stop(t, "a pitch-linear ASTC texture (the decode reads block-linear storage)");
@@ -647,29 +640,30 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         region.bufferOffset = t.offset;
         region.bufferRowLength = static_cast<u32>(stride / bytes * block_width);
         region.imageSubresource = {img.info.aspect, 0, 0, 1};
-        region.imageExtent = {img.nvn_width, img.nvn_height, 1};
-        VkCopyBufferToImageInfo2 copy{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
-        copy.srcBuffer = pool.buffer;
-        copy.dstImage = target;
-        copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        copy.regionCount = 1;
-        copy.pRegions = &region;
-        barrier_all(cb);
-        if (img.info.depth && img.info.stencil) vk_copy_depth_stencil(q, img, pool.address + region.bufferOffset, region, true);
-        else vkCmdCopyBufferToImage2(cb, &copy);
-        barrier_all(cb);
-        vk_count(kVcUploadBytes, stride * img.nvn_height / block_height);
+        region.imageExtent = {t.width, img.nvn_height, 1};
+        vk_texture_buffer_copy(q, img, pool.buffer, pool.address, {&region, 1}, upload);
+        if (upload) vk_count(kVcUploadBytes, stride * img.nvn_height / block_height);
         return;
     }
     if (img.layout.levels.empty()) texture_stop(t, "no block-linear layout for the texture");
-    if (bytes == 3 || bytes == 6 || bytes == 12) texture_stop(t, "a three-channel format with a texel that is not a power of two bytes is not uploaded (no texture of the game has one)");
     VkOwnedBuffer staging = vk_create_buffer(img.layout.staging_bytes, VkBufferKind::DeviceScratch);
     const VkBuffer staging_buffer = staging.buffer;
     // The staging buffer goes with the command buffer's completion.
     vk_queue_after(q, value, [staging]() mutable { vk_destroy_buffer(staging); });
-    barrier_all(cb);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline);
     std::vector<VkBufferImageCopy2> regions;
+    regions.reserve(img.layout.levels.size());
+    for (u32 level = 0; level < img.layout.levels.size(); ++level) {
+        const VkLevelGeometry& g = img.layout.levels[level];
+        VkBufferImageCopy2 region{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+        region.bufferOffset = g.staging_offset;
+        region.bufferRowLength = g.pitch_words * 4 / bytes * block_width;
+        region.bufferImageHeight = g.height_blocks * block_height;
+        region.imageSubresource = {img.info.aspect, level, 0, img.layers};
+        region.imageExtent = {g.width, g.height, g.depth};
+        regions.push_back(region);
+    }
+    if (!upload) vk_texture_buffer_copy(q, img, staging_buffer, staging.address, regions, false);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline);
     for (u32 level = 0; level < img.layout.levels.size(); ++level) {
         const VkLevelGeometry& g = img.layout.levels[level];
         DeswizzlePush push{};
@@ -687,6 +681,9 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         const u64 layer_words = u64{g.pitch_words} * g.height_blocks * g.depth;
         if (!layer_words || layer_words > UINT32_MAX / img.layout.layers) texture_stop(t, "texture exceeds the deswizzle shader's address range");
         push.destination_layer_words = static_cast<u32>(layer_words);
+        push.write_back = !upload;
+        const u32 tail = (g.width_blocks * bytes) & 3u;
+        push.tail_mask = tail ? (1u << (8 * tail)) - 1 : ~0u;
         vkCmdPushConstants(cb, g_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
         const u32 per_layer = push.destination_layer_words;
@@ -694,15 +691,9 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         const u32 groups = 1 + (per_layer - 1) / 64;
         const u32 columns = std::min(groups, 32768u);
         vkCmdDispatch(cb, columns, img.layout.layers, (groups + columns - 1) / columns);
-        VkBufferImageCopy2 region{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
-        region.bufferOffset = g.staging_offset;
-        region.bufferRowLength = g.pitch_words * 4 / bytes * block_width;
-        region.bufferImageHeight = g.height_blocks * block_height;
-        region.imageSubresource = {img.info.aspect, level, 0, img.layers};
-        region.imageExtent = {g.width, g.height, g.depth};
-        regions.push_back(region);
     }
-    barrier_all(cb);  // the shader's writes before the copy (or the ASTC decode) reads them
+    barrier_all(cb);
+    if (!upload) return;
     VkBuffer copy_source = staging_buffer;
     if (img.info.astc) {
         // One more pass: the blocks in the staging buffer become 8-bit texels in a second buffer, which the copy then moves into the image. Each level's texels are
@@ -749,46 +740,23 @@ void record_upload(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& im
         barrier_all(cb);
         copy_source = texels.buffer;
     }
-    VkCopyBufferToImageInfo2 copy{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
-    copy.srcBuffer = copy_source;
-    copy.dstImage = target;
-    copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    copy.regionCount = static_cast<u32>(regions.size());
-    copy.pRegions = regions.data();
-    if (img.info.depth && img.info.stencil) {
-        for (const auto& region : regions) vk_copy_depth_stencil(q, img, staging.address + region.bufferOffset, region, true);
-    } else vkCmdCopyBufferToImage2(cb, &copy);
-    barrier_all(cb);
+    vk_texture_buffer_copy(q, img, copy_source, staging.address, regions, true);
     vk_count(kVcUploadBytes, img.layout.staging_bytes);
-    (void)v;
 }
 
-// An upload from the pool's memory into a scaled image (internal resolution): the memory is the game's, at its size, so it is uploaded into the 1x scratch image of the same shape and every
-// level is blitted up into the scaled image. (No texture the enhancement scales takes this path today: a texture with the compressible flag takes no upload from memory. It is here so that
-// the rule's set is not a promise about the flags.) A depth or stencil image stops the run by name: vk_copy_depth_stencil is not built for a target other than the texture's own.
-void record_upload_scaled(VkQueueData& q, VkCommandBuffer cb, u64 value, VkImageRec& img, NvnTexture& t, VkPoolData& pool) {
-    if (img.info.depth || img.info.stencil) texture_stop(t, "an upload from memory into a scaled depth or stencil image (the packed depth-stencil conversion is not built for a scratch image)");
-    const VkImage scratch = vk_scaled_scratch(cb, &q, img);
-    record_upload(q, cb, value, img, t, pool, scratch);
-    for (u32 level = 0; level < img.levels; ++level)
-        vk_scaled_transfer_blit(cb, img, scratch, {img.info.aspect, level, 0, img.layers}, {0, 0, 0}, {std::max(img.nvn_width >> level, 1u), std::max(img.nvn_height >> level, 1u), 1}, true);
-    barrier_all(cb);
-    vk_scale_stats().transfers_up.fetch_add(1, std::memory_order_relaxed);
+void store_image(VkQueueData& q, VkImageRec& img, NvnTexture& t, VkPoolData& pool) {
+    record_transfer(q, img, t, pool, false);
+    vk_count(kVcImageStores);
+    vk_pool_gpu_write(q, {pool.buffer, t.offset, &pool}, t.size);
+    img.uploaded_version = vk_write_version();
+    img.pending_store = nullptr;
 }
 
-// The textures whose contents only ever come from the GPU's work: they take no upload from memory (vk_texture.h).
-bool contents_from_gpu(const VkImageRec& img, const NvnTexture& t) { return img.info.depth != img.info.stencil || (t.flags & kFlagCompressible) || img.samples != VK_SAMPLE_COUNT_1_BIT; }
-
-bool needs_upload(VkImageRec& img, const NvnTexture& t, VkTexUse use, bool overwrites_all, VkPoolData& pool, u64* version, bool count = true) {
-    if (contents_from_gpu(img, t)) return false;
-    // A render target's contents come from rendering in a pool the CPU cannot see. Where it can, the memory may hold what the rendering goes over, and is taken before the first one.
-    if (use == VkTexUse::RenderTarget && !pool.host_visible) return false;
+bool needs_upload(VkImageRec& img, const NvnTexture& t, bool overwrites_all, VkPoolData& pool, u64* version, bool count = true) {
+    if (img.pending_store) return false;
     *version = pool.host_visible ? vk_pool_sync_writes(pool, t.offset, t.size) : vk_write_version();
     if (overwrites_all) return false;
-    if (!img.uploaded) {
-        if (img.rendered && !pool.host_visible) return false;  // rendered into before it was ever read: memory is stale
-        return true;
-    }
+    if (!img.uploaded) return true;
     if (vk_pool_written_since(pool, t.offset, t.size, img.uploaded_version)) return true;
     if (count) vk_count(kVcUploadsSkippedClean);
     return false;
@@ -808,7 +776,7 @@ bool vk_screen_target(const NvnTexture& t, const VkFormatInfo& info) {
 }
 
 void vk_resize_targets(RenderScale scale) {
-    std::scoped_lock lock(g_read_lock, g_registry_lock);
+    std::lock_guard lock(g_registry_lock);
     // Keep the records (aliases, upload state and GPU-use stamps) intact. Some targets, including transition masks,
     // retain data between frames that no longer exists in guest memory.
     std::unordered_set<VkImageView> views;
@@ -834,6 +802,11 @@ void vk_resize_targets(RenderScale scale) {
             u64 retiring = 0;
             while (next != g_screen_targets.end() && retiring < (128u << 20)) {
                 VkImageRec* img = *next++;
+                if (img->feedback) {
+                    vmaDestroyImage(vk().vma, img->feedback, img->feedback_allocation);
+                    img->feedback = VK_NULL_HANDLE;
+                    img->feedback_allocation = nullptr;
+                }
                 const VkImage source = img->image;
                 const u32 width = img->width, height = img->height;
                 retiring += img->bytes;
@@ -885,19 +858,18 @@ std::map<ScratchKey, Scratch> g_scratch;
 
 }  // namespace
 
-VkImage vk_scaled_scratch(VkCommandBuffer cb, VkQueueData* queue, const VkImageRec& img) {
-    if (img.info.depth || img.info.stencil) scaled_transfer_stop(img, "a depth or stencil image has no scratch path (vk_copy_depth_stencil works on the image it is given)");
-    VkFormatProperties props;
-    vkGetPhysicalDeviceFormatProperties(vk().physical, img.format, &props);
-    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) scaled_transfer_stop(img, "the device cannot blit this format");
+static VkImage vk_scaled_scratch(VkCommandBuffer cb, VkQueueData* queue, const VkImageRec& img, VkFormat format) {
+    if (img.type != VK_IMAGE_TYPE_2D) scaled_transfer_stop(img, "conversion through a 2D scratch image requires a 2D texture");
+    const auto features = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if (!format_supported(img.format, features) || !format_supported(format, features)) scaled_transfer_stop(img, "the device cannot blit this format");
     std::lock_guard lock(g_scratch_lock);
-    const ScratchKey key{queue, static_cast<u32>(img.format), img.nvn_width, img.nvn_height, img.levels, img.layers};
+    const ScratchKey key{queue, static_cast<u32>(format), img.nvn_width, img.nvn_height, img.levels, img.layers};
     auto it = g_scratch.find(key);
     if (it == g_scratch.end()) {
         Scratch made;
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.imageType = VK_IMAGE_TYPE_2D;
-        ci.format = img.format;
+        ci.format = format;
         ci.extent = {img.nvn_width, img.nvn_height, 1};
         ci.mipLevels = img.levels;
         ci.arrayLayers = img.layers;
@@ -927,7 +899,7 @@ VkImage vk_scaled_scratch(VkCommandBuffer cb, VkQueueData* queue, const VkImageR
         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = scratch.image;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        b.subresourceRange = {img.info.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.imageMemoryBarrierCount = 1;
         dep.pImageMemoryBarriers = &b;
@@ -937,10 +909,8 @@ VkImage vk_scaled_scratch(VkCommandBuffer cb, VkQueueData* queue, const VkImageR
     return scratch.image;
 }
 
-void vk_scaled_transfer_blit(VkCommandBuffer cb, const VkImageRec& img, VkImage scratch, const VkImageSubresourceLayers& layers, VkOffset3D offset, VkExtent3D extent, bool up) {
-    VkFormatProperties props;
-    vkGetPhysicalDeviceFormatProperties(vk().physical, img.format, &props);
-    const bool linear = (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;  // (the scaled set has no integer format)
+static void vk_scaled_transfer_blit(VkCommandBuffer cb, const VkImageRec& img, VkImage scratch, const VkImageSubresourceLayers& layers, VkOffset3D offset, VkExtent3D extent, bool up, VkFormat format) {
+    const bool linear = img.scale.scaled() && !img.info.depth && !img.info.stencil && format_supported(up ? format : img.format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
     VkImageBlit2 region{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
     region.srcSubresource = layers;
     region.dstSubresource = layers;
@@ -1006,19 +976,19 @@ void vk_texture_init() {
     make_pipeline(kDepthStencilSpirv, sizeof(DepthStencilPush), g_depth_stencil_layout, g_depth_stencil_pipeline);
 }
 
-void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& img, VkDeviceAddress guest, const VkBufferImageCopy2& region, bool to_image) {
-    // The SDK uses Maxwell's Z24S8 (TIC 0x29, stencil in the low byte) and ZF32_X24S8.
+static void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& img, VkDeviceAddress guest, const VkBufferImageCopy2& region, bool to_image, VkImage target) {
+    // NVN 51 and 53 both use Maxwell Z24S8 (depth above the low byte). Only 53 exposes stencil. NVN 54 uses ZF32_X24S8.
     // Vulkan buffer transfers address one aspect at a time. Both depth planes use four bytes per texel.
     const auto extent = region.imageExtent;
     const u64 n = u64{extent.width} * extent.height * extent.depth * region.imageSubresource.layerCount;
     if (!n || n > UINT32_MAX) vk_stop("copy", "depth/stencil region exceeds the packed buffer address range");
-    VkOwnedBuffer planes = vk_create_buffer(n * 4 + ((n + 3) & ~u64{3}), VkBufferKind::DeviceScratch);
+    VkOwnedBuffer planes = vk_create_buffer(n * 4 + (img.info.stencil ? ((n + 3) & ~u64{3}) : 0), VkBufferKind::DeviceScratch);
     vk_queue_after(q, vk_queue_open_value(q), [planes]() mutable { vk_destroy_buffer(planes); });
     VkCommandBuffer cb = vk_queue_cb(q);
     auto convert = [&] {
-        const DepthStencilPush push{guest, planes.address, planes.address + n * 4, extent.width, extent.height, static_cast<u32>(n),
+        const DepthStencilPush push{guest, planes.address, img.info.stencil ? planes.address + n * 4 : 0, extent.width, extent.height, static_cast<u32>(n),
                                     region.bufferRowLength ? region.bufferRowLength : extent.width, region.bufferImageHeight ? region.bufferImageHeight : extent.height,
-                                    img.nvn_format == 53, img.format == VK_FORMAT_D24_UNORM_S8_UINT, to_image};
+                                    img.nvn_format == 51 || img.nvn_format == 53, img.format == VK_FORMAT_D24_UNORM_S8_UINT || img.format == VK_FORMAT_X8_D24_UNORM_PACK32, to_image};
         const u32 groups = static_cast<u32>((n + 255) / 256);
         const u32 nx = std::min(groups, 65535u);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_depth_stencil_pipeline);
@@ -1037,22 +1007,58 @@ void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& img, VkDeviceAddress gues
         barrier_all(cb);
         VkCopyBufferToImageInfo2 ci{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
         ci.srcBuffer = planes.buffer;
-        ci.dstImage = img.image;
+        ci.dstImage = target;
         ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ci.regionCount = 2;
+        ci.regionCount = img.info.stencil ? 2 : 1;
         ci.pRegions = copies;
         vkCmdCopyBufferToImage2(cb, &ci);
     } else {
         VkCopyImageToBufferInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-        ci.srcImage = img.image;
+        ci.srcImage = target;
         ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ci.dstBuffer = planes.buffer;
-        ci.regionCount = 2;
+        ci.regionCount = img.info.stencil ? 2 : 1;
         ci.pRegions = copies;
         vkCmdCopyImageToBuffer2(cb, &ci);
         barrier_all(cb);
         convert();
     }
+}
+
+void vk_texture_buffer_copy(VkQueueData& q, VkImageRec& img, VkBuffer buffer, VkDeviceAddress address, std::span<const VkBufferImageCopy2> regions, bool upload) {
+    VkCommandBuffer cb = vk_queue_cb(q);
+    // Even with --debug-float-targets the pool still holds RGB10A2, four bytes per texel.
+    const VkFormat format = img.nvn_format == 61 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : img.format;
+    const bool convert = img.scale.scaled() || format != img.format;
+    const VkImage target = convert ? vk_scaled_scratch(cb, &q, img, format) : img.image;
+    auto blit = [&] {
+        for (const auto& region : regions)
+            vk_scaled_transfer_blit(cb, img, target, region.imageSubresource, region.imageOffset, region.imageExtent, upload, format);
+        barrier_all(cb);
+        if (img.scale.scaled()) (upload ? vk_scale_stats().transfers_up : vk_scale_stats().transfers_down).fetch_add(1, std::memory_order_relaxed);
+    };
+    if (!upload && convert) blit();
+    if (img.packed_depth()) {
+        for (const auto& region : regions) vk_copy_depth_stencil(q, img, address + region.bufferOffset, region, upload, target);
+    } else if (upload) {
+        VkCopyBufferToImageInfo2 copy{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
+        copy.srcBuffer = buffer;
+        copy.dstImage = target;
+        copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        copy.regionCount = static_cast<u32>(regions.size());
+        copy.pRegions = regions.data();
+        vkCmdCopyBufferToImage2(cb, &copy);
+    } else {
+        VkCopyImageToBufferInfo2 copy{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+        copy.srcImage = target;
+        copy.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        copy.dstBuffer = buffer;
+        copy.regionCount = static_cast<u32>(regions.size());
+        copy.pRegions = regions.data();
+        vkCmdCopyImageToBuffer2(cb, &copy);
+    }
+    barrier_all(cb);
+    if (upload && convert) blit();
 }
 
 VkTexData* vk_texture_attach(NvnTexture& texture) {
@@ -1062,17 +1068,30 @@ VkTexData* vk_texture_attach(NvnTexture& texture) {
     return d;
 }
 
+// A texture can be finalized and then recreated from the same memory. The pool outlives either handle.
+void vk_texture_release_queue(VkQueueData& q) {
+    std::lock_guard lock(g_registry_lock);
+    for (const auto& [key, img] : g_registry) {
+        if (img->pending_store != &q) continue;
+        NvnTexture& t = *img->users.front();
+        store_image(q, *img, t, vk_pool_data(*t.pool));
+    }
+}
+
 void vk_texture_detach(NvnTexture& texture) {
+    std::lock_guard submit(nvn_submit_lock());
     VkTexData* d = texture.vk;
     texture.vk = nullptr;
     if (!d) return;
     if (VkImageRec* img = d->image) {
+        VkQueueData* store = nullptr;
         bool last = false;
         {
             std::lock_guard lock(g_registry_lock);
             img->users.erase(std::remove(img->users.begin(), img->users.end(), &texture), img->users.end());
             if (img->users.empty()) {
                 last = true;
+                store = img->pending_store;
                 g_screen_targets.erase(img);
                 for (auto it = g_registry.begin(); it != g_registry.end(); ++it)
                     if (it->second == img) {
@@ -1081,78 +1100,16 @@ void vk_texture_detach(NvnTexture& texture) {
                     }
             }
         }
+        if (store) {
+            store_image(*store, *img, texture, vk_pool_data(*texture.pool));
+            vk_queue_flush(*store);
+        }
         if (last) vk_defer_destroy(img->use, [img] { destroy_image(img); }, "image of texture", texture.id, img);
     }
     delete d;
 }
 
 VkImageRec& vk_texture_image(NvnTexture& texture) { return *ensure(texture); }
-
-bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, u32 block_bytes, u8* out, s64 row_stride, s64 image_stride, std::string& why) {
-    std::lock_guard lock(g_read_lock);
-    VkImageRec& img = *ensure(texture);
-    if (!img.initialized) {
-        why = "the image has no contents yet";
-        return false;
-    }
-    if (img.info.astc || img.info.depth || img.info.stencil || img.info.bytes != block_bytes) {
-        why = std::format("the image's texels ({} bytes, Vulkan format {}) are not the NVN format's {}-byte blocks", img.info.bytes, static_cast<int>(img.format), block_bytes);
-        return false;
-    }
-    // the region in blocks; Vulkan's copy names texels
-    const u32 bw = img.info.block_width, bh = img.info.block_height;
-    const u64 row_bytes = u64{w} * block_bytes, slice_bytes = row_bytes * h, bytes = slice_bytes * d;
-    VkOwnedBuffer readback = vk_create_buffer(bytes, VkBufferKind::Readback);
-    VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
-    const bool three_d = texture.target == 2;  // NVN target 3D: the depth is a dimension, not layers
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, three_d ? 0 : z, three_d ? 1 : d};
-    copy.imageOffset = {static_cast<s32>(x * bw), static_cast<s32>(y * bh), static_cast<s32>(three_d ? z : 0)};
-    copy.imageExtent = {std::min(w * bw, img.nvn_width - x * bw), std::min(h * bh, img.nvn_height - y * bh), three_d ? d : 1};  // (the game's texels: a scaled image goes through its 1x scratch image below)
-    VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-    info.srcImage = img.image;
-    info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    info.dstBuffer = readback.buffer;
-    info.regionCount = 1;
-    info.pRegions = &copy;
-    // after everything submitted so far (the queue's order); the CPU waits, as the game's read does
-    vk_immediate([&](VkCommandBuffer cb) {
-        barrier_all(cb);
-        if (img.scale.scaled()) {  // internal resolution: the region (times the scale) is filtered down into the 1x scratch image and read from there
-            const VkImage scratch = vk_scaled_scratch(cb, nullptr, img);
-            vk_scaled_transfer_blit(cb, img, scratch, copy.imageSubresource, copy.imageOffset, copy.imageExtent, false);
-            barrier_all(cb);
-            info.srcImage = scratch;
-            vk_scale_stats().transfers_down.fetch_add(1, std::memory_order_relaxed);
-        }
-        vkCmdCopyImageToBuffer2(cb, &info);
-        VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        dep.memoryBarrierCount = 1;
-        dep.pMemoryBarriers = &host;
-        vkCmdPipelineBarrier2(cb, &dep);
-    });
-    vmaInvalidateAllocation(vk().vma, readback.allocation, 0, VK_WHOLE_SIZE);
-    const u8* from = static_cast<const u8*>(readback.mapped);
-    for (u32 slice = 0; slice < d; ++slice)
-        for (u32 row = 0; row < h; ++row)
-            std::memcpy(out + static_cast<s64>(slice) * image_stride + static_cast<s64>(row) * row_stride, from + slice * slice_bytes + u64{row} * row_bytes, row_bytes);
-    vk_destroy_buffer(readback);
-    vk_count(kVcReadbacks);
-    return true;
-}
-
-bool vk_texture_image_is_newest(const NvnTexture& t) {
-    const VkImageRec* img = t.vk ? t.vk->image : nullptr;
-    if (!img || !img->rendered) return false;
-    if (contents_from_gpu(*img, t)) return true;
-    VkPoolData& pool = vk_pool_data(*t.pool);
-    vk_pool_sync_writes(pool, t.offset, t.size);
-    return !vk_pool_written_since(pool, t.offset, t.size, img->uploaded_version);
-}
 
 // A texture upload or clear is a transfer the driver may run as a kernel of its own, in the same command buffer as the draw that needs it: it is noted (and checkpointed) as a command, so
 // that a fault in it is told from one in the draw after it (D1: the faulting code of the scene-change resets is the same at every run, in every mode of the layer).
@@ -1170,37 +1127,56 @@ static void note_transfer(VkQueueData& q, VkCommandBuffer cb, const char* kind, 
                                         img.levels, img.layers, img.info.astc ? ", ASTC decoded" : "", (t.flags & kFlagLinear) ? ", pitch-linear" : "", t.pool ? t.pool->id : 0, t.offset, source_address, bytes));
 }
 
+// Device-local render targets can stay in optimal image storage until a different view of their bytes is actually requested.
+bool vk_texture_overlaps(const VkBufferRange& range, u64 size) {
+    std::lock_guard lock(g_registry_lock);
+    bool found = false;
+    overlapping_images(range.pool->pool, range.offset, size, [&](VkImageRec&, NvnTexture&) { found = true; });
+    return found;
+}
+
+void vk_texture_sync_buffer(VkQueueData& q, const VkBufferRange& range, u64 size, const VkImageRec* exclude) {
+    if (range.pool->host_visible || !size) return;
+    std::lock_guard lock(g_registry_lock);
+    overlapping_images(range.pool->pool, range.offset, size, [&](VkImageRec& img, NvnTexture& t) {
+        if (&img != exclude && img.pending_store) store_image(q, img, t, *range.pool);
+    });
+}
+
+void vk_texture_written(VkQueueData& q, NvnTexture& t) {
+    VkImageRec& img = *ensure(t);
+    VkPoolData& pool = vk_pool_data(*t.pool);
+    pool.note_image(t.offset, t.size);
+    img.rendered = true;
+    if (pool.host_visible || img.overlapping) store_image(q, img, t, pool);
+    else img.pending_store = &q;
+}
+
 void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use, bool overwrites_all) {
     (void)c;
     PerfScope zone(PerfZone::VkTexturePrepare);
     VkImageRec& img = *ensure(t);
+    if (capture_full() && !overwrites_all) capture_reference(t.gpu_address, t.size);
     VkPoolData& pool = vk_pool_data(*t.pool);
+    if (use == VkTexUse::RenderTarget) pool.note_image(t.offset, t.size);
+    if (img.overlapping) vk_texture_sync_buffer(q, {pool.buffer, t.offset, &pool}, t.size, &img);
     VkCommandBuffer cb = vk_queue_cb(q);
     const u64 value = vk_queue_open_value(q);
     gpu_use_note(img.use, q, value);
     gpu_use_note(pool.use, q, value);
-    bool fresh = false;
-    bool state_changed = false;  // what vk_texture_needs_prepare's remembered verdicts depend on (g_vk_texture_state_epoch)
+    bool state_changed = false;
     if (!img.initialized) {
         init_layout(cb, img);
         img.initialized = true;
-        fresh = true;
         state_changed = true;
     }
     u64 version = 0;
-    const bool upload = needs_upload(img, t, use, overwrites_all, pool, &version);
+    const bool upload = needs_upload(img, t, overwrites_all, pool, &version);
     if (upload) {
-        if (img.scale.scaled()) record_upload_scaled(q, cb, value, img, t, pool);
-        else record_upload(q, cb, value, img, t, pool, img.image);
+        record_transfer(q, img, t, pool, true);
         if (vk_survey_on()) vk_survey_use(t, SurveyUse::MemoryUpload, std::format("level 0..{} layers {} pool {} cpu_visible {} rendered_before {}", img.levels, img.layers, t.pool ? t.pool->id : 0, pool.host_visible, img.rendered));
         note_transfer(q, cb, "texture upload", t, img, pool.address + t.offset, img.layout.staging_bytes);  // a marker after the upload: after a device loss the checkpoints say whether it was reached
         vk_count(kVcUploads);
-    } else if (fresh) {
-        // a defined start: nothing uploaded, nothing rendered yet (a compressed image cannot be cleared; it is uploaded before anything reads it)
-        if (!overwrites_all && !img.info.compressed) {
-            clear_zero(cb, img);
-            note_transfer(q, cb, "texture first clear", t, img, 0, 0);
-        }
     }
     if (upload || overwrites_all) {
         if (!img.uploaded || img.uploaded_version != version) state_changed = true;  // a whole-image overwrite each frame (a clear, a copy) leaves a device-local image's state as it was
@@ -1227,7 +1203,7 @@ static std::atomic<u64> g_needs_prepare_asked{0}, g_needs_prepare_remembered{0},
 // stores a verdict, so a change that races the check leaves the verdict stored for the older epoch, which no longer matches: it is checked again.
 //
 // A texture in a CPU-visible pool gets no early-out: whether the CPU wrote it since the last look is known only by asking the OS (vk_pool_sync_writes), and that is what decides the
-// upload, so it is asked every time. Only a "no" for a use that reads (not a render target's: that "no" does not look at the page versions at all) is remembered.
+// upload, so it is asked every time. A device-local texture remembers only a clean verdict for non-attachment uses.
 bool vk_texture_needs_prepare(NvnTexture& t, VkTexUse use) {
     VkTexData& cache = *t.vk;
     const u64 epoch = vk_texture_state_epoch();
@@ -1243,7 +1219,7 @@ bool vk_texture_needs_prepare(NvnTexture& t, VkTexUse use) {
     u64 version = 0;
     if (pool.host_visible && use != VkTexUse::Source && !img.rendered) return true;  // vk_texture_prepare notes that the image is about to be newer than the memory the CPU can read
     if (pool.host_visible) g_needs_prepare_cpu_visible.store(g_needs_prepare_cpu_visible.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-    const bool needs = needs_upload(img, t, use, false, pool, &version, false);
+    const bool needs = needs_upload(img, t, false, pool, &version, false);
     if (!needs && use != VkTexUse::RenderTarget && !pool.host_visible) cache.clean_epoch.store(epoch, std::memory_order_relaxed);
     return needs;
 }
@@ -1255,6 +1231,9 @@ void vk_texture_needs_prepare_answered(u64 n) {
 
 VkImageSubresourceRange vk_texture_range(NvnTexture& t, const VkViewInfo& view) {
     const VkImageRec& img = *ensure(t);
+    if (view.base_level >= img.levels || view.level_count > img.levels - view.base_level ||
+        view.base_layer >= img.layers || view.layer_count > img.layers - view.base_layer)
+        texture_stop(t, "a texture view extends past the allocated levels or layers");
     VkImageSubresourceRange range{img.info.aspect, view.base_level, view.level_count ? view.level_count : img.levels - view.base_level, view.base_layer,
                                   view.layer_count ? view.layer_count : img.layers - view.base_layer};
     return range;
@@ -1307,7 +1286,38 @@ u32 vk_texture_view_class(NvnTexture& t, const VkViewInfo& view) {
     }
 }
 
-VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
+static std::atomic<u64> g_feedback_copies{0};
+
+// Keep descriptors pointing at the pre-draw image even when earlier draws in the same submission used them. Copy in both directions:
+// blending, partial channel masks, depth tests, scissoring and discarded fragments all depend on the old contents.
+void vk_feedback_copy(VkCommandBuffer cb, NvnTexture& t, const VkViewInfo& view, bool commit) {
+    VkImageRec& img = *ensure(t);
+    if (!img.feedback) {
+        if (commit) texture_stop(t, "missing attachment for a feedback draw");
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        ci.imageType = img.type;
+        ci.format = img.format;
+        ci.extent = {img.width, img.height, img.depth};
+        ci.mipLevels = img.levels;
+        ci.arrayLayers = img.layers;
+        ci.samples = img.samples;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                   (img.info.depth || img.info.stencil ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        vk_check(vmaCreateImage(vk().vma, &ci, &allocation, &img.feedback, &img.feedback_allocation, nullptr), "vmaCreateImage (feedback attachment)");
+        init_layout(cb, img, img.feedback);
+    }
+    const u32 level = view.base_level;
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {img.info.aspect, level, view.base_layer, std::max(1u, view.layer_count)};
+    region.extent = {std::max(1u, img.width >> level), std::max(1u, img.height >> level), std::max(1u, img.depth >> level)};
+    vkCmdCopyImage(cb, commit ? img.feedback : img.image, VK_IMAGE_LAYOUT_GENERAL, commit ? img.image : img.feedback, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    if (commit) g_feedback_copies.fetch_add(1, std::memory_order_relaxed);
+}
+
+VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view, bool separate) {
     VkImageRec& img = *ensure(t);
     VkFormat format = img.format;
     const u32 effective_format = view.format ? view.format : t.format;
@@ -1327,16 +1337,18 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
     VkViewInfo resolved = view;
     resolved.level_count = range.levelCount;
     resolved.layer_count = range.layerCount;
-    const auto key = view_key(resolved, format, type, range.aspectMask);
+    auto key = view_key(resolved, format, type, range.aspectMask);
+    key[8] = separate;
     std::lock_guard lock(img.view_lock);
     if (const auto it = img.views.find(key); it != img.views.end()) return it->second;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     if (format != img.format || img.extended_usage) {
         usage.usage = img.usage & usage_for(format, img.info);
+        if (separate) usage.usage &= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         info.pNext = &usage;
     }
-    info.image = img.image;
+    info.image = separate ? img.feedback : img.image;
     info.viewType = type;
     info.format = format;
     info.subresourceRange = range;
@@ -1353,6 +1365,65 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view) {
     return created;
 }
 
+// Some compressed formats (notably BC7) need the device's decoder for diagnostic readback.
+bool vk_preview_blit(VkCommandBuffer cb, const VkImageRec& img, u32 level, u32 layer, VkPreviewImage& out) {
+    if (img.samples != VK_SAMPLE_COUNT_1_BIT || img.info.depth || img.info.stencil || vk_format_is_integer(img.format)) return false;
+    const u32 width = std::max(1u, img.width >> level), height = std::max(1u, img.height >> level);
+    const bool hdr = img.format == VK_FORMAT_BC6H_UFLOAT_BLOCK || img.format == VK_FORMAT_BC6H_SFLOAT_BLOCK;
+    const VkFormat to = hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : img.info.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    if (!format_supported(img.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !format_supported(to, VK_FORMAT_FEATURE_BLIT_DST_BIT)) return false;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = to;
+    ci.extent = {width, height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(vk().vma, &ci, &ai, &out.image, &out.allocation, nullptr) != VK_SUCCESS) {
+        return false;
+    }
+    VkImageMemoryBarrier2 to_general{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    to_general.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    to_general.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    to_general.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+    to_general.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_general.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    to_general.srcQueueFamilyIndex = to_general.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_general.image = out.image;
+    to_general.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &to_general;
+    vkCmdPipelineBarrier2(cb, &dep);
+    vk_barrier_all(cb);
+    VkImageBlit2 blit{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+    const bool volume = img.type == VK_IMAGE_TYPE_3D;
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, volume ? 0u : layer, 1};
+    blit.srcOffsets[0].z = volume ? static_cast<s32>(layer) : 0;
+    blit.srcOffsets[1] = {static_cast<s32>(width), static_cast<s32>(height), blit.srcOffsets[0].z + 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<s32>(width), static_cast<s32>(height), 1};
+    VkBlitImageInfo2 bi{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+    bi.srcImage = img.image;
+    bi.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    bi.dstImage = out.image;
+    bi.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    bi.regionCount = 1;
+    bi.pRegions = &blit;
+    bi.filter = VK_FILTER_NEAREST;
+    vkCmdBlitImage2(cb, &bi);
+    out.format = to;
+    return true;
+}
+
+void vk_preview_release(VkQueueData& q, VkPreviewImage preview) {
+    if (preview.image) vk_queue_after(q, q.open_value, [preview] { vmaDestroyImage(vk().vma, preview.image, preview.allocation); });
+}
+
 void vk_measurement(const std::string& text) {
     std::lock_guard lock(g_notes_lock);
     g_measurements.push_back(text);
@@ -1360,7 +1431,8 @@ void vk_measurement(const std::string& text) {
 
 void vk_texture_report(JsonWriter& json) {
     json.key("textures").begin_object();
-    json.field("images_created", vk_counter(kVcImagesCreated)).field("images_shared_by_address", vk_counter(kVcImagesShared)).field("aliasing_not_served", vk_counter(kVcAliasUnserved));
+    json.field("images_created", vk_counter(kVcImagesCreated)).field("images_shared_by_address", vk_counter(kVcImagesShared)).field("overlapping_image_pairs", vk_counter(kVcOverlappingImages));
+    json.field("attachments_isolated_for_sampling", g_feedback_copies.load(std::memory_order_relaxed));
     json.field("astc_images", vk_counter(kVcAstcImages)).field("astc_blocks_decoded", vk_counter(kVcAstcBlocks)).field("uploads", vk_counter(kVcUploads)).field("upload_bytes", vk_counter(kVcUploadBytes)).field("uploads_skipped_clean", vk_counter(kVcUploadsSkippedClean));
     json.field("needs_prepare_asked", g_needs_prepare_asked.load(std::memory_order_relaxed)).field("needs_prepare_answered_by_remembered_verdict", g_needs_prepare_remembered.load(std::memory_order_relaxed))
         .field("needs_prepare_looked_at_cpu_visible_pool", g_needs_prepare_cpu_visible.load(std::memory_order_relaxed));

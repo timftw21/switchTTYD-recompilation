@@ -44,14 +44,16 @@ struct NvnHeader {
 
 // ---- the GPU's view of memory ---------------------------------------------------------------------------------------------------
 
-struct NvnPool : NvnHeader {
+// A view may still need its owner metadata when it is destroyed. The mapping and GPU resources
+// have separate lifetimes and are released by MemoryPoolFinalize.
+struct NvnPool : NvnHeader, std::enable_shared_from_this<NvnPool> {
     NvnPool() : NvnHeader(NvnKind::MemoryPool) {}
     u64 memory = 0;   // the guest address of the pool's memory (page aligned): CPU-visible pools stay where the game put them
     u64 size = 0;
     u32 flags = 0;    // NVNmemoryPoolFlags as the game set them in the builder
     u64 gpu_base = 0; // the GPU virtual address of byte 0 of the pool, in the address space of our own (nvn_memory.cpp)
     u64 created_present = 0;  // the present the back end was on when the game made it (for the message of a stop on an address of a finalized pool)
-    u64 finalized_by = 0;     // the guest return address of its nvnMemoryPoolFinalize (the deferred-unmap diagnostics)
+    u64 finalized_by = 0;     // the guest return address of its nvnMemoryPoolFinalize (lifetime diagnostics)
     bool cpu_visible = false;
     bool virtual_pool = false;
     u64 device = 0;   // the game's device storage
@@ -73,7 +75,7 @@ inline constexpr u32 kSpriteBankWords = kSpriteInstanceWords * kSpriteInstanceCa
 
 struct NvnBuffer : NvnHeader {
     NvnBuffer() : NvnHeader(NvnKind::Buffer) {}
-    NvnPool* pool = nullptr;
+    std::shared_ptr<NvnPool> pool;
     u64 offset = 0, size = 0;
     std::atomic<u64> decal_owner{0};  // source record of the decal uploaded into this buffer
     bool shape_uniform = false;
@@ -97,7 +99,7 @@ struct NvnTexture : NvnHeader {
     u32 target = 0, format = 0, flags = 0, samples = 0, depth_stencil_mode = 0;
     u32 width = 0, height = 0, depth = 0, levels = 0, stride = 0;
     u32 swizzle[4] = {};
-    NvnPool* pool = nullptr;
+    std::shared_ptr<NvnPool> pool;
     u64 offset = 0;
     u64 size = 0, alignment = 0;  // what the driver's own layout code said for this builder (nvnTextureGetStorageSize)
     u32 block_shape = 0;  // the block shape its file declares when that is not the driver's own choice (log2 of the GOBs down in bits 4 to 7, of the slices in bits 8 to 11); 0: the driver's choice
@@ -138,7 +140,7 @@ struct NvnSync : NvnHeader {
 
 struct NvnEvent : NvnHeader {
     NvnEvent() : NvnHeader(NvnKind::Event) {}
-    NvnPool* pool = nullptr;
+    std::shared_ptr<NvnPool> pool;
     u64 offset = 0;
     u32* value = nullptr;  // the 32-bit word the event lives in (the pool's CPU memory)
 };
@@ -187,7 +189,7 @@ struct NvnWindow : NvnHeader {
 // way), so a reader always gets one registration whole.
 struct NvnDescriptorPool : NvnHeader {
     explicit NvnDescriptorPool(NvnKind kind) : NvnHeader(kind) {}
-    NvnPool* pool = nullptr;
+    std::shared_ptr<NvnPool> pool;
     u64 offset = 0;
     u32 count = 0;                    // descriptors the pool holds
     struct Entry {
@@ -214,7 +216,7 @@ struct NvnShaderStage {
                                       // fragment 1, geometry 2, tessellation control 3, tessellation evaluation 4, compute 5 (BindProgram's mask bit 5, sdk 0x46a1b4)
     u64 code_address = 0;             // the GPU address of the code
     u64 control = 0;                  // the guest address of the control section
-    u64 code_size = 0, control_size = 0;
+    u64 code_size = 0;
     u64 extra = 0;                    // the extra 64-bit value of nvnProgramSetShadersExt, 0 for nvnProgramSetShaders
     u64 code_hash = 0, control_hash = 0;
     const ShaderRow* row = nullptr;   // the stage of the shader files this code is (vk_shaders.h), null when the index does not know it
@@ -228,7 +230,6 @@ struct NvnProgram : NvnHeader {
 struct NvnQueue : NvnHeader {
     NvnQueue() : NvnHeader(NvnKind::Queue) {}
     u32 flags = 0;
-    u64 command_memory_used = 0, control_memory_used = 0;
     u64 submits = 0;
     VkQueueData* vk = nullptr;  // the Vulkan side of the queue (vk_queue.cpp)
 };
@@ -260,13 +261,13 @@ struct NvnCommandBuffer : NvnHeader {
 
 // ---- the device -----------------------------------------------------------------------------------------------------------------
 
-// What the device reports about the GPU (nvnDeviceGetInteger). The Switch's GPU is a GM20B: two streaming multiprocessors, each holding
-// up to 128 warps. The numbers here are the ones nvn_device.cpp documents with their evidence.
+// DeviceGetInteger exposes the GPU count of streaming multiprocessors and a scratch allocation factor (nvn_device.cpp).
+// The latter does not measure how many warps can be active at once.
 struct NvnDevice : NvnHeader {
     NvnDevice() : NvnHeader(NvnKind::Device) {}
     u32 flags = 0;
     u32 sm_count = 2;
-    u32 warps_per_sm = 128;
+    u32 compute_scratch_scale = 128;
     std::atomic<u64> fast_clears{0};  // clear values the game registered
 };
 
@@ -294,7 +295,6 @@ u64 nvn_gpu_time_ns();
 // nvnTextureGetTextureAddress return and what command streams carry (they differ from run to run: nothing may be kept that depends on their value, the capture writes pool
 // offsets).
 NvnPool* nvn_pool_at_gpu(u64 gpu_address);         // the pool whose range holds the address, or null
-void nvn_pools_retire(u64 present);              // at each present: finalized pools older than the deferred-unmap window stop resolving and are freed
 void nvn_address_space_report(JsonWriter& json);   // the span of the pools' addresses and the smallest alignment any has
 std::string nvn_describe_address(u64 gpu_address); // the pools around an address (for the message of a stop)
 void* nvn_gpu_to_host(u64 gpu_address, u64 size);  // the guest memory behind [address, address + size): null unless one CPU-visible pool holds all of it

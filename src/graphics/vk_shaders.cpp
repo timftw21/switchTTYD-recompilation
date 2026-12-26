@@ -35,9 +35,6 @@ namespace ttyd {
 
 namespace {
 
-constexpr u32 kSharedWords = 8192;  // the shared memory of a compute stage, in words: Maxwell's limit for a block is 48 KiB, and no word of the game's files says what a stage needs
-                                    // (the BNSH reflection has the workgroup size and no shared memory size), so a stage gets 32 KiB, which Vulkan guarantees and the game's
-                                    // static offsets (at most 4 KiB) fit in
 
 struct Shaders {
     fs::path directory;
@@ -48,6 +45,7 @@ struct Shaders {
     std::mutex identify_lock;
     std::map<std::pair<u32, u32>, ShaderRow*> controls;
     fs::path pack;
+    std::unique_ptr<InputFile> pack_file;
     std::mutex job_lock;
     std::condition_variable job_ready, object_ready;
     std::deque<const ShaderRow*> jobs;
@@ -130,7 +128,6 @@ std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget) {
     } else {
         sha.update(index);
     }
-    sha.update({reinterpret_cast<const u8*>(&kSharedWords), sizeof kSharedWords});
     for (const auto& [key, row] : s.controls) feed(row->module_hash);
     feed(display(s.directory.filename()));
     sha.update({reinterpret_cast<const u8*>(&budget), 4});
@@ -156,19 +153,16 @@ std::vector<u32> module_for(const Shaders& s, const ShaderRow& row) {
 }
 
 VkShaderEXT compile_module(const ShaderRow& row, const std::vector<u32>& words) {
-    ShaderSpecialization spec;
-    for (u32 i = 0; i < 3; ++i) spec.group[i] = std::max(1u, row.group[i]);
-    spec.shared_words = kSharedWords;
     VkShaderEXT object{};
     std::string why;
-    if (!vk_shader_creator().compile(row.kind, words, object, why, &spec)) fail("compiling {}: {}", row.hash, why);
+    if (!vk_shader_creator().compile(row.kind, words, object, why)) fail("compiling {}: {}", row.hash, why);
     return object;
 }
 
-VkShaderEXT load_native_binary(const ShaderRow& row) {
+VkShaderEXT load_native_binary(const ShaderRow& row, std::span<const u8> payload) {
     std::vector<u8> native(row.native_bytes);
     const int size = stbi_zlib_decode_buffer(reinterpret_cast<char*>(native.data()), static_cast<int>(native.size()),
-                                            reinterpret_cast<const char*>(row.binary.data()), static_cast<int>(row.binary.size()));
+                                            reinterpret_cast<const char*>(payload.data()), static_cast<int>(payload.size()));
     if (size != static_cast<int>(native.size())) fail("decompressing device binary for {}", row.hash);
     std::string why;
     VkShaderEXT object{};
@@ -179,7 +173,11 @@ VkShaderEXT load_native_binary(const ShaderRow& row) {
 // The pack is in index order. Hash each length and payload, so damaged records can never
 // silently attach one stage's otherwise valid machine code to a different stage.
 void read_pack(Shaders& s, std::string_view key) {
-    InputFile file(s.pack);
+    // Index a verified open file. A guarded pack can approach 1 GiB, but a scene uses only a small
+    // fraction of its programs. Only the preload pass and the shader loader read those payloads.
+    auto source = std::make_unique<InputFile>(s.pack);
+    const InputFile& file = *source;
+    std::array<u8, 64 * 1024> chunk;
     u64 pos = 0;
     Sha256 checksum;
     auto read = [&](std::span<u8> bytes) {
@@ -196,15 +194,24 @@ void read_pack(Shaders& s, std::string_view key) {
         const u32 n = load<u32>(length.data());
         row->native_bytes = load<u32>(length.data() + 4);
         if (!n || n > INT_MAX || !row->native_bytes || row->native_bytes > INT_MAX || n > file.size() - pos) fail("invalid shader pack record for {}", row->hash);
-        row->binary.resize(n);
-        read(row->binary);
+        row->binary_offset = pos;
+        row->compressed_bytes = n;
+        Sha256 payload;
+        for (size_t left = n; left;) {
+            auto part = std::span(chunk).first(std::min(left, chunk.size()));
+            read(part);
+            payload.update(part);
+            left -= part.size();
+        }
+        row->binary_digest = payload.finish();
     }
     Sha256::Digest expected{};
     file.read(pos, expected);
     if (pos + expected.size() != file.size() || checksum.finish() != expected) fail("shader pack checksum mismatch");
+    s.pack_file = std::move(source);
 }
 
-void write_pack(const Shaders& s, std::string_view key) {
+void write_pack(const Shaders& s, std::string_view key, std::span<const std::vector<u8>> generated) {
     const auto temporary = fs::path(s.pack).concat(std::format(".{:x}.tmp", std::random_device{}()));
     try {
         OutputFile file(temporary);
@@ -214,10 +221,10 @@ void write_pack(const Shaders& s, std::string_view key) {
             checksum.update(bytes);
         };
         write({reinterpret_cast<const u8*>(key.data()), key.size()});
-        for (const auto& row : s.rows) {
-            const u64 n = row->binary.size() | (u64{row->native_bytes} << 32);
+        for (size_t i = 0; i < s.rows.size(); ++i) {
+            const u64 n = generated[i].size() | (u64{s.rows[i]->native_bytes} << 32);
             write({reinterpret_cast<const u8*>(&n), sizeof n});
-            write(row->binary);
+            write(generated[i]);
         }
         file.write(checksum.finish());
         file.close();
@@ -237,6 +244,7 @@ void prepare_pack(Shaders& s, std::string_view key) {
     } catch (const Failure& e) {
         std::println(stderr, "Preparing {} device shaders before play ({})", s.rows.size(), e.what());
     }
+    std::vector<std::vector<u8>> generated(s.rows.size());
     std::atomic<size_t> next{0};
     std::atomic<u32> completed{0}, running{3};
     std::condition_variable finished;
@@ -258,8 +266,8 @@ void prepare_pack(Shaders& s, std::string_view key) {
                 int size = 0;
                 std::unique_ptr<u8, decltype(&std::free)> compressed(stbi_zlib_compress(native.data(), static_cast<int>(native.size()), &size, 5), &std::free);
                 if (!compressed || size <= 0) fail("compressing device binary {}", row.hash);
-                row.binary.assign(compressed.get(), compressed.get() + size);
-                vkDestroyShaderEXT(vk().device, load_native_binary(row), nullptr);  // verify the exact payload that play will load
+                generated[i].assign(compressed.get(), compressed.get() + size);
+                vkDestroyShaderEXT(vk().device, load_native_binary(row, generated[i]), nullptr);  // verify the exact payload that play will load
                 ++completed;
             }
         } catch (const std::exception& e) {
@@ -294,10 +302,12 @@ void prepare_pack(Shaders& s, std::string_view key) {
     }
     if (!error.empty()) fail("preparing shader pack: {}", error);
     try {
-        write_pack(s, key);
+        write_pack(s, key, generated);
     } catch (const fs::filesystem_error&) {
-        read_pack(s, key);  // a concurrent installer may already have published the same complete pack
+        if (!fs::exists(s.pack)) throw;  // another installer may have published it first
     }
+    generated.clear();
+    read_pack(s, key);
     s.compiled = s.rows.size();
 }
 
@@ -368,6 +378,9 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         auto row = std::make_unique<ShaderRow>();
         row->hash = std::string(f[c_hash]);
         row->module_hash = f[c_module];
+        if (const size_t pos = f[c_flags].find("samplers="); pos != std::string_view::npos)
+            row->sampler_slots = static_cast<u32>(std::strtoul(std::string(f[c_flags].substr(pos + 9)).c_str(), nullptr, 16));
+        row->writes_global = f[c_flags].find("writes_global") != std::string_view::npos;
         row->bindless = f[c_flags].find("bindless") != std::string_view::npos;
         row->vertex_animation = f[c_flags].find("vertex_animation") != std::string_view::npos;
         if (const size_t at = f[c_flags].find("particle="); at != std::string_view::npos) {
@@ -441,7 +454,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         }
         if (vk().validation_mode != "gpu-av") {
             prepare_pack(s, cache_key(s, bytes, budget));
-            for (const auto& row : s.rows) s.binary_bytes += row->binary.size();
+            for (const auto& row : s.rows) s.binary_bytes += row->compressed_bytes;
         }
         const auto& options = nvn_options();
         if (!options.probe_stage.empty()) {
@@ -554,7 +567,10 @@ void load_object(const ShaderRow& row) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
-    row.object = load_native_binary(row);
+    std::vector<u8> payload(row.compressed_bytes);
+    s.pack_file->read(row.binary_offset, payload);
+    if (Sha256::of(payload) != row.binary_digest) fail("device shader pack changed after verification for {}", row.hash);
+    row.object = load_native_binary(row, payload);
     ++s.binary_loads;
     s.binary_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 }

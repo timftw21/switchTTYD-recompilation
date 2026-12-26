@@ -39,6 +39,7 @@
 #include "cpu/stop.h"
 #include "diagnostics/perf.h"
 #include "graphics/frame_rate.h"
+#include "graphics/capture.h"
 #include "graphics/nvn.h"
 #include "graphics/nvn_window.h"
 #include "graphics/vk_device.h"
@@ -430,7 +431,11 @@ std::string screenshot_error(const RunOptions& options) {
     report_watchdog_phase("the platform and graphics sections (the graphics layer waits for the GPU)");
     platform_report(json);
     if (g_run.options.selftest.empty() || g_run.options.selftest == "graphics" || g_run.options.selftest == "vulkan") nvn_report(json);
-    if (end.expected && g_run.options.frame_capture && vk_framecap_completed_present() != g_run.options.frame_capture) {
+    if (const auto error = capture_error(); end.expected && !error.empty()) {
+        end.expected = false;
+        end.reason = "capture_write_error";
+        end.message = error;
+    } else if (end.expected && g_run.options.frame_capture && vk_framecap_completed_present() != g_run.options.frame_capture) {
         end.expected = false;
         end.reason = "capture_missing";
         end.message = std::format("no completed capture for present {}", g_run.options.frame_capture);

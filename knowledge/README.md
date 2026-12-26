@@ -9,6 +9,10 @@ with its evidence: `hints/recompiler_hints.tsv` (facts the recompiler cannot
 derive, such as trap words and data inside `.text`) and
 `platform-bindings.tsv` (native bindings that do nothing on purpose).
 
+The [December 25 graphics audit](graphics-accuracy-audit-2026-12-25.md) covers all
+115 files in `src/graphics`. Its [repair verification](graphics-accuracy-audit-2026-12-25.md#repair-verification)
+separates the original findings from later SDK evidence, code changes and automated runs.
+
 The [December 22 source correctness audit](source-correctness-audit-2026-12-22.md) covers all
 330 files under `src`: 110 findings, their repairs, the checks and what is still open.
 
@@ -222,16 +226,16 @@ build, including a scene outside the training run.
 - **Texture layout:** sizes and alignments come from the driver's own pure
   code. It asks the GPU service one thing, the page kind for a format
   (`NvRmGpuDeviceChooseKind`), and reads a few device fields the GPU service
-  fills in. Five of those are GM20B hardware facts the binary does not hold.
-  Three match a console's own answers (nvn_device.cpp): 2 multiprocessors,
-  128 warps each and a 64 KiB big page. Two are assumed: a 4 KiB
-  queue-memory alignment and compressible kinds. The run report lists each
-  with its basis.
+  fills in. Console measurements support 2 multiprocessors, a compute
+  scratch scaling factor of 128 and a 64 KiB page. They do not give the
+  number of resident warps. The queue-size term, alignment switch, 4 KiB
+  queue alignment and availability of compressible kinds remain assumptions.
+  The run report gives the basis for each field.
 - **Before the first frame:** the game creates 1 device, 1 queue, 231 memory
   pools, 16 textures, 27,402 programs and 2 command buffers. Its 1,765
   distinct shader stages are all found in the RomFS shader files (code and
-  control section). The control section is 288 bytes and the same for every
-  stage of a type.
+  control header). The common 288-byte header is only the start of the
+  control record.
 - **Audio comes first:** the game opens its AudioRenderer before its first
   present (main 0x3bf3f0, through `GetAudioRendererWorkBufferSize`). The SDK
   picks the IPC service when the renderer parameter's execution mode (+44) is
@@ -313,17 +317,24 @@ Addresses are sdk offsets unless they name main.
     The closing group (the branch to itself and NOPs) belongs to the code:
     when the last EXIT's group ends exactly on a boundary, the closing group
     lies past it and c1 starts at the next boundary (395 stages).
-- **Control section:** all 63,794 control sections are byte-identical (288
-  bytes, magic 0x98761234, type 16). They carry no register count, memory
-  size or binding map.
-- **Compute group size:** it is not in the blob, the control section or the
-  dispatch call. Words 48–50 of the BNSH stage record (byte 0xC0) hold it for
-  519 of the 861 compute stages: 16×16×1 for 506 and 32×1×1 for 13, and each
-  stage's thread-id reads agree. The other 342 records are zero there. The
-  BNSH reflection data has the size for all 861: the record's u64 at +0x68
-  points at it, and its words at +0x40 to +0x48 are x, y and z. No word of
-  the files gives the shared-memory size; the static offsets the code uses
-  stay within 4 KiB, and each stage gets 32 KiB.
+- **Control section**. The first 288 bytes of all 63,794 records match
+  (magic 0x98761234, version 1, type 16). The word at +12 gives the
+  header size. Stage offset +0x1c gives the full control length. The
+  SDK chooses the type-16 reader at 0x458470. Its callbacks read fields
+  far beyond the common header.
+- **Compute group size**. The BNSH reflection data covers all 861 stages.
+  Its offset is the u64 at stage +0x68. Words at +0x40 to +0x48 within
+  reflection give x, y and z. The NVN control record holds the same three
+  dimensions at +0x748 through +0x750. The SDK reads the next word
+  (+0x754) into the compute program's shared byte count (0x459df4,
+  0x458e38 and 0x479300). All 40 programs without shared operations
+  specify zero. The other 821 specify 384 to 15,376 bytes. None of
+  their fixed access ends exceeds its allocation. A register can
+  increase the address. The largest fixed end is 4,112 bytes.
+- **Tessellation**. All four occurrences of the two evaluation stages
+  use triangles and fractional odd spacing. SDK 0x4592c4 reads the
+  settings at +0x738, with presence flags read by 0x4597cc at +0x868.
+  The driver applies the default counterclockwise order at 0x4795dc.
 - **Stage numbers:** NVN numbers stages vertex 0, fragment 1, geometry 2,
   tessellation control 3, tessellation evaluation 4, compute 5 (0xb3896c,
   0x46a1b4).
@@ -361,6 +372,9 @@ Addresses are sdk offsets unless they name main.
   objects, and of the 4-byte vertex attribute and 8-byte vertex stream states
   nn::gfx fills itself (0x47a1d0, 0x47a340).
 - **Textures:** the BNTX containers hold 43,988 textures in 21 formats.
+  Of these, 13,959 occur in 937 files starting with BNTX. The
+  remaining 30,029 occur in containers inside other files. Check
+  the header offset, since names can have multiple extensions.
   - BC formats account for 27,848, BC7 sRGB being the most common.
   - ASTC accounts for 12,768: 6x6 sRGB, 8x8 sRGB and UNORM, and 8x6 sRGB. The
     game creates an ASTC 6x6 texture by present 106.
@@ -465,10 +479,13 @@ Addresses are sdk offsets unless they name main.
   bytes 0 and 2 of system register 0x1d (invocation info). ALD bit 31 marks a
   patch attribute and bit 32 an output. The tessellation coordinate is an
   output-flagged ALD of 0x2f0 indexed by the lane id.
-  - No word of the files gives the domain, spacing or winding. Both stages
-    compute `1 − x − y` from the two coordinates, so the translator takes
-    triangles. Equal spacing and counter-clockwise winding are GLSL's
-    defaults and still unconfirmed.
+  - The four occurrences of the two evaluation stages use triangles and
+    fractional-odd spacing. The type-16 reader takes these parameters from
+    +0x738 and +0x73c. It reads their presence flags at +0x868 and +0x86c.
+    The point-mode and winding overrides are absent. The SDK uses its
+    counter-clockwise default in lower-left coordinates. See the
+    [Maxwell fields](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clb197.h#L376-L389)
+    and [Vulkan spacing rules](https://docs.vulkan.org/spec/latest/chapters/tessellation.html).
   - In the first 600 presents the game never calls `SetPatchSize` or sets
     tessellation levels, so the defaults apply (patch size 3, levels 1 are
     assumed). The game has no control stage, so the runtime supplies a
@@ -682,6 +699,51 @@ Addresses are sdk offsets unless they name main.
       every non-null entry of the global texture and image arrays with
       whether its texture is still alive: a bindless read of an entry whose
       texture is gone reaches a destroyed view, which faults the GPU.
+- **Brightness screen (2026-12-26, graphics audit N2).** The original
+  report stopped at present 34,003. Opening Brightness from the pause menu
+  reproduced the stop at present 1,300 on a copy of the save. Pixel shader
+  `302a362a7ddf` in `filter.bfsha` makes an unconditional filtered read at
+  `0xb0` using slot 0. Texture 2580 uses sampler 0. The earlier audit only
+  saw that sampler number on direct texel fetches, which need no filter.
+  - [Switch device constants](https://github.com/open-ead/nnheaders/blob/master/include/nvn/nvn_DeviceConstantsNX.h)
+    reserve 256 sampler indices for the driver. The game's own
+    `SamplerPoolInitialize` at SDK `0x45c8a0` fills the first two. It calls
+    the descriptor encoder at `0x47d3a0` twice and writes 32 bytes per slot.
+    Both use linear filtering without mipmaps and clamp all three axes to
+    the texture edge. The constants at `0xa9e630` and `0xa9e640` select
+    1× and 2× anisotropy respectively. The texture pool initializer at
+    `0x4600d0` has no such writes.
+  - [Sampler pool creation](../src/graphics/nvn_texture.cpp#L479) now uses
+    the translated SDK builder functions and publishes both entries through
+    the normal registration path. A capture at present 1,340 confirmed that
+    the draw read texture 2580 with registered sampler 0 and the expected
+    filter, wrap modes and 1× anisotropy. The preview darkened with Left and
+    returned to its original brightness with Right. Closing and reopening
+    the screen succeeded. The 30 Hz test completed 1,720 presents with zero
+    core validation errors or warnings. The threaded 120 Hz test completed
+    6,500 presents and opened the screen twice. In both runs the measured
+    preview brightness returned to its original value after adjustment.
+    A separate startup check compared both built-in samplers with the SDK
+    values, including the second sampler that this screen does not read.
+- **Petal Meadows shop entry (2026-12-26).** At present 42,316 the game
+  requested conservative rasterization, which includes pixels a triangle
+  only touches. The RTX 5060 Ti advertised the [Vulkan extension](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdSetConservativeRasterizationModeEXT.html).
+  Device creation omitted it, so the draw's new support check always failed.
+  The renderer now enables it when available. A debugger set one NVN enable
+  command in each of two runs, 350 presents at 30 Hz and 920 at 120 Hz with
+  the recording thread active. In both, Vulkan received overestimate mode
+  and then disabled mode. Core validation reported zero errors and warnings.
+  These runs exercised the state change independently of the shop route.
+  The earlier audit sample had only exercised the disabled state.
+  - **Heap corruption during shutdown.** Reproducing the same renderer stop
+    in the previous play build showed two threads destroying the same SDL
+    audio stream, followed by Windows error `0xc0000374` in `RtlFreeHeap`.
+    The recording thread cleared the open format before destruction finished.
+    The window loop saw the outstanding format request, tried to reopen the
+    output and closed the stream again. Shutdown now waits for the current
+    window update and prevents further updates before closing audio.
+    In five forced failures at 120 Hz, each run destroyed the stream once
+    and wrote a complete report with the original renderer error.
 - **Item shop GPU fault (2026-11-29, m4n.1).** After taking the pipe from
   Rogueport Sublevel One to the surface and entering the shop, draw #646572
   at present 995 stalled. The driver reported an invalid read. The shader's
@@ -734,6 +796,14 @@ Addresses are sdk offsets unless they name main.
   - `run --lifetime-check [stop|count]` records every finalized pool,
     texture and descriptor pool as dead, delays the real destruction by 240
     presents, and stops by name on (or counts) any later use.
+    The previous 3,600-step mapping lifetime is gone. The SDK closes the
+    mapping at pool finalization (0x4564b0, 0x4566dc, 0x4625f4). In a scene
+    transition the renderer had kept resolving the previous model's bank 8.
+    All 32,336 traced draws selected rigid transforms (bank 10, byte 48
+    was zero) and skipped those matrix loads. Queue state now drops every
+    binding in the closed range. `--shader-guard` checks for an executed
+    load through an invalidated uniform slot. See the
+    [trace and replay](graphics-accuracy-audit-2026-12-25.md#why-the-old-pool-lookups-disappeared).
   - `run --time-scale <x>` runs the guest's clock x times as fast (counter,
     sleeps, waits, vblank, audio, movie sync). Inputs keyed by present land
     on the same scenes from about present 600. The opening movie of a new

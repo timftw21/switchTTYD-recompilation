@@ -314,10 +314,12 @@ void PlayHostImpl::graphics_ready() {
 }
 
 void PlayHostImpl::game_starting() {
+    std::lock_guard lock(pump_lock_);
+    if (stopped_) return;
     // The output is made here and opened later, for the game's own format: the first quantum says which, the stereo mix of a console's stereo output,
     // and the stream is opened in that format so that SDL converts it to the device's layout (nothing to do for a stereo device, the front pair of a 5.1 one). Until then a quantum is dropped, which is before the first sound.
     audio_ = std::make_unique<AudioOutput>();
-    audio_set_output(&AudioOutput::sink, audio_.get());  // before the guest starts: the renderer's thread reads the pointer without a lock
+    audio_set_output(&AudioOutput::sink, audio_.get());
     last_save_ = last_diagnostics_ = std::chrono::steady_clock::now();
 }
 
@@ -362,7 +364,6 @@ void PlayHostImpl::handle_capture(const SDL_Event& event) {
 }
 
 void PlayHostImpl::open_gamepad(SDL_JoystickID id) {
-    std::lock_guard lock(pad_lock_);
     if (pads_.contains(id)) return;
     if (SDL_Gamepad* pad = SDL_OpenGamepad(id)) {
         pads_.emplace(id, pad);
@@ -387,7 +388,6 @@ void PlayHostImpl::poll_events(bool& keep_running) {
         if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
             open_gamepad(event.gdevice.which);
         } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
-            std::lock_guard lock(pad_lock_);
             if (const auto it = pads_.find(event.gdevice.which); it != pads_.end()) {
                 SDL_CloseGamepad(it->second);
                 pads_.erase(it);
@@ -487,8 +487,7 @@ void PlayHostImpl::send_rumble(NpadRumble rumble) {
 void PlayHostImpl::update_rumble() {
     const NpadRumble rumble = hid_take_rumble();
     const auto now = std::chrono::steady_clock::now();
-    std::lock_guard lock(pad_lock_);
-    if (stopped_ || (rumble == last_rumble_ && (rumble == NpadRumble{} || now < refresh_rumble_))) return;
+    if (rumble == last_rumble_ && (rumble == NpadRumble{} || now < refresh_rumble_)) return;
     send_rumble(rumble);
     refresh_rumble_ = now + std::chrono::milliseconds(125);  // renew held effects before the SDL request expires
 }
@@ -747,6 +746,8 @@ void PlayHostImpl::update_diagnostics() {
 }
 
 bool PlayHostImpl::pump() {
+    std::lock_guard lock(pump_lock_);
+    if (stopped_) return false;
     ++pumps_;
     bool keep_running = true;
     poll_events(keep_running);
@@ -817,6 +818,8 @@ bool PlayHostImpl::pump() {
 
 // The player closed the window while the game was writing its save. An imported save has replaced the one the game would finish, so nothing waits for that; a second close ends the wait.
 bool PlayHostImpl::pump_closing() {
+    std::lock_guard lock(pump_lock_);
+    if (stopped_) return false;
     closing_ = true;
     bool keep_waiting = !save_imported_;
     poll_events(keep_waiting);
@@ -824,13 +827,11 @@ bool PlayHostImpl::pump_closing() {
 }
 
 void PlayHostImpl::stopping(JsonWriter& report) {
-    size_t pad_count;
     {
-        std::lock_guard lock(pad_lock_);
+        std::lock_guard lock(pump_lock_);
         if (std::exchange(stopped_, true)) return;
-        if (last_rumble_ != NpadRumble{}) send_rumble({});
-        pad_count = pads_.size();
     }
+    if (last_rumble_ != NpadRumble{}) send_rumble({});
     audio_set_output(nullptr, nullptr);  // the renderer thread stops pushing before the ring goes
     if (display_) {
         const bool ended = display_->stop();  // never waits more than 3 s, and may be called with the display lock held (a stop inside a flip)
@@ -849,7 +850,7 @@ void PlayHostImpl::stopping(JsonWriter& report) {
         std::println(stderr, "play: failed to save settings to {} at shutdown", display(settings_path_));
     }
     report.field("settings_file", display(settings_path_)).field("settings_saved_at_stop", saved);
-    report.field("pumps", pumps_).field("window_events", events_).field("gamepads", static_cast<u64>(pad_count));
+    report.field("pumps", pumps_).field("window_events", events_).field("gamepads", static_cast<u64>(pads_.size()));
     report.field("restarts_before_this_run", restarts_before()).field("restarting", restart_.load());
     if (!script_.empty()) {
         report.key("script").begin_array();

@@ -6,18 +6,16 @@
 //
 //  - Textures at the same GPU address with the same shape share one VkImage, so a render target that is later sampled through another texture
 //    object sees what was rendered (the registry is keyed by pool, offset, target, size, levels, samples and block shape). Views with another format of the
-//    same size class work through the image's mutable format. Anything the registry cannot serve gets an image of its own, and what the GPU writes into the one is not seen through the
-//    other: an image made over memory that a live image of another shape or class of format holds is counted once and reported as aliasing_not_served.
+//    same size class work through the image's mutable format. Other overlapping images exchange their contents through their shared pool bytes.
 //  - The contents come from the pool's memory on first use and whenever the memory changed since: a deswizzle compute shader reads the block-linear
 //    storage through the pool's buffer address into a device-local linear buffer, and vkCmdCopyBufferToImage moves that into the image, every
 //    level, layer and 3D slice. Linear textures copy straight from the pool's buffer. CPU writes to a CPU-visible pool are found with the OS's write
-//    watch (vk_resources.h); GPU buffer writes mark the pages they change. A texture that was
-//    rendered into or copied into takes no upload from memory unless the CPU wrote that memory; one in a CPU-visible pool takes its memory's contents before the first rendering into it.
+//    watch (vk_resources.h). GPU writes to CPU-visible images are tiled back into their pools, so a later CPU edit preserves all other texels.
+//    Device-local images stay on the GPU and store their bytes when another image or buffer needs the same storage.
 //  - ASTC (ids 121 to 148 of the driver's format table) is decoded: the GPU has no ASTC, so the image is RGBA8 (sRGB or
-//    UNORM) and the upload runs a second compute pass (src/graphics/shaders/astc.comp) from the deswizzled blocks to texels, exact to the specification (the CPU
+//    UNORM) and the upload runs a second compute pass (src/graphics/shaders/astc.comp) from the deswizzled blocks to texels (the CPU
 //    reference is astc.h). The image holds texels, so a copy to or from an ASTC texture's blocks stops the run by name.
-//  - Render targets with the compressible flag, multisampled textures and depth-only or stencil-only textures take no upload from memory. A new image that nothing uploaded is cleared to
-//    zero once, so what a first read shows is defined.
+//  - A partial first use must load the pool, even for render targets and depth images. Only a known complete overwrite can skip it.
 //
 // The NVN format to VkFormat table is built from the NVN enum as the driver's format table orders it, and every entry is checked against the driver's
 // own table (bytes per block, bits per channel, sRGB and normalized flags): a mismatch stops the run naming the format.
@@ -25,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <span>
 #include <vector>
 
 #include "graphics/nvn_objects.h"
@@ -92,6 +91,9 @@ struct VkViewInfo {
 struct VkImageRec {
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation allocation = nullptr;
+    // A draw that also samples an attachment renders to this independent image. Both live until the last use of the texture retires.
+    VkImage feedback = VK_NULL_HANDLE;
+    VmaAllocation feedback_allocation = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkFormatInfo info;
     VkImageUsageFlags usage = 0;
@@ -115,9 +117,12 @@ struct VkImageRec {
     u32 nvn_width = 1, nvn_height = 1;  // the NVN texture's size (width = nvn_width * scale): what the game's regions, viewports, scissors and clears are measured in; level l is max(nvn_width >> l, 1)
     u64 bytes = 0;                  // the allocation's size (a scaled image's share of the video memory)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    bool packed_depth() const { return nvn_format == 51 || (info.depth && info.stencil); }
     bool cube = false;
     bool initialized = false;       // layout set and contents defined (cleared or uploaded)
     bool uploaded = false, rendered = false;
+    VkQueueData* pending_store = nullptr;  // last writer of a device-local image whose backing storage has not been refreshed
+    bool overlapping = false;
     u64 uploaded_version = 0;       // the write version the last upload was taken at
     VkTextureLayout layout;
     GpuUse use;
@@ -144,18 +149,13 @@ void vk_resize_targets(RenderScale scale);
 // 0x1, the window's), 2D (target 1), one sample, not pitch-linear, a float, normalized or depth format (no integer, block-compressed or ASTC), at least 64 wide and 16:9 within a texel
 // (|16 h - 9 w| <= 16): the screen-sized render targets, the G-buffer, the lighting images, the half-resolution bloom chain and the window textures, and none of the square shadow maps,
 // probes, blur chains and dummies (all 256, 128, 64, 32 or 8 texels square), nor the 100 by 57 integer tile grid. The four transition masks (1600 by 900 R8 and 800 by 450 RG8, flags
-// 0xc) are in the set: the CPU fills them through CopyBufferToTexture, which goes through a 1x image (vk_scaled_scratch).
+// 0xc) are in the set: the CPU fills them through CopyBufferToTexture, which goes through a 1x image (vk_texture_buffer_copy).
 bool vk_screen_target(const NvnTexture& texture, const VkFormatInfo& info);
-void vk_copy_depth_stencil(VkQueueData& q, VkImageRec& image, VkDeviceAddress packed_address, const VkBufferImageCopy2& region, bool to_image);
-// ---- transfers between memory and a scaled image ------------------------------------------------------------------------------------------------------
-// Everything that moves texels between memory (a buffer, the pool's block-linear storage, the CPU) and a scaled image goes through a scratch image of the game's own size (1x), of the same
-// format, levels and layers: the data is copied into or out of the scratch image with the game's regions, and the scratch image is blitted to or from the scaled image (a filtered
-// upscale or downscale of the region times the scale). One scratch image per queue and shape is made once and kept (the transition masks are filled 46 times a run); queue == nullptr is the
-// immediate path's (vk_texture_read_region). The scratch image is in VK_IMAGE_LAYOUT_GENERAL after the call (the layout is recorded into `cb` the first time). A depth or stencil format
-// has no such path (vk_copy_depth_stencil works on the image it is given) and stops the run by name, as does a format the device cannot blit.
-VkImage vk_scaled_scratch(VkCommandBuffer cb, VkQueueData* queue, const VkImageRec& img);
-// Records the blit of the region (the game's texels of `layers`' level, `extent` across) between the scratch image and the scaled image: up (scratch to scaled, region times the scale) or down.
-void vk_scaled_transfer_blit(VkCommandBuffer cb, const VkImageRec& img, VkImage scratch, const VkImageSubresourceLayers& layers, VkOffset3D offset, VkExtent3D extent, bool up);
+// The buffer always uses the NVN size and packing, including for scaled targets and the floating-point diagnostic.
+void vk_texture_buffer_copy(VkQueueData& q, VkImageRec& img, VkBuffer buffer, VkDeviceAddress address, std::span<const VkBufferImageCopy2> regions, bool upload);
+void vk_texture_written(VkQueueData& q, NvnTexture& texture);
+bool vk_texture_overlaps(const VkBufferRange& range, u64 size);
+void vk_texture_sync_buffer(VkQueueData& q, const VkBufferRange& range, u64 size, const VkImageRec* exclude = nullptr);
 // What the report's resolution_scale object counts.
 struct VkScaleStats {
     std::atomic<u64> images_created{0}, images_live{0}, bytes_live{0}, bytes_peak{0};  // scaled images (and their allocations)
@@ -174,19 +174,24 @@ void vk_texture_detach(NvnTexture& texture);
 enum class VkTexUse { Source, Dest, RenderTarget };
 // The texture's image, made now when it does not exist yet (stops the run for a texture it cannot represent).
 VkImageRec& vk_texture_image(NvnTexture& texture);
-// nvnTextureReadTexels of a texture the GPU rendered or copied into: copies the region (texels x, y, z, w, h, d of level 0) from the image after all work submitted so far, into
-// `out` with the given row and slice strides. False with the reason when the image's texel size is not the NVN format's (a decoded ASTC image) or the image has no contents.
-bool vk_texture_read_region(NvnTexture& texture, u32 x, u32 y, u32 z, u32 w, u32 h, u32 d, u32 block_bytes, u8* out, s64 row_stride, s64 image_stride, std::string& why);
-// Whether the texture's newest contents are its image's: the GPU wrote the image, and nothing has written the texture's memory in a CPU-visible pool since.
-bool vk_texture_image_is_newest(const NvnTexture& texture);
-// Records into the queue's open command buffer (rendering must not be active): the layout, the zero fill and the upload the use needs. `overwrites_all`
+void vk_texture_release_queue(VkQueueData& queue);
+// Records into the queue's open command buffer (rendering must not be active): the layout and the upload the use needs. `overwrites_all`
 // says the use replaces the whole image, so nothing needs to be uploaded first.
 void vk_texture_prepare(Context& c, VkQueueData& queue, NvnTexture& texture, VkTexUse use, bool overwrites_all);
-VkImageView vk_texture_view(NvnTexture& texture, const VkViewInfo& view);
+struct VkPreviewImage {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+};
+bool vk_preview_blit(VkCommandBuffer cb, const VkImageRec& img, u32 level, u32 layer, VkPreviewImage& out);
+void vk_preview_release(VkQueueData& q, VkPreviewImage preview);
+
+VkImageView vk_texture_view(NvnTexture& texture, const VkViewInfo& view, bool separate = false);
+void vk_feedback_copy(VkCommandBuffer cb, NvnTexture& texture, const VkViewInfo& view, bool commit);
 VkImageSubresourceRange vk_texture_range(NvnTexture& texture, const VkViewInfo& view);
 // The index of the view type a sampled view of the texture has in the global descriptor set (shader_translate.h: 0 1D, 1 2D, 2 2D array, 3 3D, 4 cube, 5 cube array).
 u32 vk_texture_view_class(NvnTexture& texture, const VkViewInfo& view);
-// Whether a use of the texture records anything (its layout, its zero fill, an upload): the draw ends its render pass only when one does. For a texture in a device-local pool a
+// Whether a use of the texture records anything (its layout or an upload): the draw ends its render pass only when one does. For a texture in a device-local pool a
 // "no" is remembered and answered again without looking at the image, the pool or its page versions until a prepare changes an image's state or a GPU write lands in a pool (see the
 // comment at the definition); a texture in a CPU-visible pool is looked at every time, because the CPU can write it at any moment and only the OS's write watch says so.
 bool vk_texture_needs_prepare(NvnTexture& texture, VkTexUse use);

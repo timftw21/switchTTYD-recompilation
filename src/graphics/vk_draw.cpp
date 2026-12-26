@@ -26,6 +26,7 @@
 #include "common/json.h"
 #include "common/sha256.h"
 #include "diagnostics/perf.h"
+#include "graphics/capture.h"
 #include "graphics/frame_rate.h"
 #include "graphics/nvn_commands.h"
 #include "graphics/nvn_enums.h"
@@ -99,8 +100,7 @@ struct Stats {
     std::atomic<u64> dynamic_calls_made{0}, dynamic_calls_skipped{0};  // dynamic state, shader object and vertex buffer calls a draw made, and the ones it skipped as the command buffer held them already
     std::atomic<u64> nonzero_base_vertex{0}, nonzero_base_instance{0}, texture_descriptor_writes{0}, slots_of_recreated_textures{0}, descriptor_class_changes{0}, sampler_creates{0}, set_allocations{0}, render_passes_split_for_textures{0}, descriptor_waits{0};
     std::atomic<u64> palette_ring_full{0};
-    std::atomic<u64> conservative_raster_unavailable{0};  // draws with conservative rasterization on, drawn without it (conservative_raster_device)
-    std::atomic<u64> stage_sets_reused{0}, index_binds_skipped{0};  // a draw's stage set that equals the set its kind has bound in the command buffer (no write, no bind), and the index buffer binds a draw did not make
+    std::atomic<u64> stage_sets_reused{0}, index_binds_skipped{0}, expired_uniform_slots{0};  // a draw's stage set that equals the set its kind has bound in the command buffer (no write, no bind), and the index buffer binds a draw did not make
     // the values the game's state commands carry, by field
     std::atomic<u64> small_values[kStateFieldCount][kSmallValues] = {};
     struct Slot {
@@ -452,6 +452,7 @@ struct Globals {
     std::vector<TexSlot> sampled, storage;
     std::vector<SamplerSlot> samplers;
     std::unordered_map<u64, VkSampler> sampler_cache;
+    VkSampler plain = VK_NULL_HANDLE;  // initial contents only, fetches use the image directly
     u64 min_uniform_alignment = 256;
     u64 max_uniform_range = 65536;
     u64 slot_writes = 0;  // descriptors written into texture and sampler slots (bind_pools: an array changed since it last looked)
@@ -460,6 +461,7 @@ struct Globals {
         const NvnDescriptorPool* textures = nullptr;
         const NvnDescriptorPool* samplers = nullptr;
         u64 texture_generation = 0, sampler_generation = 0, value = 0, slot_writes = 0, finalizes = 0;
+        u64 prepared_epoch = 0;
         u64 pool_generation = 0;  // nvn_pool_generation when every kept texture's memory pool was last seen alive
         u32 queue = ~0u;
         u32 level = 0;  // the anisotropic-filtering level the sampler slots were made for (a change of it is a change of the pools: the walk makes them again)
@@ -467,6 +469,7 @@ struct Globals {
         std::vector<NvnTexture*> textures_used;
         std::vector<const std::atomic<u64>*> clean_epochs;  // by texture used: its VkTexData::clean_epoch (a texture whose is the epoch now has nothing to prepare)
         std::vector<GpuUse*> uses;                          // by texture used: its image's use
+        std::unordered_multimap<const VkImageRec*, VkImageSubresourceRange> sampled_ranges;
         u64 syncs = 0, entries = 0, ns = 0, refreshes = 0, refresh_ns = 0;  // the report
         u64 stale_skipped = 0;  // registrations the walks skipped: made for a texture whose storage another texture has now (nvn_objects.h)
     } bindless;
@@ -524,10 +527,9 @@ Globals& globals() {
             VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
             sampler_info.magFilter = sampler_info.minFilter = VK_FILTER_NEAREST;
             sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            VkSampler plain;
-            vk_check(vkCreateSampler(v.device, &sampler_info, nullptr, &plain), "vkCreateSampler (plain)");
+            vk_check(vkCreateSampler(v.device, &sampler_info, nullptr, &g->plain), "vkCreateSampler (plain)");
             std::vector<VkDescriptorImageInfo> nulls(std::max(kSampledCount, kStorageCount), VkDescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL});  // one list serves the sampled and the storage arrays
-            std::vector<VkDescriptorImageInfo> plains(kSamplerCount, VkDescriptorImageInfo{plain, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+            std::vector<VkDescriptorImageInfo> plains(kSamplerCount, VkDescriptorImageInfo{g->plain, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
             std::vector<VkWriteDescriptorSet> writes;
             for (u32 binding = 0; binding < 12; ++binding) {
                 VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -659,7 +661,7 @@ float device_max_anisotropy() { return vk().properties.limits.maxSamplerAnisotro
 
 // The key of a sampler slot: the entry's 48 bytes of state, whether it names an object, and the sampler it makes at `level` (a raised sampler is another sampler).
 u64 sampler_slot_key(const NvnDescriptorPool::Entry& entry, u32 level) {
-    return hash_bytes(entry.state, 48, anisotropy_seed(entry.object ? 1 : 2, nvn::effective_anisotropy(entry.state, level, device_max_anisotropy())));
+    return hash_bytes(entry.state, 48, anisotropy_seed(entry.sequence ? 1 : 2, nvn::effective_anisotropy(entry.state, level, device_max_anisotropy())));
 }
 
 // What the report says about one sampler state made into a sampler (the plain sampler of a handle with no state is not one of the game's).
@@ -801,7 +803,7 @@ VkSampler sampler_for(Globals& g, const u8* state, u32 level) {
     VkSamplerAddressMode wrap[3];
     for (u32 i = 0; i < 3; ++i) {
         const u32 v = (modes >> (4 * i)) & 0xF;
-        if (!nvn::wrap_mode(v, wrap[i])) vk_stop("sampler", std::format("an NVN wrap mode of {} (nvn_enums.h has no row for it)", v));
+        if (!nvn::wrap_mode(v, wrap[i])) vk_stop("sampler", std::format("NVN wrap mode {} has no equivalent Vulkan address mode", v));
         note_value(StateField::SamplerWrapMode, v);
     }
     info.addressModeU = wrap[0];
@@ -817,6 +819,7 @@ VkSampler sampler_for(Globals& g, const u8* state, u32 level) {
     info.maxLod = uses_mips ? real(12) : std::min(real(12), 0.25f);  // a filter without mipmaps reads the base level only
     if (!uses_mips) info.minLod = std::min(info.minLod, 0.0f);
     info.mipLodBias = real(16);
+    if (real(24) != 0.0f) vk_stop("sampler", std::format("LOD snap {} has no equivalent Vulkan sampler setting", real(24)));
     const float aniso = real(20);
     info.anisotropyEnable = aniso > 1.0f ? VK_TRUE : VK_FALSE;
     info.maxAnisotropy = std::max(aniso, 1.0f);
@@ -933,6 +936,10 @@ void write_texture_slot(Globals& g, VkQueueData& q, TexSlot& slot, u32 id, const
 // level does not change (a state that does not qualify, or one the old level and the new give the same sampler) keeps its descriptor and only learns the level; one whose sampler
 // differs is rewritten as any other change under an id is: after the GPU is past the old sampler's last use (settle_entry), the old sampler staying in the cache.
 void write_sampler_slot(Globals& g, VkQueueData& q, u32 sampler_id, const NvnDescriptorPool::Entry& entry, u32 pool_id, u32 level) {
+    if (!entry.sequence) {
+        note_value(StateField::SamplerWithoutRegistration, sampler_id);
+        vk_stop("sampler", std::format("sampler id {} has no registration in pool {}", sampler_id, pool_id));
+    }
     const u64 key = sampler_slot_key(entry, level);
     SamplerSlot& slot = g.samplers[sampler_id];
     const bool met_at_another_level = slot.sampler && slot.level != level;
@@ -953,15 +960,7 @@ void write_sampler_slot(Globals& g, VkQueueData& q, u32 sampler_id, const NvnDes
     slot.sequence = entry.sequence;
     slot.level = level;
     ++g.slot_writes;
-    if (!entry.object && std::all_of(entry.state, entry.state + 48, [](u8 b) { return b == 0; })) {
-        // A handle with no sampler (DeviceGetTexelFetchHandle: sampler id 0, used by the fetch instructions, which read no sampler) names an id nothing was registered
-        // under: a plain nearest sampler stands there so that the descriptor is defined, and the report counts it.
-        static const u8 plain[48] = {};
-        note_value(StateField::SamplerWithoutRegistration, sampler_id);
-        slot.sampler = sampler_for(g, plain, level);
-    } else {
-        slot.sampler = sampler_for(g, entry.state, level);
-    }
+    slot.sampler = sampler_for(g, entry.state, level);
     VkDescriptorImageInfo info{slot.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = g.set;
@@ -987,7 +986,7 @@ struct HandleList {
     size_t size() const { return count; }
 };
 struct StageUse {
-    HandleList textures, images;
+    HandleList textures, images, sampled;
 };
 
 StageUse handles_used(const StageBinding& binding, const ShaderRow& row) {
@@ -1011,7 +1010,14 @@ StageUse handles_used(const StageBinding& binding, const ShaderRow& row) {
             if ((binding.image_bound & (u64{1} << i)) && !(seen_images & (u64{1} << i))) use.images.words[use.images.count++] = binding.image[i];
         }
     }
-    for (HandleList* list : {&use.textures, &use.images}) {
+    // SDK 0x44f540 supplies no sampler for a texel fetch. A sampler id of zero alone cannot distinguish a fetch
+    // from a filtered sample. The translated stage identifies every direct handle that builds a sampled image.
+    u32 sampled = row.sampler_slots & static_cast<u32>(binding.texture_bound);
+    while (sampled) {
+        use.sampled.words[use.sampled.count++] = binding.texture[std::countr_zero(sampled)];
+        sampled &= sampled - 1;
+    }
+    for (HandleList* list : {&use.textures, &use.images, &use.sampled}) {
         std::sort(list->words.begin(), list->words.begin() + list->count);
         list->count = static_cast<u32>(std::unique(list->words.begin(), list->words.begin() + list->count) - list->words.begin());
     }
@@ -1087,12 +1093,12 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
         std::sort(pools.begin(), pools.end());
         return pools;
     };
-    if (unchanged && b.pool_generation != pool_generation) {  // a memory pool was made or finalized since: a kept texture of a finalized one must go before the pool is deleted (nvn_pools_retire)
+    if (unchanged && b.pool_generation != pool_generation) {  // a memory pool was made or finalized since: exclude registrations from closed mappings
         const std::vector<const NvnPool*> pools = live_pools();
-        unchanged = std::all_of(b.textures_used.begin(), b.textures_used.end(), [&](const NvnTexture* t) { return std::binary_search(pools.begin(), pools.end(), static_cast<const NvnPool*>(t->pool)); });
+        unchanged = std::all_of(b.textures_used.begin(), b.textures_used.end(), [&](const NvnTexture* t) { return std::binary_search(pools.begin(), pools.end(), t->pool.get()); });
         if (unchanged) b.pool_generation = pool_generation;
     }
-    if (unchanged && b.queue == q.index && b.value == vk_queue_open_value(q)) return;  // this command buffer already has the pools as they are
+    if (unchanged && b.queue == q.index && b.value == vk_queue_open_value(q) && b.prepared_epoch == vk_texture_state_epoch()) return;  // this command buffer already has the pools as they are
     const auto started = std::chrono::steady_clock::now();
     if (unchanged) {  // the arrays hold the pools already: this command buffer's uploads and stamps only
         {
@@ -1117,6 +1123,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
             }
             vk_texture_needs_prepare_answered(answered);
         }
+        b.prepared_epoch = vk_texture_state_epoch();
         stamp_pools(g, q);
         ++b.refreshes;
         b.refresh_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
@@ -1127,6 +1134,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     b.textures_used.clear();
     b.clean_epochs.clear();
     b.uses.clear();
+    b.sampled_ranges.clear();
     std::vector<Registered> live;
     if (textures) {
         const std::vector<const NvnPool*> pools = live_pools();  // a texture whose pool the game finalized is not touched (its registration is stale)
@@ -1135,7 +1143,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
             const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*textures, id);  // one registration whole: the texture and the view of the same one
             if (!entry.object) continue;
             NvnTexture* t = nvn_texture_live_at_held(entry.object);  // never nvn_object_at: a stale registration's storage can be memory the game freed (a host fault reading it)
-            if (!t || !t->pool || !std::binary_search(pools.begin(), pools.end(), static_cast<const NvnPool*>(t->pool))) continue;
+            if (!t || !t->pool || !std::binary_search(pools.begin(), pools.end(), t->pool.get())) continue;
             // A registration made for a texture that is gone, whose storage another texture has now (nvn_objects.h): its view is the old texture's, not this one's. The slot stays as
             // it was; a draw that binds the id stops (registered_texture).
             if (entry.serial && t->id != entry.serial) {
@@ -1161,12 +1169,13 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
         b.textures_used.push_back(&t);
         b.clean_epochs.push_back(&t.vk->clean_epoch);
         b.uses.push_back(&vk_texture_image(t).use);
+        b.sampled_ranges.emplace(&vk_texture_image(t), vk_texture_range(t, live[i].view));
     }
     if (samplers) {
         const u32 count = static_cast<u32>(std::min<size_t>(samplers->entries.size(), kSamplerCount));
         for (u32 id = 0; id < count; ++id) {
             const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*samplers, id);
-            if (!entry.object && std::all_of(entry.state, entry.state + 48, [](u8 v) { return v == 0; })) continue;  // never registered
+            if (!entry.sequence) continue;  // never registered
             write_sampler_slot(g, q, id, entry, samplers->id, level);
             b.sampler_ids.push_back(id);
         }
@@ -1177,6 +1186,7 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     b.sampler_generation = sampler_generation;
     b.level = level;
     b.finalizes = finalizes;
+    b.prepared_epoch = vk_texture_state_epoch();
     b.pool_generation = pool_generation;
     stamp_pools(g, q);  // with the buffer open now (a settle above may have submitted the one that was)
     b.slot_writes = g.slot_writes;
@@ -1231,11 +1241,20 @@ constexpr size_t kMostStages = 3;  // vertex, tessellation evaluation and pixel 
 
 // Makes the global arrays hold what the handles name (their images and samplers) and prepares the textures (their layout and contents) first.
 // `key`: the frame-rate enhancement's draw key, including the actual views each stage's handles resolve to.
-void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const StageBinding* const> stages, std::span<const ShaderRow* const> rows, StageMasks* masks, InterpHash* key = nullptr) {
+u32 bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const StageBinding* const> stages, std::span<const ShaderRow* const> rows, StageMasks* masks, InterpHash* key = nullptr) {
     Globals& g = globals();
     bool bindless = false;
     for (const ShaderRow* row : rows) bindless |= row->bindless;
     if (bindless) bind_pools(c, q, d);
+    if (capture_full() && bindless) {
+        const auto& b = g.bindless;
+        if (b.textures && capture_pool_needed(*b.textures, b.texture_generation)) {
+            for (u32 id : b.texture_ids) capture_descriptor(*b.textures, id, false);
+            for (const NvnTexture* t : b.textures_used) capture_reference(t->gpu_address, t->size);
+        }
+        if (b.samplers && capture_pool_needed(*b.samplers, b.sampler_generation))
+            for (u32 id : b.sampler_ids) capture_descriptor(*b.samplers, id, true);
+    }
     if (stages.size() > kMostStages) vk_stop("draw", std::format("{} stages in one draw: the back end builds {} at the most", stages.size(), kMostStages));
     BindScratchLease lease;
     std::vector<BindItem>& items = (*lease).items;
@@ -1249,12 +1268,13 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
     const u32 level = vk_anisotropic_filtering();  // (once a draw: a slot written at another level is written again, below)
     for (size_t s = 0; s < stages.size(); ++s) {
         const StageUse& use = uses[s];
-        for (const u32 h : use.textures) {
+        for (const u32 h : use.sampled) {
             const u32 sampler_id = h >> 20;
             if (sampler_id >= kSamplerCount) vk_stop("sampler", std::format("the sampler id {} is past the {} the global set holds", sampler_id, kSamplerCount));
             NvnDescriptorPool* pool = sampler_pool_of(d);
             if (!pool) vk_stop("sampler", std::format("a texture handle names sampler id {} and no sampler pool is set (SetSamplerPool)", sampler_id));
             if (sampler_id >= pool->entries.size()) vk_stop("sampler", std::format("the sampler id {} is past the pool's {} descriptors", sampler_id, pool->entries.size()));
+            if (capture_full()) capture_descriptor(*pool, sampler_id, true);
             SamplerSlot& sampler_slot = g.samplers[sampler_id];
             const u32 sequence = std::atomic_ref<u32>(const_cast<u32&>(pool->entries[sampler_id].sequence)).load(std::memory_order_acquire);
             // the slot was written from this very entry, for this level: nothing to read or compare (one more compare of a word for the anisotropic-filtering level: a change of it sends the
@@ -1282,6 +1302,11 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
                                            (item.image ? kStorageCount : kSampledCount) - 1, item.row->kind == ShaderKind::Vertex ? "vs" : item.row->kind == ShaderKind::Pixel ? "ps" : item.row->kind == ShaderKind::Compute ? "cs" : "ts",
                                            item.row->hash.substr(0, 12), item.row->c2_indirect ? "with a" : "without a"));
         textures.emplace_back(registered_texture(d, item.id, item.image ? "an image handle" : "a texture handle"), item.image);
+        if (capture_full()) {
+            capture_descriptor(*texture_pool_of(d), item.id, false);
+            const NvnTexture& texture = *textures.back().first.texture;
+            capture_reference(texture.gpu_address, texture.size);
+        }
         if (key) {
             key->add((u64{item.stage} << 1) | item.image);
             key->add(textures.back().first.key);
@@ -1330,6 +1355,7 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
         }
         for (auto& [r, image] : textures) vk_texture_prepare(c, q, *r.texture, image ? VkTexUse::Dest : VkTexUse::Source, false);
     }
+    q.record->storage_writes.clear();
     for (size_t i = 0; i < textures.size(); ++i) {
         Registered r = textures[i].first;
         const u32 id = items[i].id;
@@ -1337,6 +1363,7 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
         // An image reads and writes one level, the view's first (SPIR-V's storage image access names no level): its view is made of that level alone. The NVN view can span
         // more (the curtain scene's mip-chain stage binds the views of levels 1-3, 2-3 and 3 as images); a storage descriptor of several levels is legal but unusual.
         if (image) r.view.level_count = 1;
+        if (image) q.record->storage_writes.push_back(r.texture);
         TexSlot& slot = (image ? g.storage : g.sampled)[id];
         if (vk_lifetime_on()) {  // run --lifetime-check: the slot must hold the view this command's texture resolves to now (a stale hit is a descriptor of another or a dead image)
             VkLifetimeBind bind;
@@ -1368,7 +1395,7 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
             gpu_use_note(vk_texture_image(*textures[i].first.texture).use, q, value);
         }
         for (size_t s = 0; s < stages.size(); ++s)
-            for (const u32 h : uses[s].textures) {
+            for (const u32 h : uses[s].sampled) {
                 SamplerSlot& slot = g.samplers[h >> 20];
                 if (!slot.sampler) continue;
                 slot.used_value = value;
@@ -1379,6 +1406,38 @@ void bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stag
             stamp_pools(g, q);
         }
     }
+
+    if (rows.front()->kind == ShaderKind::Compute || (textures.empty() && !bindless)) return 0;
+    // A sampled descriptor may be another NVN object or format view of the attachment. Compare their actual image and subresources.
+    const auto overlaps = [&](const Target& target) {
+        if (!target.texture) return false;
+        const VkImageRec* image = &vk_texture_image(*target.texture);
+        const VkViewInfo& v = target.view;
+        const auto intersects = [&](VkImageSubresourceRange range) {
+            return v.base_level >= range.baseMipLevel && v.base_level - range.baseMipLevel < range.levelCount &&
+                   v.base_layer < range.baseArrayLayer + range.layerCount && range.baseArrayLayer < v.base_layer + std::max(v.layer_count, 1u);
+        };
+        for (const auto& [reg, storage] : textures) {
+            if (image != reg.texture->vk->image) continue;
+            VkImageSubresourceRange range = vk_texture_range(*reg.texture, reg.view);
+            if (storage) range.levelCount = 1;
+            if (!intersects(range)) continue;
+            if (storage) vk_stop("draw", "a storage image overlaps a render attachment");
+            return true;
+        }
+        // A register-selected handle can name any live sampled descriptor in the pool.
+        if (bindless) {
+            const auto [first, last] = g.bindless.sampled_ranges.equal_range(image);
+            for (auto it = first; it != last; ++it)
+                if (intersects(it->second)) return true;
+        }
+        return false;
+    };
+    const RecordState& r = *q.record;
+    u32 feedback = overlaps(r.depth) ? (1u << 8) : 0;
+    for (u32 i = 0; i < r.colors.size(); ++i)
+        if (overlaps(r.colors[i])) feedback |= 1u << i;
+    return feedback;
 }
 
 // run --dump-targets: one line naming a draw or dispatch by its stages (the first 12 digits of each stage's hash) and the textures and images its stages read (id:NVN format:NVN
@@ -1474,13 +1533,6 @@ constexpr u32 kStorageBase[kNvnStages] = {0x11, 0x51, 0x41, 0x21, 0x31, 0x31};  
 // 0x84 + 4 i; its sibling at 0x4728a0 writes the storage descriptors at word 0xc4 + 4 i), whatever the bank c[3 + i] does: the hardware's compute launch has room for the banks c3 to c7
 // only, so the shader reads a block of a higher binding through that address (a load of the address pair, then global loads at the block's offsets).
 constexpr u32 kComputeUniformBase = 0x21;
-// c0[0x644] of a vertex stage is the draw's base instance (gl_BaseInstance). The driver writes it there (and the base vertex at 0x640) for an instanced draw with a base:
-// nvnCommandBufferDrawElementsInstanced (sdk 0x46db50) and DrawArraysInstanced (0x46dab0) first call MME macro 16 with the word offset 0x190 (= 0x640 / 4), then the draw
-// macro with the base vertex and base instance as its last parameters. Maxwell's instance id (ALD 0x2f8) does not include the base; all 15 of the game's stages that read
-// c0[0x644] (all vertex stages) add it to the instance id just loaded and use it for nothing else (an index into instance transforms). Here the draw passes the base instance
-// as Vulkan's firstInstance, so the InstanceIndex the translator reads for ALD 0x2f8 already includes it: the word stays 0 and their sum is Maxwell's. (No stage reads 0x640.)
-constexpr u32 kBaseInstanceOffset = 0x644;
-
 VertexFormats vertex_formats(const DrawState& d, const ShaderRow& vertex) {
     VertexFormats result;
     for (u32 i = 0; i < d.attrib_count && i < 32; ++i) {
@@ -1565,7 +1617,7 @@ const VertexInputEntry& vertex_input(QueueDraw& qd, const DrawState& d, const Sh
 // word the runtime has no meaning for are made when the plan is (every later draw of the row passes them), the checks of what the game has bound are made at every draw.
 //
 // A draw writes into the ring only the words of c0 and c2 the stage can read: the stage reads the offsets its row lists (a texture or image handle word, a storage buffer's address, the group
-// counts, a base instance) and the two ABI words of c2 the module reads on its own (the texture type masks, and for a vertex stage the formats of its attributes). The rest of the 3 KiB
+// counts) and the two ABI words of c2 the module reads on its own (the texture type masks, and for a vertex stage the formats of its attributes). The rest of the 3 KiB
 // was zeroed at every draw (and for the stages that read nothing of c0, 2 KiB of it never read) and is left as it was.
 struct StagePlan {
     VkDescriptorUpdateTemplate update = VK_NULL_HANDLE;
@@ -1577,7 +1629,6 @@ struct StagePlan {
     u32 image_slots[64], image_count = 0;        // the image handle words (c2[0x120 + 8 i])
     u32 banks[16], bank_count = 0;               // the constant banks 3 to 17 it reads
     InterpBankLayout interp[16];
-    bool base_instance = false;                  // c0[0x644]: the draw's base instance, which the draw passes as firstInstance, so the word is 0
 };
 
 const StagePlan& stage_plan(const ShaderRow& row, u32 nvn_stage, bool compute, const StageBinding& binding) {
@@ -1597,10 +1648,6 @@ const StagePlan& stage_plan(const ShaderRow& row, u32 nvn_stage, bool compute, c
         if (compute && offset >= 0x200 && offset < 0x20C && offset % 4 == 0) continue;
         if (compute && index >= kComputeUniformBase && index < kComputeUniformBase + 16 && offset % 16 < 8) {  // a uniform buffer's address (the size word is not read by any stage)
             add_unique(plan->uniform_slots, plan->uniform_offsets, plan->uniform_count, index - kComputeUniformBase, offset);
-            continue;
-        }
-        if (!compute && nvn_stage == 0 && offset == kBaseInstanceOffset) {  // the base instance: 0 (see kBaseInstanceOffset)
-            plan->base_instance = true;
             continue;
         }
         if (index < kStorageBase[nvn_stage] || index >= kStorageBase[nvn_stage] + 16 || offset % 16 >= 8) {
@@ -1661,6 +1708,45 @@ const StagePlan& stage_plan(const ShaderRow& row, u32 nvn_stage, bool compute, c
     vk_check(vkCreateDescriptorUpdateTemplate(vk().device, &info, nullptr, &plan->update), "vkCreateDescriptorUpdateTemplate");
     row.draw_plan = plan;
     return *plan;
+}
+
+// A buffer can read storage previously used as a texture. Flush before starting a draw or dispatch so that the copy
+// never lands inside dynamic rendering. The pool bounds keep ordinary uniform and vertex reads out of the registry.
+void prepare_buffer(VkQueueData& q, const BufferRange& buffer, bool storage = false) {
+    if (!buffer.bound || !buffer.size) return;
+    if (capture_full()) capture_reference(buffer.address, buffer.size);
+    const auto* pool = nvn_pool_at_gpu(buffer.address);
+    if (!pool) return;  // the binding's normal range check reports the missing buffer with the shader and slot
+    auto* data = pool->vk_ready.load(std::memory_order_acquire);
+    if (!data) return;  // no image in this pool has been prepared
+    const u64 offset = buffer.address - pool->gpu_base;
+    if (offset > data->size || buffer.size > data->size - offset) vk_stop("buffer", "a shader or vertex buffer extends past the end of its memory pool");
+    if (!storage && (offset >= data->image_end || offset + buffer.size <= data->image_begin)) return;
+    const VkBufferRange range{data->buffer, offset, data};
+    if (!vk_texture_overlaps(range, buffer.size)) return;
+    vk_end_rendering(q);
+    vk_texture_sync_buffer(q, range, buffer.size);
+    if (storage) q.record->storage_aliases.emplace_back(range, buffer.size);
+}
+
+void prepare_stage_buffers(VkQueueData& q, std::span<const StageBinding* const> bindings, std::span<const ShaderRow* const> rows) {
+    q.record->storage_aliases.clear();
+    for (size_t s = 0; s < rows.size(); ++s) {
+        const auto& row = *rows[s];
+        const auto& binding = *bindings[s];
+        const StagePlan& plan = stage_plan(row, nvn_stage_of_kind(row.kind), row.kind == ShaderKind::Compute, binding);
+        for (u32 i = 0; i < plan.storage_count; ++i) prepare_buffer(q, binding.storage[plan.storage_slots[i]], row.writes_global);
+        for (u32 i = 0; i < plan.uniform_count; ++i) prepare_buffer(q, binding.uniform[plan.uniform_slots[i]]);
+        for (u32 i = 0; i < plan.bank_count; ++i) prepare_buffer(q, binding.uniform[plan.banks[i] - 3]);
+    }
+}
+
+void finish_storage_writes(VkQueueData& q) {
+    const RecordState& r = *q.record;
+    if (r.storage_writes.empty() && r.storage_aliases.empty()) return;
+    vk_end_rendering(q);
+    for (NvnTexture* texture : r.storage_writes) vk_texture_written(q, *texture);
+    for (const auto& [range, size] : r.storage_aliases) vk_pool_gpu_write(q, range, size);
 }
 
 // Rigid shapes and weighted meshes share vertex shaders. A rigid draw can
@@ -1821,6 +1907,14 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
     u32 key[kC02KeyWords];
     u32 key_words = 0;
     bool cacheable = !groups;
+    const bool guarded = vk_diag_guard_address() != 0;
+    u32 expired = 0;
+    if (guarded) {
+        for (u32 i = 0; i < plan.bank_count; ++i) {
+            const u32 bank = plan.banks[i];
+            if (binding.uniform[bank - 3].expired) expired |= 1u << bank;
+        }
+    }
     const auto push = [&](u32 word) {
         if (key_words < kC02KeyWords) key[key_words++] = word;
         else cacheable = false;
@@ -1838,6 +1932,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         for (u32 k = 0; k < plan.image_count; ++k) push((binding.image_bound >> plan.image_slots[k]) & 1 ? binding.image[plan.image_slots[k]] : 0);
         push(masks.unsigned_mask);
         push(masks.signed_mask);
+        if (guarded) push(expired);
         if (vertex)
             for (const u32 w : vertex->widths) push(w);
     }
@@ -1865,7 +1960,6 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
             std::memcpy(c0 + 0x200, groups, 12);
             std::memset(c0 + 0x200 + 12, 0, 4);
         }
-        if (plan.base_instance) std::memset(c0 + kBaseInstanceOffset, 0, 4);
         // the storage buffer descriptors the stage reads (an address and a size, 16 bytes)
         auto descriptor = [&](u32 index, const BufferRange& s, const char* what) {
             u8 bytes[16] = {};
@@ -1891,6 +1985,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         }
         std::memcpy(c2 + kUnsignedTextureMask, &masks.unsigned_mask, 4);
         std::memcpy(c2 + kSignedTextureMask, &masks.signed_mask, 4);
+        if (guarded) std::memcpy(c2 + kExpiredUniformMask, &expired, 4);
         if (vertex) std::memcpy(c2 + kVertexFormatWords, vertex->widths, sizeof vertex->widths);
         if (!slot.ring_coherent) vmaFlushAllocation(vk().vma, slot.ring_allocation, c0_offset, kBankBytes);
         if (entry) {
@@ -1929,6 +2024,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         }
         std::memcpy(ref2 + kUnsignedTextureMask, &masks.unsigned_mask, 4);
         std::memcpy(ref2 + kSignedTextureMask, &masks.signed_mask, 4);
+        if (guarded) std::memcpy(ref2 + kExpiredUniformMask, &expired, 4);
         if (vertex) std::memcpy(ref2 + kVertexFormatWords, vertex->widths, sizeof vertex->widths);
         auto same = [&](const u8* ring, const u8* ref, u32 offset, u32 bytes) { return std::memcmp(ring + offset, ref + offset, bytes) == 0; };
         const u8* ring0 = slot.ring_mapped + c0_offset;
@@ -1936,7 +2032,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         bool ok = true;
         for (const u32 offset : row.c0) ok &= same(ring0, ref0, offset & ~3u, 4) && (!groups || offset < 0x200 || offset >= 0x20C || same(ring0, ref0, 0x200, 12));
         for (const u32 offset : row.c2) ok &= same(ring2, ref2, offset & ~3u, 4);
-        ok &= same(ring2, ref2, kUnsignedTextureMask, 8);
+        ok &= same(ring2, ref2, kUnsignedTextureMask, guarded ? 12 : 8);
         if (vertex) ok &= same(ring2, ref2, kVertexFormatWords, 128);
         ++g_checks.stage_bytes;
         if (!ok) vk_stop("recording check", std::format("the stage {} ({}) reads other bytes of c0/c2 than the old algorithm wrote (reuse {})", row.hash.substr(0, 12), shader_kind_name(row.kind), reuse));
@@ -1955,6 +2051,7 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
         const u32 bank = plan.banks[k];
         VkDescriptorBufferInfo info{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         const BufferRange& u = binding.uniform[bank - 3];
+        if (u.expired) bump(stats().expired_uniform_slots);
         if (u.bound && u.size) {  // only the banks the stage reads
             const u64 range_size = std::min<u64>(u.size, g.max_uniform_range);
             u64 address = u.address;
@@ -2076,7 +2173,8 @@ VkDescriptorSet build_stage_set(Context& c, VkQueueData& q, DrawState& d, u32 nv
 
 constexpr u32 bits(u32 word, u32 lo, u32 count) { return (word >> lo) & ((1u << count) - 1u); }
 
-// What an attribute with no format (or no state) reads: (0, 0, 0, 1), as a fetch of a disabled attribute does.
+// QueueInitialize calls sdk 0x476830. Its setup at 0x476a10 selects generic vector 0001 (Maxwell 0x1610, bit 2).
+// BindVertexAttribState (0x47a1d0) sets SOURCE_INACTIVE on unused slots.
 VkBuffer default_attribute_buffer() {
     static VkBuffer buffer = VK_NULL_HANDLE;
     if (!buffer) {
@@ -2115,6 +2213,23 @@ u32 device_word(u32 offset) {
 
 // The window origin mode word at the start of the device's storage (sdk 0x44f4c0 to 0x44f614): 0 is NVN's default, the lower left (1: the upper left).
 bool vk_origin_lower_left() { return device_word(0) == 0; }
+
+bool vk_draw_samples_target(VkQueueData& q, const ShaderRow& pixel) {
+    RecordState& r = *q.record;
+    if (r.colors.size() != 1 || !r.colors[0].texture || pixel.bindless || pixel.c2_indirect) return false;
+    const Target& target = r.colors[0];
+    const StageUse use = handles_used(r.draw.stage[1], pixel);
+    if (use.textures.size() != 1 || use.sampled.size() != 1 || !use.images.empty()) return false;
+    const Registered source = registered_texture(r.draw, use.textures.words[0] & 0xFFFFF, "anti-aliasing source");
+    const VkImageRec& img = vk_texture_image(*target.texture);
+    if (&vk_texture_image(*source.texture) != &img || source.sampled != img.format || (target.view.format && target.view.format != img.nvn_format)) return false;
+    const auto range = vk_texture_range(*source.texture, source.view);
+    if (range.baseMipLevel != target.view.base_level || range.levelCount != 1 || range.baseArrayLayer != target.view.base_layer ||
+        range.layerCount != 1 || target.view.layer_count != 1) return false;
+    for (u32 i = 0; i < 4; ++i)
+        if (source.view.swizzle[i] != 2 + i) return false;
+    return true;
+}
 
 namespace {
 
@@ -2204,6 +2319,8 @@ void emit_vertex_buffers(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shad
         if (s == shadow.vb_fallback) {  // the default attribute: one vec4 (0, 0, 0, 1) that every vertex reads (stride 0)
             buffer = default_attribute_buffer();
             size = 16;
+        } else if (d.vertex_buffer[s].expired) {
+            vk_stop("BindVertexBuffer", std::format("vertex stream {} references a finalized pool", s));
         } else if (d.vertex_buffer[s].bound && d.vertex_buffer[s].size) {
             const VkBufferRange range = vk_resolve(d.vertex_buffer[s].address, d.vertex_buffer[s].size, "BindVertexBuffer");
             gpu_use_note(range.pool->use, q, vk_queue_open_value(q));
@@ -2224,7 +2341,7 @@ void emit_vertex_buffers(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shad
     }
 }
 
-// VK_EXT_conservative_rasterization, when it is among the extensions vk_device.cpp enabled. Without it a draw that asks for it is drawn as if it were off, and counted.
+// VK_EXT_conservative_rasterization supplies the mode and additional coverage amount.
 struct ConservativeRasterDevice {
     bool enabled = false, points_and_lines = false;
     float max_extra = 0.0f;
@@ -2297,11 +2414,13 @@ void emit_render_state(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shadow
     set_if_changed(tally, shadow.line_width, d.line_width, [&] { vkCmdSetLineWidth(cb, d.line_width); });
     if (const ConservativeRasterDevice& device = conservative_raster_device(); device.enabled) {
         const bool triangles = draw.mode >= 4 && draw.mode != 10 && draw.mode != 11;
+        if (d.conservative_raster && !triangles && !device.points_and_lines) vk_stop("draw", "conservative rasterization of points or lines is unavailable");
         const VkConservativeRasterizationModeEXT mode = d.conservative_raster && (triangles || device.points_and_lines) ? VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT : VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
         set_if_changed(tally, shadow.conservative_mode, mode, [&] { vkCmdSetConservativeRasterizationModeEXT(cb, mode); });
         // the dilation in whole quarters of a pixel, rounded up, 0.75 at the most (the driver's own encoding, sdk 0x470b70)
-        const float extra = std::min(std::clamp(std::ceil(d.conservative_dilate * 4.0f), 0.0f, 3.0f) / 4.0f, device.max_extra);
-        set_if_changed(tally, shadow.conservative_extra, extra, [&] { vkCmdSetExtraPrimitiveOverestimationSizeEXT(cb, extra); });
+        const float extra = std::clamp(std::ceil(d.conservative_dilate * 4.0f), 0.0f, 3.0f) / 4.0f;
+        if (d.conservative_raster && extra > device.max_extra) vk_stop("draw", "the requested conservative raster dilation exceeds the device limit");
+        set_if_changed(tally, shadow.conservative_extra, d.conservative_raster ? extra : 0.0f, [&] { vkCmdSetExtraPrimitiveOverestimationSizeEXT(cb, d.conservative_raster ? extra : 0.0f); });
     }
     // the samples are the targets' (the multisample state's own counts say the same when the game is right)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
@@ -2534,7 +2653,7 @@ enum class S : u8 {
     BindVertexAttribState, BindVertexStreamState, BindBlendState, BindChannelMaskState, BindColorState, BindDepthStencilState, BindMultisampleState, BindPolygonState, SetTexturePool, SetSamplerPool,
     SetViewport, SetViewports, SetScissor, SetScissors, SetDepthRange, SetDepthRanges, SetBlendColor, SetAlphaRef, SetStencilMask, SetStencilRef, SetStencilValueMask, SetLineWidth, SetPointSize,
     SetPolygonOffsetClamp, SetPrimitiveRestart, SetRasterizerDiscard, SetSampleMask, SetDepthClamp, SetDepthBounds, SetPatchSize, SetInnerTessellationLevels, SetOuterTessellationLevels,
-    SetConservativeRasterEnable, SetConservativeRasterDilate, Ignored
+    SetConservativeRasterEnable, SetConservativeRasterDilate, SetSubpixelPrecisionBias, Ignored
 };
 
 S classify_state(std::string_view name) {
@@ -2551,7 +2670,7 @@ S classify_state(std::string_view name) {
         {"SetDepthBounds", S::SetDepthBounds}, {"SetPatchSize", S::SetPatchSize}, {"SetInnerTessellationLevels", S::SetInnerTessellationLevels},
         {"SetOuterTessellationLevels", S::SetOuterTessellationLevels}, {"SetShaderScratchMemory", S::Ignored}, {"SetConservativeRasterEnable", S::SetConservativeRasterEnable},
         {"SetConservativeRasterDilate", S::SetConservativeRasterDilate},
-        {"SetSubpixelPrecisionBias", S::Ignored}, {"ResetCounter", S::Ignored}};
+        {"SetSubpixelPrecisionBias", S::SetSubpixelPrecisionBias}, {"ResetCounter", S::Ignored}};
     const auto it = table.find(name);
     return it == table.end() ? S::None : it->second;
 }
@@ -2597,6 +2716,7 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
                     if (nvn_stage_of_kind(s.row->kind) == stage) d.program[stage] = s.row;
                 }
                 d.stage[stage].shader = d.program[stage];
+                if (capture_full()) capture_program(program->storage, stage, d.program[stage] ? std::string_view(d.program[stage]->hash) : std::string_view{});
             }
             break;
         }
@@ -2741,6 +2861,9 @@ void vk_state_command(Context& c, VkQueueData& q, u32 opcode, std::string_view n
             note_value(StateField::ConservativeRasterEnable, at[1] & 0xFF);
             break;
         case S::SetConservativeRasterDilate: d.conservative_dilate = float_of(at[1]); break;
+        case S::SetSubpixelPrecisionBias:
+            d.subpixel_bias = at[1] != 0 || at[2] != 0;
+            break;
         case S::SetPointSize: d.point_size = float_of(at[1]); break;
         case S::SetPatchSize:
             if (at[1] < 1 || at[1] > 32) vk_stop("SetPatchSize", std::format("a patch size of {} (1 to 32)", at[1]));
@@ -2948,6 +3071,11 @@ void survey_command(VkQueueData& q, DrawState& d, const DrawInfo* draw, const u3
         cmd.mode = draw->mode;
         cmd.count = draw->count;
         cmd.instances = draw->instance_count;
+        cmd.base_vertex = draw->base_vertex;
+        cmd.base_instance = draw->base_instance;
+        cmd.channel_mask = d.rasterizer_discard ? 0 : d.channel_mask;
+        cmd.writes_depth = d.writes_depth();
+        cmd.writes_stencil = d.writes_stencil();
         cmd.indexed = draw->indexed;
         std::copy(d.viewport[0], d.viewport[0] + 4, cmd.viewport);
         std::copy(d.depth_range[0], d.depth_range[0] + 2, cmd.depth_range);
@@ -3152,8 +3280,14 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
         j.key("scissor").begin_array().value(d.scissor[0][0]).value(d.scissor[0][1]).value(d.scissor[0][2]).value(d.scissor[0][3]).end_array();
         j.field("viewport_and_scissor_space", "render target memory: row 0 is the bottom of the picture when the origin is the lower left");
         j.key("vertex_attributes").begin_array();
-        for (u32 i = 0; i < d.attrib_count && i < 32; ++i)
-            if ((rows[0]->input_locations >> i) & 1) j.begin_object().field("location", i).field("nvn_format", d.attrib[i].format).field("stream", d.attrib[i].stream).field("offset", d.attrib[i].offset).end_object();
+        for (u32 i = 0; i < 32; ++i) {
+            if (!((rows[0]->input_locations >> i) & 1)) continue;
+            j.begin_object().field("location", i);
+            if (i < d.attrib_count && d.attrib[i].format)
+                j.field("nvn_format", d.attrib[i].format).field("stream", d.attrib[i].stream).field("offset", d.attrib[i].offset);
+            else j.field("nvn_format", 0).key("default_value").begin_array().value(0).value(0).value(0).value(1).end_array();
+            j.end_object();
+        }
         j.end_array();
         j.key("vertex_streams").begin_array();
         for (u32 s = 0; s < d.stream_count && s < 32; ++s)
@@ -3167,17 +3301,22 @@ std::string capture_detail(VkQueueData& q, DrawState& d, const DrawInfo* draw, c
             for (const u32 h : image ? use.images : use.textures) {
                 const Registered reg = registered_texture(d, h & 0xFFFFF, "a handle");
                 const NvnTexture& t = *reg.texture;
-                if (!image) vk_framecap_sampled(*reg.texture, reg.view.base_level, reg.view.level_count ? reg.view.level_count : t.levels - reg.view.base_level);
+                if (!image) vk_framecap_sampled(*reg.texture, reg.view);
                 j.begin_object().field("stage", stage_name(*rows[s])).field("kind", image ? "image" : "texture").field("id", h & 0xFFFFF).field("texture", t.id).field("nvn_format", reg.view.format ? reg.view.format : t.format);
                 j.field("format", texel::format_name(vk_texture_image(*reg.texture).format)).field("nvn_target", reg.view.target != ~0u ? reg.view.target : t.target);
                 j.field("size", std::format("{}x{}x{}", t.width, t.height, t.depth)).field("levels", t.levels);
                 j.field("view", std::format("levels {}+{} layers {}+{} swizzle {}{}{}{}", reg.view.base_level, reg.view.level_count, reg.view.base_layer, reg.view.layer_count, reg.view.swizzle[0], reg.view.swizzle[1], reg.view.swizzle[2], reg.view.swizzle[3]));
                 if (!image) {
                     const u32 sampler_id = h >> 20;
-                    j.field("sampler", sampler_id);
+                    const bool sampled = std::binary_search(use.sampled.begin(), use.sampled.end(), h);
+                    j.field("sampler", sampler_id).field("sampler_read", sampled);
                     if (NvnDescriptorPool* pool = sampler_pool_of(d); pool && sampler_id < pool->entries.size()) {
-                        j.key("sampler_state");
-                        sampler_json(j, nvn_descriptor_read(*pool, sampler_id).state);
+                        const auto entry = nvn_descriptor_read(*pool, sampler_id);
+                        j.field("sampler_registered", entry.sequence != 0);
+                        if (sampled && entry.sequence) {
+                            j.key("sampler_state");
+                            sampler_json(j, entry.state);
+                        }
                     }
                 }
                 j.end_object();
@@ -3288,7 +3427,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     const ShaderRow& vertex = require_stage(d, 0, "vertex");
     const ShaderRow* pixel = d.program[1];
     if (d.kept_viewport || d.kept_scissor) note_kept_rects(d, vertex, pixel);
-    if (d.conservative_raster && !conservative_raster_device().enabled) bump(stats().conservative_raster_unavailable);
+    if (d.subpixel_bias) vk_stop("draw", "a nonzero NVN subpixel precision bias cannot be represented by this rasterizer");
+    if (d.conservative_raster && !conservative_raster_device().enabled) vk_stop("draw", "the device lacks conservative rasterization");
     // The anti-aliasing enhancement (vk_smaa.h): the game's own FXAA pass is skipped, or SMAA is recorded in its place.
     if (pixel && vk_smaa_take_draw(c, q, *pixel, draw.count, draw.instance_count)) return;
     // The game's programs have no geometry stage and no tessellation control stage (the census found none); a tessellation evaluation stage gets the runtime's own pass-through
@@ -3298,6 +3438,17 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     if ((draw.mode == 14) != (tess_eval != nullptr)) vk_stop("draw", std::format("a draw of the NVN primitive {} with {} tessellation evaluation stage bound (patches need one, and nothing else takes one)", draw.mode, tess_eval ? "a" : "no"));
     const VertexInputEntry& vin = vertex_input(queue_draw(q), d, vertex);
     const VertexFormats& formats = vin.formats;
+    if (r.rendering && r.overlapping_targets && r.attachment_writes) vk_end_rendering(q);
+    for (u32 i = 0; i < vin.binding_count; ++i) {
+        const u32 stream = vin.binding_keys[i].binding;
+        if (stream != vin.fallback) prepare_buffer(q, d.vertex_buffer[stream]);
+    }
+    VkIndexType index_format{};
+    u32 index_bytes = 0;
+    if (draw.indexed) {
+        if (!nvn::index_type(draw.index_type, index_format, index_bytes)) vk_stop("draw", std::format("an index type of {} (NVN's 0 is bytes, which need VK_EXT_index_type_uint8)", draw.index_type));
+        prepare_buffer(q, {draw.index_address, u64{draw.count} * index_bytes, true});
+    }
     const VkShaderEXT vertex_object = vk_shader_object(vertex);
     const VkShaderEXT pixel_object = pixel ? vk_shader_object(*pixel) : VK_NULL_HANDLE;
     const VkShaderEXT tess_eval_object = tess_eval ? vk_shader_object(*tess_eval) : VK_NULL_HANDLE;
@@ -3366,9 +3517,11 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         geometry_key = key.value;
         key_ticks = vk_interp_ticks() - key_started;
     }
+    u32 feedback;
     {
         PerfScope zone(PerfZone::VkDescriptors);
-        bind_handles(c, q, d, bindings, rows, masks, interpolating ? &key : nullptr);
+        prepare_stage_buffers(q, bindings, rows);
+        feedback = bind_handles(c, q, d, bindings, rows, masks, interpolating ? &key : nullptr);
     }
     if (interpolating) {
         const u64 started = vk_interp_ticks();
@@ -3392,7 +3545,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vk_framecap_detail(std::move(detail), std::move(uniforms));
     }
     if (vk_dump_recording()) vk_dump_note_draw(describe_work(d, bindings, rows, draw.indexed ? "draw-indexed" : "draw", draw.count));
-    vk_begin_rendering(c, q);
+    vk_begin_rendering(c, q, feedback);
     VkCommandBuffer cb = vk_queue_cb(q);
     SlotData& slot = slot_data(q);
     const u64 value = vk_queue_open_value(q);
@@ -3423,8 +3576,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     emit_state(c, q, cb, shadow, tally, d, draw, vin, animation.particle);
     if (tess_eval) {
         set_if_changed(tally, shadow.patch_control_points, d.patch_size, [&] { vkCmdSetPatchControlPointsEXT(cb, d.patch_size); });
-        if (vk().tess_domain_origin)
-            set_if_changed(tally, shadow.tessellation_domain_origin, 1u, [&] { vkCmdSetTessellationDomainOriginEXT(cb, VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT); });  // the window origin is the lower left (emit_state)
+        // Shader objects enable this command independently of the extended-dynamic-state feature bit.
+        set_if_changed(tally, shadow.tessellation_domain_origin, 1u, [&] { vkCmdSetTessellationDomainOriginEXT(cb, VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT); });
     }
     bump(stats().dynamic_calls_made, tally.made);
     bump(stats().dynamic_calls_skipped, tally.skipped);
@@ -3446,9 +3599,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     }
     vk_framecap_query_begin(cb);
     if (draw.indexed) {
-        VkIndexType type;
-        u32 bytes;
-        if (!nvn::index_type(draw.index_type, type, bytes)) vk_stop("draw", std::format("an index type of {} (NVN's 0 is bytes, which need VK_EXT_index_type_uint8)", draw.index_type));
+        const VkIndexType type = index_format;
+        const u32 bytes = index_bytes;
         const u64 size = u64{draw.count} * bytes;
         const VkBufferRange range = vk_resolve(draw.index_address, size, "DrawElements");
         gpu_use_note(range.pool->use, q, value);
@@ -3468,6 +3620,11 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vkCmdDraw(cb, draw.count, draw.instance_count, draw.first, draw.base_instance);
     }
     vk_framecap_query_end(cb);
+    for (u32 i = 0; i < r.colors.size(); ++i)
+        if (r.colors[i].texture && d.writes_color(i)) r.attachment_writes |= 1u << i;
+    if (r.depth.texture && (d.writes_depth() || d.writes_stencil())) r.attachment_writes |= 1u << 8;
+    if (feedback) vk_end_rendering(q);
+    finish_storage_writes(q);
     if (fit == AspectFit::ExtendSides) vk_extend_sides(q);
     vk_count(kVcDraws);
     (void)r;
@@ -3501,6 +3658,7 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     }
     {
         PerfScope zone(PerfZone::VkDescriptors);
+        prepare_stage_buffers(q, bindings, rows);
         bind_handles(c, q, d, bindings, rows, masks, camera ? &key : nullptr);
     }
     if (camera) vk_interp_draw_begin(key.value, key.value, binding->uniform[kInterpCameraBank - 3].address, 0);
@@ -3581,6 +3739,7 @@ void vk_dispatch_command(Context& c, VkQueueData& q, const u32* at) {
     }
     vk_framecap_query_end(cb);
     vk_barrier_all(cb);
+    finish_storage_writes(q);
     if (vk_dump_recording()) {  // the images the stage can write, after it ran
         vk_dump_note_draw(describe_work(d, bindings, rows, "dispatch", at[1] * at[2] * at[3]));
         const StageUse use = handles_used(d.stage[5], compute);
@@ -3756,7 +3915,6 @@ void vk_draw_report(JsonWriter& json) {
     json.field("state_commands_recorded", n(s.state_commands)).field("draws_with_a_base_vertex", n(s.nonzero_base_vertex)).field("draws_with_a_base_instance", n(s.nonzero_base_instance));
     json.field("dynamic_state_calls_made", n(s.dynamic_calls_made)).field("dynamic_state_calls_skipped_as_held", n(s.dynamic_calls_skipped));
     if (frame_rate_on()) json.field("palette_buffers_skipped_ring_full", n(s.palette_ring_full));
-    json.field("draws_with_conservative_raster_unavailable", n(s.conservative_raster_unavailable));
     {
         KeptRects& k = g_kept_rects;
         std::lock_guard lock(k.lock);
@@ -3771,6 +3929,7 @@ void vk_draw_report(JsonWriter& json) {
         }
         json.end_array().end_object();
     }
+    json.field("declared_uniform_slots_invalidated_by_finalize", n(s.expired_uniform_slots));
     json.field("texture_descriptor_writes", n(s.texture_descriptor_writes)).field("descriptor_slots_of_textures_made_again_at_the_same_address", n(s.slots_of_recreated_textures)).field("descriptor_ids_whose_view_class_changed", n(s.descriptor_class_changes)).field("samplers_created", n(s.sampler_creates)).field("bank_sets_allocated", n(s.set_allocations)).field("stage_sets_reused_without_a_write", n(s.stage_sets_reused)).field("index_buffer_binds_skipped", n(s.index_binds_skipped)).field("render_passes_split_for_textures", n(s.render_passes_split_for_textures)).field("descriptor_rewrites_that_waited", n(s.descriptor_waits));
     {
         const Globals& g = globals();

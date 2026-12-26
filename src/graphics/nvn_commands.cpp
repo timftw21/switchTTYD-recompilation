@@ -457,7 +457,6 @@ void walk_recording(Context& c, NvnQueue& queue, u64 handle, u32 depth) {
         const u32 opcode = command_opcode(header), words = command_words(header);
         if (words == 0) nvn_unsupported(c, "nvnQueueSubmitCommands", "a zero-length command in a command stream");
         if (counting) ++stats.command_words;
-        queue.command_memory_used += u64{words} * 4;
         if (opcode == kOpEnd) {
             flush_part(at + 1);
             return;
@@ -566,11 +565,7 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
             }
             break;
         case Counted::FenceSync:
-            // The Vulkan back end signals the sync when its queue's timeline reaches the fence (vk_queue.cpp); counted here as the capture always did.
-            if (counting) {
-                ++stats.fences;
-                ++stats.syncs_signalled;
-            }
+            if (counting) ++stats.fences;
             break;
         case Counted::ReportValue:
         case Counted::ReportCounter: {
@@ -596,7 +591,6 @@ void nvn_command_execute(Context& c, NvnQueue& queue, u32 opcode, const u32* at,
             }
             if (!nvn_gpu_memory(address, 16)) nvn_unsupported(c, "nvnQueueSubmitCommands", "a report address that is not in any memory pool");
             if (counting) ++stats.reports;
-            if (capture_full()) capture_reference(address, 16);
             break;
         }
         case Counted::WaitSync:

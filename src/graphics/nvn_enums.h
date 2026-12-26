@@ -114,12 +114,10 @@ inline bool index_type(u32 v, VkIndexType& out, u32& bytes) {
 }
 
 // NVNsamplerWrapMode: 0 CLAMP, 1 REPEAT, 2 MIRROR_CLAMP, 3 MIRROR_CLAMP_TO_EDGE, 4 MIRROR_CLAMP_TO_BORDER, 5 CLAMP_TO_BORDER, 6 MIRRORED_REPEAT, 7 CLAMP_TO_EDGE
-// (NVN's CLAMP is GL's clamp: clamp to the edge unless the border says otherwise; Vulkan has no such mode, so it is the edge)
+// Legacy clamp and mirror-clamp modes can blend border texels. Vulkan edge modes do not implement them.
 inline bool wrap_mode(u32 v, VkSamplerAddressMode& out) {
     switch (v) {
-        case 0: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; return true;
         case 1: out = VK_SAMPLER_ADDRESS_MODE_REPEAT; return true;
-        case 2: out = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; return true;
         case 3: out = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; return true;
         case 5: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; return true;
         case 6: out = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; return true;

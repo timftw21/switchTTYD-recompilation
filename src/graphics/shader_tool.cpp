@@ -86,8 +86,10 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
                 ++compute_sizes["reflection pointer outside the file"];
             } else {
                 const u32 sx = load<u32>(blob.bnsh + p + 0x40), sy = load<u32>(blob.bnsh + p + 0x44), sz = load<u32>(blob.bnsh + p + 0x48);
-                const u32 in_record = load<u32>(blob.record.data() + 4 * 48);
-                ++compute_sizes[std::format("group size {}x{}x{} (record words 48 to 50 {})", sx, sy, sz, in_record ? "agree" : "absent")];
+                const u8* group = blob.record.data() + 4 * 48;
+                const bool present = load<u32>(group) != 0;
+                const bool matches = load<u32>(group) == sx && load<u32>(group + 4) == sy && load<u32>(group + 8) == sz;
+                ++compute_sizes[std::format("group size {}x{}x{} (record words 48 to 50 {})", sx, sy, sz, !present ? "absent" : matches ? "agree" : "disagree")];
                 bool reads_y = false, reads_z = false, dynamic = false, uses_shared = false;
                 s64 static_end = 0;
                 for (const MxInst& inst : stage.code.insts) {
@@ -109,6 +111,8 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
                     }
                 }
                 ++compute_sizes[std::format("reads tid.y {} and the size's y is {}; reads tid.z {} and the size's z is {}", reads_y, sy > 1 ? ">1" : "1", reads_z, sz > 1 ? ">1" : "1")];
+                const u32 allocation = load<u32>(blob.control.data() + 0x754);
+                ++compute_sizes[std::format("NVN shared bytes {}, used {}, fixed end exceeds size {}", allocation, uses_shared, static_end > allocation)];
                 ++compute_sizes[std::format("shared memory {}, static end {} bytes{}; P word 19 = {}", uses_shared ? "used" : "unused", static_end, dynamic ? " and a register offset" : "", load<u32>(blob.bnsh + p + 4 * 19))];
             }
         }
@@ -177,6 +181,9 @@ int command_shader_survey(const InstallPaths& paths, const ShaderOptions& option
             line += " | record (nonzero words)";
             for (u32 w = 0; w < 64 && blob.record.size() >= 256; ++w)
                 if (const u32 v = load<u32>(blob.record.data() + 4 * w)) line += std::format(" {}:{:x}", w, v);
+            line += std::format(" | NVN tessellation parameters: triangle, spacing {}, {}, point mode {}",
+                stage.tess_spacing == TessSpacing::FractionalOdd ? "fractional odd" : stage.tess_spacing == TessSpacing::FractionalEven ? "fractional even" : "equal",
+                stage.tess_clockwise ? "clockwise" : "counter-clockwise", stage.tess_point_mode);
             tess_dump.push_back(line);
             if (blob.bnsh) {  // the program struct the variation points at and what the record's u64 slots point at (where might the domain be?)
                 const u64 grsc = load<u16>(blob.bnsh + 0x16), variations = load<u64>(blob.bnsh + grsc + 0x20);
@@ -602,8 +609,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         ShaderInterface iface;
         std::string error;
         // What the runtime needs to find the stage in the game's memory and to make its shader object (the index's last columns): the blob's size and the FNV-1a hash of its
-        // first 128 bytes (nvn_program.cpp's identity of a stage), and for a compute stage the workgroup size from the BNSH reflection (record + 0x68 points at the stage's
-        // reflection; its words 16 to 18 are the size).
+        // first 128 bytes. Compute dimensions also go in the index for native dispatch and diagnostics.
         u64 blob_bytes = 0;
         std::string head{};
         std::string group = "-";
@@ -709,11 +715,6 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             u64 fnv = 0xcbf29ce484222325ull;
             for (size_t i = 0; i < 128 && i < blob.bytes.size(); ++i) fnv = (fnv ^ blob.bytes[i]) * 0x100000001b3ull;
             row.head = std::format("{:016x}", fnv);
-            if (blob.slot == 5 && blob.bnsh && blob.record.size() >= 0x70) {
-                const u64 p = load<u64>(blob.record.data() + 0x68);
-                if (p >= 0x100 && p <= blob.bnsh_size && blob.bnsh_size - p >= 0x50)
-                    row.group = std::format("{}x{}x{}", load<u32>(blob.bnsh + p + 0x40), load<u32>(blob.bnsh + p + 0x44), load<u32>(blob.bnsh + p + 0x48));
-            }
         }
         ++by_kind[blob.slot];
         if (!shader_blob_to_stage(blob, stage, problem)) {
@@ -723,6 +724,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             rows.push_back(std::move(row));
             return;
         }
+        if (stage.kind == ShaderKind::Compute) row.group = std::format("{}x{}x{}", stage.group[0], stage.group[1], stage.group[2]);
         const auto t0 = Clock::now();
         TranslateOptions topt;
         row.bindless = std::any_of(stage.code.insts.begin(), stage.code.insts.end(), [](const MxInst& i) { return i.form == MxForm::Bindless; });
@@ -896,6 +898,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
             if (on) flags += std::string(flags.empty() ? "" : ",") + name;
         };
         if (r.iface.depth_compare_slots) flags = std::format("depth_compare={:x}", r.iface.depth_compare_slots);
+        if (r.iface.sampler_slots) flags += std::format("{}samplers={:x}", flags.empty() ? "" : ",", r.iface.sampler_slots);
+        flag(r.iface.writes_global, "writes_global");
         flag(r.bindless, "bindless");
         flag(r.vertex_animation, "vertex_animation");
         if (r.particle.bank) flags += std::format("{}particle={}:{}:{}:{}", flags.empty() ? "" : ",", r.particle.position, r.particle.delta, r.particle.bank, r.particle.velocity);

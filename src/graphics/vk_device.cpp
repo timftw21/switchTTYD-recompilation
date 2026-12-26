@@ -260,6 +260,11 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     const VkPhysicalDeviceFeatures& c = f.core.features;
     r.need(c.textureCompressionBC, "feature textureCompressionBC");
     r.need(c.samplerAnisotropy, "feature samplerAnisotropy");
+    r.need(f.v12.samplerMirrorClampToEdge, "feature samplerMirrorClampToEdge");
+    r.need(f.v12.samplerFilterMinmax, "feature samplerFilterMinmax");
+    r.need(c.occlusionQueryPrecise, "feature occlusionQueryPrecise (samples-passed counter)");
+    const auto& limits = properties.limits;
+    r.need(limits.maxComputeWorkGroupInvocations >= 256, "256 invocations per compute workgroup");
     r.need(c.independentBlend, "feature independentBlend");
     r.need(c.depthClamp, "feature depthClamp");
     r.need(c.depthBiasClamp, "feature depthBiasClamp");
@@ -330,6 +335,8 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     r.need((p11.subgroupSupportedOperations & needed_operations) == needed_operations, "subgroup operations basic, vote, arithmetic, ballot and shuffle");
     r.need((p11.subgroupSupportedStages & (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) == (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT), "subgroup operations in the compute and fragment stages");
     r.need(f.v13.subgroupSizeControl && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32, "subgroup size control with a subgroup size of 32");
+    r.need(p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT, "compute shaders with a required subgroup size");
+    r.need(p13.maxComputeWorkgroupSubgroups >= 8, "eight subgroups of 32 per compute workgroup");
     r.need(c.shaderImageGatherExtended, "feature shaderImageGatherExtended");
     r.need(c.shaderSampledImageArrayDynamicIndexing && c.shaderStorageImageArrayDynamicIndexing, "features shaderSampledImageArrayDynamicIndexing and shaderStorageImageArrayDynamicIndexing");
     // The global descriptor set (shader_create.cpp): six arrays of sampled images and five of storage images, one sampler array, one storage buffer, all update-after-bind and visible to every
@@ -519,12 +526,10 @@ void vk_init(const NvnOptions& options) {
     // robustBufferAccess). Image robustness (robustImageAccess2 and robustImageAccess: an access outside an image or through a null descriptor reads zero and writes nothing) is on
     // when the device offers it: a bad texture or image index is then a wrong picture and not a device loss. `run --robust-images off` turns it off to measure its cost.
     chain->core.features.robustBufferAccess = VK_TRUE;
-    v.occlusion_precise = chain->core.features.occlusionQueryPrecise != VK_FALSE;  // (the whole core struct is the device's answer: enabled when offered)
     chain->robustness2.robustBufferAccess2 = VK_TRUE;
     chain->robustness2.nullDescriptor = VK_TRUE;
-    v.tess_domain_origin = chain->eds3.extendedDynamicState3TessellationDomainOrigin != VK_FALSE;
     // the captures' measurements (vk_gpu_timing.h): all optional, enabled with the rest of the structs when offered
-    v.timestamp_bits = v.properties.limits.timestampComputeAndGraphics ? families[v.queue_family].timestampValidBits : 0;
+    v.timestamp_bits = families[v.queue_family].timestampValidBits;
     v.timestamp_period = v.properties.limits.timestampPeriod;
     v.host_query_reset = chain->v12.hostQueryReset != VK_FALSE;
     v.pipeline_statistics = chain->core.features.pipelineStatisticsQuery != VK_FALSE;
@@ -588,6 +593,9 @@ void vk_init(const NvnOptions& options) {
     {
         // VK_EXT_memory_budget, when the driver has it: the heap usage VMA then reports is the process's own, which is what the run's VRAM budget measures.
         if (memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        if (names.contains(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME)) extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+        if (names.contains(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        else if (names.contains(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) extensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
         if (v.checkpoints) extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         if (v.buffer_marker) extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
@@ -603,6 +611,8 @@ void vk_init(const NvnOptions& options) {
     device_info.ppEnabledExtensionNames = extensions.data();
     vk_check(vkCreateDevice(chosen, &device_info, nullptr, &v.device), "vkCreateDevice");
     volkLoadDevice(v.device);
+    if (names.contains(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) v.calibrated_timestamps = vkGetCalibratedTimestampsKHR;
+    else if (names.contains(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) v.calibrated_timestamps = vkGetCalibratedTimestampsEXT;
     vkGetDeviceQueue(v.device, v.queue_family, 0, &v.queue);
     if (v.present_enabled) {
         if (queue_info.queueCount >= 2) vkGetDeviceQueue(v.device, v.queue_family, 1, &v.present_queue);
@@ -629,6 +639,7 @@ void vk_init(const NvnOptions& options) {
         {"shaderStorageImageWriteWithoutFormat", core.shaderStorageImageWriteWithoutFormat}, {"robustBufferAccess", core.robustBufferAccess},
         {"robustBufferAccess2 (VK_EXT_robustness2)", chain->robustness2.robustBufferAccess2}, {"nullDescriptor (VK_EXT_robustness2)", chain->robustness2.nullDescriptor},
         {"scalarBlockLayout", v12.scalarBlockLayout}, {"subgroupSizeControl", v13.subgroupSizeControl}, {"shaderImageGatherExtended", core.shaderImageGatherExtended},
+        {"samplerMirrorClampToEdge", v12.samplerMirrorClampToEdge}, {"samplerFilterMinmax", v12.samplerFilterMinmax}, {"occlusionQueryPrecise", core.occlusionQueryPrecise},
         {"sampled and storage image array dynamic indexing", core.shaderSampledImageArrayDynamicIndexing && core.shaderStorageImageArrayDynamicIndexing},
         {"shaderMaximalReconvergence (VK_KHR_shader_maximal_reconvergence)", chain->maximal.shaderMaximalReconvergence}};
     for (const auto& [name, on] : enabled) (on ? v.features : v.features_missing).emplace_back(name);
@@ -636,7 +647,6 @@ void vk_init(const NvnOptions& options) {
         v.features.emplace_back(property);  // properties, not switches: check_device refuses a device without them
     if (v.subgroup_uniform_control_flow) v.features.emplace_back("shaderSubgroupUniformControlFlow (optional)");
     if (v.robust_images) v.features.emplace_back("robustImageAccess2 and robustImageAccess (optional, on by default)");
-    if (v.occlusion_precise) v.features.emplace_back("occlusionQueryPrecise (optional: the samples-passed counter)");
     if (v.checkpoints) v.features.emplace_back("VK_NV_device_diagnostic_checkpoints (optional)");
     if (v.buffer_marker) v.features.emplace_back("VK_AMD_buffer_marker (optional: GPU breadcrumbs)");
     if (v.device_fault) v.features.emplace_back("VK_EXT_device_fault (optional)");

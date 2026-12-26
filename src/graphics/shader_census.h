@@ -61,7 +61,7 @@ struct ShaderBlob {
     std::string file;
     u64 bnsh_offset = 0;
     std::vector<u8> bytes;
-    std::vector<u8> control;  // the 288-byte control section of the stage's record (the first record that has this code)
+    std::vector<u8> control;  // the complete control section of the stage's record (the first record that has this code)
     std::vector<u8> record;   // the stage record itself (0x100 bytes from its start: offsets, sizes and whatever else it holds)
     // The BNSH the stage was found in, valid only during the visit (for surveys that follow the record's offsets), and the record's and the program's offsets in it.
     const u8* bnsh = nullptr;

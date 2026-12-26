@@ -919,6 +919,8 @@ void vk_diag_guard_check(const char* where) {
         // An index past its array that the module clamped (bounds hardening): the access did what the hardware does with an invalid index, nothing faulted, and the run goes on. Every
         // distinct site (stage, instruction, kind) is kept with the first offending value, how often it was seen and the present, for the report and the crash forensics file.
         const u32 tag = words[16], offset = words[17], kind = words[18], value = words[19], limit = words[20];
+        if (kind == 9)
+            vk_stop("shader guard", std::format("stage {} at 0x{:x} loaded c{}[0x{:x}] after its memory pool was finalized ({})", stage_name(vk_shader_with_tag(tag)), offset, value, limit, where));
         {
             std::lock_guard lock(g_bounds_lock);
             auto it = std::find_if(g_bounds.begin(), g_bounds.end(), [&](const BoundsFlag& b) { return b.tag == tag && b.offset == offset && b.kind == kind; });

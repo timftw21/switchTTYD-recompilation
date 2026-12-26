@@ -64,7 +64,8 @@ BnshInfo bnsh_parse(const u8* bnsh, u64 size) {
             s.control_offset = load<u64>(bnsh + stage + 8);
             s.code_offset = load<u64>(bnsh + stage + 0x10);
             s.code_size = load<u32>(bnsh + stage + 0x18);
-            if (!have(s.control_offset, 0x120) || load<u32>(bnsh + s.control_offset) != 0x98761234) {
+            s.control_size = load<u32>(bnsh + stage + 0x1C);
+            if (s.control_size < 0x120 || !have(s.control_offset, s.control_size) || load<u32>(bnsh + s.control_offset) != 0x98761234) {
                 problem(std::format("variation {} {}: no control section at 0x{:x}", v, bnsh_slot_name(slot), s.control_offset));
                 continue;
             }

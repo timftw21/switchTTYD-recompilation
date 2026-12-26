@@ -8,8 +8,8 @@
 //   variation     0x40 bytes each; +0x10 is the u64 offset of its program
 //   program       +0x08 six u64 offsets, one per stage in the order vertex, tessellation control, tessellation evaluation, geometry,
 //                 pixel, compute (0 for a stage the program does not have)
-//   stage         +0x08 u64 offset of the control section, +0x10 u64 offset of the code blob, +0x18 u32 size of the blob
-//   control       the 288 bytes the game passes to nvnProgramSetShaders (magic 0x98761234)
+//   stage         +0x08 u64 offset of the control section, +0x10 u64 offset of the code blob, +0x18 u32 size of the blob, +0x1C u32 control size
+//   control       magic 0x98761234, with a common 288-byte header. Driver parameters follow the header.
 //   code blob     a graphics stage: 0x30 bytes (the word 0x12345678 and zeros), the 0x50-byte SPH, then the code. A compute stage: the word
 //                 0x12345679, zeros up to its code, then the code
 // All offsets are relative to the start of the BNSH. Variations that differ only in what the game binds share code blobs.
@@ -30,6 +30,7 @@ struct BnshStage {
     u64 program_offset = 0;
     u64 stage_offset = 0;    // the stage record itself
     u64 control_offset = 0;
+    u32 control_size = 0;
     u64 code_offset = 0;
     u32 code_size = 0;
 };

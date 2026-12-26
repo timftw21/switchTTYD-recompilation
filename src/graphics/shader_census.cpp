@@ -82,7 +82,6 @@ namespace {
 constexpr u32 kPreambleBytes = 0x30, kSphBytes = kMxSphBytes, kGraphicsCodeStart = kPreambleBytes + kSphBytes;
 constexpr u32 kGraphicsMagic = 0x12345678, kComputeMagic = 0x12345679;
 constexpr u32 kComputeSlot = 5;
-constexpr u32 kControlBytes = 0x120;
 constexpr size_t kUnknownExampleCap = 5, kProblemCap = 24;
 
 std::string hash_hex(const u8* data, u64 size) { return hex(Sha256::of({data, size})); }
@@ -457,7 +456,7 @@ void run_census(const InstallPaths& paths, Census& census) {
         const u8* blob = v.bnsh + v.stage.code_offset;
         const std::string hash = hash_hex(blob, v.stage.code_size);
         ++census.control_sections;
-        census.control_hashes.insert(hash_hex(v.bnsh + v.stage.control_offset, kControlBytes));  // bnsh_parse checked that these 288 bytes are in the file
+        census.control_hashes.insert(hash_hex(v.bnsh + v.stage.control_offset, v.stage.control_size));
         const auto found = census.stages.find(hash);
         if (found != census.stages.end()) {
             DistinctStage& d = found->second;
@@ -692,9 +691,29 @@ std::vector<std::string> shader_file_sampling_pixel_stages(const fs::path& shade
 
 void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(const ShaderBlob&)>& visit) {
     std::set<std::string> seen;
+    std::map<std::string, std::array<u32, 8>> parameters;
     const auto totals = scan_stages(paths, [&](const StageVisit& v) {
         const u8* blob = v.bnsh + v.stage.code_offset;
         const std::string hash = hash_hex(blob, v.stage.code_size);
+        const u8* control = v.bnsh + v.stage.control_offset;
+        // The code hash is the runtime key. Never collapse two occurrences that need different execution modes.
+        const auto kind = static_cast<ShaderKind>(v.stage.slot);
+        if (kind == ShaderKind::TessEval || kind == ShaderKind::Compute) {
+            const bool tess = kind == ShaderKind::TessEval;
+            if (load<u32>(control + 4) != 1 || load<u32>(control + 8) != 16 || v.stage.control_size < (tess ? 0x878u : 0x758u))
+                fail("unknown or truncated NVN shader control record in {}", v.file);
+            std::array<u32, 8> settings{};
+            std::memcpy(settings.data(), control + (tess ? 0x738 : 0x748), 16);
+            if (tess) {
+                std::memcpy(settings.data() + 4, control + 0x868, 16);
+            } else {
+                const u64 reflection = load<u64>(v.bnsh + v.stage.stage_offset + 0x68);
+                if (reflection > v.bnsh_size || v.bnsh_size - reflection < 0x4c || std::memcmp(settings.data(), v.bnsh + reflection + 0x40, 12) != 0)
+                    fail("compute group dimensions disagree with reflection in {}", v.file);
+            }
+            const auto [it, first] = parameters.emplace(hash, settings);
+            if (!first && it->second != settings) fail("conflicting shader execution settings for the same code in {}", v.file);
+        }
         if (!seen.insert(hash).second) return true;
         ShaderBlob b;
         b.hash = hash;
@@ -702,7 +721,7 @@ void shader_blobs_for_each(const InstallPaths& paths, const std::function<void(c
         b.file = v.file;
         b.bnsh_offset = v.bnsh_offset;
         b.bytes.assign(blob, blob + v.stage.code_size);
-        b.control.assign(v.bnsh + v.stage.control_offset, v.bnsh + v.stage.control_offset + 0x120);
+        b.control.assign(control, control + v.stage.control_size);
         b.record.assign(v.bnsh + v.stage.stage_offset, v.bnsh + v.stage.stage_offset + 0x100);
         b.bnsh = v.bnsh;
         b.bnsh_size = v.bnsh_size;
@@ -733,6 +752,40 @@ bool shader_blob_to_stage(const ShaderBlob& b, ShaderStage& out, std::string& pr
     out.sph = layout.sph;
     out.has_sph = b.slot != kComputeSlot;
     out.code_start = layout.code_start;
+    if (out.kind == ShaderKind::Compute) {
+        // The driver's type-16 callbacks read the three dimensions at +0x748 and the shared byte count at +0x754.
+        // All occurrences were checked against reflection and against other uses of the same code before deduplication.
+        if (b.control.size() < 0x758) {
+            problem = "missing compute control data";
+            return false;
+        }
+        std::memcpy(out.group.data(), b.control.data() + 0x748, 12);
+        out.shared_bytes = load<u32>(b.control.data() + 0x754);
+        if (!out.group[0] || !out.group[1] || !out.group[2] || out.shared_bytes % sizeof(u32)) {
+            problem = "invalid compute workgroup dimensions or shared allocation";
+            return false;
+        }
+    }
+    if (out.kind == ShaderKind::TessEval) {
+        // NVN control v1/type 16. The driver reads domain, spacing, point mode and order at +0x738
+        // and their presence flags at +0x868 (sdk 0x4592c4, 0x4597cc, 0x459d38 and 0x4795dc).
+        // An absent spacing/order uses the SDK's equal-spacing, counter-clockwise defaults.
+        if (b.control.size() < 0x878) {
+            problem = "missing tessellation control data";
+            return false;
+        }
+        const auto field = [&](u32 i, u32 fallback) {
+            return load<u32>(b.control.data() + 0x868 + 4 * i) ? load<u32>(b.control.data() + 0x738 + 4 * i) : fallback;
+        };
+        const u32 domain = field(0, 0), spacing = field(1, 0x202), order = field(3, 0x901);
+        if (domain != 4 || (spacing != 0x202 && spacing != 0x8e7b && spacing != 0x8e7c) || (order != 0x900 && order != 0x901)) {
+            problem = "unsupported tessellation domain, spacing or winding";
+            return false;
+        }
+        out.tess_spacing = spacing == 0x8e7b ? TessSpacing::FractionalOdd : spacing == 0x8e7c ? TessSpacing::FractionalEven : TessSpacing::Equal;
+        out.tess_point_mode = field(2, 0) != 0;
+        out.tess_clockwise = order == 0x900;
+    }
     // Code that only a BRX reaches can lie behind the last EXIT, where the census's extent rule (direct branches only) takes it for constant data. The constants then
     // start later: the first 0x100 boundary at which every jump table, read from the data behind it, names instruction slots inside the code before it.
     u32 tail = sc.tail_start;
@@ -824,7 +877,7 @@ int command_inspect_shader(const InstallPaths& paths, const std::string& hash_pr
         const BlobLayout layout = lay_out(blob, v.stage.code_size, v.stage.slot);
         result.field("ok", true).field("shader", hash);
         result.key("where").begin_object().field("file", v.file).field("bnsh_offset", std::format("0x{:x}", v.bnsh_offset)).field("variation", v.stage.variation).field("type", bnsh_slot_name(v.stage.slot));
-        result.field("stage_record", std::format("0x{:x}", v.stage.stage_offset)).field("control_offset", std::format("0x{:x}", v.stage.control_offset));
+        result.field("stage_record", std::format("0x{:x}", v.stage.stage_offset)).field("control_offset", std::format("0x{:x}", v.stage.control_offset)).field("control_size", v.stage.control_size);
         result.field("code_offset", std::format("0x{:x}", v.stage.code_offset)).field("code_size", v.stage.code_size).end_object();
         result.key("layout").begin_object().field("magic", std::format("0x{:08x}", layout.magic)).field("code_start", std::format("0x{:x}", layout.code_start)).field("preamble_ok", layout.preamble_ok);
         result.field("whole_groups", layout.size_ok).end_object();

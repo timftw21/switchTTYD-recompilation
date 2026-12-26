@@ -106,7 +106,7 @@ std::atomic<AntiAliasing> g_mode{AntiAliasing::GameFxaa};
 
 struct Counters {
     std::atomic<u64> seen{0}, kept{0}, skipped{0}, replaced{0};
-    std::atomic<u64> partial_viewport{0}, unsupported_format{0}, unavailable{0};
+    std::atomic<u64> partial_viewport{0}, incompatible{0}, unsupported_format{0}, unavailable{0};
     std::atomic<u64> resized{0}, waits{0};
     std::atomic<u32> last_width{0}, last_height{0};
     std::atomic<u32> last_format{0};
@@ -364,10 +364,6 @@ bool vk_smaa_take_draw(Context& c, VkQueueData& q, const ShaderRow& pixel, u32 v
         bump(g_count.kept);
         return false;
     }
-    if (mode == AntiAliasing::Off) {
-        bump(g_count.skipped);
-        return true;
-    }
     RecordState& r = *q.record;
     if (r.colors.empty() || !r.colors[0].texture) return false;
     const Target target = r.colors[0];
@@ -379,14 +375,26 @@ bool vk_smaa_take_draw(Context& c, VkQueueData& q, const ShaderRow& pixel, u32 v
     g_count.last_format.store(static_cast<u32>(img.format), std::memory_order_relaxed);
     // SMAA works on the whole picture: a pass that covers less of its target (a viewport inside it) stays the game's
     const DrawState& d = r.draw;
+    const float nw = static_cast<float>(std::max(img.nvn_width >> level, 1u)), nh = static_cast<float>(std::max(img.nvn_height >> level, 1u));
+    const s32* sc = d.scissor[0];
+    const u32 alpha = (d.color_state >> 24) & 15;
+    if (d.viewport_count != 1 || (d.channel_mask & 15) != 15 || (d.color_state & 0x100) || ((d.color_state >> 16) & 255) != 3 ||
+        (alpha != 0 && alpha != 8) || (d.depth_stencil[0] & 5) || d.rasterizer_discard || !(d.sample_mask & 1) ||
+        sc[0] > 0 || sc[1] > 0 || s64{sc[0]} + sc[2] < nw || s64{sc[1]} + sc[3] < nh || !vk_draw_samples_target(q, pixel)) {
+        bump(g_count.incompatible);
+        return false;
+    }
     if (d.viewport_set) {
         const float* vp = d.viewport[0];
-        const float nw = static_cast<float>(std::max(img.nvn_width >> level, 1u)), nh = static_cast<float>(std::max(img.nvn_height >> level, 1u));
         const float x0 = std::min(vp[0], vp[0] + vp[2]), x1 = std::max(vp[0], vp[0] + vp[2]), y0 = std::min(vp[1], vp[1] + vp[3]), y1 = std::max(vp[1], vp[1] + vp[3]);
         if (x0 > 0.5f || y0 > 0.5f || x1 < nw - 0.5f || y1 < nh - 0.5f) {
             bump(g_count.partial_viewport);
             return false;
         }
+    }
+    if (mode == AntiAliasing::Off) {
+        bump(g_count.skipped);
+        return true;
     }
     std::lock_guard lock(g.lock);
     if (!g.ready) {
@@ -439,6 +447,7 @@ bool vk_smaa_take_draw(Context& c, VkQueueData& q, const ShaderRow& pixel, u32 v
     copy.extent = {width, height, 1};
     vkCmdCopyImage(cb, g.out_image.image, VK_IMAGE_LAYOUT_GENERAL, img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
     vk_barrier_all(cb);
+    vk_texture_written(q, *target.texture);
     vk_draw_foreign_push();  // the draws push theirs again (vk_draw.h)
     f.queue = &q;
     f.value = vk_queue_open_value(q);
@@ -540,7 +549,7 @@ void vk_smaa_report(JsonWriter& json) {
     if (!g.stages_note.empty()) json.field("stages_note", g.stages_note);
     if (!g.unavailable.empty()) json.field("smaa_unavailable", g.unavailable);
     json.field("game_passes_seen", n(g_count.seen)).field("kept_as_the_games", n(g_count.kept)).field("skipped", n(g_count.skipped)).field("replaced_by_smaa", n(g_count.replaced));
-    json.key("not_replaced").begin_object().field("viewport_not_the_whole_picture", n(g_count.partial_viewport)).field("format_smaa_cannot_store", n(g_count.unsupported_format)).field("smaa_unavailable", n(g_count.unavailable)).end_object();
+    json.key("not_replaced").begin_object().field("viewport_not_the_whole_picture", n(g_count.partial_viewport)).field("incompatible_source_or_state", n(g_count.incompatible)).field("format_smaa_cannot_store", n(g_count.unsupported_format)).field("smaa_unavailable", n(g_count.unavailable)).end_object();
     json.field("images_made_for_a_size", n(g_count.resized)).field("descriptor_waits", n(g_count.waits));
     json.field("last_picture_width", g_count.last_width.load(std::memory_order_relaxed)).field("last_picture_height", g_count.last_height.load(std::memory_order_relaxed)).field("last_picture_vk_format", g_count.last_format.load(std::memory_order_relaxed));
     json.end_object();

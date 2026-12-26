@@ -21,11 +21,11 @@ namespace {
 
 constexpr u32 kUseCount = static_cast<u32>(SurveyUse::Count);
 
-// The uses that write the texture on the GPU, and the ones that put CPU-made contents into it.
+// A possible GPU write is distinct from a measured change. A buffer-to-texture copy is both an upload and a GPU write.
 bool gpu_write(SurveyUse use) {
     switch (use) {
         case SurveyUse::ColorTarget: case SurveyUse::DepthTarget: case SurveyUse::ClearColor: case SurveyUse::ClearDepth: case SurveyUse::ClearTexture:
-        case SurveyUse::DispatchImage: case SurveyUse::DrawImage: case SurveyUse::CopyDest: return true;
+        case SurveyUse::DispatchImage: case SurveyUse::DrawImage: case SurveyUse::BufferToTexture: case SurveyUse::CopyDest: return true;
         default: return false;
     }
 }
@@ -145,7 +145,7 @@ TexRec& rec_of(const NvnTexture& t) {
     return r;
 }
 
-void count_use(const NvnTexture& t, SurveyUse use) {
+void count_use(const NvnTexture& t, SurveyUse use, bool can_write = true) {
     TexRec& r = rec_of(t);
     const int w = current_window();
     ++g_ordinal;
@@ -160,7 +160,7 @@ void count_use(const NvnTexture& t, SurveyUse use) {
         ++r.total.upload_after_gpu_write;
         if (w >= 0) ++r.windows[static_cast<size_t>(w)].upload_after_gpu_write;
     }
-    if (gpu_write(use) && !r.gpu_written) {
+    if (can_write && gpu_write(use) && !r.gpu_written) {
         r.gpu_written = true;
         r.first_write_present = g_last_present + 1;
     }
@@ -231,7 +231,7 @@ void vk_survey_copy(const NvnTexture& source, const NvnTexture& dest, const std:
 
 void vk_survey_clear(const NvnTexture& texture, SurveyUse use, const VkViewInfo& view, s32 x, s32 y, u32 width, u32 height, u32 mask) {
     std::lock_guard lock(g_lock);
-    count_use(texture, use);
+    count_use(texture, use, width && height && mask);
     add_event(survey_use_name(use), std::format("{}", texture.id), std::format("level {} layers {}+{} rect {},{} {}x{} mask 0x{:x}", view.base_level, view.base_layer, std::max(view.layer_count, 1u), x, y, width, height, mask));
 }
 
@@ -243,19 +243,21 @@ void vk_survey_command(VkQueueData& queue, const SurveyCommand& cmd) {
     std::copy(std::begin(cmd.groups), std::end(cmd.groups), std::begin(sig.groups));
     sig.stages = cmd.stages;
     std::set<std::pair<u32, u32>> counted;  // (texture, use): a texture bound at two slots counts once for the command
-    auto once = [&](const NvnTexture& t, SurveyUse use) {
-        if (counted.insert({t.id, static_cast<u32>(use)}).second) count_use(t, use);
+    auto once = [&](const NvnTexture& t, SurveyUse use, bool can_write = true) {
+        if (counted.insert({t.id, static_cast<u32>(use)}).second) count_use(t, use, can_write);
     };
     if (!cmd.dispatch) {
-        for (const Target& t : r.colors) {
+        for (u32 i = 0; i < r.colors.size(); ++i) {
+            const Target& t = r.colors[i];
             if (!t.texture) continue;
             sig.colors.push_back({t.texture->id, t.view.base_level, t.view.base_layer, std::max(t.view.layer_count, 1u)});
-            once(*t.texture, SurveyUse::ColorTarget);
+            once(*t.texture, SurveyUse::ColorTarget, r.draw.writes_color(i));
         }
         if (r.depth.texture) {
             sig.has_depth = true;
             sig.depth = {r.depth.texture->id, r.depth.view.base_level, r.depth.view.base_layer, std::max(r.depth.view.layer_count, 1u)};
-            once(*r.depth.texture, SurveyUse::DepthTarget);
+            const auto& info = vk_texture_image(*r.depth.texture).info;
+            once(*r.depth.texture, SurveyUse::DepthTarget, (info.depth && r.draw.writes_depth()) || (info.stencil && r.draw.writes_stencil()));
         }
     }
     for (const SurveyBinding& b : cmd.bindings) {
@@ -274,7 +276,8 @@ void vk_survey_command(VkQueueData& queue, const SurveyCommand& cmd) {
     for (const SurveyStage& s : cmd.stages) key += std::format("|{}:{}:{}{}", static_cast<u32>(s.kind), s.hash.substr(0, 12), s.bindless ? "b" : "", s.c2_indirect ? "i" : "");
     for (const SigTarget& t : sig.colors) key += std::format("|c{}.{}.{}.{}", t.id, t.level, t.layer, t.layers);
     if (sig.has_depth) key += std::format("|z{}.{}.{}.{}", sig.depth.id, sig.depth.level, sig.depth.layer, sig.depth.layers);
-    for (const SigBinding& b : sig.bindings) key += std::format("|t{}.{}.{}.{}.{}.{}.{}.{}", b.stage, b.slot, b.image ? 'i' : 't', b.descriptor, b.texture, b.base_level, b.level_count, b.layer_count);
+    for (const SigBinding& b : sig.bindings) key += std::format("|t{}.{}.{}.{}.{}.{}.{}.{}.{}", b.stage, b.slot, b.image ? 'i' : 't', b.descriptor, b.texture, b.base_level, b.level_count, b.base_layer, b.layer_count);
+    if (!cmd.dispatch) key += std::format("|bases{},{}|writes{:x},{},{}", cmd.base_vertex, cmd.base_instance, cmd.channel_mask, cmd.writes_depth, cmd.writes_stencil);
     key += std::format("|m{}|n{}x{}|i{}|v{:g},{:g},{:g},{:g}/{}|d{:g},{:g}|s{},{},{},{}/{}|vc{}|lw{:g}|ps{:g}|po{:g},{:g},{:g}|pw{:x}|ds{:x}|ms{}|be{:x}|pr{}", cmd.mode, cmd.count, cmd.instances, cmd.indexed, cmd.viewport[0], cmd.viewport[1], cmd.viewport[2],
                        cmd.viewport[3], cmd.viewport_set, cmd.depth_range[0], cmd.depth_range[1], cmd.scissor[0], cmd.scissor[1], cmd.scissor[2], cmd.scissor[3], cmd.scissor_set, cmd.viewport_count, cmd.line_width,
                        cmd.point_size, cmd.polygon_offset_factor, cmd.polygon_offset_units, cmd.polygon_offset_clamp, cmd.polygon_word, cmd.depth_stencil0, cmd.multisample_set, cmd.blend_enables, cmd.primitive_restart);
@@ -336,7 +339,7 @@ void vk_survey_finish() {
         for (const u32 user : t.image_users) json.value(user);
         json.end_array();
         json.field("first_use", t.first_use == SurveyUse::Count ? "none" : survey_use_name(t.first_use)).field("first_present", t.first_present).field("first_ordinal", t.first_ordinal);
-        json.field("gpu_written", t.gpu_written).field("first_gpu_write_present", t.first_write_present);
+        json.field("gpu_written", t.gpu_written).field("possible_gpu_write", t.gpu_written).field("first_gpu_write_present", t.first_write_present);
         json.key("total");
         write_counts(json, t.total);
         json.key("windows").begin_array();
@@ -368,6 +371,8 @@ void vk_survey_finish() {
             if (!s.dispatch) {
                 const SurveyCommand& c = s.state;
                 json.key("state").begin_object().field("mode", c.mode).field("vertices", c.count).field("instances", c.instances).field("indexed", c.indexed);
+                json.field("base_vertex", static_cast<s64>(c.base_vertex)).field("base_instance", c.base_instance).field("channel_mask", c.channel_mask);
+                json.field("depth_write_enabled", c.writes_depth).field("stencil_write_enabled", c.writes_stencil);
                 json.key("viewport").begin_array().value(c.viewport[0]).value(c.viewport[1]).value(c.viewport[2]).value(c.viewport[3]).end_array();
                 json.field("viewport_set", c.viewport_set);
                 json.key("depth_range").begin_array().value(c.depth_range[0]).value(c.depth_range[1]).end_array();

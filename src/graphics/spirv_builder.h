@@ -61,8 +61,6 @@ public:
     u32 constant_s32(s32 v) { return constant_u32_typed(s32_type(), static_cast<u32>(v)); }
     u32 constant_f32_bits(u32 bits);
     u32 constant_composite(u32 type, const std::vector<u32>& members);
-    u32 spec_constant_u32(u32 value, u32 spec_id);                          // OpSpecConstant (not deduplicated)
-    u32 spec_constant_composite(u32 type, const std::vector<u32>& members);  // OpSpecConstantComposite
     u32 constant_null(u32 type);
 
     u32 global_variable(u32 pointer_type, spv::StorageClass storage, u32 initializer = 0);
