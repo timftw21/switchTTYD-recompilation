@@ -12,6 +12,8 @@
 
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_GOOGLE_include_directive : require
+#include "block_linear.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -47,12 +49,7 @@ void main() {
     uint value = 0u;
     if (column < p.row_words) {
         const uint x = column * 4u;
-        const uint gob_x = x / 64u, gob_y = y / 8u;
-        const uint block_index = ((z / p.gobs_deep) * p.blocks_down + gob_y / p.gobs_tall) * p.gob_columns + gob_x;
-        const uint gob_in_block = (z % p.gobs_deep) * p.gobs_tall + gob_y % p.gobs_tall;
-        const uint gx = x % 64u, gy = y % 8u;
-        const uint in_gob = (gx / 32u) * 256u + (gy / 2u) * 64u + ((gx % 32u) / 16u) * 32u + (gy % 2u) * 16u + gx % 16u;
-        const uint byte_offset = block_index * (512u * p.gobs_tall * p.gobs_deep) + gob_in_block * 512u + in_gob;
+        const uint byte_offset = tiledOffset(x, y, z, p.gob_columns, p.blocks_down, p.gobs_tall, p.gobs_deep);
         const uint tiled = layer * p.source_layer_words + byte_offset / 4u;
         if (p.write_back != 0u) {
             uint word = p.linear_data.words[layer * p.destination_layer_words + index];

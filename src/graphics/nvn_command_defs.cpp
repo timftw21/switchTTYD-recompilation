@@ -164,6 +164,7 @@ using namespace ttyd;
 NVN_COMMAND(Barrier, "i")
 NVN_COMMAND(BindBlendState, "p2")
 NVN_COMMAND(BindChannelMaskState, "p1")
+NVN_COMMAND(BindCoverageModulationTable, "n16")  // sdk 0x471430, null disables the table
 NVN_COMMAND(BindColorState, "p1")
 NVN_COMMAND(BindDepthStencilState, "p2")
 NVN_COMMAND(BindImage, "iiq")        // stage, index, image handle (sdk 0x46d020)
@@ -224,12 +225,21 @@ NVN_COMMAND(CopyTextureToBuffer, "qn4p6qiS")  // texture, view, region, destinat
 NVN_COMMAND(CopyTextureToTexture, "qn4p6qn4p6i")
 NVN_COMMAND(DiscardColor, "i")
 NVN_COMMAND(DiscardDepthStencil, "")
+NVN_COMMAND(Downsample, "qq")
+NVN_COMMAND(DownsampleTextureView, "qn4qn4")  // sdk 0x44ef50..0x44ef60
 NVN_COMMAND(DispatchCompute, "iii")  // group counts x, y, z (sdk 0x472380)
+NVN_COMMAND(DispatchComputeIndirect, "q")  // sdk 0x472540
 NVN_COMMAND(DrawArrays, "iii")
+NVN_COMMAND(DrawArraysIndirect, "iq")  // sdk 0x46dc20
 NVN_COMMAND(DrawArraysInstanced, "iiiii")
 NVN_COMMAND(DrawElements, "iiiq")
 NVN_COMMAND(DrawElementsBaseVertex, "iiiqi")
+NVN_COMMAND(DrawElementsIndirect, "iiqq")  // sdk 0x46de10, index base then argument address
 NVN_COMMAND(DrawElementsInstanced, "iiiqiii")
+// sdk 0x46e030 and 0x46e440 share the record reader at 0x46e110.
+// The final four arguments are the records, count address, maximum and byte stride.
+NVN_COMMAND(MultiDrawArraysIndirectCount, "iqqii")
+NVN_COMMAND(MultiDrawElementsIndirectCount, "iiqqqii")
 NVN_COMMAND(FenceSync, "qii")
 NVN_COMMAND(ReportCounter, "iq")
 NVN_COMMAND(ReportValue, "iq")
@@ -251,6 +261,7 @@ NVN_COMMAND(SetPolygonOffsetClamp, "fff")
 NVN_COMMAND(SetPrimitiveRestart, "ii")
 NVN_COMMAND(SetRasterizerDiscard, "i")
 NVN_COMMAND(SetRenderTargets, "T")
+NVN_COMMAND(ResolveDepthBuffer, "")  // sdk 0x471580, no source or destination arguments
 NVN_COMMAND(SetSampleMask, "i")
 NVN_COMMAND(SetSamplerPool, "q")
 NVN_COMMAND(SetShaderScratchMemory, "qqq")
@@ -263,6 +274,7 @@ NVN_COMMAND(SetStencilValueMask, "ii")
 NVN_COMMAND(SetTexturePool, "q")
 NVN_COMMAND(SetViewport, "iiii")
 NVN_COMMAND(SetViewports, "iia4")
+NVN_COMMAND(SetViewportSwizzles, "iia4")
 NVN_COMMAND(UpdateUniformBuffer, "qqqqd")
 NVN_COMMAND(WaitSync, "q")
 

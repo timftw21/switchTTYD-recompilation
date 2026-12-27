@@ -12,6 +12,8 @@ derive, such as trap words and data inside `.text`) and
 The [December 25 graphics audit](graphics-accuracy-audit-2026-12-25.md) covers all
 115 files in `src/graphics`. Its [repair verification](graphics-accuracy-audit-2026-12-25.md#repair-verification)
 separates the original findings from later SDK evidence, code changes and automated runs.
+The [uncommon rendering paths follow-up](graphics-rendering-paths.md) covers transfers,
+sampling, draw commands and raster state in the same 1.0.1 build.
 
 The [December 22 source correctness audit](source-correctness-audit-2026-12-22.md) covers all
 330 files under `src`: 110 findings, their repairs, the checks and what is still open.

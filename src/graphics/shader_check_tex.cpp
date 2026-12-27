@@ -25,6 +25,7 @@
 #include <random>
 #include <string>
 
+#include "graphics/nvn_enums.h"
 #include "graphics/render_scale.h"
 #include "graphics/shader_census.h"
 #include "graphics/shader_check_gpu.h"
@@ -158,11 +159,13 @@ Image make_texture(CheckGpu& gpu, const Tex& t, VkFormat format = VK_FORMAT_R32G
     return image;
 }
 
-VkSampler make_sampler(bool linear) {
+VkSampler make_sampler(bool linear, bool border = false, bool snap = false) {
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     info.magFilter = info.minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.mipmapMode = snap ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    if (snap) info.mipLodBias = nvn::lod_snap(0.25f).bias;
     info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (border) info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     info.minLod = 0;
     info.maxLod = 16;
     VkSampler s;
@@ -421,6 +424,30 @@ Program make_tex_full(Rng& r, bool fetch) {
         u32 at = rd;
         for (u32 ch = 0; ch < 4; ++ch)
             if (mask & (1u << ch)) out.r[at++] = bits(texel(c3[0], c3[1], c3[2], layer, level, ch));
+    };
+    return p;
+}
+
+// Check the extra address modes at a border, across the mirror seam and in
+// pixel units. The final case requests a quarter blend between two known mips.
+Program make_extended(Rng& rng) {
+    Program p;
+    const u32 kind = rng.below(5);
+    p.family = "TEX.extended";
+    p.words.push_back(enc(MxOp::TEX) | 12 | (u64{4} << 8) | (u64{7} << 16) | (u64{8} << 20) | (u64{2} << 28) |
+                      (u64{15} << 31) | (u64{28 + 2 * kind} << 36) | (u64{7} << 51) | (u64{3} << 55));
+    p.init = [kind](Rng&, u32 index, Lane& l) {
+        const float xs[] = {-0.5f, -3.5f / 16, -1.25f, 3.5f, 0.5f / 16};
+        l.r[4] = bits(kind == 1 && (index & 1) ? 0.0f : xs[kind]);
+        l.r[5] = bits(kind == 3 ? 0.5f : 0.5f / 16);
+        l.r[8] = bits(kind == 4 ? 0.375f : 0.0f);
+    };
+    p.expect = [kind](const Lane& in, Lane& out) {
+        for (u32 c = 0; c < 4; ++c) {
+            const float first = texel(0, 0, 0, 0, 0, c), fourth = texel(3, 0, 0, 0, 0, c);
+            const float values[] = {first * 0.5f, in.r[4] ? fourth : first, 0.0f, fourth, first + 0.25f * (texel(0, 0, 0, 0, 1, c) - first)};
+            out.r[12 + c] = bits(values[kind]);
+        }
     };
     return p;
 }
@@ -809,15 +836,33 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         images[s] = make_texture(gpu, kTex[s]);
         gpu.write_sampled(kTex[s].dim, kTex[s].id, images[s].view);
     }
-    VkSampler samplers[2] = {make_sampler(false), make_sampler(true)};
-    gpu.write_sampler(0, samplers[0]);
-    gpu.write_sampler(1, samplers[1]);
-    CheckGpu::Buffer table = gpu.make_buffer(2 * u64{kTypeTableViewSizes} * sizeof(u32));  // the texture ids' view types, then the image ids' storage arrays (shader_translate.h, binding 12)
+    VkSampler samplers[] = {make_sampler(false), make_sampler(true), make_sampler(true, true), make_sampler(true, true),
+                            make_sampler(true, true), make_sampler(false), make_sampler(false, false, true)};
+    for (u32 s = 0; s < std::size(samplers); ++s) gpu.write_sampler(s, samplers[s]);
+    gpu.write_sampled(T2D, 24, images[1].view);
+    CheckGpu::Buffer table = gpu.make_buffer(u64{kTypeTableWords} * sizeof(u32));
     {
         u32* t = static_cast<u32*>(table.mapped);
-        std::memset(t, 0, 2 * u64{kTypeTableViewSizes} * sizeof(u32));
-        for (u32 s = 0; s < 4; ++s) t[kTex[s].id] = kTex[s].dim;  // the view type: 0 1D, 1 2D, 2 2D array, 3 3D
+        std::memset(t, 0, u64{kTypeTableWords} * sizeof(u32));
+        for (const auto& tex : kTex) {
+            t[tex.id] = tex.dim;
+            t[kSampledViewExtents + 2 * tex.id] = tex.w | (tex.h << 16);
+            t[kSampledViewExtents + 2 * tex.id + 1] = tex.d;
+        }
         t[kSampledArrayCount + 5] = 1;                           // the storage image of SUST (id 5) is in the 2D storage array
+        t[24] = T2D | kTypeTableRectangle;
+        t[kTypeTableViewSizes + 24] = 16 | (16 << 16);
+        t[kSampledViewExtents + 2 * 24] = 16 | (16 << 16);
+        const auto snap = nvn::lod_snap(0.25f);
+        const u32 modes[] = {0x110770, 0x110772, 0x110774, 0x777, 0x40777};
+        for (u32 i = 0; i < 5; ++i) {
+            gpu.bank_words(2)[28 + 2 * i] = (i == 3 ? 24 : kTex[1].id) | ((i + 2) << 20);
+            u32* params = t + kSamplerParams + 4 * (i + 2);
+            params[0] = modes[i];
+            params[1] = bits(i == 4 ? snap.bias : 0.0f);
+            params[2] = bits(i == 4 ? snap.slope : 1.0f);
+            params[3] = (15u * 256) << 16;
+        }
         vmaFlushAllocation(vk().vma, table.allocation, 0, VK_WHOLE_SIZE);
         gpu.write_type_table(table);
     }
@@ -871,7 +916,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
     std::map<std::string, Tally> by_family;
     const auto wanted = [&](std::string_view family) { return options.only.empty() || family.contains(options.only); };
     u64 total_cases = 0, total_mismatches = 0, total_declined = 0, total_refused = 0;
-    auto run_module = [&](const std::vector<u64>& words, Tally& tally, std::vector<u32>& spirv_out, std::string& note) -> bool {
+    auto run_module = [&](const std::vector<u64>& words, Tally& tally, std::vector<u32>& spirv_out, std::string& note, bool extended = false) -> bool {
         ShaderStage stage;
         stage.kind = ShaderKind::Compute;
         u32 offset = 8;
@@ -883,6 +928,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         TranslateOptions topt;
         topt.alu_test = true;
         topt.draw_formats = true;
+        topt.extended_sampling = extended;
         topt.test_register_count = kRegs;
         const TranslateResult tr = translate_shader(stage, topt);
         if (!tr.ok) {
@@ -895,7 +941,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
         return true;
     };
 
-    const std::function<Program(Rng&)> makers[] = {[](Rng& r) { return make_tlds(r, 0); }, [](Rng& r) { return make_tlds(r, 1); }, [](Rng& r) { return make_tlds(r, 2); }, make_texs, [](Rng& r) { return make_tex_full(r, false); }, [](Rng& r) { return make_tex_full(r, true); }, make_txq, make_txq_image, make_tld4s, make_tld4, make_scaled_tlds, make_scaled_tld, make_scaled_txq, make_scaled_txq_image, make_scaled_tld4};
+    const std::function<Program(Rng&)> makers[] = {[](Rng& r) { return make_tlds(r, 0); }, [](Rng& r) { return make_tlds(r, 1); }, [](Rng& r) { return make_tlds(r, 2); }, make_texs, [](Rng& r) { return make_tex_full(r, false); }, [](Rng& r) { return make_tex_full(r, true); }, make_txq, make_txq_image, make_tld4s, make_tld4, make_scaled_tlds, make_scaled_tld, make_scaled_txq, make_scaled_txq_image, make_scaled_tld4, make_extended};
     for (const auto& make : makers) {
         for (u32 module = 0; module < kModules; ++module) {
             Program program = make(rng);
@@ -904,7 +950,7 @@ int command_shader_check_tex(const InstallPaths&, const ShaderOptions& options, 
             ++tally.modules;
             std::vector<u32> spirv;
             std::string note;
-            if (!run_module(program.words, tally, spirv, note)) {
+            if (!run_module(program.words, tally, spirv, note, program.family == "TEX.extended")) {
                 if (tally.example.empty()) tally.example = note;
                 continue;
             }

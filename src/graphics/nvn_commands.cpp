@@ -305,10 +305,10 @@ struct CommandFacts {
 CommandFacts facts_of(std::string_view name) {
     CommandFacts f;
     f.name = name;
-    if (name.starts_with("Draw")) f.counted = Counted::Draw;
+    if (name.starts_with("Draw") || name.starts_with("MultiDraw")) f.counted = Counted::Draw;
     else if (name.starts_with("Clear")) f.counted = Counted::Clear;
     else if (name.starts_with("Dispatch")) f.counted = Counted::Dispatch;
-    else if (name.starts_with("Copy")) f.counted = Counted::Copy;
+    else if (name.starts_with("Copy") || name.starts_with("Downsample")) f.counted = Counted::Copy;
     else if (name == "SetRenderTargets") f.counted = Counted::SetRenderTargets;
     else if (name == "FenceSync") f.counted = Counted::FenceSync;
     else if (name == "ReportValue") f.counted = Counted::ReportValue;

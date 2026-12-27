@@ -95,9 +95,15 @@ struct DrawState {
     u32 polygon = 0x14;
     u32 multisample[6] = {};
     bool multisample_set = false;
+    bool coverage_table_set = false;
+    u8 coverage_table[16] = {};  // factors in sixteenths
     // viewports, scissors, depth range
     float viewport[16][4] = {};    // x, y, width, height
-    DrawState() { for (auto& range : depth_range) range[1] = 1.0f; }
+    DrawState() {
+        for (auto& range : depth_range) range[1] = 1.0f;
+        for (auto& swizzle : viewport_swizzle) swizzle = 0x6420;  // +X, +Y, +Z, +W
+    }
+    u16 viewport_swizzle[16];
     float depth_range[16][2] = {};  // near, far
     s32 scissor[16][4] = {};
     u32 viewport_count = 1;
@@ -111,7 +117,7 @@ struct DrawState {
     float depth_bounds[2] = {0.0f, 1.0f};
     bool depth_clamp = false, rasterizer_discard = false;
     bool conservative_raster = false;
-    bool subpixel_bias = false;
+    u32 subpixel_bias = 0;
     float conservative_dilate = 0.0f;  // pixels, as SetConservativeRasterDilate takes them
     bool primitive_restart = false;
     u32 primitive_restart_index = 0;

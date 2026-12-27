@@ -49,6 +49,28 @@ inline bool blend_op(u32 v, VkBlendOp& out) {
     return true;
 }
 
+// sdk 0x463d84 indexes 46 operations starting at ZERO (5). NVN and
+// VK_EXT_blend_operation_advanced order several groups differently.
+inline bool advanced_blend(u32 word, VkColorBlendAdvancedEXT& out) {
+    static constexpr VkBlendOp ops[] = {
+        VK_BLEND_OP_ZERO_EXT, VK_BLEND_OP_SRC_EXT, VK_BLEND_OP_DST_EXT, VK_BLEND_OP_SRC_OVER_EXT, VK_BLEND_OP_DST_OVER_EXT,
+        VK_BLEND_OP_SRC_IN_EXT, VK_BLEND_OP_DST_IN_EXT, VK_BLEND_OP_SRC_OUT_EXT, VK_BLEND_OP_DST_OUT_EXT, VK_BLEND_OP_SRC_ATOP_EXT,
+        VK_BLEND_OP_DST_ATOP_EXT, VK_BLEND_OP_XOR_EXT, VK_BLEND_OP_PLUS_EXT, VK_BLEND_OP_PLUS_CLAMPED_EXT, VK_BLEND_OP_PLUS_CLAMPED_ALPHA_EXT,
+        VK_BLEND_OP_PLUS_DARKER_EXT, VK_BLEND_OP_MULTIPLY_EXT, VK_BLEND_OP_SCREEN_EXT, VK_BLEND_OP_OVERLAY_EXT, VK_BLEND_OP_DARKEN_EXT,
+        VK_BLEND_OP_LIGHTEN_EXT, VK_BLEND_OP_COLORDODGE_EXT, VK_BLEND_OP_COLORBURN_EXT, VK_BLEND_OP_HARDLIGHT_EXT, VK_BLEND_OP_SOFTLIGHT_EXT,
+        VK_BLEND_OP_DIFFERENCE_EXT, VK_BLEND_OP_MINUS_EXT, VK_BLEND_OP_MINUS_CLAMPED_EXT, VK_BLEND_OP_EXCLUSION_EXT, VK_BLEND_OP_CONTRAST_EXT,
+        VK_BLEND_OP_INVERT_EXT, VK_BLEND_OP_INVERT_RGB_EXT, VK_BLEND_OP_INVERT_OVG_EXT, VK_BLEND_OP_LINEARDODGE_EXT, VK_BLEND_OP_LINEARBURN_EXT,
+        VK_BLEND_OP_VIVIDLIGHT_EXT, VK_BLEND_OP_LINEARLIGHT_EXT, VK_BLEND_OP_PINLIGHT_EXT, VK_BLEND_OP_HARDMIX_EXT, VK_BLEND_OP_RED_EXT,
+        VK_BLEND_OP_GREEN_EXT, VK_BLEND_OP_BLUE_EXT, VK_BLEND_OP_HSL_HUE_EXT, VK_BLEND_OP_HSL_SATURATION_EXT, VK_BLEND_OP_HSL_COLOR_EXT,
+        VK_BLEND_OP_HSL_LUMINOSITY_EXT};
+    const u32 mode = (word >> 8) & 63, overlap = (word >> 16) & 3;
+    if (mode < 5 || mode - 5 >= std::size(ops) || overlap > 2) return false;
+    // The SDK's source premultiplication and normalized destination are
+    // independent switches. Destination colors remain premultiplied.
+    out = {ops[mode - 5], (word >> 18) & 1, VK_TRUE, static_cast<VkBlendOverlapEXT>(overlap), (word >> 19) & 1};
+    return true;
+}
+
 // NVNstencilOp: 1 KEEP, 2 ZERO, 3 REPLACE, 4 INCR, 5 DECR, 6 INVERT, 7 INCR_WRAP, 8 DECR_WRAP
 inline bool stencil_op(u32 v, VkStencilOp& out) {
     static constexpr VkStencilOp table[] = {VK_STENCIL_OP_KEEP,           VK_STENCIL_OP_ZERO,   VK_STENCIL_OP_REPLACE,        VK_STENCIL_OP_INCREMENT_AND_CLAMP,
@@ -86,13 +108,15 @@ inline bool polygon_mode(u32 v, VkPolygonMode& out) {
 }
 
 // NVNdrawPrimitive: 0 POINTS, 1 LINES, 2 LINE_LOOP, 3 LINE_STRIP, 4 TRIANGLES, 5 TRIANGLE_STRIP, 6 TRIANGLE_FAN, 7 QUADS, 8 QUAD_STRIP, 9 POLYGON, 10 LINES_ADJACENCY,
-// 11 LINE_STRIP_ADJACENCY, 12 TRIANGLES_ADJACENCY, 13 TRIANGLE_STRIP_ADJACENCY, 14 PATCHES. Vulkan has no loop, quads or polygon.
+// 11 LINE_STRIP_ADJACENCY, 12 TRIANGLES_ADJACENCY, 13 TRIANGLE_STRIP_ADJACENCY, 14 PATCHES.
+// The compute conversion emits an ordinary indexed list for these four modes.
+inline bool expand_primitive(u32 mode) { return mode == 2 || (mode >= 7 && mode <= 9); }
 inline bool topology(u32 v, VkPrimitiveTopology& out) {
     switch (v) {
         case 0: out = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; return true;
-        case 1: out = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; return true;
+        case 1: case 2: out = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; return true;
         case 3: out = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; return true;
-        case 4: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; return true;
+        case 4: case 7: case 8: case 9: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; return true;
         case 5: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; return true;
         case 6: out = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; return true;
         case 10: out = VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY; return true;
@@ -107,22 +131,38 @@ inline bool topology(u32 v, VkPrimitiveTopology& out) {
 // NVNindexType: 0 UNSIGNED_BYTE, 1 UNSIGNED_SHORT, 2 UNSIGNED_INT
 inline bool index_type(u32 v, VkIndexType& out, u32& bytes) {
     switch (v) {
+        case 0: out = VK_INDEX_TYPE_UINT8_KHR; bytes = 1; return true;
         case 1: out = VK_INDEX_TYPE_UINT16; bytes = 2; return true;
         case 2: out = VK_INDEX_TYPE_UINT32; bytes = 4; return true;
-        default: return false;  // bytes need VK_EXT_index_type_uint8: the game has not used them
+        default: return false;
     }
 }
 
 // NVNsamplerWrapMode: 0 CLAMP, 1 REPEAT, 2 MIRROR_CLAMP, 3 MIRROR_CLAMP_TO_EDGE, 4 MIRROR_CLAMP_TO_BORDER, 5 CLAMP_TO_BORDER, 6 MIRRORED_REPEAT, 7 CLAMP_TO_EDGE
-// Legacy clamp and mirror-clamp modes can blend border texels. Vulkan edge modes do not implement them.
+// Legacy clamp and mirror-clamp modes can blend border texels. The shader folds
+// and limits the coordinate before the hardware filters the border (sdk 0x47d3b8).
 inline bool wrap_mode(u32 v, VkSamplerAddressMode& out) {
     switch (v) {
+        case 0: case 2: case 4: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; return true;
         case 1: out = VK_SAMPLER_ADDRESS_MODE_REPEAT; return true;
         case 3: out = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; return true;
         case 5: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; return true;
         case 6: out = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; return true;
         case 7: out = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; return true;
         default: return false;
+    }
+}
+
+// sdk 0x47d470 selects the first of 32 thresholds at or above the request.
+// The stored 5-bit trilinear slope has a 2-bit exponent and 3 fraction bits.
+struct LodSnap {
+    float slope, bias;
+};
+inline LodSnap lod_snap(float request) {
+    for (u32 i = 0; ; ++i) {
+        const float slope = static_cast<float>((8 + (i & 7)) << (i >> 3)) / 8.0f;
+        const float bias = static_cast<float>(0.5 / slope - 0.5);
+        if (!(request > -bias) || i == 31) return {slope, bias};
     }
 }
 

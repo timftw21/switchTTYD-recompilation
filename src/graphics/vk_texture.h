@@ -14,7 +14,7 @@
 //    Device-local images stay on the GPU and store their bytes when another image or buffer needs the same storage.
 //  - ASTC (ids 121 to 148 of the driver's format table) is decoded: the GPU has no ASTC, so the image is RGBA8 (sRGB or
 //    UNORM) and the upload runs a second compute pass (src/graphics/shaders/astc.comp) from the deswizzled blocks to texels (the CPU
-//    reference is astc.h). The image holds texels, so a copy to or from an ASTC texture's blocks stops the run by name.
+//    reference is astc.h). Transfers of ASTC blocks use the encoded bytes in the pool.
 //  - A partial first use must load the pool, even for render targets and depth images. Only a known complete overwrite can skip it.
 //
 // The NVN format to VkFormat table is built from the NVN enum as the driver's format table orders it, and every entry is checked against the driver's
@@ -69,10 +69,28 @@ struct VkTextureLayout {
     u64 source_bytes = 0;  // layers * layer_stride
     u64 staging_bytes = 0;
 };
+// Address of one linear or tiled transfer region, in blocks. A volume's slices
+// are tiled together (zero layer stride), array layers have independent bases.
+struct VkBlockSurface {
+    u64 address = 0, layer_stride = 0;
+    u32 pitch = 0, x = 0, y = 0, z = 0;
+    u32 columns = 0, rows = 0, tall = 0, deep = 0;
+};
+struct VkBlockCopy {
+    VkBlockSurface src, dst;
+    u32 width, height, slices, bytes;
+    u32 flips = 0;
+};
+void vk_copy_blocks(VkCommandBuffer cb, const VkBlockCopy& copy);
 // Computes the layout of a texture's storage; false (with a reason) for a format without a size in the driver's table. `shape`: NvnTexture::block_shape.
 bool vk_texture_layout(u32 target, u32 format, u32 width, u32 height, u32 depth, u32 levels, VkTextureLayout& out, std::string& why, u32 shape = 0);
 // How many array layers a target has (cube maps have 6; arrays use the builder's depth, except a 1D array, whose layers are the builder's height: sdk 0x45edd4 to 0x45edf8).
 u32 vk_target_layers(u32 target, u32 height, u32 depth);
+// Storage coordinates count samples along each axis (sdk 0x45fba4..0x45fc38).
+struct SampleGrid { u32 x, y; };
+constexpr SampleGrid nvn_sample_grid(u32 samples) {
+    return {samples >= 8 ? 4u : samples >= 2 ? 2u : 1u, samples >= 16 ? 4u : samples >= 4 ? 2u : 1u};
+}
 
 // A view of part of a texture. Zero counts mean "all".
 struct VkViewInfo {
@@ -95,6 +113,27 @@ struct VkImageRec {
     VkImage feedback = VK_NULL_HANDLE;
     VmaAllocation feedback_allocation = nullptr;
     VkImageSubresourceLayers feedback_contents{};  // last range copied in either direction, invalidated by any other write
+    // Copy engines address the individual samples in a 2D grid (sdk 0x45fba4).
+    u32 samples_x = 1, samples_y = 1;
+    struct SampleGrid {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation allocation = nullptr;
+        VkImageView grid_view = VK_NULL_HANDLE, ms_view = VK_NULL_HANDLE;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        struct Plane {
+            VkImageView depth = VK_NULL_HANDLE, stencil = VK_NULL_HANDLE;
+            VkDescriptorSet sampled = VK_NULL_HANDLE;
+            std::vector<VkImageView> layers;
+        } planes[2];  // expanded, multisample
+    } grid;
+    // A display or diagnostic picture has one value per pixel. Never use
+    // this image as the source of an NVN transfer of individual samples.
+    struct ResolvedImage {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation allocation = nullptr;
+        VkImageView source = VK_NULL_HANDLE, target = VK_NULL_HANDLE;
+    } resolved;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkFormatInfo info;
     VkImageUsageFlags usage = 0;
@@ -175,6 +214,15 @@ void vk_texture_detach(NvnTexture& texture);
 enum class VkTexUse { Source, Dest, RenderTarget };
 // The texture's image, made now when it does not exist yet (stops the run for a texture it cannot represent).
 VkImageRec& vk_texture_image(NvnTexture& texture);
+// Single-sample images pass through. Multisample images are expanded before a transfer
+// and reassembled after a write. Both operations preserve all channels bit for bit.
+VkImage vk_texture_expand_samples(VkQueueData& q, VkImageRec& image, bool preserve);
+VkImage vk_texture_resolve_picture(VkCommandBuffer cb, VkImageRec& image);
+void vk_texture_commit_samples(VkQueueData& q, VkImageRec& image);
+// vkCmdBlitImage2 operates on image formats directly. A view with a different
+// format needs single-sample storage in that format for the blit's duration.
+VkImage vk_texture_blit_scratch(VkQueueData& queue, const VkImageRec& image, VkFormat format, bool destination);
+void vk_texture_destroy_scratch(VkQueueData& queue);
 void vk_texture_release_queue(VkQueueData& queue);
 // Records into the queue's open command buffer (rendering must not be active): the layout and the upload the use needs. `overwrites_all`
 // says the use replaces the whole image, so nothing needs to be uploaded first.

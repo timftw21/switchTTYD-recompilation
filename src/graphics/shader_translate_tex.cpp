@@ -45,6 +45,7 @@ struct Request {
     u32 dref = 0;                      // a float id (depth compare)
     Lod lod_mode = Lod::Implicit;
     u32 lod = 0;                       // float id for a sample's level or bias, uint id for a fetch's level
+    u32 dx = 0, dy = 0;                // gradients before a legacy address mode folds the coordinate
     std::vector<u32> offsets;          // int ids, one per coordinate (not the layer): offsets from a register that is not a known constant (a gather only; Vulkan wants a constant)
     std::vector<s32> const_offsets;    // the same, known at translation time (the register came from an immediate in this block)
     bool gather = false;
@@ -101,7 +102,7 @@ u32 typed_access(Tx& t, u32 handle, u32 type, Access access) {
         t.m.label(labels[k]);
         t.active_texture_kind = k;
         incoming.push_back(access());
-        incoming.push_back(labels[k]);
+        incoming.push_back(t.m.current_label());
         t.m.branch(merge);
     }
     t.active_texture_kind = 0;
@@ -159,16 +160,133 @@ u32 emit_typed(Tx& t, const Request& r) {
     }
     std::vector<u32> ops{combined, coord};
     if (r.dref) ops.push_back(r.dref);
-    const bool explicit_lod = mode == Lod::Level;
-    u32 mask = (mode == Lod::Bias ? 0x1u : 0u) | (explicit_lod ? 0x2u : 0u) | (const_offset ? 0x8u : 0u);
+    const bool explicit_lod = r.dx || mode == Lod::Level;
+    u32 mask = (r.dx ? 0x4u : mode == Lod::Bias ? 0x1u : explicit_lod ? 0x2u : 0u) | (const_offset ? 0x8u : 0u);
     if (mask) ops.push_back(mask);
-    if (mode == Lod::Bias || explicit_lod) ops.push_back(lod);
+    if (r.dx) {
+        ops.push_back(r.dx);
+        ops.push_back(r.dy);
+    } else if (mode == Lod::Bias || explicit_lod) ops.push_back(lod);
     if (const_offset) ops.push_back(const_offset);
     const spv::Op op = r.dref ? (explicit_lod ? spv::Op::OpImageSampleDrefExplicitLod : spv::Op::OpImageSampleDrefImplicitLod)
                               : (explicit_lod ? spv::Op::OpImageSampleExplicitLod : spv::Op::OpImageSampleImplicitLod);
     const u32 result = t.m.op(op, r.dref ? t.t_f32 : result_type, ops);
     if (!r.dref) return as_float_bits(result);
     return t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {result, result, result, result});
+}
+
+u32 descriptor_index(Tx& t, u32 handle) {
+    return t.ext(GLSLstd450UMin, t.t_u32, {t.and_(handle, t.cu(0xfffff)), t.cu(kSampledArrayCount - 1)});
+}
+
+void normalize_rectangle(Tx& t, Request& r) {
+    if (r.dim != D2) return;
+    const u32 index = descriptor_index(t, r.handle);
+    const u32 rect = t.ine(t.and_(t.type_table_word(index), t.cu(kTypeTableRectangle)), t.c0);
+    const u32 original = t.type_table_word(t.iadd(t.cu(kTypeTableViewSizes), index));
+    for (u32 k = 0; k < 2; ++k) {
+        const u32 pixels = t.bit_extract(original, t.cu(16 * k), t.cu(16));
+        const u32 size = t.m.op(spv::Op::OpConvertUToF, t.t_f32, {t.ext(GLSLstd450UMax, t.t_u32, {pixels, t.c1})});
+        r.coords[k] = t.selb_f(rect, t.m.op(spv::Op::OpFDiv, t.t_f32, {r.coords[k], size}), r.coords[k]);
+    }
+}
+
+// NVN has a trilinear slope in addition to the sampler's (already compensated)
+// bias. It only changes the fractional part of the level. Keep the footprint
+// of implicit samples, including anisotropy, when folding the coordinates.
+Request sampler_coordinates(Tx& t, Request r, u32 params) {
+    t.m.capability(spv::Capability::ImageQuery);
+    const u32 modes = t.type_table_word(params);
+    const bool cube = r.dim == DC || r.dim == DCA;
+    const u32 axes = r.dim == D1 ? 1 : (r.dim == D2 || r.dim == D2A) ? 2 : 3;
+    const auto as_float = [&](u32 v) { return t.m.op(spv::Op::OpConvertUToF, t.t_f32, {v}); };
+    const auto divide = [&](u32 a, u32 b) { return t.m.op(spv::Op::OpFDiv, t.t_f32, {a, b}); };
+    const auto clamp = [&](u32 x, u32 a, u32 b) { return t.ext(GLSLstd450FClamp, t.t_f32, {x, a, b}); };
+    u32 sizes[3]{};
+    if (!cube) {
+        // The view already knows its extent. Read it once without another
+        // float/uint/sint descriptor switch at every sample in a loop.
+        const u32 offset = t.iadd(t.cu(kSampledViewExtents), t.shl(descriptor_index(t, r.handle), t.c1));
+        const u32 wh = t.type_table_word(offset);
+        sizes[0] = t.and_(wh, t.cu(65535));
+        if (axes > 1) sizes[1] = t.shr(wh, t.cu(16));
+        if (axes > 2) sizes[2] = t.type_table_word(t.iadd(offset, t.c1));
+        normalize_rectangle(t, r);
+    }
+    u32 level = t.c0, linear = t.ieq(t.c0, t.c0);
+    if (!r.gather) {
+        const u32 bias = t.bits_to_f(t.type_table_word(t.iadd(params, t.c1)));
+        const u32 slope = t.bits_to_f(t.type_table_word(t.iadd(params, t.c2)));
+        const u32 limits = t.type_table_word(t.iadd(params, t.cu(3)));
+        const bool implicit = t.stage.kind == ShaderKind::Pixel && (r.lod_mode == Lod::Implicit || r.lod_mode == Lod::Bias);
+        const u32 input = r.lod ? r.lod : t.f_zero;
+        const u32 vec = axes == 1 ? t.t_f32 : axes == 2 ? t.t_v2f32 : t.t_v3f32;
+        u32 coord = 0, raw = t.fadd(input, bias), adjustment = input;
+        if (implicit) {
+            Request spatial = r;
+            spatial.coords.resize(axes);  // layers do not participate in the derivatives
+            coord = make_coord(t, spatial);
+            const auto query = [&] { return t.m.op(spv::Op::OpImageQueryLod, t.t_v2f32, {t.sampled_image_of(r.dim, r.handle), coord}); };
+            const u32 levels = r.dref ? query() : typed_access(t, r.handle, t.t_v2f32, query);
+            if (r.lod_mode == Lod::Bias) adjustment = t.fsub(clamp(raw, t.cf(-15.0f), t.cf(15.0f)), bias);
+            raw = t.fadd(t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {levels, 1}), adjustment);
+        }
+        const u32 fraction = t.ext(GLSLstd450Fract, t.t_f32, {clamp(raw, t.f_zero, t.cf(15.0f))});
+        const u32 delta = t.fsub(t.ext(GLSLstd450FMin, t.t_f32, {t.fmul(fraction, slope), t.f_one}), fraction);
+        if (implicit) {
+            const u32 scale = t.ext(GLSLstd450Exp2, t.t_f32, {t.fadd(adjustment, delta)});
+            const auto gradient = [&](spv::Op op) {
+                const u32 d = t.m.op(op, vec, {coord});
+                return axes == 1 ? t.fmul(d, scale) : t.m.op(spv::Op::OpVectorTimesScalar, vec, {d, scale});
+            };
+            r.dx = gradient(spv::Op::OpDPdx);
+            r.dy = gradient(spv::Op::OpDPdy);
+        } else {
+            r.lod_mode = Lod::Level;
+            r.lod = t.fadd(input, delta);
+        }
+        const auto limit = [&](u32 shift) { return t.fmul(as_float(t.bit_extract(limits, t.cu(shift), t.cu(12))), t.cf(1.0f / 256)); };
+        const u32 lod = clamp(t.fadd(raw, delta), limit(0), limit(16));
+        const u32 min = t.bit_extract(modes, t.cu(16), t.cu(4)), mag = t.bit_extract(modes, t.cu(20), t.c1);
+        const u32 minifying = t.m.op(spv::Op::OpFOrdGreaterThan, t.t_bool, {lod, t.f_zero});
+        linear = t.ine(t.sel(minifying, t.and_(min, t.c1), mag), t.c0);
+        const u32 nearest = t.ext(GLSLstd450Ceil, t.t_f32, {t.fsub(lod, t.cf(0.5f))});
+        level = t.m.op(spv::Op::OpConvertFToU, t.t_u32, {t.selb_f(t.ult(min, t.cu(4)), nearest, lod)});
+    }
+    // EXT_texture_mirror_clamp. The mirrored seam touches the first texel
+    // centre. The far edge can still interpolate against the border.
+    if (!cube) for (u32 k = 0; k < axes; ++k) {
+        const u32 mode = t.bit_extract(modes, t.cu(4 * k), t.cu(4));
+        const u32 size = t.ext(GLSLstd450UMax, t.t_u32, {t.shr(sizes[k], level), t.c1});
+        const u32 half = divide(t.cf(0.5f), as_float(size));
+        const u32 edge = t.selb_f(linear, t.f_one, t.fsub(t.f_one, half));
+        const u32 x = r.coords[k], folded = t.fabs_(x);
+        const u32 high = t.selb_f(t.ieq(mode, t.cu(4)), t.fadd(t.f_one, half), edge);
+        const u32 mirror = t.bor(t.ieq(mode, t.c2), t.ieq(mode, t.cu(4)));
+        r.coords[k] = t.selb_f(t.ieq(mode, t.c0), clamp(x, t.f_zero, edge), t.selb_f(mirror, clamp(folded, half, high), x));
+    }
+    return r;
+}
+
+// Keep a single texture operation for each guest instruction. A dynamic
+// choice between two full sampling paths inside the game's texture loops
+// can stall the GPU. The renderer selects the precompiled module using
+// the bound sampler and texture view state, just as it selects alpha test.
+template <typename Sample>
+u32 sample_request(Tx& t, const Request& r, Sample sample) {
+    if (r.fetch) return sample(r);
+    t.result.iface.uses_sampling = true;
+    if (!t.options.extended_sampling) return sample(r);
+    const u32 params = t.iadd(t.cu(kSamplerParams), t.shl(t.shr(r.handle, t.cu(20)), t.c2));
+    return sample(sampler_coordinates(t, r, params));
+}
+
+
+u32 sample_texture(Tx& t, const Request& r) {
+    return sample_request(t, r, [&](const Request& req) {
+        const auto access = [&] { return emit_typed(t, req); };
+        return req.dref ? access() : typed_access(t, req.handle, t.t_v4f32, access);
+    });
 }
 
 // Apply offsets in guest texels before finding the physical pixels belonging to that texel.
@@ -195,7 +313,7 @@ u32 blend_vertex_animation(Tx& t, const Request& r, u32 current, bool rotation) 
     t.m.label(sample);
     Request prior = r;
     prior.coords[1] = t.fadd(t.bits_to_f(t.input_component(0x104)), t.bits_to_f(t.render_param(kVatPhasePush)));
-    const u32 previous = emit_typed(t, prior);
+    const u32 previous = sample_texture(t, prior);
     u32 start_pose = current, endpoint = previous;
     if (rotation) {
         // The rotation atlas stores (q.xyz / q.w, q.w). The first three
@@ -244,9 +362,9 @@ u32 emit(Tx& t, const Request& r) {
         const auto at = t.c2_static_offsets.find(r.handle);
         if (at != t.c2_static_offsets.end() && at->second >= 0x20 && at->second < 0x120 && (at->second - 0x20) % 8 == 0)
             t.result.iface.depth_compare_slots |= 1u << ((at->second - 0x20) / 8);
-        return emit_typed(t, r);  // depth comparisons always sample a floating-point depth aspect
+        return sample_texture(t, r);  // depth comparisons always sample a floating-point depth aspect
     }
-    const u32 current = typed_access(t, r.handle, t.t_v4f32, [&] { return emit_typed(t, r); });
+    const u32 current = sample_texture(t, r);
     if (t.options.vertex_animation && !r.fetch && !r.gather && r.dim == D2) {
         const auto at = t.c2_static_offsets.find(r.handle);
         if (at != t.c2_static_offsets.end() && (at->second == 0x20 + 8 * kVatPositionSlot || at->second == 0x20 + 8 * kVatRotationSlot))
@@ -475,39 +593,43 @@ void op_tld4(Tx& t, const MxInst& i) {
     r.handle = t.cbuf_word(2, field(i, 36, 13) * 4);
     const u32 component = field(i, 56, 2);
     const u32 x = t.ld_reg_f(i.ra()), y = t.ld_reg_f(i.ra() == kMxRZ ? kMxRZ : i.ra() + 1);
-    const u32 coord = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2f32, {x, y});
+    r.coords = {x, y};
+    r.gather = true;
     u32 offset_scale = 0;
     if (offset_mode != 0) {
         const u32 index = t.ext(38, t.t_u32, {t.and_(r.handle, t.cu(0xfffff)), t.cu(kSampledArrayCount - 1)});
         const u32 scaled = t.ine(t.and_(t.scale_word(index), t.cu(kTypeTableScaled)), t.c0);
         offset_scale = t.sel(scaled, t.render_param(6), t.cu(RenderScale::unit));
     }
-    const u32 bits = typed_access(t, r.handle, t.t_v4f32, [&] {
-        const u32 combined = t.sampled_image_of(D2, r.handle);
-        // an integer texture (TranslateOptions::unsigned_textures): gathered as its sampled type, kept as the same bits
-        const int kind = t.texture_kind(r.handle);
-        const u32 gather_type = kind == 0 ? t.t_v4f32 : t.m.type_vector(kind == 1 ? t.t_u32 : t.t_s32, 4);
-        auto gather = [&](std::vector<u32> ops) {
-            const u32 value = t.m.op(spv::Op::OpImageGather, gather_type, ops);
-            return kind == 0 ? value : t.m.op(spv::Op::OpBitcast, t.t_v4f32, {value});
-        };
-        u32 result;
-        if (offset_mode == 0) {
-            result = gather({combined, coord, t.cu(component)});
-        } else {
-            t.m.capability(spv::Capability::ImageGatherExtended);
-            u32 texel[4];
-            for (u32 j = 0; j < 4; ++j) {
-                // the signed byte of the offset (x for even, y for odd entries 2j and 2j + 1), six bits wide
-                const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
-                const u32 ox = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6)), offset_scale)), oy = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)), offset_scale));
-                const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
-                const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
-                texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, 3});
+    const u32 bits = sample_request(t, r, [&](const Request& req) {
+        const u32 coord = make_coord(t, req);
+        return typed_access(t, r.handle, t.t_v4f32, [&] {
+            const u32 combined = t.sampled_image_of(D2, r.handle);
+            // an integer texture (TranslateOptions::unsigned_textures): gathered as its sampled type, kept as the same bits
+            const int kind = t.texture_kind(r.handle);
+            const u32 gather_type = kind == 0 ? t.t_v4f32 : t.m.type_vector(kind == 1 ? t.t_u32 : t.t_s32, 4);
+            auto gather = [&](std::vector<u32> ops) {
+                const u32 value = t.m.op(spv::Op::OpImageGather, gather_type, ops);
+                return kind == 0 ? value : t.m.op(spv::Op::OpBitcast, t.t_v4f32, {value});
+            };
+            u32 result;
+            if (offset_mode == 0) {
+                result = gather({combined, coord, t.cu(component)});
+            } else {
+                t.m.capability(spv::Capability::ImageGatherExtended);
+                u32 texel[4];
+                for (u32 j = 0; j < 4; ++j) {
+                    // the signed byte of the offset (x for even, y for odd entries 2j and 2j + 1), six bits wide
+                    const u32 packed = t.ld_reg(i.rb() == kMxRZ ? kMxRZ : i.rb() + (j >> 1));
+                    const u32 ox = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16), t.cu(6)), offset_scale)), oy = t.as_s(t.scaled_edge(t.bit_extract_s(packed, t.cu((j & 1) * 16 + 8), t.cu(6)), offset_scale));
+                    const u32 offset = t.m.op(spv::Op::OpCompositeConstruct, t.t_v2s32, {ox, oy});
+                    const u32 gathered = gather({combined, coord, t.cu(component), 0x10u, offset});
+                    texel[j] = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {gathered, 3});
+                }
+                result = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {texel[0], texel[1], texel[2], texel[3]});
             }
-            result = t.m.op(spv::Op::OpCompositeConstruct, t.t_v4f32, {texel[0], texel[1], texel[2], texel[3]});
-        }
-        return result;
+            return result;
+        });
     });
     write_components(t, i.rd(), field(i, 31, 4), bits);
 }
@@ -707,6 +829,8 @@ void op_tmml(Tx& t, const MxInst& i) {
     const u32 count = r.dim == D1 ? 1 : (r.dim == D2 ? 2 : 3);
     for (u32 k = 0; k < count; ++k) r.coords.push_back(t.ld_reg_f(a.take()));
     t.m.capability(spv::Capability::ImageQuery);
+    t.result.iface.uses_sampling = true;
+    if (t.options.extended_sampling) normalize_rectangle(t, r);
     const u32 lod = typed_access(t, r.handle, t.t_v2f32, [&] { return t.m.op(spv::Op::OpImageQueryLod, t.t_v2f32, {t.sampled_image_of(r.dim, r.handle), make_coord(t, r)}); });
     const u32 x = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 0}), y = t.m.op(spv::Op::OpCompositeExtract, t.t_f32, {lod, 1});
     const u32 scale = t.cf(256.0f);

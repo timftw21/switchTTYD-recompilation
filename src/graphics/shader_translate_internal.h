@@ -190,6 +190,7 @@ struct Tx {
     u32 base_vertex_in = 0, base_instance_in = 0, depth_out = 0, sample_mask_out = 0;
     std::vector<u32> interface_ids;
     u32 render_params = 0;  // the push constant block
+    u32 base_instance();
     u32 render_param(u32 index);  // RenderParameters word `index` as a uint (0 alpha function, 1 alpha reference, 2 height, 3 y flip, 6 the run's resolution scale, 7 the pass scale, 10 the sub-dispatch offset)
     std::map<u32, u32> color_out;  // render target -> variable
     u32 io_var(std::map<u32, Io>& table, u32 location, bool input, bool flat, bool noperspective, bool centroid);
@@ -273,7 +274,7 @@ struct Tx {
     u32 builtin_uvec3(spv::BuiltIn which, u32& cache);       // LocalInvocationId, WorkgroupId, GlobalInvocationId
     u32 builtin_u32(spv::BuiltIn which, u32& cache);         // SubgroupLocalInvocationId
     u32 lane_id();
-    u32 local_id_var = 0, workgroup_id_var = 0, global_id_var = 0, lane_var = 0, lt_mask_var = 0, workgroup_size_id = 0;
+    u32 local_id_var = 0, workgroup_id_var = 0, workgroup_count_var = 0, global_id_var = 0, lane_var = 0, lt_mask_var = 0, workgroup_size_id = 0;
     void subgroup_capabilities(bool vote, bool shuffle);
     // flow_test state
     u32 test_sink_var = 0, test_budget_var = 0, test_timeout_var = 0, test_path_var = 0;

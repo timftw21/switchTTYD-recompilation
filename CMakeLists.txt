@@ -84,17 +84,29 @@ set(TTYD_SHADER_DIR "${CMAKE_BINARY_DIR}/generated/shaders")
 file(GLOB TTYD_COMPUTE_SHADERS CONFIGURE_DEPENDS src/graphics/shaders/*.comp)
 # Shared code the shaders include (*.glsl), and SMAA's reference implementation, which the SMAA passes include as it is (third_party/smaa, src/graphics/vk_smaa.h).
 file(GLOB TTYD_SHADER_INCLUDES CONFIGURE_DEPENDS src/graphics/shaders/*.glsl)
-set(TTYD_SHADER_HEADERS "")
-foreach(shader ${TTYD_COMPUTE_SHADERS})
-    get_filename_component(shader_name "${shader}" NAME)
+function(ttyd_compile_shader shader shader_name)
     set(shader_out "${TTYD_SHADER_DIR}/${shader_name}.spv.inc")
     add_custom_command(OUTPUT "${shader_out}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${TTYD_SHADER_DIR}"
-        COMMAND "${TTYD_GLSLC}" --target-env=vulkan1.3 -O -I "${CMAKE_SOURCE_DIR}/src/graphics/shaders" -I "${CMAKE_SOURCE_DIR}/third_party/smaa" -mfmt=c -o "${shader_out}" "${shader}"
+        COMMAND "${TTYD_GLSLC}" --target-env=vulkan1.3 -O -I "${CMAKE_SOURCE_DIR}/src/graphics/shaders" -I "${CMAKE_SOURCE_DIR}/third_party/smaa" ${ARGN} -mfmt=c -o "${shader_out}" "${shader}"
         DEPENDS "${shader}" ${TTYD_SHADER_INCLUDES} "${CMAKE_SOURCE_DIR}/third_party/smaa/SMAA.hlsl"
         COMMENT "glslc ${shader_name}"
         VERBATIM)
-    list(APPEND TTYD_SHADER_HEADERS "${shader_out}")
+    set(TTYD_SHADER_HEADERS ${TTYD_SHADER_HEADERS} "${shader_out}" PARENT_SCOPE)
+endfunction()
+set(TTYD_SHADER_HEADERS "")
+foreach(shader ${TTYD_COMPUTE_SHADERS})
+    get_filename_component(shader_name "${shader}" NAME)
+    ttyd_compile_shader("${shader}" "${shader_name}")
+endforeach()
+ttyd_compile_shader("${CMAKE_SOURCE_DIR}/src/graphics/shaders/clear.vert" clear.vert)
+foreach(aspects 1 2)
+    foreach(to_ms 0 1)
+        ttyd_compile_shader("${CMAKE_SOURCE_DIR}/src/graphics/shaders/depth_grid.frag" "depth_grid_${aspects}_${to_ms}.frag" "-DASPECTS=${aspects}" "-DTO_MS=${to_ms}")
+    endforeach()
+endforeach()
+foreach(type vec4 ivec4 uvec4)
+    ttyd_compile_shader("${CMAKE_SOURCE_DIR}/src/graphics/shaders/clear.frag" "clear_${type}.frag" "-DCLEAR_TYPE=${type}")
 endforeach()
 add_custom_target(ttyd_shaders DEPENDS ${TTYD_SHADER_HEADERS})
 

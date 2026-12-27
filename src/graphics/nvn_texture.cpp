@@ -170,7 +170,7 @@ NVN_FN(TextureInitialize) {
         u32 block_width = 1, block_height = 1, bytes = 0, tall = 0, deep = 0;
         nvn_format_block(texture->format, &block_width, &block_height, &bytes);
         const bool three_d = texture->target == 2;
-        const u32 rows = texture->target == 3 ? 1 : texture->height;  // (the height of a 1D array is its layer count)
+        const u32 rows = texture->target == 3 ? 1 : texture->height * nvn_sample_grid(texture->samples).y;
         if (bytes) nvn_block_shape(three_d, three_d ? std::max(texture->depth, 1u) : (rows + block_height - 1) / block_height, &tall, &deep);
         if (((shape >> 4) & 0xF) != tall || ((shape >> 8) & 0xF) != deep) texture->block_shape = shape;
     }
@@ -239,9 +239,8 @@ NVN_FN(TextureGetSwizzle) {
 //
 // The CPU reads and writes a texture's texels through these: linear memory on one side and the texture's block-linear storage on the other.
 // The console's driver does it with a swizzle copy (sdk 0x4437b0, called by 0x4605b0 for a write and 0x460830 for a read) over a layout it
-// keeps inside the texture object; our texture object is a native structure, so the copy is native too, for the layouts the game uses:
-// level 0 of a 1D, 2D or 3D texture in CPU-visible memory, the texture's own format and no layer or level selected by a view. Anything else
-// stops with the reason (nvn_unsupported) instead of writing a layout nobody checked.
+// keeps inside the texture object. The native object shares its view offsets, layer strides and block geometry with the GPU copies.
+// Array layers have independent mip chains. Pitch-linear textures and buffers use direct byte addresses.
 //
 // The layout is the GM20B's block-linear one:
 //   a GOB is 64 bytes across and 8 rows down, 512 bytes, with the bytes of a row in 16-byte pieces interleaved by the rule in
@@ -261,7 +260,7 @@ namespace {
 
 // NVNtextureTarget as the driver numbers it: 0 is 1D, 1 is 2D (nvn_checks.cpp sizes a 2D texture with it), 2 is 3D (the game's 32 x 32 x 32
 // texture has it). 3 (1D array), 5 to 8 and 10 are the targets the layout helper special-cases (sdk 0x45edd8, 0x45ee64, 0x45eed8).
-constexpr u32 kTarget1D = 0, kTarget2D = 1, kTarget3D = 2;
+constexpr u32 kTarget3D = 2, kTarget1DArray = 3, kTargetBuffer = 10;
 constexpr u64 kFormatTableGotSlot = 0xd18b60;
 constexpr u32 kFormatTableEntries = 0x100;  // the table's entries are NVNformat values; the game's are all below this
 
@@ -345,6 +344,60 @@ struct CopyRegion {
     s32 x, y, z, width, height, depth;
 };
 
+// TextureGetViewOffset and the texel copy routines use the same address
+// calculation (sdk 0x45f3d0). A 3D slice lives inside the mip's blocks,
+// whereas an array layer has its own complete chain of levels.
+struct TexelSurface {
+    BlockLinear layout;
+    u64 offset = 0, layer_stride = 0, pitch = 0;
+    u32 target, base, slices;
+
+    u64 address(u64 x, u64 y, u64 z) const {
+        if (pitch) return y * pitch + x;
+        return offset + layer_stride * (base + z) + layout.offset(x, y, layer_stride ? 0 : base + z);
+    }
+};
+
+TexelSurface texel_surface(Context& c, const char* function, const NvnTexture& t, u64 view) {
+    u32 target = t.target, level = 0, layer = 0, layers = 0;
+    if (view) {
+        u32 count = 0;
+        if (!(nvn_driver_value(c, "TextureViewGetLevels", {view, reinterpret_cast<u64>(&level), reinterpret_cast<u64>(&count)}) & 1)) level = 0;
+        if (!(nvn_driver_value(c, "TextureViewGetLayers", {view, reinterpret_cast<u64>(&layer), reinterpret_cast<u64>(&layers)}) & 1)) layer = layers = 0;
+        if (!(nvn_driver_value(c, "TextureViewGetTarget", {view, reinterpret_cast<u64>(&target)}) & 1)) target = t.target;
+    }
+    // The driver rounds the region by the texture's stored block geometry,
+    // even if the view changes the interpretation of a texel (sdk 0x4606a0).
+    const auto format = format_block(t.format);
+    if (!format.bytes || !format.width || !format.height) nvn_unsupported(c, function, "the format has no block size");
+    if (t.flags & 0x222) nvn_unsupported(c, function, "a sparse, video or minimal texture layout");
+    const auto grid = nvn_sample_grid(t.samples);
+    const u32 width = t.width * grid.x, height = t.target == kTarget1DArray ? 1 : t.height * grid.y;
+    const u32 levels = std::max(t.levels, 1u);
+    if (level >= levels || levels > 32) nvn_unsupported(c, function, "a view outside the texture's mip levels");
+    TexelSurface s{BlockLinear(t.target, width, height, t.depth, format, level, t.block_shape), 0, 0, 0, target, layer, 0};
+    const u32 depth = t.target == kTarget3D ? s.layout.depth : vk_target_layers(t.target, t.height, t.depth);
+    if (layer >= depth || layers > depth - layer) nvn_unsupported(c, function, "a view outside the texture's slices");
+    s.slices = layers ? layers : depth - layer;
+    if ((t.flags & 0x50) || t.target == kTargetBuffer) {
+        const u64 row = u64{s.layout.width_blocks} * format.bytes;
+        s.pitch = t.stride ? t.stride : row;
+        if (levels != 1 || depth != 1 || s.pitch < row || s.pitch * (s.layout.height_blocks - 1) + row > t.size)
+            nvn_unsupported(c, function, "invalid pitch-linear texture dimensions");
+    } else if (level || (depth > 1 && t.target != kTarget3D)) {
+        VkTextureLayout storage;
+        std::string why;
+        if (!vk_texture_layout(t.target, t.format, width, t.height * grid.y, t.depth, levels, storage, why, t.block_shape))
+            nvn_unsupported(c, function, why.c_str());
+        if (storage.source_bytes > t.size) nvn_unsupported(c, function, "mip or array layout exceeds the texture's storage");
+        s.offset = storage.levels[level].source_offset;
+        if (t.target != kTarget3D) s.layer_stride = storage.layer_stride;
+    } else if (s.layout.storage_bytes() > t.size) {
+        nvn_unsupported(c, function, "the block-linear layout exceeds the texture's storage");
+    }
+    return s;
+}
+
 // One call of the four texel functions. `write` moves linear memory (`data`) into the texture, otherwise the texture into it.
 void texel_copy(Context& c, const char* function, bool write, bool strided) {
     NvnTexture* texture = nvn_object_at<NvnTexture>(arg(c, 0));
@@ -352,35 +405,21 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
     const CopyRegion* region = arg_ptr<const CopyRegion>(c, 2);
     const u64 data = arg(c, 3);
     s64 row_stride = strided ? static_cast<s64>(arg(c, 4)) : 0, image_stride = strided ? static_cast<s64>(arg(c, 5)) : 0;
-    if (texture->target != kTarget1D && texture->target != kTarget2D && texture->target != kTarget3D)
-        nvn_unsupported(c, function, "texel access to a texture that is neither 1D, 2D nor 3D (arrays, cube maps, multisampled textures and buffers have layouts nobody has checked)");
-    // The flags that give a texture another layout: video decode (0x2), linear (0x10), sparse (0x20), linear render target (0x40) and the
-    // minimal layout (0x200), whose block choice the driver revisits (sdk 0x45ef2c, 0x442a04, 0x442a0c, 0x442b14).
-    if (texture->flags & 0x272) nvn_unsupported(c, function, "texel access to a texture with a linear, sparse, video or minimal layout");
-    if (view) {
-        // A view only selects: a level, layers, another format or target. Level 0, layer 0 and the texture's own format and target are
-        // what the copy does; the driver's accessors say which of them the view sets.
-        s32 base = 0, count = 0, value = 0;
-        if (nvn_driver_value(c, "TextureViewGetLevels", {view, reinterpret_cast<u64>(&base), reinterpret_cast<u64>(&count)}) & 1)
-            if (base != 0) nvn_unsupported(c, function, "texel access through a view of a level other than 0");
-        if (nvn_driver_value(c, "TextureViewGetLayers", {view, reinterpret_cast<u64>(&base), reinterpret_cast<u64>(&count)}) & 1)
-            if (base != 0) nvn_unsupported(c, function, "texel access through a view of a layer other than 0");
-        if (nvn_driver_value(c, "TextureViewGetFormat", {view, reinterpret_cast<u64>(&value)}) & 1)
-            if (static_cast<u32>(value) != texture->format) nvn_unsupported(c, function, "texel access through a view of another format");
-        if (nvn_driver_value(c, "TextureViewGetTarget", {view, reinterpret_cast<u64>(&value)}) & 1)
-            if (static_cast<u32>(value) != texture->target) nvn_unsupported(c, function, "texel access through a view of another target");
+    const auto surface = texel_surface(c, function, *texture, view);
+    // sdk 0x460628..0x460678 selects array slices along Y for a 1D array.
+    CopyRegion mapped;
+    if (surface.target == kTarget1DArray) {
+        mapped = {region->x, 0, region->y, region->width, 1, region->height};
+        region = &mapped;
     }
     const NvnPool* pool = texture->pool.get();
     if (!pool || !pool->cpu_visible || pool->virtual_pool) nvn_unsupported(c, function, "texel access to a texture in memory the CPU cannot see");
     // GPU writes to a CPU-visible pool are stored in the same tiled bytes before its fence signals.
     if (vk_survey_on()) vk_survey_use(*texture, write ? SurveyUse::CpuWriteTexels : SurveyUse::CpuReadTexels, std::format("region {},{},{} {}x{}x{}", region->x, region->y, region->z, region->width, region->height, region->depth));
-    const FormatBlock format = format_block(texture->format);
-    if (format.bytes == 0 || format.width == 0 || format.height == 0) nvn_unsupported(c, function, "texel access to a format without a texel size in the driver's table");
-    const BlockLinear layout(texture->target, texture->width, texture->height, texture->depth, format, 0, texture->block_shape);
-    if (layout.storage_bytes() > texture->size) nvn_unsupported(c, function, "the block-linear rule needs more storage than the driver sized the texture with");
-
+    const auto& layout = surface.layout;
+    const FormatBlock format{layout.block_width, layout.block_height, layout.bytes};
     // The region in blocks, as the driver rounds it (sdk 0x4606a0 to 0x46072c).
-    const u32 depth_limit = layout.depth;
+    const u32 depth_limit = surface.slices;
     if (region->width < 0 || region->height < 0 || region->x < 0 || region->y < 0 || region->z < 0)
         nvn_unsupported(c, function, "a copy region with a negative offset or size");
     if (region->depth < 1) return;  // the driver's loop over slices runs while depth >= 1 (0x460698)
@@ -403,8 +442,8 @@ void texel_copy(Context& c, const char* function, bool write, bool strided) {
             // A row goes in pieces that stay inside one 16-byte run of a GOB row, whatever the texel size.
             const u64 x_begin = x0 * format.bytes, x_end = x_begin + static_cast<u64>(row_bytes);
             for (u64 x = x_begin; x < x_end;) {
-                const u64 run = std::min<u64>(16 - x % 16, x_end - x);
-                u8* texture_bytes = storage + layout.offset(x, y0 + row, static_cast<u64>(region->z) + slice);
+                const u64 run = surface.pitch ? x_end - x : std::min<u64>(16 - x % 16, x_end - x);
+                u8* texture_bytes = storage + surface.address(x, y0 + row, static_cast<u64>(region->z) + slice);
                 if (write) std::memcpy(texture_bytes, linear + (x - x_begin), run);
                 else std::memcpy(linear + (x - x_begin), texture_bytes, run);
                 x += run;
@@ -462,6 +501,10 @@ u64 nvn_block_linear_offset(u32 target, u32 format, u32 width, u32 height, u32 d
 
 // void nvnTextureWriteTexels(const NVNtexture*, const NVNtextureView*, const NVNcopyRegion*, const void* data) and the Strided one with
 // a row and an image stride in bytes (0 meaning tightly packed): linear memory into the texture. ReadTexels is the other way.
+NVN_FN(TextureGetViewOffset) {
+    const auto surface = texel_surface(c, __func__, *nvn_object_at<NvnTexture>(arg(c, 0)), arg(c, 1));
+    set_result(c, surface.address(0, 0, 0));
+}
 NVN_FN(TextureWriteTexels) { texel_copy(c, __func__, true, false); }
 NVN_FN(TextureWriteTexelsStrided) { texel_copy(c, __func__, true, true); }
 NVN_FN(TextureReadTexels) { texel_copy(c, __func__, false, false); }

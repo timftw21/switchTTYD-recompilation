@@ -194,9 +194,33 @@ u32 Tx::bank_variable(u32 bank) {
     return var;
 }
 
+// The device reads firstInstance from each indirect record. The CPU need
+// not read any of those records, even when a compute shader produced them.
+u32 Tx::base_instance() {
+    if (options.alu_test) return render_param(5);
+    if (!base_instance_in) {
+        m.capability(spv::Capability::DrawParameters);
+        base_instance_in = m.global_variable(m.type_pointer(spv::StorageClass::Input, t_u32), spv::StorageClass::Input);
+        m.decorate(base_instance_in, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::BaseInstance)});
+        interface_ids.push_back(base_instance_in);
+    }
+    return m.op(spv::Op::OpLoad, t_u32, {base_instance_in});
+}
+
 u32 Tx::cbuf_word(u32 bank, u32 byte_offset) {
-    // sdk 0x46dab0 and 0x46db50 set c0[0x644] to the base instance. It is also draw parameter 5.
-    if (stage.kind == ShaderKind::Vertex && bank == 0 && byte_offset == 0x644 && !options.alu_test) return render_param(5);
+    // sdk 0x46dab0 and 0x46db50 set c0[0x644] to the base instance.
+    if (stage.kind == ShaderKind::Vertex && bank == 0 && byte_offset == 0x644 && !options.alu_test) return base_instance();
+    // Group counts can come directly from device memory. The same built-in
+    // supplies the linear workgroup index calculation for direct dispatches.
+    if (stage.kind == ShaderKind::Compute && bank == 0 && !options.alu_test && byte_offset >= 0x200 && byte_offset < 0x20c && !(byte_offset & 3)) {
+        const u32 type = m.type_vector(t_u32, 3);
+        if (!workgroup_count_var) {
+            workgroup_count_var = m.global_variable(m.type_pointer(spv::StorageClass::Input, type), spv::StorageClass::Input);
+            m.decorate(workgroup_count_var, spv::Decoration::BuiltIn, {static_cast<u32>(spv::BuiltIn::NumWorkgroups)});
+            interface_ids.push_back(workgroup_count_var);
+        }
+        return m.op(spv::Op::OpCompositeExtract, t_u32, {m.op(spv::Op::OpLoad, type, {workgroup_count_var}), (byte_offset - 0x200) / 4});
+    }
     if (bank == 1) {
         result.iface.reads_c1 = true;
         u32 v = 0;
@@ -389,7 +413,7 @@ u32 Tx::particle_sample(u32 current, u32 component, bool velocity) {
 u32 Tx::input_component(u32 address) {
     const u32 current = native_input_component(address);
     // Maxwell counts instances within a draw. Vulkan's InstanceIndex already includes firstInstance.
-    if (stage.kind == ShaderKind::Vertex && address == 0x2f8) return isub(current, render_param(5));
+    if (stage.kind == ShaderKind::Vertex && address == 0x2f8) return isub(current, base_instance());
     const auto& particle = options.particle;
     const u32 position = 0x80 + 16 * particle.position;
     if (particle.bank && particle.position < 32 && address >= position && address < position + 12) {
@@ -515,6 +539,12 @@ u32 Tx::frag_coord_component(u32 component) {
 // an undefined element can clip), and every element is set to 0.0 so that one written on only some paths is defined on all.
 void Tx::prepare_outputs() {
     if (stage.kind != ShaderKind::Vertex && stage.kind != ShaderKind::TessEval) return;
+    // NVN's fixed point diameter applies until the vertex program writes
+    // the point-size attribute. Keep the interface flag for guest writes.
+    if (stage.kind == ShaderKind::Vertex) {
+        output_component(0x6c, render_param(kPointSizePush));
+        result.iface.writes_point_size = false;
+    }
     // Maxwell supplies (0, 0, 0, 1) for unwritten components of position and generic outputs.
     // A full-screen triangle can export just X and Y even when the pixel shader divides them by W.
     vertex_output_default = m.constant_composite(t_v4f32, {f_zero, f_zero, f_zero, f_one});
@@ -689,9 +719,7 @@ u32 Tx::interpolated(u32 address, u32 mode, u32 sample_mode, u32 rb_bits) {
 // RenderParameters word `index` (0 alpha function, 1 alpha reference bits, 2 render target height bits, 3 y flip bits, 4 base vertex, 5 base instance, 6 the run's resolution scale, 7 the pass scale, 10 the sub-dispatch offset) as a uint.
 u32 Tx::render_param(u32 index) {
     if (!render_params) {
-        // Every stage declares the common parameters through word 10. Vertex
-        // animation and particle inputs also use the per-draw sampling parameters.
-        const u32 words = options.particle.bank ? kParticleCountPush + 1 : options.vertex_animation ? kVatFramePush + 1 : 11;
+        const u32 words = kPointSizePush + 1;
         const u32 block = m.type_struct(std::vector<u32>(words, t_u32));
         m.decorate(block, spv::Decoration::Block);
         for (u32 i = 0; i < words; ++i) m.member_decorate(block, i, spv::Decoration::Offset, {i * 4});

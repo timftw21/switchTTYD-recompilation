@@ -385,14 +385,15 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
               (call(c, "TexturePoolRegisterTexture", {texture_pool, 3, texture, 0}), true) && call(c, "TexturePoolGetSize", {texture_pool}) == 64);
         {
             // Texel access: texels written linearly land in the block-linear places and read back the same.
-            auto make_texture = [&](u32 target, u32 format, u32 w, u32 h, u32 d, u64 offset) -> u64 {
+            auto make_texture = [&](u32 target, u32 format, u32 w, u32 h, u32 d, u64 offset, u32 levels = 1) -> u64 {
                 const u64 builder = storage(128), tex = storage(256);
                 call(c, "TextureBuilderSetDefaults", {builder});
                 call(c, "TextureBuilderSetDevice", {builder, device});
                 call(c, "TextureBuilderSetTarget", {builder, target});
                 call(c, "TextureBuilderSetFormat", {builder, format});
-                if (target == 2) call(c, "TextureBuilderSetSize3D", {builder, w, h, d});
+                if (target == 2 || target == 4) call(c, "TextureBuilderSetSize3D", {builder, w, h, d});
                 else call(c, "TextureBuilderSetSize2D", {builder, w, h});
+                call(c, "TextureBuilderSetLevels", {builder, levels});
                 call(c, "TextureBuilderSetStorage", {builder, texture_memory_pool, offset});
                 return call(c, "TextureInitialize", {tex, builder}) == 1 ? tex : 0;
             };
@@ -495,6 +496,22 @@ void nvn_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 std::memcpy(&at_3_5, base + 156, 4);     // (x byte 12, row 5): (5 / 2) * 64 + (5 % 2) * 16 + 12
                 std::memcpy(&at_20_9, base + 8752, 4);   // (x byte 80, row 9): column 1 of 8192-byte blocks + GOB row 1 * 512 + 32 + 16
                 check("texture: texels land at the GOB offsets (3, 5) -> 156 and (20, 9) -> 8752", at_3_5 == 5 * 128 + 3 + 1 && at_20_9 == 9 * 128 + 20 + 1, std::format("{} {}", at_3_5, at_20_9));
+            }
+            // Compare two actual layer starts with the size returned by the SDK's builder.
+            {
+                const u64 array = make_texture(4, 0x25, 64, 32, 3, 0xD0000, 2), view = storage(16);
+                const u64 stride = call(c, "TextureGetStorageSize", {array}) / 3;
+                call(c, "TextureViewSetDefaults", {view});
+                call(c, "TextureViewSetLevels", {view, 1, 1});
+                call(c, "TextureViewSetLayers", {view, 1, 2});
+                const Region region{0, 0, 0, 1, 1, 2};
+                const u32 values[] = {41, 73};
+                call(c, "TextureWriteTexels", {array, view, reinterpret_cast<u64>(&region), reinterpret_cast<u64>(values)});
+                const u64 offset = call(c, "TextureGetViewOffset", {array, view});
+                const auto* bytes = reinterpret_cast<const u8*>(texture_pool_memory + 0xD0000);
+                check("texture: a mip view locates each array layer relative to its own level zero",
+                      offset == stride + 64 * 32 * 4 && !std::memcmp(bytes + offset, values, 4) && !std::memcmp(bytes + offset + stride, values + 1, 4));
+                call(c, "TextureFinalize", {array});
             }
             // Strided access: a 16 x 8 window of the texture at (8, 8) read into a buffer with its own row stride, then written back from it.
             {

@@ -1,0 +1,72 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// One ordered list per draw. A restart ends the current loop, quad strip
+// or polygon. Never join two runs or emit an incomplete final primitive.
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer Source { uint8_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Output {
+    uint count, instances, firstIndex, baseVertex, baseInstance;
+    uint indices[];
+};
+layout(push_constant, std430) uniform Params {
+    Source src;
+    Output dst;
+    uint mode, count, first, bytes;
+    uint restart, marker, instances, baseVertex, baseInstance;
+} p;
+
+uint indexAt(uint i) {
+    if (p.bytes == 0) return p.first + i;
+    uint value = 0;
+    for (uint j = 0; j < p.bytes; ++j) value |= uint(p.src.data[i * p.bytes + j]) << (8 * j);
+    return value;
+}
+
+shared uint end;
+
+void main() {
+    uint begin = 0, written = 0;
+    uint lane = gl_LocalInvocationIndex;
+    while (begin < p.count) {
+        if (lane == 0) {
+            uint j = p.count;
+            if (p.restart != 0) {
+                j = begin;
+                while (j < p.count && indexAt(j) != p.marker) ++j;
+            }
+            end = j;
+        }
+        barrier();
+        uint n = end - begin;
+        uint num = 0;
+        if (p.mode == 2) num = n < 2 ? 0 : 2 * n;
+        if (p.mode == 7) num = (n / 4) * 6;
+        if (p.mode == 8) num = (max(n, 2u) / 2 - 1) * 6;
+        if (p.mode == 9) num = (max(n, 2u) - 2) * 3;
+        for (uint i = lane; i < num; i += gl_WorkGroupSize.x) {
+            // Both triangles of a quad must end at the provoking vertex.
+            // A polygon uses its first vertex for every flat attribute.
+            const uint quad[6] = uint[6](0, 1, 3, 1, 2, 3);
+            const uint strip[6] = uint[6](2, 0, 3, 0, 1, 3);
+            uint at;
+            if (p.mode == 2) at = ((i + 1) / 2) % n;
+            else if (p.mode == 7) at = (i / 6) * 4 + quad[i % 6];
+            else if (p.mode == 8) at = (i / 6) * 2 + strip[i % 6];
+            else at = i % 3 == 2 ? 0 : i / 3 + 1 + i % 3;
+            p.dst.indices[written + i] = indexAt(begin + at);
+        }
+        written += num;
+        begin = end + 1;
+        barrier();
+    }
+    if (lane == 0) {
+        p.dst.count = written;
+        p.dst.instances = p.instances;
+        p.dst.firstIndex = 0;
+        p.dst.baseVertex = p.baseVertex;
+        p.dst.baseInstance = p.baseInstance;
+    }
+}

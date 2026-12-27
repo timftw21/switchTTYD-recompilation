@@ -84,6 +84,7 @@ void vk_barrier_readback(VkCommandBuffer cb);
 
 // In-place image passes for masked clears and the sides of fixed-aspect pictures.
 void vk_image_passes_init();
+void vk_bind_solid_shaders(VkCommandBuffer cb, VkFormat format, const void* color);
 void vk_extend_sides(VkQueueData& queue);
 // Creates and destroys the queue behind an NVN queue.
 void vk_queue_create(NvnQueue& queue);

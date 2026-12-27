@@ -69,7 +69,7 @@ struct ImageInfo {
     float scale = 1;                        // the internal-resolution factor of the image (VkImageRec::scale): width and height are the image's, texture_width and texture_height the NVN texture's
     Region picture;                         // the part of the level that is the picture, in memory rows: the window's crop in its own textures, which are wider than a 16:9 picture (w 0: all of it)
     bool probe_history = true;              // the GPU probed the texel `picture` leads to (not in a capture that began before the window's crop was known)
-    bool tracked = false;                   // read back (not compressed, not multisampled, a format the copy gives in whole texels)
+    bool tracked = false;                   // read back as whole texels, resolving multisampled attachments
     std::string why_not;
     u32 rows() const { return height * slices; }
 };
@@ -855,8 +855,7 @@ ImageInfo info_of(NvnTexture& t, const VkViewInfo& view, bool stencil) {
     info.scale = img.scale.factor();
     info.aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : img.info.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     texel::Desc desc;
-    if (img.samples != VK_SAMPLE_COUNT_1_BIT) info.why_not = "multisampled: not read back";
-    else if (img.info.compressed) info.why_not = "block-compressed: not read back";
+    if (img.info.compressed) info.why_not = "block-compressed: not read back";
     else if (texel::describe(info.format, desc)) info.bpt = desc.bytes;
     else info.why_not = std::format("the format {} is not read back", texel::format_name(img.format));
     info.tracked = info.bpt != 0;
@@ -871,6 +870,7 @@ void record_readback(VkQueueData& q, NvnTexture& t, const ImageInfo& info, Regio
     gpu_use_note(img.use, q, vk_queue_open_value(q));
     job.info = info;
     job.region = info.slices > 1 ? Region{0, 0, info.width, info.rows()} : rg;
+    const VkImage source = vk_texture_resolve_picture(vk_queue_cb(q), img);
     readback_rows(q, std::move(job), u64{rg.w} * info.bpt, rg.h, info.slices, std::lcm(4u, info.bpt),
                   [&](VkCommandBuffer cb, PageRange dst, u32 z, u32 y) {
         VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
@@ -879,7 +879,7 @@ void record_readback(VkQueueData& q, NvnTexture& t, const ImageInfo& info, Regio
         copy.imageOffset = {static_cast<s32>(rg.x), static_cast<s32>(rg.y + y), static_cast<s32>(z)};
         copy.imageExtent = {rg.w, dst.rows, 1};
         VkCopyImageToBufferInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-        ci.srcImage = img.image;
+        ci.srcImage = source;
         ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ci.dstBuffer = dst.buffer;
         ci.regionCount = 1;
@@ -935,7 +935,7 @@ void note_layer_write(VkQueueData& q, NvnTexture& t, const VkViewInfo& view, con
         vkCmdFillBuffer(cb, g.owner.buffer, 0, VK_WHOLE_SIZE, 0);
         Job job;
         if (img.initialized) {
-            copy_image_to_buffer(cb, img.image, info, full_region(info), g.shadow.buffer, 0, 0);
+            copy_image_to_buffer(cb, vk_texture_resolve_picture(cb, img), info, full_region(info), g.shadow.buffer, 0, 0);
             vk_barrier_all(cb);
             g.initial_pending = true;
         } else {
@@ -977,7 +977,8 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
         rec.scratch = vk_create_buffer(std::max<u64>((bytes + 3) & ~u64{3}, 16u << 20), VkBufferKind::DeviceScratch);
     }
     vk_barrier_all(cb);
-    copy_image_to_buffer(cb, img.image, info, w.region, rec.scratch.buffer, 0, 0);
+    const VkImage source = vk_texture_resolve_picture(cb, img);
+    copy_image_to_buffer(cb, source, info, w.region, rec.scratch.buffer, 0, 0);
     vk_barrier_all(cb);
     if (!rec.stats.buffer) {
         rec.stats = vk_create_buffer(u64{kSlots} * kSlotWords * 4, VkBufferKind::DeviceScratch);
@@ -1022,7 +1023,7 @@ void diff_write(VkQueueData& q, Recording& rec, Write& w, u32 command) {
         ++rec.slots_dropped;
     }
     if (info.bpt % 4 || w.slot < 0) {
-        copy_image_to_buffer(cb, img.image, info, w.region, g.shadow.buffer, (u64{info.slices > 1 ? 0 : w.region.y} * info.width + w.region.x) * info.bpt, info.width);
+        copy_image_to_buffer(cb, source, info, w.region, g.shadow.buffer, (u64{info.slices > 1 ? 0 : w.region.y} * info.width + w.region.x) * info.bpt, info.width);
         vk_barrier_all(cb);
     }
     rec.diffed_bytes += bytes;
@@ -1034,7 +1035,7 @@ void record_sampled(VkQueueData& q, NvnTexture& t, ImageKey key) {
     Recording& rec = *g_rec;
     VkImageRec& img = vk_texture_image(t);
     // (10240, not 4096: a 4x internal resolution makes the game's 1600 by 900 targets 6400 by 3600, and its 21:9 output, the window's images included, 10240 by 4320)
-    if (!img.initialized || img.samples != VK_SAMPLE_COUNT_1_BIT || img.width > 10240 || img.height > 10240) {
+    if (!img.initialized || img.width > 10240 || img.height > 10240) {
         ++rec.sampled_skipped;
         return;
     }
@@ -1060,7 +1061,7 @@ void record_sampled(VkQueueData& q, NvnTexture& t, ImageKey key) {
     VkCommandBuffer cb = vk_queue_cb(q);
     gpu_use_note(img.use, q, q.open_value);
     VkPreviewImage preview;
-    VkImage source = img.image;
+    VkImage source = vk_texture_resolve_picture(cb, img);
     u64 bytes = 0;
     if (img.info.compressed && texel::bc_format(img.format)) {
         bytes = u64{(info.width + 3) / 4} * ((info.height + 3) / 4) * img.info.bytes;
@@ -1193,7 +1194,7 @@ void end_recording(Context& c, VkQueueData& q, NvnWindow& window, u32 index, con
                 job.info.probe_history = false;
             }
         texel::Desc desc;
-        if (texel::describe(img.format, desc) && desc.bytes == 4 && img.samples == VK_SAMPLE_COUNT_1_BIT) {
+        if (texel::describe(img.format, desc) && desc.bytes == 4) {
             ImageInfo info;
             info.key = rec.window_key;
             info.format = img.format;

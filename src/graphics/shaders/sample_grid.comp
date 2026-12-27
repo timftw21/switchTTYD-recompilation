@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "sample_order.glsl"
+
+// The two uint views have the same texel size as the original colour format.
+// This is a permutation, including for floats, signed values and sRGB.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform uimage2DMSArray multisampled;
+layout(binding = 1) uniform uimage2DArray grid;
+layout(push_constant) uniform Push {
+    int width, height, samples, to_ms;
+} p;
+
+void main() {
+    ivec3 pixel = ivec3(gl_GlobalInvocationID);
+    if (pixel.x >= p.width || pixel.y >= p.height) return;
+    ivec2 size = sampleGridSize(p.samples);
+    for (int s = 0; s < p.samples; ++s) {
+        ivec3 pos = ivec3(pixel.xy * size + sampleOffset(p.samples, s), pixel.z);
+        if (p.to_ms != 0) imageStore(multisampled, pixel, s, imageLoad(grid, pos));
+        else imageStore(grid, pos, imageLoad(multisampled, pixel, s));
+    }
+}

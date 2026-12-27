@@ -1,0 +1,40 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "block_linear.glsl"
+
+// Arbitrary byte pitches and block-aligned subregions. Keep all bytes inside
+// a texel or compression block together, even when walking a row backwards.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer Bytes { uint8_t b[]; };
+struct Surface {
+    uint64_t address, layerStride;
+    uint pitch, x, y, z;
+    uint columns, rows, tall, deep;
+};
+layout(push_constant, std430) uniform Copy {
+    Surface src, dst;
+    uint width, height, slices, bytes;
+    uint flips;
+} p;
+
+Bytes location(Surface s, uvec3 pos) {
+    uint x = (pos.x + s.x) * p.bytes, y = pos.y + s.y, z = pos.z + s.z;
+    uint64_t address = s.address + uint64_t(z) * s.layerStride;
+    if (s.pitch != 0) address += uint64_t(y) * s.pitch + x;
+    else address += tiledOffset(x, y, s.layerStride == 0 ? z : 0, s.columns, s.rows, s.tall, s.deep);
+    return Bytes(address);
+}
+
+void main() {
+    uvec3 pos = gl_GlobalInvocationID;
+    if (pos.x >= p.width || pos.y >= p.height) return;
+    Bytes dst = location(p.dst, pos);
+    if ((p.flips & 4) != 0) pos.x = p.width - 1 - pos.x;
+    if ((p.flips & 8) != 0) pos.y = p.height - 1 - pos.y;
+    if ((p.flips & 16) != 0) pos.z = p.slices - 1 - pos.z;
+    Bytes src = location(p.src, pos);
+    for (uint i = 0; i < p.bytes; ++i) dst.b[i] = src.b[i];
+}

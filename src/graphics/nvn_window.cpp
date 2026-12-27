@@ -240,7 +240,7 @@ PresentedFrame display_frame(NvnWindow& window, u32 index, const u32* crop) {
         VkImageRec& image = vk_texture_image(*texture);
         frame.timeline = window.ready_queue[index] ? window.ready_queue[index]->timeline : VK_NULL_HANDLE;
         frame.value = window.ready_value[index];
-        frame.image = image.image;
+        frame.image = image.samples == VK_SAMPLE_COUNT_1_BIT ? image.image : image.resolved.image;
         frame.format = image.format;
         frame.width = image.width;
         frame.height = image.height;

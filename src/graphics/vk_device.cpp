@@ -260,6 +260,7 @@ Requirements check_device(VkPhysicalDevice physical, FeatureChain& f) {
     const VkPhysicalDeviceFeatures& c = f.core.features;
     r.need(c.textureCompressionBC, "feature textureCompressionBC");
     r.need(c.samplerAnisotropy, "feature samplerAnisotropy");
+    r.need(f.v11.shaderDrawParameters, "feature shaderDrawParameters");
     r.need(f.v12.samplerMirrorClampToEdge, "feature samplerMirrorClampToEdge");
     r.need(f.v12.samplerFilterMinmax, "feature samplerFilterMinmax");
     r.need(c.occlusionQueryPrecise, "feature occlusionQueryPrecise (samples-passed counter)");
@@ -532,6 +533,10 @@ void vk_init(const NvnOptions& options) {
     v.timestamp_bits = families[v.queue_family].timestampValidBits;
     v.timestamp_period = v.properties.limits.timestampPeriod;
     v.host_query_reset = chain->v12.hostQueryReset != VK_FALSE;
+    v.indirect_first_instance = chain->core.features.drawIndirectFirstInstance;
+    v.indirect_count = chain->core.features.multiDrawIndirect && chain->v12.drawIndirectCount;
+    v.large_points = chain->core.features.largePoints;
+    v.non_solid_fill = chain->core.features.fillModeNonSolid;
     v.pipeline_statistics = chain->core.features.pipelineStatisticsQuery != VK_FALSE;
     v.robust_images = options.robust_images && chain->robustness2.robustImageAccess2 != VK_FALSE;
     chain->robustness2.robustImageAccess2 = v.robust_images ? VK_TRUE : VK_FALSE;
@@ -541,6 +546,12 @@ void vk_init(const NvnOptions& options) {
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_flow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
     VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     VkPhysicalDeviceMaintenance7FeaturesKHR maintenance7{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR};
+    VkPhysicalDeviceIndexTypeUint8FeaturesKHR byte_indices{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR};
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR divisors{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
+    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT list_restart{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
+    VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT restart_index{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_RESTART_INDEX_FEATURES_EXT};
+    VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT blend{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_FEATURES_EXT};
+    std::vector<const char*> extensions(std::begin(kDeviceExtensions), std::end(kDeviceExtensions));
     VkPhysicalDeviceDiagnosticsConfigFeaturesNV diag_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV};
     VkDeviceDiagnosticsConfigCreateInfoNV diag_config{VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV};
     {
@@ -566,6 +577,36 @@ void vk_init(const NvnOptions& options) {
             fault.deviceFaultVendorBinary = VK_FALSE;
         }
         void** tail = &chain->maximal.pNext;
+        // Keep optional draw capabilities tied to the features enabled on this device.
+        auto optional = [&](const char* extension, auto& feature) {
+            if (!names.contains(extension)) return;
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &feature};
+            vkGetPhysicalDeviceFeatures2(chosen, &query);
+            extensions.push_back(extension);
+            *tail = &feature;
+            tail = &feature.pNext;
+        };
+        optional(names.contains(VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME) ? VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME : VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, byte_indices);
+        optional(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME, list_restart);
+        optional(VK_EXT_PRIMITIVE_RESTART_INDEX_EXTENSION_NAME, restart_index);
+        optional(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, divisors);
+        optional(VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME, blend);
+        if (blend.advancedBlendCoherentOperations && chain->eds3.extendedDynamicState3ColorBlendAdvanced) {
+            v.advanced_blend.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v.advanced_blend};
+            vkGetPhysicalDeviceProperties2(chosen, &properties);
+        }
+        v.index_uint8 = byte_indices.indexTypeUint8;
+        v.restart_index = restart_index.primitiveRestartIndex;
+        v.list_restart = list_restart.primitiveTopologyListRestart;
+        v.patch_restart = list_restart.primitiveTopologyPatchListRestart;
+        if (divisors.vertexAttributeInstanceRateDivisor) {
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+            vkGetPhysicalDeviceProperties2(chosen, &properties);
+            v.max_vertex_divisor = limits.maxVertexAttribDivisor;
+            v.divisor_first_instance = limits.supportsNonZeroFirstInstance;
+        }
         if (names.contains(VK_KHR_MAINTENANCE_7_EXTENSION_NAME)) {
             VkPhysicalDeviceMaintenance7PropertiesKHR props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR};
             VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &props};
@@ -602,11 +643,40 @@ void vk_init(const NvnOptions& options) {
     device_info.pNext = &chain->core;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    std::vector<const char*> extensions(std::begin(kDeviceExtensions), std::end(kDeviceExtensions));
     {
         // VK_EXT_memory_budget, when the driver has it: the heap usage VMA then reports is the process's own, which is what the run's VRAM budget measures.
         if (memory_budget) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        const auto& dynamic = chain->eds3;
+        v.viewport_swizzle = dynamic.extendedDynamicState3ViewportSwizzle && names.contains(VK_NV_VIEWPORT_SWIZZLE_EXTENSION_NAME);
+        if (v.viewport_swizzle) extensions.push_back(VK_NV_VIEWPORT_SWIZZLE_EXTENSION_NAME);
+        v.mixed_samples = dynamic.extendedDynamicState3CoverageModulationMode && dynamic.extendedDynamicState3CoverageModulationTable &&
+                          dynamic.extendedDynamicState3CoverageModulationTableEnable && names.contains(VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME);
+        if (v.mixed_samples) extensions.push_back(VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME);
+        v.coverage_to_color = dynamic.extendedDynamicState3CoverageToColorEnable && dynamic.extendedDynamicState3CoverageToColorLocation &&
+                              names.contains(VK_NV_FRAGMENT_COVERAGE_TO_COLOR_EXTENSION_NAME);
+        if (v.coverage_to_color) extensions.push_back(VK_NV_FRAGMENT_COVERAGE_TO_COLOR_EXTENSION_NAME);
+        if (dynamic.extendedDynamicState3SampleLocationsEnable && names.contains(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME)) {
+            v.sample_locations.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v.sample_locations};
+            vkGetPhysicalDeviceProperties2(chosen, &props);
+            // Without variable locations Vulkan requires a matching table
+            // at render-pass creation. This renderer uses dynamic rendering.
+            if (!v.sample_locations.variableSampleLocations) v.sample_locations.sampleLocationSampleCounts = 0;
+            if (v.sample_locations.sampleLocationSampleCounts) {
+                extensions.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+                for (u32 i = 0; i < 5; ++i) {
+                    if (!(v.sample_locations.sampleLocationSampleCounts & (1u << i))) continue;
+                    VkMultisamplePropertiesEXT grid{VK_STRUCTURE_TYPE_MULTISAMPLE_PROPERTIES_EXT};
+                    vkGetPhysicalDeviceMultisamplePropertiesEXT(chosen, static_cast<VkSampleCountFlagBits>(1u << i), &grid);
+                    v.sample_grids[i] = grid.maxSampleLocationGridSize;
+                }
+            }
+        }
         if (names.contains(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME)) extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+        // A raw D32 transfer must preserve floating-point texels, including
+        // values outside the normalized range. See also SDK 0x46f270.
+        v.unrestricted_depth = names.contains(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+        if (v.unrestricted_depth) extensions.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
         if (names.contains(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         else if (names.contains(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) extensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         if (v.subgroup_uniform_control_flow) extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
@@ -638,6 +708,7 @@ void vk_init(const NvnOptions& options) {
     for (const char* e : extensions) v.extensions.emplace_back(e);
     // From the structs the device was made with, not from what was asked of it.
     const VkPhysicalDeviceFeatures& core = chain->core.features;
+    v.multisample_storage = core.shaderStorageImageMultisample;
     const auto &v12 = chain->v12;
     const auto &v13 = chain->v13;
     const std::pair<const char*, VkBool32> enabled[] = {
@@ -660,6 +731,17 @@ void vk_init(const NvnOptions& options) {
     for (const char* property : {"shaderSignedZeroInfNanPreserveFloat32 (property)", "subgroup basic, vote, arithmetic, ballot, shuffle in compute and fragment (property)", "subgroup size 32 (property)"})
         v.features.emplace_back(property);  // properties, not switches: check_device refuses a device without them
     if (v.subgroup_uniform_control_flow) v.features.emplace_back("shaderSubgroupUniformControlFlow (optional)");
+    if (v.index_uint8) v.features.emplace_back("indexTypeUint8 (optional)");
+    if (v.restart_index) v.features.emplace_back("primitiveRestartIndex (optional)");
+    if (v.advanced_blend.advancedBlendMaxColorAttachments) v.features.emplace_back("advancedBlendCoherentOperations (optional)");
+    if (v.sample_locations.sampleLocationSampleCounts) v.features.emplace_back("variableSampleLocations (optional)");
+    if (v.viewport_swizzle) v.features.emplace_back("viewportSwizzle (optional)");
+    if (v.mixed_samples) v.features.emplace_back("framebufferMixedSamples (optional)");
+    if (v.coverage_to_color) v.features.emplace_back("coverageToColor (optional)");
+    if (v.indirect_count) v.features.emplace_back("drawIndirectCount (optional)");
+    if (v.list_restart) v.features.emplace_back("primitiveTopologyListRestart (optional)");
+    if (v.patch_restart) v.features.emplace_back("primitiveTopologyPatchListRestart (optional)");
+    if (v.max_vertex_divisor > 1) v.features.emplace_back("vertexAttributeInstanceRateDivisor (optional)");
     if (v.robust_images) v.features.emplace_back("robustImageAccess2 and robustImageAccess (optional, on by default)");
     if (v.checkpoints) v.features.emplace_back("VK_NV_device_diagnostic_checkpoints (optional)");
     if (v.buffer_marker) v.features.emplace_back("VK_AMD_buffer_marker (optional: GPU breadcrumbs)");

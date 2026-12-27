@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <span>
 // Vulkan memory for NVN memory pools (DESIGN.txt section 4, step 4 M2): zero-copy where the CPU may see the pool, device-local where it may not.
 //
 // A pool the CPU may access is the guest's own memory, imported into Vulkan with VK_EXT_external_memory_host as ONE VkBuffer over the whole
@@ -134,6 +135,7 @@ enum class VkBufferKind {
     Shared /* host, mapped, and written by shaders through its device address (the shader guard's flag buffer) */
 };
 VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind);
+void vk_make_compute_pipeline(std::span<const u32> code, u32 push_size, VkPipelineLayout& layout, VkPipeline& pipeline, VkDescriptorSetLayout set = VK_NULL_HANDLE);
 void vk_destroy_buffer(VkOwnedBuffer& buffer);
 
 // Runs `record` in a command buffer of its own and waits for it (setup work: pool contents, self-tests). Thread-safe.

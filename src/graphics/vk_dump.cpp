@@ -233,9 +233,7 @@ void vk_dump_image(VkQueueData& q, NvnTexture& texture, const VkViewInfo& view, 
     const bool blocks = img.info.compressed && !img.info.astc;  // (an ASTC texture's image holds its decoded texels)
     const u32 block_bytes = blocks && bc_format(img.format) ? img.info.bytes : 0;
     VkPreviewImage preview;
-    if (img.samples != VK_SAMPLE_COUNT_1_BIT) {
-        entry.problem = "multisample readback requires a resolve";
-    } else if (blocks && !block_bytes && vk_preview_blit(vk_queue_cb(q), img, entry.level, entry.layer, preview)) {
+    if (blocks && !block_bytes && vk_preview_blit(vk_queue_cb(q), img, entry.level, entry.layer, preview)) {
         describe(preview.format, desc);
     } else if ((blocks && !block_bytes) || (!blocks && !describe(img.format, desc))) {
         entry.problem = std::format("the Vulkan format {} is not decoded by the dump", static_cast<u32>(img.format));
@@ -255,7 +253,7 @@ void vk_dump_image(VkQueueData& q, NvnTexture& texture, const VkViewInfo& view, 
     copy.imageSubresource = {aspect, preview.image ? 0u : entry.level, preview.image ? 0u : entry.layer, 1};
     copy.imageExtent = {entry.width, entry.height, 1};
     VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-    info.srcImage = preview.image ? preview.image : img.image;
+    info.srcImage = preview.image ? preview.image : vk_texture_resolve_picture(cb, img);
     info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     info.dstBuffer = readback.buffer;
     info.regionCount = 1;

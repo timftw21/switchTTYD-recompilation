@@ -382,13 +382,14 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
         u64 offset = 0, size = 0;
     };
     u64 texture_next = 0, target_next = 0;
-    auto make_texture = [&](u64 pool, u64& next, u32 target, u32 format, u32 w, u32 h, u32 d, u32 levels, u32 flags, u32 stride = 0) -> Made {
+    auto make_texture = [&](u64 pool, u64& next, u32 target, u32 format, u32 w, u32 h, u32 d, u32 levels, u32 flags, u32 stride = 0, u32 samples = 0) -> Made {
         call(c, "TextureBuilderSetDefaults", {texture_builder});
         call(c, "TextureBuilderSetDevice", {texture_builder, device});
         call(c, "TextureBuilderSetTarget", {texture_builder, target});
         call(c, "TextureBuilderSetFormat", {texture_builder, format});
-        if (target == 2 || target == 4) call(c, "TextureBuilderSetSize3D", {texture_builder, w, h, d});
+        if (target == 2 || target == 4 || target == 6) call(c, "TextureBuilderSetSize3D", {texture_builder, w, h, d});
         else call(c, "TextureBuilderSetSize2D", {texture_builder, w, h});
+        if (samples) call(c, "TextureBuilderSetSamples", {texture_builder, samples});
         call(c, "TextureBuilderSetLevels", {texture_builder, levels});
         if (stride) call(c, "TextureBuilderSetStride", {texture_builder, stride});
         call(c, "TextureBuilderSetFlags", {texture_builder, flags});
@@ -1119,6 +1120,12 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                         input[i * words] = format == 51 ? (0x12340000 + i * 256) : format == 53 ? (0x12340000 + i * 257) : std::bit_cast<u32>(float(i) / 32);
                         if (words == 2) input[i * words + 1] = 13 + i;
                     }
+                    if (format == 54 && vk().unrestricted_depth) {
+                        // A raw D32F copy must keep negative and greater-than-one
+                        // values intact, independently of the adjacent stencil.
+                        input[0] = std::bit_cast<u32>(-0.25f);
+                        input[2] = std::bit_cast<u32>(1.25f);
+                    }
                     std::fill_n(out, 21 * words, 0xCDCDCDCDu);
                     auto transfer = [&](bool upload) {
                         call(c, "CommandBufferSetCopyRowStride", {cmd, 7 * words * 4});
@@ -1137,6 +1144,17 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                         bool padding = i % 7 >= 5;
                         correct &= out[i * words] == (padding ? 0xCDCDCDCDu : format == 51 ? 0xFFFFFF00u : format == 53 ? 0xFFFFFF59u : 0x3F800000u);
                         if (words == 2) correct &= out[i * words + 1] == (padding ? 0xCDCDCDCDu : 0x59u);
+                    }
+                    if (format != 51) {
+                        run([&] {
+                            call(c, "CommandBufferSetRenderTargets", {cmd, 0, 0, 0, ds.storage, 0});
+                            call(c, "CommandBufferClearDepthStencil", {cmd, 0, 0xa6, 0x0f}, {0.0f});
+                            transfer(false);
+                        });
+                        for (u32 i = 0; i < 21; ++i) if (i % 7 < 5) {
+                            correct &= out[i * words] == (format == 53 ? 0xffffff56u : 0x3f800000u);
+                            if (words == 2) correct &= out[i * words + 1] == 0x56u;
+                        }
                     }
                     run([&] { transfer(true); transfer(false); });
                     for (u32 i = 0; i < 21; ++i) if (i % 7 < 5)
@@ -1222,6 +1240,157 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
             for (const Made& m : list)
                 if (m.texture) call(c, "TextureFinalize", {m.storage});
         };
+        {
+            Made src = make_texture(pool_target, target_next, 1, 128, 32, 24, 1, 1, 0);
+            Made dst = make_texture(pool_target, target_next, 1, 128, 32, 24, 1, 1, 0);
+            const Region whole{0, 0, 0, 32, 24, 1};
+            const auto blocks = pattern(4 * 3 * 4, 0x31000000u);
+            bool correct = src.texture && dst.texture;
+            if (correct) {
+                upload(src, whole, blocks);
+                upload(dst, whole, std::vector<u32>(blocks.size(), 0));
+                run([&] {
+                    set_region({8, 0, 0, 16, 16, 1});
+                    *reinterpret_cast<Region*>(second_region) = {16, 8, 0, 16, 16, 1};
+                    call(c, "CommandBufferCopyTextureToTexture", {cmd, src.storage, 0, region_storage, dst.storage, 0, second_region, 0});
+                });
+                auto expected = std::vector<u32>(blocks.size(), 0);
+                for (u32 row = 0; row < 2; ++row) std::copy_n(blocks.begin() + 4 + 16 * row, 8, expected.begin() + 24 + 16 * row);
+                const auto result = read(dst, whole);
+                correct &= std::equal(expected.begin(), expected.end(), result.begin());
+            }
+            check("ASTC region transfers preserve original blocks and adjacent data", correct);
+            finalize({src, dst});
+        }
+        check("line loops, quads, quad strips and polygons preserve restarts and flat attribute order", vk_draw_check_primitives());
+        // Ordinary game scenes use one sample. Exercise the actual NVN transfers with
+        // distinct sample values so an accidental single-sample copy cannot pass.
+        const auto resolved = [&](const Made& m, VkImageAspectFlags aspect) {
+            VkQueueData& vq = *nvn_object_at<NvnQueue>(queue)->vk;
+            VkImageRec& img = vk_texture_image(*m.texture);
+            VkCommandBuffer cb = vk_queue_cb(vq);
+            VkOwnedBuffer buffer = vk_create_buffer(8 * 8 * 4, VkBufferKind::Readback);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {aspect, 0, 0, 1};
+            region.imageExtent = {8, 8, 1};
+            vkCmdCopyImageToBuffer(cb, vk_texture_resolve_picture(cb, img), VK_IMAGE_LAYOUT_GENERAL, buffer.buffer, 1, &region);
+            vk_barrier_readback(cb);
+            vk_queue_flush(vq);
+            vk_queue_finish(vq);
+            vmaInvalidateAllocation(vk().vma, buffer.allocation, 0, VK_WHOLE_SIZE);
+            std::vector<u32> result(64);
+            std::memcpy(result.data(), buffer.mapped, aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? 64 : 256);
+            vk_destroy_buffer(buffer);
+            return result;
+        };
+        for (const u32 samples : {2u, 4u, 8u}) {
+            if (!vk().multisample_storage || !(vk().properties.limits.storageImageSampleCounts & vk().properties.limits.framebufferColorSampleCounts & samples)) continue;
+            Made ms = make_texture(pool_target, target_next, 5, 37, 8, 8, 1, 1, 0x8, 0, samples);
+            Made single = make_texture(pool_target, target_next, 1, 37, 8, 8, 1, 1, 0x8);
+            bool correct = ms.texture && single.texture;
+            std::string ms_error;
+            if (correct) {
+                const int w = samples == 8 ? 32 : 16, h = samples == 2 ? 8 : 16;
+                const Region grid{0, 0, 0, w, h, 1}, pixels{0, 0, 0, 8, 8, 1};
+                auto raw = pattern(w * h, 0x11000000u);
+                upload(ms, grid, raw);
+                upload(ms, {1, 2, 0, 1, 1, 1}, {0xdeadbeefu});
+                raw[2 * w + 1] = 0xdeadbeefu;
+                const auto actual = read(ms, grid);
+                correct &= actual == raw;
+                if (!correct) ms_error += std::format(" raw {:08x} first mismatch {}", actual[0], std::mismatch(actual.begin(), actual.end(), raw.begin()).first - actual.begin());
+                // For 8x the middle two columns average to 80, all four
+                // average to 50. Distinguish a filtered blit from a resolve.
+                constexpr u32 columns[] = {0, 40, 120, 40};
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x) raw[y * w + x] = 0xff000000u | columns[x % (w / 8)];
+                upload(ms, grid, raw);
+                run([&] {
+                    set_region(pixels);
+                    call(c, "CommandBufferCopyTextureToTexture", {cmd, ms.storage, 0, region_storage, single.storage, 0, region_storage, 1});
+                });
+                const std::vector<u32> expected(64, 0xff000000u | (samples == 8 ? 80u : 20u));
+                const std::vector<u32> picture(64, 0xff000000u | (samples == 8 ? 50u : 20u));
+                const auto filtered = read(single, pixels);
+                const auto shown = resolved(ms, VK_IMAGE_ASPECT_COLOR_BIT);
+                correct &= filtered == expected && shown == picture;
+                if (!correct) ms_error += std::format(" filtered {:08x} resolved {:08x}", filtered[0], shown[0]);
+                for (bool views : {false, true}) {
+                    upload(single, pixels, std::vector<u32>(64, 0));
+                    run([&] {
+                        if (views) call(c, "CommandBufferDownsampleTextureView", {cmd, ms.storage, 0, single.storage, 0});
+                        else call(c, "CommandBufferDownsample", {cmd, ms.storage, single.storage});
+                    });
+                    const auto down = read(single, pixels);
+                    correct &= down == expected;
+                    if (down != expected) ms_error += std::format(" downsample {:08x}", down[0]);
+                }
+            }
+            check(std::format("{}x multisample raw storage, partial update and filtered copy", samples), correct, ms_error);
+            if (samples == 4 && ms.texture) {
+                // Half-strength green survives multiplication by opaque green.
+                // Where ordinary blending is restored, green must reach full strength.
+                VkQueueData& vq = *nvn_object_at<NvnQueue>(queue)->vk;
+                VkCommandBuffer cb = vk_queue_cb(vq);
+                vk_texture_prepare(c, vq, *ms.texture, VkTexUse::RenderTarget, true);
+                vk_barrier_all(cb);
+                VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                color.imageView = vk_texture_view(*ms.texture, VkViewInfo{.attachment = true});
+                color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                color.clearValue.color = {{1.0f, 128.0f / 255.0f, 0, 1}};
+                VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                info.renderArea.extent = {8, 8};
+                info.layerCount = info.colorAttachmentCount = 1;
+                info.pColorAttachments = &color;
+                vkCmdBeginRendering(cb, &info);
+                vk_draw_check_raster(vq);
+                vk_draw_end_rendering(vq);
+                vk_barrier_all(cb);
+                vk_texture_written(vq, *ms.texture);
+                const auto result = resolved(ms, VK_IMAGE_ASPECT_COLOR_BIT);
+                const u32 left = vk().advanced_blend.advancedBlendMaxColorAttachments ? 0xff008000 : 0xff0080ff;
+                std::string mismatch;
+                for (u32 i = 0; i < 64; ++i) {
+                    const u32 want = (i % 8) < 4 ? left : 0xff00ff00;
+                    if (result[i] != want) {
+                        mismatch = std::format("pixel {} is {:08x}, expected {:08x}", i, result[i], want);
+                        break;
+                    }
+                }
+                if (!mismatch.empty()) {
+                    const auto raw = read(ms, {0,0,0,16,16,1});
+                    mismatch += std::format(" resolved {:08x} {:08x} {:08x} raw {:08x} {:08x} {:08x}", result[3], result[4], result[7], raw[0], raw[1], raw[15]);
+                }
+                check("4x draw restores ordinary blending and respects the sample positions and viewport axes", mismatch.empty(), mismatch);
+            }
+            finalize({ms, single});
+        }
+        // A round trip alone cannot detect a permutation of the samples.
+        // Check sample zero independently with Vulkan's DS resolve.
+        for (const u32 samples : {2u, 4u, 8u}) {
+            const auto& limits = vk().properties.limits;
+            if (!(limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & samples)) continue;
+            Made ms = make_texture(pool_target, target_next, 5, 53, 8, 8, 1, 1, 0x8, 0, samples);
+            bool correct = ms.texture != nullptr;
+            if (correct) {
+                const int w = samples == 8 ? 32 : 16, h = samples == 2 ? 8 : 16;
+                const Region grid{0, 0, 0, w, h, 1};
+                auto raw = pattern(w * h, 0x12345678u);
+                upload(ms, grid, raw);
+                upload(ms, {1, 2, 0, 1, 1, 1}, {0x765432abu});
+                raw[2 * w + 1] = 0x765432abu;
+                correct &= read(ms, grid) == raw;
+                run([&] { call(c, "CommandBufferResolveDepthBuffer", {cmd}); });
+                const auto stencil = resolved(ms, VK_IMAGE_ASPECT_STENCIL_BIT);
+                const u32 first = samples == 2 ? 1 : samples == 4 ? 0 : 2;
+                for (u32 i = 0; i < 64; ++i)
+                    correct &= reinterpret_cast<const u8*>(stencil.data())[i] == (raw[i / 8 * (h / 8) * w + i % 8 * (w / 8) + first] & 0xff);
+            }
+            check(std::format("{}x packed depth and stencil, partial update and sample-zero resolve", samples), correct);
+            finalize({ms});
+        }
         {  // a clear with a channel mask covers its own target's layers, not the last scope's
             Made one = make_texture(pool_target, target_next, 1, 37, 16, 16, 1, 1, 0x8), three = make_texture(pool_target, target_next, 4, 37, 16, 16, 3, 1, 0x8);
             bool correct = one.texture && three.texture;
@@ -1295,6 +1464,25 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 std::copy_n(layers.begin(), 128, want.begin() + 128);  // layers 0 and 1 into slices 2 and 3
                 copy(array, {0, 0, 0, 8, 8, 2}, volume, {0, 0, 2, 8, 8, 2});
                 to_volume = read(volume, {0, 0, 0, 8, 8, 4}) == want;
+                run([&] {
+                    set_region({0, 0, 0, 8, 8, 4});
+                    call(c, "CommandBufferCopyTextureToTexture", {cmd, volume.storage, 0, region_storage, volume.storage, 0, region_storage, 0x10});
+                    set_view_level(0);
+                    call(c, "TextureViewSetLayers", {view_storage, 1, 2});
+                    set_region({1, 2, 0, 2, 3, 2});
+                    set_color(1, 0, 1, 1);
+                    call(c, "CommandBufferClearTexture", {cmd, volume.storage, view_storage, region_storage, color_storage, 5});
+                    set_region({0, 0, 0, 8, 8, 4});
+                    call(c, "CommandBufferCopyTextureToBuffer", {cmd, volume.storage, 0, region_storage, gpu_b + kOutput + 1, 0x18});
+                });
+                bool masked = true;
+                for (u32 i = 0; i < want.size(); ++i) {
+                    const u32 x = i % 8, y = (i / 8) % 8, z = i / 64;
+                    u32 got;
+                    std::memcpy(&got, bytes_at(data_b + kOutput + 1 + 4 * (i ^ 56)), 4);
+                    masked &= got == (want[i] | (x >= 1 && x < 3 && y >= 2 && y < 5 && z >= 1 && z < 3 ? 0xff00ffu : 0u));
+                }
+                check("in-place slice reversal, masked volume clear and unaligned flipped readback", masked);
             }
             check("CopyTextureToTexture pairs the slices of a 3D texture with the layers of an array, in both directions", to_array && to_volume, std::format("to the array {}, to the 3D texture {}", to_array, to_volume));
             finalize({volume, array});
@@ -1364,6 +1552,26 @@ void vk_selftest(Context& c, u64 heap, u64 heap_size, const Check& report) {
                 correct &= std::all_of(out.begin(), out.end(), [](u32 p) { return (p & 0xFF) >= 187 && (p & 0xFF) <= 188 && (p & 0xFFFFFF00u) == 0xFFFF0000u; });
             }
             check("ClearTexture of a whole sRGB texture that shares a UNORM texture's image stores the sRGB code (0.5 is 188)", correct, std::format("pixel 0 is 0x{:08x}", first_pixel));
+            if (correct) {
+                // The same VkImage is interpreted differently on each side.
+                // Check both directions and the untouched pixels around the copy.
+                const auto convert = [&](const Made& from, const Made& to, u32 flags) {
+                    run([&] {
+                        set_region({1, 2, 0, 8, 8, 1});
+                        call(c, "CommandBufferCopyTextureToTexture", {cmd, from.storage, 0, region_storage, to.storage, 0, region_storage, flags});
+                    });
+                    return read(unorm, {0, 0, 0, 16, 16, 1});
+                };
+                const auto linear = convert(srgb, unorm, 2);
+                const auto encoded = convert(unorm, srgb, 6);
+                for (u32 i = 0; i < 256; ++i) {
+                    if (i % 16 >= 1 && i % 16 < 9 && i / 16 >= 2 && i / 16 < 10) {
+                        correct &= (linear[i] & 0xffffff00u) == 0xffff0000u && (linear[i] & 255) >= 126 && (linear[i] & 255) <= 129;
+                        correct &= (encoded[i] & 0xffffff00u) == 0xffff0000u && (encoded[i] & 255) >= 187 && (encoded[i] & 255) <= 188;
+                    } else correct &= linear[i] == first_pixel && encoded[i] == first_pixel;
+                }
+                check("partial in-place 2D blits use both view formats and leave adjacent texels intact", correct, std::format("red {} to {} to {}", first_pixel & 255, linear[33] & 255, encoded[33] & 255));
+            }
             finalize({unorm, srgb});
         }
     }

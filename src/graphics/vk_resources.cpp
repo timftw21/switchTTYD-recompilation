@@ -557,7 +557,8 @@ VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind) {
             if (kind == VkBufferKind::CaptureReadback) allocation.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
             break;
         case VkBufferKind::DeviceScratch:
-            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
             allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
             allocation.flags = size >= (32u << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
             break;
@@ -576,6 +577,27 @@ VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind) {
         out.address = vkGetBufferDeviceAddress(v.device, &address);
     }
     return out;
+}
+
+void vk_make_compute_pipeline(std::span<const u32> code, u32 push_size, VkPipelineLayout& layout, VkPipeline& pipeline, VkDescriptorSetLayout set) {
+    VkDevice device = vk().device;
+    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module_info.codeSize = code.size_bytes();
+    module_info.pCode = code.data();
+    VkShaderModule module;
+    vk_check(vkCreateShaderModule(device, &module_info, nullptr, &module), "vkCreateShaderModule (compute pass)");
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size};
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.setLayoutCount = set ? 1 : 0;
+    li.pSetLayouts = &set;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &range;
+    vk_check(vkCreatePipelineLayout(device, &li, nullptr, &layout), "vkCreatePipelineLayout (compute pass)");
+    VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+    pi.layout = layout;
+    vk_check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline), "vkCreateComputePipelines (compute pass)");
+    vkDestroyShaderModule(device, module, nullptr);
 }
 
 void vk_destroy_buffer(VkOwnedBuffer& buffer) {

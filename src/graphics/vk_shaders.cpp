@@ -41,6 +41,7 @@ struct Shaders {
     bool loaded = false;
     std::vector<std::unique_ptr<ShaderRow>> rows;
     std::unique_ptr<Shaders> alpha_always;
+    std::unique_ptr<Shaders> sampling;
     // Prefer the longest full match if one blob is a prefix of another.
     std::unordered_map<u64, std::map<u64, std::unordered_map<std::string, ShaderRow*>, std::greater<>>> by_head;
     std::mutex identify_lock;
@@ -135,7 +136,7 @@ std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget, c
     }
     for (const auto& [key, row] : s.controls) feed(row->module_hash);
     if (alternate) {
-        feed("alpha-always");
+        feed("variants");
         for (const auto& row : alternate->rows) {
             feed(row->hash);
             feed(row->module_hash);
@@ -366,12 +367,13 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         return -1;
     };
     const int c_always = column("alpha_always_sha256");
+    const int c_sampling = column("sampling_sha256");
     const int c_handle_banks = column("bindless_banks");
     const int c_if_zero = column("bindless_if_zero");
     const int c_hash = column("hash"), c_kind = column("kind"), c_translated = column("translated"), c_banks = column("banks"), c_inputs = column("inputs"),
               c_blob = column("blob_bytes"), c_head = column("head"), c_group = column("group"), c_c0 = column("c0"), c_c2 = column("c2"),
               c_module = column("spirv_sha256"), c_abi = column("shader_abi"), c_flags = column("flags"), c_uniform_reads = column("interpolation_lanes");
-    if (std::min({c_hash, c_kind, c_blob, c_head, c_group, c_c0, c_c2, c_banks, c_translated, c_inputs, c_module, c_abi, c_flags}) < 0) {
+    if (std::min({c_hash, c_kind, c_blob, c_head, c_group, c_c0, c_c2, c_banks, c_translated, c_inputs, c_module, c_abi, c_flags, c_sampling}) < 0) {
         why = std::format("the installed shader index is out of date; run {}", translate);
         return false;
     }
@@ -454,21 +456,33 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 return false;
             }
         }
+        const auto add_variant = [&](std::unique_ptr<Shaders>& pack, int column, bool sampling) {
+            if (!pack) {
+                pack = std::make_unique<Shaders>();
+                pack->directory = directory;
+            }
+            auto variant = std::make_unique<ShaderRow>();
+            variant->kind = row->kind;
+            variant->hash = row->hash + (sampling ? ".sampling" : ".always");
+            variant->module_hash = f[column];
+            variant->sampling_variant = sampling;
+            auto* result = variant.get();
+            pack->rows.push_back(std::move(variant));
+            return result;
+        };
         if (c_always >= 0 && f[c_always] != "-" && vk().validation_mode != "gpu-av" && nvn_options().probe_stage.empty()) {
             if (row->kind != ShaderKind::Pixel || f[c_always].size() != 64) {
                 why = std::format("invalid alpha variant for shader {}; run {}", row->hash, translate);
                 return false;
             }
-            if (!s.alpha_always) {
-                s.alpha_always = std::make_unique<Shaders>();
-                s.alpha_always->directory = directory;
+            row->alpha_always = add_variant(s.alpha_always, c_always, false);
+        }
+        if (f[c_sampling] != "-") {
+            if (f[c_sampling].size() != 64) {
+                why = std::format("invalid sampling variant for shader {}; run {}", row->hash, translate);
+                return false;
             }
-            auto variant = std::make_unique<ShaderRow>();
-            variant->kind = ShaderKind::Pixel;
-            variant->hash = row->hash + ".always";
-            variant->module_hash = f[c_always];
-            row->alpha_always = variant.get();
-            s.alpha_always->rows.push_back(std::move(variant));
+            row->sampling = add_variant(s.sampling, c_sampling, true);
         }
         s.by_head[row->head][row->blob_bytes].emplace(row->hash, row.get());
         s.rows.push_back(std::move(row));
@@ -498,10 +512,11 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         }
         if (vk().validation_mode != "gpu-av") {
             prepare_pack(s, cache_key(s, bytes, budget));
-            if (s.alpha_always) {
-                prepare_pack(*s.alpha_always, cache_key(s, bytes, budget, s.alpha_always.get()));
-                s.compiled += s.alpha_always->compiled;
-                for (const auto& variant : s.alpha_always->rows) s.binary_bytes += variant->compressed_bytes;
+            for (auto* pack : {s.alpha_always.get(), s.sampling.get()}) {
+                if (!pack) continue;
+                prepare_pack(*pack, cache_key(s, bytes, budget, pack));
+                s.compiled += pack->compiled;
+                for (const auto& variant : pack->rows) s.binary_bytes += variant->compressed_bytes;
             }
             for (const auto& row : s.rows) s.binary_bytes += row->compressed_bytes;
         }
@@ -528,6 +543,12 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 auto result = translate_shader(stage, opt);
                 if (!result.ok) fail("translating probe stage {}: {}", blob.hash, result.error);
                 (*it)->object = compile_module(**it, result.spirv);
+                if (const auto* sampling = (*it)->sampling) {
+                    opt.extended_sampling = true;
+                    result = translate_shader(stage, opt);
+                    if (!result.ok) fail("translating sampling probe stage {}: {}", blob.hash, result.error);
+                    sampling->object = compile_module(*sampling, result.spirv);
+                }
             });
         }
         if (!options.shader_dir.empty() && vk().validation_mode != "gpu-av") {
@@ -536,12 +557,15 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
             std::set<std::string> used;
             std::string line;
             for (u32 i = 0; i < 512 && std::getline(recent, line); ++i)
-                if (line.size() <= 64) used.insert(line);
-            for (const auto& row : s.rows) {
-                if (!used.contains(row->hash)) continue;
-                load_object(*row);
-                row->ready.store(true);
-                ++s.prewarmed;
+                if (line.size() <= 73) used.insert(line);
+            for (auto* pack : {&s, s.sampling.get()}) {
+                if (!pack) continue;
+                for (const auto& row : pack->rows) {
+                    if (!used.contains(row->hash)) continue;
+                    load_object(*row);
+                    row->ready.store(true);
+                    ++s.prewarmed;
+                }
             }
         }
         if (!options.shader_dir.empty()) {
@@ -624,14 +648,18 @@ void load_object(const ShaderRow& row) {
         ++s.binary_loads;
     };
     if (row.alpha_always) load(*s.alpha_always, *row.alpha_always);
-    load(s, row);
+    load(row.sampling_variant ? *s.sampling : s, row);
     s.binary_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 }
 
 }  // namespace
 
-VkShaderEXT vk_shader_object(const ShaderRow& row, bool alpha_always) {
-    // The loader publishes both shader objects together under the base row's ready flag.
+VkShaderEXT vk_shader_object(const ShaderRow& base, bool alpha_always, bool extended_sampling) {
+    // Only materialize the larger variant if an actual binding calls for it.
+    // It performs the full alpha comparison. The base module and its
+    // alpha-always specialization share the original ready flag.
+    const ShaderRow& row = extended_sampling && base.sampling ? *base.sampling : base;
+    if (row.sampling_variant) ++row.draws;
     const ShaderRow& selected = alpha_always && row.alpha_always ? *row.alpha_always : row;
     if (row.ready.load(std::memory_order_acquire) && row.object) return selected.object;
     PerfScope zone(PerfZone::VkShaderWait);
@@ -666,10 +694,18 @@ void vk_shaders_report(JsonWriter& json) {
         draws += row->draws.load();
         used += row->draws.load() != 0;
     }
+    u64 sampling_binds = 0;
+    if (s.sampling) {
+        for (const auto& row : s.sampling->rows) sampling_binds += row->draws.load();
+    }
     if (used && !s.pack.empty()) {
         std::vector<std::pair<u64, std::string>> hot;
         for (const auto& row : s.rows)
             if (auto count = row->draws.load()) hot.emplace_back(count, row->hash);
+        if (s.sampling) {
+            for (const auto& row : s.sampling->rows)
+                if (auto count = row->draws.load()) hot.emplace_back(count, row->hash);
+        }
         std::sort(hot.begin(), hot.end(), std::greater<>());
         const auto path = fs::path(s.pack).concat(".used");
         const auto tmp = fs::path(path).concat(std::format(".{:x}.tmp", std::random_device{}()));
@@ -682,6 +718,7 @@ void vk_shaders_report(JsonWriter& json) {
     }
     json.key("shaders").begin_object().field("index_rows", s.rows.size() - s.controls.size()).field("generated_control_stages", s.controls.size());
     json.field("alpha_always_variants", s.alpha_always ? s.alpha_always->rows.size() : 0);
+    json.field("sampling_variants", s.sampling ? s.sampling->rows.size() : 0).field("sampling_variant_binds", sampling_binds);
     json.field("binary_pack", display(s.pack)).field("compressed_binary_bytes", s.binary_bytes).field("startup_compiles", s.compiled).field("preloaded_objects", s.prewarmed).field("startup_seconds", s.prepare_seconds);
     json.field("stages_identified", s.identified).field("stages_not_in_the_index", s.not_found).field("objects_in_use", used).field("draw_binds", draws);
     json.field("render_thread_waits", s.draw_loads.load()).field("render_thread_wait_seconds", s.draw_load_ns.load() / 1e9);
