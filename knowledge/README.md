@@ -9,6 +9,10 @@ with its evidence: `hints/recompiler_hints.tsv` (facts the recompiler cannot
 derive, such as trap words and data inside `.text`) and
 `platform-bindings.tsv` (native bindings that do nothing on purpose).
 
+The [graphics accuracy priorities](graphics-accuracy-priorities.md) rank the
+remaining limitations by their impact on play and picture quality and suggest
+what to check next.
+
 The [December 25 graphics audit](graphics-accuracy-audit-2026-12-25.md) covers all
 115 files in `src/graphics`. Its [repair verification](graphics-accuracy-audit-2026-12-25.md#repair-verification)
 separates the original findings from later SDK evidence, code changes and automated runs.
