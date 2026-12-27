@@ -205,7 +205,7 @@ SettingsUi::SettingsUi(const Settings& initial, u32 supported_languages, std::ve
     : working_(initial), started_(initial), supported_languages_(supported_languages), languages_(settings_languages(supported_languages)), devices_(std::move(audio_devices)), notes_(std::move(load_notes)) {
     for (const std::string& code : languages_) language_labels_.push_back(language_label(code));
     const auto pending = std::ranges::find_if(initial.mods, [](const auto& mod) { return mod.enabled && mod.needs_build; });
-    if (pending != initial.mods.end()) selected_mod_ = static_cast<int>(pending - initial.mods.begin());
+    if (pending != initial.mods.end()) focus_mod_ = static_cast<int>(pending - initial.mods.begin());
     device_labels_.push_back("Default device");
     device_labels_.insert(device_labels_.end(), devices_.begin(), devices_.end());
     for (const u32 rate : enhancement_frame_rates())
@@ -390,6 +390,7 @@ bool SettingsUi::pick(const char* help, ImVec2 cursor_tip, bool small_cursor) {
     if (mouse_moved && ImGui::IsItemHovered() && !ImGui::IsItemFocused()) hover_focus_next_ = id;
     const bool picked = hover_focus_ ? hover_focus_ == id : ImGui::IsItemFocused();
     if (picked) {
+        ImGui::SetNavCursorVisible(true);  // our arrow stays visible after a mouse click, so Enter or A should still choose that item
         help_ = help;
         cursor_ = true;
         cursor_tip_ = cursor_tip;
@@ -449,7 +450,7 @@ bool SettingsUi::list_popup(const char* id, ImVec2 at, float width, int& index, 
     return changed;
 }
 
-bool SettingsUi::row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options, bool setting) {
+bool SettingsUi::row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options) {
     const float s = s_;
     const int count = static_cast<int>(options.size());
     ImGui::PushID(id);
@@ -495,7 +496,7 @@ bool SettingsUi::row_choice(const char* id, const char* label, const char* help,
     }
     end_row(r);
     ImGui::PopID();
-    if (changed && setting) mark_changed();
+    if (changed) mark_changed();
     return changed;
 }
 
@@ -579,7 +580,7 @@ void SettingsUi::take_folder_answer() {
     } else if (folder_row_ == Folder::Mod && !folder_answer_.empty()) {
         auto& mods = working_.mods;
         auto it = std::ranges::find(mods, folder_answer_, &ModEntry::folder);
-        selected_mod_ = static_cast<int>(it - mods.begin());
+        focus_mod_ = static_cast<int>(it - mods.begin());
         if (it == mods.end()) {
             mods.push_back(std::move(picked_mod_));
             mark_changed();
@@ -1100,6 +1101,7 @@ void SettingsUi::page_enhancements() {
 
 void SettingsUi::page_mods() {
     auto& mods = working_.mods;
+    const int focus = std::exchange(focus_mod_, -1);
     if (row_button("add", folder_row_ == Folder::Mod ? "Choosing a folder..." : "Add mod folder",
                    "Choose one extracted Switch mod package. Keep its files in place. Only enable mods you trust and back up your save first."))
         choose_folder(Folder::Mod, display(install_root_));
@@ -1109,31 +1111,93 @@ void SettingsUi::page_mods() {
                    "Add one package at a time. Turn it on here and restart to play."}, "");
         return;
     }
+    row_section("Load order (top to bottom)");
+    const float s = s_, button = kBoxH * s, gap = kBoxGap * s;
+    const theme::Palette off = muted(pal_);
+    const theme::Palette error = theme::palette_for(IM_COL32(215, 88, 61, 255));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
     const int count = static_cast<int>(mods.size());
-    selected_mod_ = std::clamp(selected_mod_, 0, count - 1);
-    std::vector<std::string> names, positions;
+    int from = -1, to = -1;
     for (int i = 0; i < count; ++i) {
-        const auto& item = mods[static_cast<size_t>(i)];
-        names.push_back(std::format("{}. {}  {}", i + 1, item.enabled ? "ON" : "Off", display(utf8_path(item.folder).filename())));
-        positions.push_back(std::format("{} of {}{}", i + 1, count, i == 0 ? "  (lowest)" : i == count - 1 ? "  (highest)" : ""));
+        ModEntry& mod = mods[static_cast<size_t>(i)];
+        ImGui::PushID(mod.folder.c_str());  // the focused button follows the mod when it moves
+        RowRects r = row_rects();
+        r.pill_b.x = r.box_b.x - 3 * (button + gap);
+        const float mid = (r.pill_a.y + r.pill_b.y) * 0.5f;
+        ImGui::SetCursorScreenPos(r.pill_a);
+        if (ImGui::InvisibleButton("toggle", ImVec2(r.pill_b.x - r.pill_a.x, kRowH * s), ImGuiButtonFlags_EnableNav) && (mod.ready || mod.enabled)) {
+            mod.enabled = !mod.enabled;
+            mark_changed();
+        }
+        if (i == focus) {
+            const ImGuiID id = ImGui::GetFocusID();
+            if ((i > 0 && id == ImGui::GetID("up")) || (i + 1 < count && id == ImGui::GetID("down"))) ImGui::ScrollToItem();
+            else ImGui::SetKeyboardFocusHere(-1);
+        }
+        const char* help = mod.enabled ? "Choose to turn this mod off. Restart to apply."
+                           : !mod.ready ? "Fix the problem and add this folder again."
+                           : mod.needs_build ? "Choose to turn this mod on. Restart to compile it and play."
+                                             : "Choose to turn this mod on. Restart to apply.";
+        const bool picked = pick(help, ImVec2(r.pill_a.x - 4 * s, mid));
+        if (picked) {
+            help_ += '\n';
+            help_ += mod.description;
+            help_ += '\n';
+            help_ += mod.folder;
+        }
+        if (ImGui::IsItemVisible()) {
+            const theme::Palette& p = !mod.ready ? error : mod.enabled ? pal_ : off;
+            const ImU32 outline = picked ? p.pick_outline : p.pill_outline;
+            theme::pill(dl, r.pill_a, r.pill_b, p, s, picked);
+            const float left = r.pill_a.x + 66 * s, right = r.pill_b.x - 90 * s;
+            theme::outlined_text_centred(dl, f_, kTextValue * s, ImVec2(r.pill_a.x + 34 * s, mid), kWhite, outline, 2 * s, std::to_string(i + 1));
+            const auto path = utf8_path(mod.folder);
+            const auto name = display(path.has_filename() ? path.filename() : path.parent_path().filename());
+            float size = kTextPill * s;
+            const auto shown = fit_text(f_, size, name.empty() ? mod.folder : name, right - left - 12 * s, false);
+            theme::outlined_text(dl, f_, size, ImVec2(left, mid - size * 0.5f), kWhite, outline, 2.2f * s, shown);
+            dl->AddLine(ImVec2(right, mid - 14 * s), ImVec2(right, mid + 14 * s), theme::fade(kWhite, 0.5f), 2 * s);
+            const char* state = mod.enabled ? "On" : mod.ready ? "Off" : "Error";
+            theme::outlined_text_centred(dl, f_, kTextValue * s, ImVec2(right + 42 * s, mid), kWhite, outline, 2 * s, state);
+        }
+
+        float x = r.pill_b.x + gap;
+        auto action = [&](const char* id, int step, const char* hint) {
+            ImGui::SetCursorScreenPos(ImVec2(x, r.box_a.y));
+            ImGui::BeginDisabled(i + step < 0 || i + step >= count);
+            if (ImGui::InvisibleButton(id, ImVec2(button, button), ImGuiButtonFlags_EnableNav)) {
+                from = i;
+                to = step ? i + step : -1;
+            }
+            const bool hot = pick(hint, ImVec2(x - 2 * s, mid), true);
+            if (ImGui::IsItemVisible()) {
+                const ImVec2 centre(x + button * 0.5f, mid);
+                theme::round_button(dl, centre, button * 0.5f, pal_, s, hot);
+                if (step) {
+                    const float d = static_cast<float>(step) * s;
+                    dl->AddTriangleFilled(ImVec2(centre.x, mid + 8 * d), ImVec2(centre.x - 10 * d, mid - 7 * d), ImVec2(centre.x + 10 * d, mid - 7 * d), theme::fade(kWhite));
+                } else theme::cross(dl, centre, 7 * s, kWhite, 3.2f * s);
+            }
+            ImGui::EndDisabled();
+            x += button + gap;
+        };
+        action("up", -1, "Move up to load earlier. The lower mod wins if both replace the same file. Code patches must affect different functions.");
+        action("down", 1, "Move down to load later. The lower mod wins if both replace the same file. Code patches must affect different functions.");
+        action("remove", 0, "Remove this mod from the list. Its folder and files stay on disk.");
+        end_row(r);
+        ImGui::PopID();
     }
-    row_choice("package", "Mod", "Choose a package to manage. Adding or removing a folder leaves its files in place.", selected_mod_, names, false);
-    auto& mod = mods[static_cast<size_t>(selected_mod_)];
-    row_lines({mod.description, mod.folder}, "");
-    if (mod.ready || mod.enabled)
-        row_toggle("enabled", "Enabled", mod.needs_build ? "Enable this mod and choose Restart to apply. The game will compile it automatically before reopening."
-                                                         : "Applies when the game restarts. Changes can affect your save. The Original switch only controls enhancements.", mod.enabled);
-    int position = selected_mod_;
-    if (count > 1 && row_choice("order", "Load order", "Later mods win when two packages replace the same file. Code patches must affect different functions.", position, positions)) {
-        auto moved = std::move(mod);
-        mods.erase(mods.begin() + selected_mod_);
-        mods.insert(mods.begin() + position, std::move(moved));
-        selected_mod_ = position;
+    // Change the list only after all of this frame's buttons have been drawn.
+    if (from < 0) return;
+    if (to >= 0) {
+        std::swap(mods[from], mods[to]);
+        focus_mod_ = to;
+    } else {
+        mods.erase(mods.begin() + from);
+        focus_mod_ = std::min(from, count - 2);
+        focus_first_ = mods.empty();
     }
-    if (row_button("remove", "Remove from list", "Forget this mod. Its folder and files stay on disk.")) {
-        mods.erase(mods.begin() + selected_mod_);
-        mark_changed();
-    }
+    mark_changed();
 }
 
 void SettingsUi::page_advanced() {
@@ -1254,7 +1318,7 @@ void SettingsUi::draw_help(ImDrawList* dl) {
     const ImVec2 a(ox + kHelpX0 * s, oy + kHelpY0 * s), b(ox + kHelpX1 * s, oy + kHelpY1 * s);
     theme::help_box(dl, a, b, s);
     const float pad = 24 * s, wrap = b.x - a.x - 2 * pad;
-    const char* about = help_ ? help_ : kPages[page_].about;
+    const char* about = help_.empty() ? kPages[page_].about : help_.c_str();
     float size = kTextHelp * s;
     // the text shrinks a little rather than leave the box
     for (int i = 0; i < 4; ++i) {
@@ -1347,7 +1411,7 @@ void SettingsUi::draw_window(bool interactive) {
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, pal_.pill);
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, pal_.pick);
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, pal_.pick_edge);
-        help_ = nullptr;
+        help_.clear();
         cursor_ = false;
         ImGui::PushID(page_);
         // flattened into the window's navigation: otherwise the list is itself one item of the window, the cursor lands on the whole list and Down only scrolls it

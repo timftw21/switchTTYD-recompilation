@@ -178,11 +178,11 @@ Use extracted **Switch 1.0.1** mods from authors you trust. Back up `data\user\s
 
 1. Unpack each mod in its own folder. Keep the package structure intact.
 2. Open **F1 → Mods → Add mod folder** and select the package. For NG+, select the outer folder containing `v1.0.1` so the game finds the files, cheats and patches together.
-3. Choose the mod, switch **Enabled** on and select **Restart to apply**. The **Original** switch controls enhancements separately.
+3. Press the mod's button to switch it **On** or **Off**. Use the up and down arrows beside it to change its position, then select **Restart to apply**. The **Original** switch controls enhancements separately.
 
 If a mod needs new native code, the restart confirmation tells you. The game closes and a progress window shows the current step and elapsed time. Closing that window leaves the build running. The game reopens automatically when the build finishes, which can take a few minutes. File-only mods and code patches already in the build use a normal restart. If compilation fails, check `data\local\reports\mod-build.log` and disable the affected mod or retry from Settings.
 
-Mods load from the folders you chose. If two packages supply the same RomFS file, the one later in **Load order** wins. **Remove from list** leaves the folder on disk. To recover from a bad mod, launch `build\release\ttyd.exe --no-mods` and remove the package in Settings.
+Enabled mods load from top to bottom, starting at 1. If two packages supply the same RomFS file, the lower one wins. The **×** button removes a mod from the list and leaves its folder on disk. To recover from a bad mod, launch `build\release\ttyd.exe --no-mods` and remove the package in Settings.
 
 The loader supports new and replacement files under `romfs`, main-module IPS and IPS32 patches named for the supported build ID, and static main-memory writes from the matching cheat text file. The loader follows the package's Ryujinx `enabled.txt` when present. Otherwise, it enables the package's cheats together. Overlapping writes or competing versions of the same function cannot be combined. A code patch must branch to the start of a function: detours that return into the middle of one are rejected when the mod is built. Runtime cheat programs and replacement shader programs are unsupported.
 

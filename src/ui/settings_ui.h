@@ -57,7 +57,7 @@ public:
     bool is_visible() const { return is_open() || on_screen_.load(std::memory_order_relaxed); }
     // How long the window takes to slide in or out; 0 shows and hides it at once (the self-test, which clicks at fixed places).
     void set_slide_seconds(float seconds) { slide_seconds_ = seconds; }
-    // Selects a page on the next frame (0 Game files, 1 Display, 2 Console, 3 Audio, 4 Controls, 5 Enhancements, 6 Advanced): the headless UI self-test visits each of them.
+    // Selects a page on the next frame (0 Game files, 1 Display, 2 Console, 3 Audio, 4 Controls, 5 Enhancements, 6 Mods, 7 Advanced): the headless UI self-test visits each of them.
     void open_page(int page) { open_page_ = page; }
     static constexpr int kPageCount = 8;
     static constexpr int kModsPage = 6;
@@ -118,7 +118,7 @@ private:
     void end_row(const RowRects& r);
     bool focus_here();  // the first row after the window opens or the page changes takes the focus
     bool pick(const char* help, ImVec2 cursor_tip, bool small_cursor = false);  // small: an item beside another (a binding's key, its remove button)
-    bool row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options, bool setting = true);
+    bool row_choice(const char* id, const char* label, const char* help, int& index, std::span<const std::string> options);
     bool row_toggle(const char* id, const char* label, const char* help, bool& value);
     void row_folder(const char* id, const char* label, const char* help, bool keys);
     std::string folder_path(bool keys) const;                               // the folder ttyd reads for the setting, as a full path for the screen
@@ -173,7 +173,7 @@ private:
     std::string save_error_;
     bool ask_import_ = false;
     ModEntry picked_mod_;
-    int selected_mod_ = 0;
+    int focus_mod_ = -1;  // bring this mod into view the next time the list is drawn
     // the rebinding in progress
     std::atomic<bool> capture_active_{false};
     bool capture_gamepad_ = false;
@@ -197,8 +197,7 @@ private:
     theme::Palette pal_{};
     bool interactive_ = true;  // false while sliding away: the rows ignore Left and Right
     float row_left_ = 0, row_width_ = 0;
-    const char* help_ = nullptr;
-    const char* last_help_ = nullptr;
+    std::string help_, last_help_;
     bool cursor_ = false, last_cursor_ = false, cursor_small_ = false, last_cursor_small_ = false;
     ImVec2 cursor_tip_{}, last_cursor_tip_{};
 };
