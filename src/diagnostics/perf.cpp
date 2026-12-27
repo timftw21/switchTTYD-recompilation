@@ -1013,8 +1013,26 @@ void analyse(std::unique_ptr<Capture> owned) {
         if (paced) verdict.push_back(std::format("The configured presentation rate is {:.2f} Hz ({:.2f} ms per frame).", 1000.0 / target, target));
         else verdict.push_back("The benchmark runs without waiting for a display slot.");
         if (cap.enhanced) verdict.push_back(std::format("The capture included {} game updates ({:.2f} updates per second) and {} render-only frames.", updates, steps_per_second, nframes - updates));
+        const u32 target_frames = static_cast<u32>(std::round(cap.display_hz));
+        u32 over_budget = 0;
+        double longest_ms = 0;
+        u64 slowest_start = 0;
         if (cap.request.complete_updates) {
             verdict.push_back(std::format("The {:.0f} FPS preset has {:.3f} ms per frame. The busiest CPU thread took {:.2f} ms and the GPU {:.2f} ms (medians).", cap.display_hz, 1000.0 / cap.display_hz, cpu_median, gpu_median));
+            // Check both individual intervals and every overlapping run of one
+            // second's worth of full updates. Averages can hide short stalls.
+            for (u32 i = 0; i < nframes; ++i) {
+                if (intervals[i] > 1000.0 / cap.display_hz) ++over_budget;
+                if (!target_frames || i + 1 < target_frames) continue;
+                const u32 first = i + 1 - target_frames;
+                const double ms = cap.frames[i].ms_since_start - (first ? cap.frames[first - 1].ms_since_start : 0.0);
+                if (ms > longest_ms) {
+                    longest_ms = ms;
+                    slowest_start = cap.frames[first].present;
+                }
+            }
+            verdict.push_back(std::format("{} of {} intervals exceeded the frame budget.", over_budget, nframes));
+            if (longest_ms) verdict.push_back(std::format("The slowest {} consecutive updates took {:.2f} ms starting at present {}.", target_frames, longest_ms, slowest_start));
             if (cap.request.profile) verdict.push_back("Profiling includes CPU sampling and a GPU barrier around every command. Use a separate run without --profile to measure throughput.");
         } else if (!paced) {
             verdict.push_back(std::format("The measured throughput was {:.2f} fps against the 360 fps benchmark target. Median work per frame was {:.2f} ms on the busiest CPU thread and {:.2f} ms on the GPU.", fps, cpu_median, gpu_median));
@@ -1115,6 +1133,11 @@ void analyse(std::unique_ptr<Capture> owned) {
         for (const std::string& v : verdict) j.value(v);
         j.end_array();
         j.key("frame_interval_ms").begin_object().field("median", median_interval).field("p95", percentile(intervals, 0.95)).field("p99", percentile(intervals, 0.99)).field("max", intervals.empty() ? 0.0 : *std::max_element(intervals.begin(), intervals.end())).field("mean", mean_of(intervals)).end_object();
+        if (cap.request.complete_updates) {
+            j.key("frame_budget").begin_object().field("ms", 1000.0 / cap.display_hz).field("intervals_over_budget", over_budget);
+            if (longest_ms) j.field("consecutive_updates", target_frames).field("slowest_span_ms", longest_ms).field("slowest_first_present", slowest_start);
+            j.end_object();
+        }
         j.key("gpu_ms_per_frame").begin_object().field("frames_timed", static_cast<u64>(gpu.size())).field("busy_median", gpu_median).field("busy_p95", gpu_p95).field("span_median", percentile(gpu_span, 0.5)).end_object();
         if (ready.flips || ready.pending) {  // the flips' GPU completion against the start of their slots (negative lag: ready early); frames[].ready_lag_ms has each present's
             j.key("ready_by_slot").begin_object().field("flips_measured", ready.flips).field("frames_ready_late", ready.late).field("share_ready_late", ready.flips ? static_cast<double>(ready.late) / static_cast<double>(ready.flips) : 0.0);

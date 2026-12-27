@@ -540,6 +540,7 @@ void vk_init(const NvnOptions& options) {
     v.maximal_reconvergence = chain->maximal.shaderMaximalReconvergence != VK_FALSE;
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_flow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
     VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance7FeaturesKHR maintenance7{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR};
     VkPhysicalDeviceDiagnosticsConfigFeaturesNV diag_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV};
     VkDeviceDiagnosticsConfigCreateInfoNV diag_config{VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV};
     {
@@ -565,6 +566,18 @@ void vk_init(const NvnOptions& options) {
             fault.deviceFaultVendorBinary = VK_FALSE;
         }
         void** tail = &chain->maximal.pNext;
+        if (names.contains(VK_KHR_MAINTENANCE_7_EXTENSION_NAME)) {
+            VkPhysicalDeviceMaintenance7PropertiesKHR props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &props};
+            vkGetPhysicalDeviceProperties2(chosen, &properties);
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance7};
+            vkGetPhysicalDeviceFeatures2(chosen, &features);
+            if (maintenance7.maintenance7 && props.separateDepthStencilAttachmentAccess) {
+                v.separate_depth_stencil_access = true;
+                *tail = &maintenance7;
+                tail = &maintenance7.pNext;
+            }
+        }
         if (v.subgroup_uniform_control_flow) {
             *tail = &uniform_flow;
             tail = &uniform_flow.pNext;
@@ -600,6 +613,7 @@ void vk_init(const NvnOptions& options) {
         if (v.checkpoints) extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         if (v.buffer_marker) extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         if (v.device_fault) extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        if (v.separate_depth_stencil_access) extensions.push_back(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
         if (v.nv_diagnostics) extensions.push_back(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
         if (options.present) {
             if (!names.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) fail("Vulkan: {} has no {}: the window cannot be presented to", g_device_name, VK_KHR_SWAPCHAIN_EXTENSION_NAME);

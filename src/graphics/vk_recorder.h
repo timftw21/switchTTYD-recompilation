@@ -14,8 +14,8 @@
 //    palette and pose logic assumes one pass of overlap at most.
 //  - An update can run while the preceding pass is recorded. Shape binds carry their poses and a skeleton slot about to be overwritten retains the old palette pair under the pool lock.
 //    A single-slot shape, a scratch buffer rotation and the render task wait for that preceding pass (frame_rate.cpp). Display changes drain the recorder first.
-//    Every other NVN entry point that calls into the back end outside the items, or changes a host object the recorder reads (object initialize and finalize, texels, the
-//    descriptor pools, program shaders, a queue's finish, a window's finalize) is a drain too (nvn_proc_table.cpp: the entry runs after the recorder has run every item enqueued before it).
+//    Texture registrations travel in the FIFO. New textures and memory pools have independent storage. Changes to objects the recorder reads outside the FIFO
+//    (finalization, texels, sampler registrations, program shaders and queue finishes) drain it first (nvn_proc_table.cpp).
 //    A drain waits for the items enqueued before the call (any thread's), and never while holding the submit lock, the display lock or a lock the recorder takes.
 //  - A sync is reset by the game's thread at the call (epoch, unsignalled), so a wait on it sees "not signalled" from then on, as on the console, and armed by the recorder when the item
 //    runs (the queue's value after the flush); a signal of an older epoch is dropped (nvn_sync_signal).
@@ -59,6 +59,7 @@ struct PresentNote {
 // The registers of the calling thread (`c`) and the pass view of the moment go with the item. The FIFO holds a few dozen: a producer waits for a place when it is full.
 // A submit with more handles than an item holds returns 0 and nothing was enqueued: the caller drains and submits on its own thread.
 u64 vk_recorder_submit(Context& c, NvnQueue& queue, u32 count, const u64* handles);
+void vk_recorder_register_texture(Context& c, NvnDescriptorPool& pool, u32 id, u64 texture, u64 serial, const u8* view);
 u64 vk_recorder_fence_sync(Context& c, NvnQueue& queue, NvnSync& sync, u64 epoch);  // `epoch`: vk_sync_reset's, made at the call
 u64 vk_recorder_wait_sync(Context& c, NvnQueue& queue, NvnSync& sync);
 u64 vk_recorder_flush(Context& c, NvnQueue& queue);

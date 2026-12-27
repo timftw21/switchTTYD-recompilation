@@ -57,6 +57,7 @@ struct VkOcclusion {
     VkQueryPool pool = VK_NULL_HANDLE;
     bool on = false;              // recording side: the game has used the counter, so a scope takes a query
     u64 begun = 0;                // recording side: the scopes that took a query
+    u64 reset_until = 0;          // first query still needing a reset, in the same numbering
     u64 flushed = 0;              // recording side: the scopes of the command buffers handed to the GPU so far
     std::atomic<u64> retired{0};  // the scopes whose results are in `sum` (stored by the completion thread; a slot is reused only after its scope is retired)
     u64 epoch_start = 0;          // completion thread: the first scope the sum counts (a reset moves it)
@@ -226,12 +227,19 @@ void occlusion_retire_recorded(VkQueueData& q) {
 bool occlusion_slot(VkQueueData& q) {
     VkOcclusion& oc = *q.occlusion;
     if (!oc.on) return false;
-    if (oc.begun - oc.retired.load(std::memory_order_acquire) + 16 >= kOcclusionSlots)
-        vk_stop("occlusion", std::format("{} rendering scopes whose samples-passed results have not been read yet (the ring has {} slots)", oc.begun - oc.retired.load(), kOcclusionSlots));
     q.record->query_slot = static_cast<u32>(oc.begun % kOcclusionSlots);
+    if (oc.begun == oc.reset_until) {
+        // Reset a contiguous batch of free slots. Never cross the end of the pool
+        // or touch a result the completion thread has yet to read.
+        const u64 pending = oc.begun - oc.retired.load(std::memory_order_acquire);
+        if (pending + 16 >= kOcclusionSlots)
+            vk_stop("occlusion", std::format("{} rendering scopes whose samples-passed results have not been read yet (the ring has {} slots)", pending, kOcclusionSlots));
+        const u32 count = static_cast<u32>(std::min<u64>({256, kOcclusionSlots - q.record->query_slot, kOcclusionSlots - pending - 16}));
+        vkCmdResetQueryPool(q.cb, oc.pool, q.record->query_slot, count);
+        oc.reset_until += count;
+    }
     oc.slot_scaled[q.record->query_slot] = q.record->pass_scale.scaled();  // (begin_rendering has set the scope's scale)
     ++oc.begun;
-    vkCmdResetQueryPool(q.cb, oc.pool, q.record->query_slot, 1);
     vk_count(kVcOcclusionScopes);
     return true;
 }
@@ -267,18 +275,18 @@ void end_rendering(VkQueueData& q) {
     }
     vkCmdEndRendering(q.cb);
     barrier_all(q.cb);
-    if (r.feedback) {
+    if (r.feedback & r.attachment_writes) {
         for (u32 i = 0; i < r.colors.size(); ++i)
             if (r.feedback & r.attachment_writes & (1u << i)) vk_feedback_copy(q.cb, *r.colors[i].texture, r.colors[i].view, true);
         if (r.feedback & r.attachment_writes & (1u << 8)) vk_feedback_copy(q.cb, *r.depth.texture, r.depth.view, true);
         barrier_all(q.cb);
-        r.feedback = 0;
     }
     vk_draw_save_particles(q);
     r.rendering = false;
     for (u32 i = 0; i < r.colors.size(); ++i)
-        if (r.attachment_writes & (1u << i)) vk_texture_written(q, *r.colors[i].texture);
-    if (r.attachment_writes & (1u << 8)) vk_texture_written(q, *r.depth.texture);
+        if (r.attachment_writes & (1u << i)) vk_texture_written(q, *r.colors[i].texture, r.feedback & (1u << i));
+    if (r.attachment_writes & (1u << 8)) vk_texture_written(q, *r.depth.texture, r.feedback & (1u << 8));
+    r.feedback = 0;
     r.attachment_writes = 0;
     if (vk_dump_recording()) {  // run --dump-targets: what the scope drew
         for (const Target& t : r.colors)
@@ -290,7 +298,9 @@ void end_rendering(VkQueueData& q) {
 // Begins dynamic rendering into the render targets the last SetRenderTargets set (contents kept), preparing their images first.
 void begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0) {
     RecordState& r = *q.record;
-    if (r.rendering && !feedback && !r.feedback) return;
+    // A draw that changes a separate attachment ends the scope immediately. Until then its
+    // copy still matches the sampled image, even when other targets have been written.
+    if (r.rendering && r.feedback == feedback) return;
     end_rendering(q);
     r.feedback = feedback;
     r.overlapping_targets = false;
@@ -301,6 +311,7 @@ void begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0) {
     u32 color_count = 0;
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     bool has_depth = false, has_stencil = false;
+    bool copied = false;
     u32 width = ~0u, height = ~0u, layers = 1;
     // The attachments of a scope are all scaled alike (internal resolution) or none is: the pass scale is the one factor, and the viewport, scissor, clears and push constants of the scope follow it.
     // A scope that mixes them has no one answer (the shaders divide FragCoord by it), so it stops the run, naming the two textures.
@@ -327,7 +338,7 @@ void begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0) {
             v.attachment = true;
             const bool separate = (feedback & (1u << color_count)) != 0;
             if (separate) {
-                vk_feedback_copy(q.cb, *t.texture, v, false);
+                copied |= vk_feedback_copy(q.cb, *t.texture, v, false);
                 vk_framecap_separate_attachment(*t.texture, v);
             }
             a.imageView = vk_texture_view(*t.texture, v, separate);
@@ -345,7 +356,7 @@ void begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0) {
         v.attachment = true;
         const bool separate = (feedback & (1u << 8)) != 0;
         if (separate) {
-            vk_feedback_copy(q.cb, *r.depth.texture, v, false);
+            copied |= vk_feedback_copy(q.cb, *r.depth.texture, v, false);
             vk_framecap_separate_attachment(*r.depth.texture, v);
         }
         const VkImageView view = vk_texture_view(*r.depth.texture, v, separate);
@@ -355,6 +366,9 @@ void begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0) {
             a->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             a->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
+        // LOAD preserves the plane and NONE performs no store. Depth writes are
+        // disabled for the entire scope, and stencil writes cannot touch depth.
+        if (feedback & kSampledDepth) depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
         has_depth = img.info.depth;
         has_stencil = img.info.stencil;
         fit(img, r.depth.view, *r.depth.texture);
@@ -369,7 +383,7 @@ void begin_rendering(Context& c, VkQueueData& q, u32 feedback = 0) {
     info.pColorAttachments = colors.data();
     info.pDepthAttachment = has_depth ? &depth : nullptr;
     info.pStencilAttachment = has_stencil ? &stencil : nullptr;
-    if (feedback) barrier_all(q.cb);
+    if (copied) barrier_all(q.cb);
     const bool query = occlusion_slot(q);
     vkCmdBeginRendering(q.cb, &info);
     if (query) {

@@ -150,6 +150,8 @@ struct ShaderInterface {
     u32 depth_compare_slots = 0;  // statically bound sampled slots used with a comparison reference
     std::vector<ShaderAttribute> inputs, outputs;
     u32 banks_used = 0;      // bit b: constant bank b is read (other than bank 1)
+    u32 bindless_banks = 0;  // sources of unmodified register handles, zero when unproven
+    u32 bindless_zero_word = 0;  // optional (bank << 14) | word that must be zero for this mask
     // The two banks the runtime fills (the driver's own): c0 holds the storage buffer descriptors, c2 the bound texture and image handles (knowledge/README.md). The byte offsets a
     // stage reads statically, in the order it reads them; `indirect`: it also reads with a register offset (any word of the bank).
     std::vector<u32> c0_offsets, c2_offsets;
@@ -212,6 +214,7 @@ inline constexpr u32 kShadowProjections[] = {4, 20, 212, 228};
 struct TranslateOptions {
     ParticleShaderInputs particle;
     bool draw_formats = false;  // installed shader ABI: select vertex and texture numeric types using draw data
+    bool alpha_always = false;  // the draw's alpha comparison cannot discard a fragment
     bool vertex_animation = false;  // blend complete atlas samples on intermediate presentations
     bool force_dispatcher = false;  // for tests: use the universal fallback even where the structurizer would do
     // The check tools' mode: a compute module of 32 invocations per workgroup over a test buffer (set 7, binding 0): invocation g = GlobalInvocationId.x owns the words from

@@ -31,7 +31,7 @@ struct InterpHash {
     }
 };
 
-// True while the layer is on (frame_rate_interpolating(), one atomic load).
+// True when the selected clock can sample between two game states.
 bool vk_interp_on();
 void vk_interp_reset_clock();  // discard histories timed against the previous display epoch
 // View and inverse-view matrices at the front of the camera block shared by graphics and lighting.

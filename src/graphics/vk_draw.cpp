@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -224,6 +225,8 @@ struct SlotData {
     u8* ring_mapped = nullptr;
     VkDeviceAddress ring_address = 0;
     u64 ring_used = 0;
+    VkOwnedBuffer vertices;
+    u64 vertices_used = 0;
     u64 generation = 0;   // counts the times the slot was opened again (vk_draw_slot_reset): the interpolation's per-pass cache names a range of the ring by it
     u64 sets_used = 0;  // the sets taken in this command buffer, of all kinds
     std::vector<VkDescriptorSet> sets[kShaderKindCount];  // the sets made so far, by kind: the first `set_next` are taken by this command buffer
@@ -424,13 +427,16 @@ struct QueueDraw {
 
 // An entry of the global arrays remembers the last command buffer that used it (its queue and timeline value): the entry is rewritten only after that one has finished (settle_entry).
 struct TexSlot {
-    const NvnTexture* texture = nullptr;
+    NvnTexture* texture = nullptr;
     u64 key = 0;  // a hash of the view's state: what the descriptor holds
     VkImageView view = VK_NULL_HANDLE;
     u32 cls = 0;
     u64 used_value = 0;
     u32 used_queue = 0;
     u32 serial = 0;  // the texture's creation id (NvnHeader::id)
+    u32 pool_id = 0, sequence = 0;  // registration last resolved by bind_pools (cleared on replacement)
+    u64 finalizes = 0;
+    VkImageSubresourceRange sampled_range{};
 };
 struct SamplerSlot {
     u64 key = 0;
@@ -469,7 +475,8 @@ struct Globals {
         std::vector<NvnTexture*> textures_used;
         std::vector<const std::atomic<u64>*> clean_epochs;  // by texture used: its VkTexData::clean_epoch (a texture whose is the epoch now has nothing to prepare)
         std::vector<GpuUse*> uses;                          // by texture used: its image's use
-        std::unordered_multimap<const VkImageRec*, VkImageSubresourceRange> sampled_ranges;
+        std::vector<std::pair<const VkImageRec*, VkImageSubresourceRange>> sampled_ranges;
+        u64 narrowed = 0;
         u64 syncs = 0, entries = 0, ns = 0, refreshes = 0, refresh_ns = 0;  // the report
         u64 stale_skipped = 0;  // registrations the walks skipped: made for a texture whose storage another texture has now (nvn_objects.h)
     } bindless;
@@ -989,8 +996,7 @@ struct StageUse {
     HandleList textures, images, sampled;
 };
 
-StageUse handles_used(const StageBinding& binding, const ShaderRow& row) {
-    StageUse use;
+void collect_handles(const StageBinding& binding, const ShaderRow& row, StageUse& use) {
     u64 seen_textures = 0, seen_images = 0;  // each bound index once: a repeated offset names the same handle
     auto add = [&](u32 offset, u32 base, const u32* handles, u64 bound, u64& seen, HandleList& out) {
         if (offset < base || (offset - base) % 8 != 0) return;
@@ -1018,9 +1024,15 @@ StageUse handles_used(const StageBinding& binding, const ShaderRow& row) {
         sampled &= sampled - 1;
     }
     for (HandleList* list : {&use.textures, &use.images, &use.sampled}) {
+        if (list->count < 2) continue;
         std::sort(list->words.begin(), list->words.begin() + list->count);
         list->count = static_cast<u32>(std::unique(list->words.begin(), list->words.begin() + list->count) - list->words.begin());
     }
+}
+
+StageUse handles_used(const StageBinding& binding, const ShaderRow& row) {
+    StageUse use;
+    collect_handles(binding, row, use);
     return use;
 }
 
@@ -1033,7 +1045,8 @@ StageUse handles_used(const StageBinding& binding, const ShaderRow& row) {
 // this, a bindless read found whatever an earlier draw had left under its id: the text-like garbage on the sea of the boat scene and the streaks in the floor reflections of
 // Mario's house (2026-11-28), which came and went with what had been drawn before.
 //
-// Cost: the arrays change only where the pool changed (the slot keys); the walk over the pools is made once per command buffer and again only when a pool or a slot changed.
+// The whole walk is needed when the pools change. Between changes a draw with
+// known handle sources only refreshes and stamps the entries it could read.
 
 // A registered texture the sampled arrays can hold: a target a shader samples (not multisample, rectangle, buffer or 1D array) and a float or depth format (the arrays are float
 // arrays). The game registers others for other uses; they are left out, never stopped on (a bound handle that names one still stops the run in bind_handles).
@@ -1044,19 +1057,50 @@ bool samplable(const Registered& r) {
     return format != VK_FORMAT_UNDEFINED && !vk_format_is_integer(format);
 }
 
+struct BindlessSelection {
+    std::bitset<kSampledCount> seen;
+    std::vector<u32> indices;
+
+    void add(u32 id) {
+        if (id >= kSampledCount || seen[id]) return;
+        seen.set(id);
+        indices.push_back(id);
+    }
+    // On entry these are descriptor IDs. Translate them once into indices
+    // in the current pool walk, skipping unregistered and stale entries.
+    void resolve(const std::vector<u32>& ids) {
+        size_t n = 0;
+        for (u32 id : indices) {
+            const auto it = std::lower_bound(ids.begin(), ids.end(), id);
+            if (it != ids.end() && *it == id) indices[n++] = static_cast<u32>(it - ids.begin());
+        }
+        indices.resize(n);
+    }
+};
+
 // Stamps the pools' slots, and the images of their textures, with the open command buffer. The caller holds nvn_texture_hold(); the textures are touched only while
 // none was finalized since the walk that listed them.
-void stamp_pools(Globals& g, VkQueueData& q) {
+void stamp_pools(Globals& g, VkQueueData& q, const BindlessSelection* selection = nullptr) {
     const u64 value = vk_queue_open_value(q);
-    for (const u32 id : g.bindless.texture_ids) {
-        g.sampled[id].used_value = value;
-        g.sampled[id].used_queue = q.index;
-    }
     for (const u32 id : g.bindless.sampler_ids) {
         g.samplers[id].used_value = value;
         g.samplers[id].used_queue = q.index;
     }
-    if (nvn_texture_finalize_count() == g.bindless.finalizes) {
+    const bool live = nvn_texture_finalize_count() == g.bindless.finalizes;
+    if (selection) {
+        for (u32 i : selection->indices) {
+            auto& slot = g.sampled[g.bindless.texture_ids[i]];
+            slot.used_value = value;
+            slot.used_queue = q.index;
+            if (live) gpu_use_note(*g.bindless.uses[i], q, value);
+        }
+        return;  // value/queue certify that the entire pool was stamped
+    }
+    for (const u32 id : g.bindless.texture_ids) {
+        g.sampled[id].used_value = value;
+        g.sampled[id].used_queue = q.index;
+    }
+    if (live) {
         for (GpuUse* use : g.bindless.uses) gpu_use_note(*use, q, value);
         if (vk_recording_check())  // run --check-recording: the pointers the walk kept are the ones the textures have now
             for (size_t i = 0; i < g.bindless.textures_used.size(); ++i) {
@@ -1069,7 +1113,7 @@ void stamp_pools(Globals& g, VkQueueData& q) {
     g.bindless.queue = q.index;
 }
 
-void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
+void bind_pools(Context& c, VkQueueData& q, DrawState& d, BindlessSelection* selection) {
     Globals& g = globals();
     auto& b = g.bindless;
     // The textures stay alive while this holds the lock: another guest thread can finalize textures (and the runtime delete them) while this thread records, and the
@@ -1087,27 +1131,30 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     bool unchanged = b.textures == textures && b.samplers == samplers && b.texture_generation == texture_generation && b.sampler_generation == sampler_generation && b.slot_writes == g.slot_writes &&
                      b.finalizes == finalizes && b.level == level;
     const u64 pool_generation = nvn_pool_generation();
-    const auto live_pools = [] {
-        std::vector<const NvnPool*> pools;
-        nvn_pools_for_each([&](const NvnPool& p) { pools.push_back(&p); });
-        std::sort(pools.begin(), pools.end());
-        return pools;
-    };
+    // Each texture holds a shared reference to its pool. MemoryPoolFinalize
+    // marks the mapping closed under the same submit lock as this walk.
     if (unchanged && b.pool_generation != pool_generation) {  // a memory pool was made or finalized since: exclude registrations from closed mappings
-        const std::vector<const NvnPool*> pools = live_pools();
-        unchanged = std::all_of(b.textures_used.begin(), b.textures_used.end(), [&](const NvnTexture* t) { return std::binary_search(pools.begin(), pools.end(), t->pool.get()); });
+        unchanged = std::none_of(b.textures_used.begin(), b.textures_used.end(), [](const NvnTexture* t) { return t->pool->finalized_by; });
         if (unchanged) b.pool_generation = pool_generation;
     }
+    if (unchanged && selection) selection->resolve(b.texture_ids);
     if (unchanged && b.queue == q.index && b.value == vk_queue_open_value(q) && b.prepared_epoch == vk_texture_state_epoch()) return;  // this command buffer already has the pools as they are
     const auto started = std::chrono::steady_clock::now();
     if (unchanged) {  // the arrays hold the pools already: this command buffer's uploads and stamps only
         {
-            const VkPoolSyncCoalesce coalesce;  // a pool with an OS write watch is asked about once, not once for each of its textures; in the others each texture's own pages are compared
+            // Almost every texture in a stable walk is device-local. Check
+            // the remaining textures' pages without querying their entire pools.
             // (a texture's remembered verdict is answered here from the pointer to its epoch: the asks and the answers are counted all the same)
             u64 answered = 0;
-            const size_t used = b.textures_used.size();
-            for (size_t i = 0; i < used; ++i) {
-                if (i + 12 < used) _mm_prefetch(reinterpret_cast<const char*>(b.clean_epochs[i + 12]), _MM_HINT_T0);  // the texture records are 6,000 separate heap blocks: read ahead
+            const size_t used = selection ? selection->indices.size() : b.textures_used.size();
+            for (size_t n = 0; n < used; ++n) {
+                const size_t i = selection ? selection->indices[n] : n;
+                if (!selection && i + 12 < used) _mm_prefetch(reinterpret_cast<const char*>(b.clean_epochs[i + 12]), _MM_HINT_T0);  // the texture records are 6,000 separate heap blocks: read ahead
+                if (selection && vk_recording_check()) {
+                    NvnTexture* t = b.textures_used[i];
+                    ++g_checks.bindless_pointers;
+                    if (b.uses[i] != &vk_texture_image(*t).use || b.clean_epochs[i] != &t->vk->clean_epoch) vk_stop("recording check", "a selected bindless texture changed since the walk");
+                }
                 if (b.clean_epochs[i]->load(std::memory_order_relaxed) == vk_texture_state_epoch()) {
                     ++answered;
                     continue;
@@ -1123,8 +1170,8 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
             }
             vk_texture_needs_prepare_answered(answered);
         }
-        b.prepared_epoch = vk_texture_state_epoch();
-        stamp_pools(g, q);
+        if (!selection) b.prepared_epoch = vk_texture_state_epoch();
+        stamp_pools(g, q, selection);
         ++b.refreshes;
         b.refresh_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
         return;
@@ -1135,44 +1182,60 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     b.clean_epochs.clear();
     b.uses.clear();
     b.sampled_ranges.clear();
-    std::vector<Registered> live;
     if (textures) {
-        const std::vector<const NvnPool*> pools = live_pools();  // a texture whose pool the game finalized is not touched (its registration is stale)
-        const u32 count = static_cast<u32>(std::min<size_t>(textures->entries.size(), kSampledCount - 1));
+        const VkPoolSyncCoalesce coalesce;
+        const u32 count = std::min(textures->registered_end.load(std::memory_order_acquire), kSampledCount - 1);
         for (u32 id = 0; id < count; ++id) {
-            const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*textures, id);  // one registration whole: the texture and the view of the same one
-            if (!entry.object) continue;
-            NvnTexture* t = nvn_texture_live_at_held(entry.object);  // never nvn_object_at: a stale registration's storage can be memory the game freed (a host fault reading it)
-            if (!t || !t->pool || !std::binary_search(pools.begin(), pools.end(), t->pool.get())) continue;
-            // A registration made for a texture that is gone, whose storage another texture has now (nvn_objects.h): its view is the old texture's, not this one's. The slot stays as
-            // it was; a draw that binds the id stops (registered_texture).
-            if (entry.serial && t->id != entry.serial) {
-                ++b.stale_skipped;
-                continue;
+            TexSlot& slot = g.sampled[id];
+            // A direct binding that replaced the slot cleared its pool and
+            // sequence. A finalize anywhere requires checking the live registry
+            // again before dereferencing a pointer cached in an older walk.
+            u32 sequence = std::atomic_ref<u32>(const_cast<u32&>(textures->entries[id].sequence)).load(std::memory_order_acquire);
+            if (!sequence) continue;
+            bool same = slot.pool_id == textures->id && slot.sequence == sequence;
+            NvnTexture* t = slot.texture;
+            Registered r;
+            if (!same || slot.finalizes != finalizes || vk_recording_check()) {
+                const auto entry = nvn_descriptor_read(*textures, id);
+                if (!entry.object) continue;
+                t = nvn_texture_live_at_held(entry.object);  // stale guest storage may already be unmapped
+                if (!t || !t->pool) continue;
+                if (entry.serial && t->id != entry.serial) {
+                    ++b.stale_skipped;
+                    continue;
+                }
+                sequence = entry.sequence;
+                same = slot.pool_id == textures->id && slot.sequence == sequence && t == slot.texture && t->id == slot.serial;
+                if (!same) {
+                    r = registered_entry(entry, t);
+                    if (!samplable(r)) continue;
+                }
             }
-            Registered r = registered_entry(entry, t);
-            if (!samplable(r)) continue;
-            live.push_back(r);
+            if (t->pool->finalized_by) continue;
+            if (vk_texture_needs_prepare(*t, VkTexUse::Source)) {
+                if (q.record->rendering) {
+                    vk_end_rendering(q);
+                    bump(stats().render_passes_split_for_textures);
+                }
+                vk_texture_prepare(c, q, *t, VkTexUse::Source, false);
+            }
+            if (!same) {
+                write_texture_slot(g, q, slot, id, r, false);
+                slot.pool_id = textures->id;
+                slot.sequence = sequence;
+                slot.sampled_range = vk_texture_range(*t, r.view);
+            }
+            slot.finalizes = finalizes;
+            VkImageRec& image = vk_texture_image(*t);
             b.texture_ids.push_back(id);
+            b.textures_used.push_back(t);
+            b.clean_epochs.push_back(&t->vk->clean_epoch);
+            b.uses.push_back(&image.use);
+            b.sampled_ranges.emplace_back(&image, slot.sampled_range);
         }
-    }
-    for (size_t i = 0; i < live.size(); ++i) {
-        NvnTexture& t = *live[i].texture;
-        if (vk_texture_needs_prepare(t, VkTexUse::Source)) {
-            if (q.record->rendering) {
-                vk_end_rendering(q);
-                bump(stats().render_passes_split_for_textures);
-            }
-            vk_texture_prepare(c, q, t, VkTexUse::Source, false);
-        }
-        write_texture_slot(g, q, g.sampled[b.texture_ids[i]], b.texture_ids[i], live[i], false);
-        b.textures_used.push_back(&t);
-        b.clean_epochs.push_back(&t.vk->clean_epoch);
-        b.uses.push_back(&vk_texture_image(t).use);
-        b.sampled_ranges.emplace(&vk_texture_image(t), vk_texture_range(t, live[i].view));
     }
     if (samplers) {
-        const u32 count = static_cast<u32>(std::min<size_t>(samplers->entries.size(), kSamplerCount));
+        const u32 count = std::min(samplers->registered_end.load(std::memory_order_acquire), kSamplerCount);
         for (u32 id = 0; id < count; ++id) {
             const NvnDescriptorPool::Entry entry = nvn_descriptor_read(*samplers, id);
             if (!entry.sequence) continue;  // never registered
@@ -1189,10 +1252,58 @@ void bind_pools(Context& c, VkQueueData& q, DrawState& d) {
     b.prepared_epoch = vk_texture_state_epoch();
     b.pool_generation = pool_generation;
     stamp_pools(g, q);  // with the buffer open now (a settle above may have submitted the one that was)
+    if (selection) selection->resolve(b.texture_ids);
     b.slot_writes = g.slot_writes;
     ++b.syncs;
     b.entries += b.texture_ids.size() + b.sampler_ids.size();
     b.ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+}
+
+// Consider every word of each possible handle source, including padding and
+// elements selected by a dynamic index. Only imported, GPU-read-only memory
+// which the draw binds unchanged is authoritative at recording time.
+bool bindless_ids(std::span<const StageBinding* const> stages, std::span<const ShaderRow* const> rows, BindlessSelection& ids) {
+    ids.seen.reset();
+    ids.indices.clear();
+    ids.add(0);  // robust out-of-range reads
+    for (size_t s = 0; s < rows.size(); ++s) {
+        const ShaderRow& row = *rows[s];
+        if (!row.bindless) continue;
+        if (!row.bindless_banks) return false;
+        // Fixed c2 texture slots already go through the direct bindings below.
+        const u32 sources = row.bindless_banks & ~(1u << 2);
+        const u32 guard_bank = row.bindless_zero_word >> 14;
+        const u32 guard = guard_bank ? 1u << guard_bank : 0;
+        for (u32 banks = sources | guard; banks; banks &= banks - 1) {
+            const u32 bank = std::countr_zero(banks);
+            const BufferRange& u = stages[s]->uniform[bank - 3];
+            if (!u.bound || u.expired || !u.size || ((u.address | u.size) & 3)) return false;
+            if (bank == 8 && row.kind == ShaderKind::Vertex) return false;  // palette substitution
+            if (vk_interp_on()) {
+                if (bank == kInterpCameraBank || bank == kInterpCameraRingBank || bank == 10 || bank == 12 || bank == 13) return false;
+                for (u32 lanes : row.uniform_indexed_lanes)
+                    if (lanes & (1u << bank)) return false;
+                const auto first = std::lower_bound(row.uniform_words.begin(), row.uniform_words.end(), bank << 14);
+                if (first != row.uniform_words.end() && (*first >> 14) == bank) return false;
+            }
+            VkBufferRange range;
+            if (!vk_resolve_if_mapped(u.address, u.size, "BindUniformBuffer", range)) return false;
+            const VkPoolData& data = *range.pool;
+            if (!data.host_visible || !data.pool ||
+                (range.offset < data.image_end && range.offset + u.size > data.image_begin) ||
+                (range.offset < data.gpu_write_end && range.offset + u.size > data.gpu_write_begin)) return false;
+            const auto* words = reinterpret_cast<const u32*>(data.pool->memory + range.offset);
+            if (bank == guard_bank) {
+                // Only prune a shader branch when the draw sees the very
+                // same word. An unavailable or nonzero word keeps the pool.
+                const u32 index = row.bindless_zero_word & 0x3fff;
+                if (index >= std::min<u64>(u.size, globals().max_uniform_range) / 4 || words[index] != 0) return false;
+            }
+            if (sources & (1u << bank))
+                for (u64 i = 0; i < u.size / 4; ++i) ids.add(words[i] & 0xFFFFF);
+        }
+    }
+    return true;
 }
 
 // What bind_handles keeps for one draw: the handles of its stages and the textures they name. The vectors live as long as the thread and are emptied, not freed, so a draw in the steady
@@ -1204,6 +1315,7 @@ struct BindItem {
     size_t stage;          // its index in `stages` and `rows`
 };
 struct BindScratch {
+    BindlessSelection ids;
     std::vector<BindItem> items;
     std::vector<std::pair<Registered, bool>> textures;
     bool in_use = false;
@@ -1245,7 +1357,11 @@ u32 bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stage
     Globals& g = globals();
     bool bindless = false;
     for (const ShaderRow* row : rows) bindless |= row->bindless;
-    if (bindless) bind_pools(c, q, d);
+    BindScratchLease lease;
+    BindlessSelection* selection = bindless && bindless_ids(stages, rows, (*lease).ids) ? &(*lease).ids : nullptr;
+    if (selection) ++g.bindless.narrowed;
+    if (bindless) bind_pools(c, q, d, selection);
+    const u64 pools_value = bindless ? vk_queue_open_value(q) : 0;
     if (capture_full() && bindless) {
         const auto& b = g.bindless;
         if (b.textures && capture_pool_needed(*b.textures, b.texture_generation)) {
@@ -1256,11 +1372,10 @@ u32 bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stage
             for (u32 id : b.sampler_ids) capture_descriptor(*b.samplers, id, true);
     }
     if (stages.size() > kMostStages) vk_stop("draw", std::format("{} stages in one draw: the back end builds {} at the most", stages.size(), kMostStages));
-    BindScratchLease lease;
     std::vector<BindItem>& items = (*lease).items;
     StageUse uses[kMostStages];  // each stage's handles, listed once (they are read again for the stamps at the end: nothing changes them in between)
     for (size_t s = 0; s < stages.size(); ++s) {
-        uses[s] = handles_used(*stages[s], *rows[s]);
+        collect_handles(*stages[s], *rows[s], uses[s]);
         for (const u32 h : uses[s].textures) items.push_back({h & 0xFFFFF, false, rows[s], s});
         for (const u32 h : uses[s].images) items.push_back({h & 0xFFFFF, true, rows[s], s});
     }
@@ -1312,39 +1427,27 @@ u32 bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stage
             key->add(textures.back().first.key);
         }
     }
-    // Indirect handle reads still require floating-point views.
+    // Only integer views need a numeric type mask. Resolve their direct
+    // sampler slots once, including aliases at different slots in a stage.
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto& [r, image] = textures[i];
-        if (image || !vk_format_is_integer(sampled_format(r))) continue;
-        const auto& row = *items[i].row;
-        const auto& stage = *stages[items[i].stage];
-        const bool covered = std::any_of(row.c2.begin(), row.c2.end(), [&](u32 offset) {
-            if (offset < 0x20 || offset >= 0x120 || (offset - 0x20) % 8) return false;
+        if (image) continue;
+        const VkFormat format = sampled_format(r);
+        if (!vk_format_is_integer(format)) continue;
+        const BindItem& item = items[i];
+        const ShaderRow& row = *item.row;
+        const StageBinding& binding = *stages[item.stage];
+        u32 slots = 0;
+        for (u32 offset : row.c2) {
+            if (offset < 0x20 || offset >= 0x120 || (offset - 0x20) % 8) continue;
             const u32 slot = (offset - 0x20) / 8;
-            return (stage.texture_bound & (u64{1} << slot)) && (stage.texture[slot] & 0xfffff) == items[i].id;
-        });
-        if (!covered) vk_stop("texture", std::format("stage {} samples integer texture {} through an indirect handle", row.hash.substr(0, 12), r.texture->id));
-    }
-    // The numeric types of each stage's texture handles, for the stage's c2 (its type masks): a texture with an integer format is read as unsigned or signed integers, not as floats.
-    for (size_t s = 0; s < stages.size(); ++s) {
-        StageMasks m;
-        const StageBinding& binding = *stages[s];
-        const ShaderRow& row = *rows[s];
-        for (const u32 offset : row.c2) {
-            if (offset < 0x20 || offset >= 0x120 || (offset - 0x20) % 8 != 0) continue;
-            const u32 slot = (offset - 0x20) / 8;
-            if (!(binding.texture_bound & (u64{1} << slot))) continue;
-            const u32 id = binding.texture[slot] & 0xFFFFF;
-            const Registered* found = nullptr;
-            for (size_t i = 0; i < items.size() && !found; ++i)
-                if (items[i].stage == s && !items[i].image && items[i].id == id) found = &textures[i].first;
-            if (!found) continue;
-            const VkFormat format = sampled_format(*found);
-            if (!vk_format_is_integer(format)) continue;
-            if (row.depth_compare_slots & (1u << slot)) vk_stop("texture", std::format("stage {} compares depth on integer texture slot {}", row.hash, slot));
-            (vk_format_is_signed_integer(format) ? m.signed_mask : m.unsigned_mask) |= 1u << slot;
+            if ((binding.texture_bound & (u64{1} << slot)) && (binding.texture[slot] & 0xfffff) == item.id) slots |= 1u << slot;
         }
-        masks[s] = m;
+        if (!slots) vk_stop("texture", std::format("stage {} samples integer texture {} through an indirect handle", row.hash.substr(0, 12), r.texture->id));
+        if (row.depth_compare_slots & slots)
+            vk_stop("texture", std::format("stage {} compares depth on integer texture slot {}", row.hash, std::countr_zero(row.depth_compare_slots & slots)));
+        auto& mask = masks[item.stage];
+        (vk_format_is_signed_integer(format) ? mask.signed_mask : mask.unsigned_mask) |= slots;
     }
     bool needs = false;
     for (auto& [r, image] : textures) needs |= vk_texture_needs_prepare(*r.texture, image ? VkTexUse::Dest : VkTexUse::Source);
@@ -1401,16 +1504,17 @@ u32 bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stage
                 slot.used_value = value;
                 slot.used_queue = q.index;
             }
-        if (bindless && (g.bindless.value != value || g.bindless.queue != q.index)) {  // the pools' slots too, when a settle above moved the command to another buffer
+        if (bindless && pools_value != value) {  // the pools' slots too, when a settle above moved the command to another buffer
             const auto hold = nvn_texture_hold();
-            stamp_pools(g, q);
+            stamp_pools(g, q, selection);
         }
     }
 
     if (rows.front()->kind == ShaderKind::Compute || (textures.empty() && !bindless)) return 0;
     // A sampled descriptor may be another NVN object or format view of the attachment. Compare their actual image and subresources.
-    const auto overlaps = [&](const Target& target) {
-        if (!target.texture) return false;
+    const auto overlaps = [&](const Target& target) -> VkImageAspectFlags {
+        if (!target.texture) return 0;
+        VkImageAspectFlags sampled = 0;
         const VkImageRec* image = &vk_texture_image(*target.texture);
         const VkViewInfo& v = target.view;
         const auto intersects = [&](VkImageSubresourceRange range) {
@@ -1423,18 +1527,23 @@ u32 bind_handles(Context& c, VkQueueData& q, DrawState& d, std::span<const Stage
             if (storage) range.levelCount = 1;
             if (!intersects(range)) continue;
             if (storage) vk_stop("draw", "a storage image overlaps a render attachment");
-            return true;
+            sampled |= range.aspectMask;
         }
-        // A register-selected handle can name any live sampled descriptor in the pool.
+        // For an unknown register source every live slot remains a possible alias.
         if (bindless) {
-            const auto [first, last] = g.bindless.sampled_ranges.equal_range(image);
-            for (auto it = first; it != last; ++it)
-                if (intersects(it->second)) return true;
+            const auto& b = g.bindless;
+            const size_t count = selection ? selection->indices.size() : b.sampled_ranges.size();
+            for (size_t i = 0; i < count; ++i) {
+                const auto& [source, range] = b.sampled_ranges[selection ? selection->indices[i] : i];
+                if (source == image && intersects(range)) sampled |= range.aspectMask;
+            }
         }
-        return false;
+        return sampled;
     };
     const RecordState& r = *q.record;
-    u32 feedback = overlaps(r.depth) ? (1u << 8) : 0;
+    const VkImageAspectFlags depth = overlaps(r.depth);
+    u32 feedback = depth ? (1u << 8) : 0;
+    if (depth == VK_IMAGE_ASPECT_DEPTH_BIT && !d.writes_depth() && vk().separate_depth_stencil_access) feedback = kSampledDepth;
     for (u32 i = 0; i < r.colors.size(); ++i)
         if (overlaps(r.colors[i])) feedback |= 1u << i;
     return feedback;
@@ -1715,12 +1824,14 @@ const StagePlan& stage_plan(const ShaderRow& row, u32 nvn_stage, bool compute, c
 void prepare_buffer(VkQueueData& q, const BufferRange& buffer, bool storage = false) {
     if (!buffer.bound || !buffer.size) return;
     if (capture_full()) capture_reference(buffer.address, buffer.size);
-    const auto* pool = nvn_pool_at_gpu(buffer.address);
+    auto* pool = nvn_pool_at_gpu(buffer.address);
     if (!pool) return;  // the binding's normal range check reports the missing buffer with the shader and slot
     auto* data = pool->vk_ready.load(std::memory_order_acquire);
+    if (!data && storage) data = &vk_pool_data(*pool);
     if (!data) return;  // no image in this pool has been prepared
     const u64 offset = buffer.address - pool->gpu_base;
     if (offset > data->size || buffer.size > data->size - offset) vk_stop("buffer", "a shader or vertex buffer extends past the end of its memory pool");
+    if (storage) data->note_buffer_write(offset, buffer.size);
     if (!storage && (offset >= data->image_end || offset + buffer.size <= data->image_begin)) return;
     const VkBufferRange range{data->buffer, offset, data};
     if (!vk_texture_overlaps(range, buffer.size)) return;
@@ -2202,7 +2313,49 @@ struct DrawInfo {
     u64 index_address = 0;
     s32 base_vertex = 0;
     u32 base_instance = 0, instance_count = 1;
+    u32 staged = 0;
+    u32 vertex_offset[32];
 };
+
+// A per-vertex stream is fetched again for every instance. On discrete GPUs this
+// can turn a small mesh into thousands of reads across PCIe. Stage it once on
+// the GPU, after the game's writes and before the vertex fetches. The command
+// buffer slot owns the bytes until its GPU work retires.
+void stage_vertices(VkQueueData& q, DrawInfo& draw, const DrawState& d, const VertexInputEntry& vin) {
+    if (draw.instance_count < 2 || vk().properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return;
+    constexpr u64 capacity = 1u << 20;
+    for (u32 i = 0; i < vin.binding_count; ++i) {
+        const u32 s = vin.binding_keys[i].binding;
+        if (s == vin.fallback || d.stream[s].divisor || !d.stream[s].stride) continue;
+        const auto& b = d.vertex_buffer[s];
+        if (!b.bound || b.expired || !b.size || b.size > capacity) continue;
+        const VkBufferRange range = vk_resolve(b.address, b.size, "BindVertexBuffer");
+        if (!range.pool->host_visible) continue;
+        vk_queue_cb(q);
+        SlotData& slot = slot_data(q);
+        const u64 offset = ((slot.vertices_used + 15) & ~u64{15}) + (range.offset & 15);
+        if (offset + b.size > capacity) continue;
+        if (!draw.staged) vk_end_rendering(q);
+        if (!slot.vertices.buffer) slot.vertices = vk_create_buffer(capacity, VkBufferKind::DeviceScratch);
+        const VkBufferCopy copy{range.offset, offset, b.size};
+        vkCmdCopyBuffer(q.cb, range.buffer, slot.vertices.buffer, 1, &copy);
+        draw.staged |= 1u << s;
+        draw.vertex_offset[s] = static_cast<u32>(offset);
+        slot.vertices_used = offset + b.size;
+    }
+    if (draw.staged) {
+        VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        ready.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        ready.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ready.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+        ready.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &ready;
+        vkCmdPipelineBarrier2(q.cb, &dep);
+        vk_count(kVcBarriers);
+    }
+}
 
 u32 device_word(u32 offset) {
     NvnDevice* device = nvn_device();
@@ -2327,6 +2480,10 @@ void emit_vertex_buffers(VkQueueData& q, VkCommandBuffer cb, DynamicShadow& shad
             buffer = range.buffer;
             offset = range.offset;
             size = d.vertex_buffer[s].size;
+            if (draw.staged & (1u << s)) {
+                buffer = slot_data(q).vertices.buffer;
+                offset = draw.vertex_offset[s];
+            }
             if (emitter.key && vin.row->particle.snapshots() && range.pool->host_visible && range.pool->pool &&
                 !range.pool->pool->virtual_pool && offset % 4 == 0) {
                 const u32* host = reinterpret_cast<const u32*>(range.pool->pool->memory + range.offset);
@@ -3450,7 +3607,8 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         prepare_buffer(q, {draw.index_address, u64{draw.count} * index_bytes, true});
     }
     const VkShaderEXT vertex_object = vk_shader_object(vertex);
-    const VkShaderEXT pixel_object = pixel ? vk_shader_object(*pixel) : VK_NULL_HANDLE;
+    const u32 alpha = bits(d.color_state, 24, 4);
+    const VkShaderEXT pixel_object = pixel ? vk_shader_object(*pixel, alpha == 0 || alpha == 8) : VK_NULL_HANDLE;
     const VkShaderEXT tess_eval_object = tess_eval ? vk_shader_object(*tess_eval) : VK_NULL_HANDLE;
     const VkShaderEXT tess_control_object = tess_eval ? vk_tess_control_object(d.patch_size, tess_eval->input_locations) : VK_NULL_HANDLE;
     ++vertex.draws;
@@ -3545,6 +3703,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
         vk_framecap_detail(std::move(detail), std::move(uniforms));
     }
     if (vk_dump_recording()) vk_dump_note_draw(describe_work(d, bindings, rows, draw.indexed ? "draw-indexed" : "draw", draw.count));
+    stage_vertices(q, draw, d, vin);
     vk_begin_rendering(c, q, feedback);
     VkCommandBuffer cb = vk_queue_cb(q);
     SlotData& slot = slot_data(q);
@@ -3623,7 +3782,7 @@ void vk_draw_command(Context& c, VkQueueData& q, u32 opcode, std::string_view na
     for (u32 i = 0; i < r.colors.size(); ++i)
         if (r.colors[i].texture && d.writes_color(i)) r.attachment_writes |= 1u << i;
     if (r.depth.texture && (d.writes_depth() || d.writes_stencil())) r.attachment_writes |= 1u << 8;
-    if (feedback) vk_end_rendering(q);
+    if (feedback & r.attachment_writes) vk_end_rendering(q);
     finish_storage_writes(q);
     if (fit == AspectFit::ExtendSides) vk_extend_sides(q);
     vk_count(kVcDraws);
@@ -3868,6 +4027,7 @@ void vk_draw_slot_reset(VkQueueData& q, u32 slot) {
     SlotData& s = queue_draw(q).slot[slot];
     for (u32& next : s.set_next) next = 0;  // the sets made stay, to be written again (the pool is not reset)
     s.ring_used = 0;
+    s.vertices_used = 0;
     ++s.generation;
     s.sets_used = 0;
     s.bound_in = VK_NULL_HANDLE;
@@ -3902,6 +4062,7 @@ void vk_draw_queue_destroy(VkQueueData& q) {
     for (SlotData& s : qd->slot) {
         if (s.pool) vkDestroyDescriptorPool(v.device, s.pool, nullptr);
         if (s.ring) vmaDestroyBuffer(v.vma, s.ring, s.ring_allocation);
+        vk_destroy_buffer(s.vertices);
     }
     vk_destroy_buffer(qd->particles.storage);
     delete qd;
@@ -3935,6 +4096,7 @@ void vk_draw_report(JsonWriter& json) {
         const Globals& g = globals();
         json.field("descriptor_reads_retried", nvn_descriptor_read_retries());  // a read of a pool entry that met a registration under way (nvn_objects.h): the race the sequence numbers close
         json.field("bindless_stale_registrations_skipped", g.bindless.stale_skipped);
+        json.field("bindless_draws_narrowed", g.bindless.narrowed);
         json.field("bindless_pool_walks", g.bindless.syncs).field("bindless_pool_entries_walked", g.bindless.entries).field("bindless_textures_last_walk", static_cast<u64>(g.bindless.texture_ids.size()))
             .field("bindless_walk_ms", static_cast<double>(g.bindless.ns) / 1e6).field("bindless_refreshes", g.bindless.refreshes).field("bindless_refresh_ms", static_cast<double>(g.bindless.refresh_ns) / 1e6);
     }

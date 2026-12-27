@@ -52,14 +52,14 @@ struct Slot {
 };
 
 // The entry points that call into the back end outside the recorder's items, or change a host object it reads (what its items name by storage address, the pools the draws resolve addresses in, the
-// descriptor pools, the shaders of a program, a queue's or a window's state): with the recording thread on they run on an idle recorder, then as they ever did. None is called in the steady
-// state of a scene (the call census of the walk, knowledge/README.md): a loading screen or a scene change pays for the drain, a play pass does not. A drain never waits for a call that is
+// descriptor pools, the shaders of a program, a queue's or a window's state): with the recording thread on they run on an idle recorder. Creating a new pool or texture does not
+// replace a live object. Their registries publish under lock, and a new texture has no Vulkan image until first use. A drain never waits for a call that is
 // not enqueued yet, so a thread that is not the game's main thread is not held by the main thread's later work.
 constexpr std::string_view kDrainFirst[] = {
     "DeviceFinalize",
-    "MemoryPoolInitialize", "MemoryPoolFinalize", "BufferFinalize", "ProgramFinalize", "ProgramSetShaders", "ProgramSetShadersExt", "QueueFinalize", "QueueFinish", "SyncFinalize",
-    "TextureInitialize", "TextureFinalize", "TextureWriteTexels", "TextureWriteTexelsStrided", "TextureReadTexels", "TextureReadTexelsStrided",
-    "TexturePoolInitialize", "TexturePoolFinalize", "TexturePoolRegisterTexture", "TexturePoolRegisterImage",
+    "MemoryPoolFinalize", "BufferFinalize", "ProgramFinalize", "ProgramSetShaders", "ProgramSetShadersExt", "QueueFinalize", "QueueFinish", "SyncFinalize",
+    "TextureFinalize", "TextureWriteTexels", "TextureWriteTexelsStrided", "TextureReadTexels", "TextureReadTexelsStrided",
+    "TexturePoolInitialize", "TexturePoolFinalize",
     "SamplerPoolInitialize", "SamplerPoolFinalize", "SamplerPoolRegisterSampler", "SamplerPoolRegisterSamplerBuilder",
     "WindowFinalize",
 };

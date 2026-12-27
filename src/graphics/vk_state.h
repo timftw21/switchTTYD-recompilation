@@ -153,6 +153,10 @@ struct DrawState {
         kept_scissor = s[0] > 0 || s[1] > 0 || s64{s[0]} + s[2] < right || s64{s[1]} + s[3] < top;
     }
 };
+// Above the isolated colour and depth/stencil bits. A sampled, read-only depth
+// plane can share the attachment with a writable stencil plane on maintenance7.
+inline constexpr u32 kSampledDepth = 1u << 9;
+
 struct RecordState {
     std::vector<Target> colors;
     Target depth;
@@ -161,7 +165,7 @@ struct RecordState {
     bool rendering = false;
     bool overlapping_targets = false;
     u32 attachment_writes = 0;  // possible writes in the open rendering scope
-    u32 feedback = 0;  // attachments isolated for this draw, colour bits 0..7 and depth/stencil bit 8
+    u32 feedback = 0;  // isolated colour bits 0..7, isolated depth/stencil bit 8, or kSampledDepth
     RenderScale pass_scale;       // the internal resolution factor of the rendering scope's attachments (all attachments of a scope have one): N when they are scaled images, else 1; push constant word 7
     bool query_open = false;  // an occlusion query is active in the rendering scope (the samples-passed counter, vk_queue.cpp)
     u32 query_slot = 0;

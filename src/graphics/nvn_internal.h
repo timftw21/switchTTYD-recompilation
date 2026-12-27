@@ -122,7 +122,7 @@ std::vector<T> nvn_opcode_table(Classify&& kind_of_name) {
     for (u32 opcode = 0; opcode < table.size(); ++opcode) table[opcode] = kind_of_name(nvn_command_name_view(opcode));
     return table;
 }
-void record_command(Context& c, u32 opcode, const char* spec, u64 metadata = 0, std::span<const std::byte> extra = {});
+void nvn_grow_command_memory(Context& c, NvnCommandBuffer& cmd, u32 words);
 void nvn_commands_submit(Context& c, NvnQueue& queue, u64 handle);
 u32 nvn_deepest_call();            // the deepest nesting of CallCommands a submit walked (1: a submitted recording called others, which called none)
 u64 nvn_zeroed_counter_reports();  // reports of counters that count rendering that run --counters zero answered with 0

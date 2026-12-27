@@ -806,6 +806,7 @@ void vk_resize_targets(RenderScale scale) {
                     vmaDestroyImage(vk().vma, img->feedback, img->feedback_allocation);
                     img->feedback = VK_NULL_HANDLE;
                     img->feedback_allocation = nullptr;
+                    img->feedback_contents = {};
                 }
                 const VkImage source = img->image;
                 const u32 width = img->width, height = img->height;
@@ -1143,8 +1144,9 @@ void vk_texture_sync_buffer(VkQueueData& q, const VkBufferRange& range, u64 size
     });
 }
 
-void vk_texture_written(VkQueueData& q, NvnTexture& t) {
+void vk_texture_written(VkQueueData& q, NvnTexture& t, bool from_feedback) {
     VkImageRec& img = *ensure(t);
+    if (!from_feedback) img.feedback_contents = {};
     VkPoolData& pool = vk_pool_data(*t.pool);
     pool.note_image(t.offset, t.size);
     img.rendered = true;
@@ -1179,6 +1181,7 @@ void vk_texture_prepare(Context& c, VkQueueData& q, NvnTexture& t, VkTexUse use,
         vk_count(kVcUploads);
     }
     if (upload || overwrites_all) {
+        img.feedback_contents = {};
         if (!img.uploaded || img.uploaded_version != version) state_changed = true;  // a whole-image overwrite each frame (a clear, a copy) leaves a device-local image's state as it was
         img.uploaded = true;  // subsequent reads preserve GPU writes until the backing store changes
         img.uploaded_version = version;
@@ -1229,12 +1232,19 @@ void vk_texture_needs_prepare_answered(u64 n) {
     g_needs_prepare_remembered.store(g_needs_prepare_remembered.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
 }
 
+namespace {
+VkImageAspectFlags aspect_of(const VkImageRec& img, const VkViewInfo& view) {
+    if (view.sampled && img.info.depth && img.info.stencil) return view.ds_mode == 1 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    return img.info.aspect;
+}
+}  // namespace
+
 VkImageSubresourceRange vk_texture_range(NvnTexture& t, const VkViewInfo& view) {
     const VkImageRec& img = *ensure(t);
     if (view.base_level >= img.levels || view.level_count > img.levels - view.base_level ||
         view.base_layer >= img.layers || view.layer_count > img.layers - view.base_layer)
         texture_stop(t, "a texture view extends past the allocated levels or layers");
-    VkImageSubresourceRange range{img.info.aspect, view.base_level, view.level_count ? view.level_count : img.levels - view.base_level, view.base_layer,
+    VkImageSubresourceRange range{aspect_of(img, view), view.base_level, view.level_count ? view.level_count : img.levels - view.base_level, view.base_layer,
                                   view.layer_count ? view.layer_count : img.layers - view.base_layer};
     return range;
 }
@@ -1262,12 +1272,6 @@ VkImageViewType view_type_of(const VkImageRec& img, const NvnTexture& t, const V
     return range.layerCount > 1 || (!view.attachment && img.layers > 1 && view.layer_count == 0) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 }
 
-VkImageAspectFlags aspect_of(const VkImageRec& img, const VkViewInfo& view) {
-    if (!view.sampled || (!img.info.depth && !img.info.stencil)) return img.info.aspect;
-    if (img.info.depth && img.info.stencil) return view.ds_mode == 1 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-    return img.info.aspect;
-}
-
 }  // namespace
 
 u32 vk_texture_view_class(NvnTexture& t, const VkViewInfo& view) {
@@ -1290,8 +1294,13 @@ static std::atomic<u64> g_feedback_copies{0};
 
 // Keep descriptors pointing at the pre-draw image even when earlier draws in the same submission used them. Copy in both directions:
 // blending, partial channel masks, depth tests, scissoring and discarded fragments all depend on the old contents.
-void vk_feedback_copy(VkCommandBuffer cb, NvnTexture& t, const VkViewInfo& view, bool commit) {
+bool vk_feedback_copy(VkCommandBuffer cb, NvnTexture& t, const VkViewInfo& view, bool commit) {
     VkImageRec& img = *ensure(t);
+    // A commit also synchronizes the two images. Reuse that copy until the next write
+    // through any view of this image, including a backing-pool upload.
+    const VkImageSubresourceLayers layers{img.info.aspect, view.base_level, view.base_layer, std::max(1u, view.layer_count)};
+    const auto& old = img.feedback_contents;
+    if (!commit && old.layerCount == layers.layerCount && old.mipLevel == layers.mipLevel && old.baseArrayLayer == layers.baseArrayLayer) return false;
     if (!img.feedback) {
         if (commit) texture_stop(t, "missing attachment for a feedback draw");
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -1311,10 +1320,12 @@ void vk_feedback_copy(VkCommandBuffer cb, NvnTexture& t, const VkViewInfo& view,
     }
     const u32 level = view.base_level;
     VkImageCopy region{};
-    region.srcSubresource = region.dstSubresource = {img.info.aspect, level, view.base_layer, std::max(1u, view.layer_count)};
+    region.srcSubresource = region.dstSubresource = layers;
     region.extent = {std::max(1u, img.width >> level), std::max(1u, img.height >> level), std::max(1u, img.depth >> level)};
     vkCmdCopyImage(cb, commit ? img.feedback : img.image, VK_IMAGE_LAYOUT_GENERAL, commit ? img.image : img.feedback, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     if (commit) g_feedback_copies.fetch_add(1, std::memory_order_relaxed);
+    img.feedback_contents = layers;
+    return true;
 }
 
 VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view, bool separate) {
@@ -1332,7 +1343,6 @@ VkImageView vk_texture_view(NvnTexture& t, const VkViewInfo& view, bool separate
         format = other.format;
     }
     VkImageSubresourceRange range = vk_texture_range(t, view);
-    range.aspectMask = aspect_of(img, view);
     const VkImageViewType type = view_type_of(img, t, view, range);
     VkViewInfo resolved = view;
     resolved.level_count = range.levelCount;

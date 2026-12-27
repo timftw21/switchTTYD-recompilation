@@ -99,6 +99,7 @@ struct Tx {
     u32 pred_ptr(u32 p);  // P0..P6
     u32 cc_ptr(u32 which);
     u32 ld_reg(u32 r);                  // RZ reads 0
+    u32 ld_texture_handle(u32 r);
     u32 ld_reg_f(u32 r) { return bits_to_f(ld_reg(r)); }
     u32 ld_pred(u32 p, bool negated);   // PT reads true
     // Writes go through the instruction's guard: a false guard keeps the old value.
@@ -121,6 +122,7 @@ struct Tx {
     };
     std::vector<DirectUniformLoad> direct_uniform_loads;
     std::vector<IndexedUniformLoad> indexed_uniform_loads;
+    std::vector<u32> texture_handles;  // SPIR-V values used as register-selected texture handles
     std::vector<u32> ftz_operations;  // ordered result IDs of the compare and signed-zero multiply emitted by ftz()
     std::map<u32, u32> bank_var;                    // bank -> the uniform variable
     u32 bank_block = 0;                             // the block type of a bank (made once)

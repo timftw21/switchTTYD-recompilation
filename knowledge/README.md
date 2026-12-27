@@ -1866,6 +1866,98 @@ cmake --preset windows-release "-DTTYD_PGO=$PWD/data/local/ttyd.profdata"
 cmake --build --preset windows-release --parallel 3
 ```
 
+### Petalburg bridge benchmark (2026-12-26)
+
+Start with the save in the first part of Petalburg. Cross the small bridge by the save block and turn left. The camera settles within one world unit of the reference capture, facing the same way. The script uses game steps. The opening movie can shift the present number associated with a step. The measurement begins after the camera settles.
+
+```powershell
+$route = "$PWD/data/local/petal-bridge-measure.md"
+@(
+    for ($n = 300; $n -le 4380; $n += 20) { "present $n for 8: A" }
+    "present 4550 for 6: stick_l=1,0"
+    "present 4556 for 104: stick_l=0,-1"
+    "present 4660 for 54: stick_l=-1,0"
+) | Set-Content -Encoding ascii -LiteralPath $route
+& "$PWD/build/release/ttyd.exe" --benchmark-updates 144 5200 1200 --inputs $route
+```
+
+The full-update benchmark checks every step and measures throughput without display pacing. The `frame_budget` object in `perf.json` counts individual intervals over 6.944 ms and reports the longest span among all 1,057 overlapping groups of 144 updates. A span under 1,000 ms means the engine sustained that rate over the group. Individual frames can still take longer than the budget.
+
+Windows Release with the local profile on the Ryzen 5 5600X and RTX 5060 Ti, docked, 16:9, 1×, game FXAA and faster loading. Each row covers 1,200 complete updates starting at present 5,200. Command profiling was off.
+
+| Run | Updates/s | Median / p99 interval (ms) | Main / recorder / GPU median (ms) | Over 6.944 ms | Slowest 144 updates (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 92.57 | 10.760 / 13.983 | 4.74 / 5.65 / 10.70 | 1,200 | 1,575.04 |
+| After 1 | 156.51 | 6.317 / 8.113 | 4.40 / 4.24 / 5.91 | 90 | 932.52 |
+| After 2 | 157.00 | 6.286 / 8.137 | 4.38 / 4.20 / 5.92 | 88 | 935.56 |
+| After 3 | 157.64 | 6.259 / 8.201 | 4.30 / 4.29 / 5.89 | 83 | 931.90 |
+
+All 3,600 updates were consecutive within their runs. All 3,171 spans met the one-second target. The slowest individual interval was 10.89 ms. No measured GPU work exceeded 6.944 ms. Field entry took 1.04–1.10 s. Peak working set ranged from 2,447 to 2,494 MiB and peak video memory from 3,016 to 3,404 MiB.
+
+A final continuous run of 3,600 full updates averaged 157.80/s. The median interval was 6.261 ms and p99 was 8.009 ms. Of those intervals, 216 exceeded 6.944 ms. The slowest group of 144 took 933.74 ms. Every rolling second contained at least 154 updates.
+
+With normal game timing and the headless display, the last 30 complete seconds each contained 144 presentations and 30 game updates. GPU busy time over presents 5,701–10,020 was 5.44 ms at the median, 6.15 ms at p99 and 6.80 ms at most. This measures the game's presentation queue and excludes the desktop compositor and physical display.
+
+```powershell
+& "$PWD/build/release/ttyd-tool.exe" run --headless --capture off --faster-loading --frame-rate 31 --frame-rate-at 5400:144 --save "$PWD/data/user/save" --inputs $route --frames 10100 --fake-display 1 --breadcrumbs --gpu-frame-timing --seconds 300
+```
+
+To check each deadline in town separately from loading, repeat the command with `--frames 7400` and add `--perf-capture 5700:1440`. In this second run all 1,440 frames were ready by their display slots. The smallest margin was 4.34 ms and the median was 10.40 ms. This margin includes the normal queued frames. The game advanced 300 times in the ten-second window.
+
+The original bottleneck was GPU work. The profiler showed 42 draws sampling the depth attachment and seven instanced draws that repeatedly read mesh data from host memory. The renderer now keeps read-only feedback draws together and reuses attachment copies until the image changes. Devices with separate depth and stencil access can sample read-only depth directly while writing stencil. Other devices keep the isolated attachment. See the Vulkan rules for [attachment access](https://docs.vulkan.org/spec/latest/chapters/renderpass.html) and [separate depth and stencil access](https://docs.vulkan.org/spec/latest/chapters/limits.html).
+
+On discrete GPUs the recorder copies reusable vertex streams into command-buffer storage on the GPU before instanced draws. Screen filters whose alpha comparison always passes can use a precompiled shader without the discard branch. Existing installations can generate the 302 additional variants with `ttyd-tool shader --translate` and `ttyd-tool shader --prepare`. Older indexes still use the original shaders.
+
+Registering three textures or releasing them periodically caused the recorder to revisit roughly 4,700 textures. Registrations now travel in order with the draw commands. The recorder reuses unchanged views, checks the live texture registry after finalization and checks for writes only on the relevant memory pages for direct texture reads. A one-pass unpaced clock needs no interpolation history outside movies.
+
+The self-tests, graphics and Vulkan checks passed. A 5,300-frame run with `--vk-validation core --check-recording --resolution-scale-at 5080:1440p,5150:1` exercised replacement of the cached attachments and the return to 1×. The recorder checked 19,361,212 cached texture pointers. Vulkan reported no errors or warnings. There were no shader compiles at startup or in play with the prepared packs.
+
+## Bottom of the room by the save block (2026-12-26)
+
+The reference is the 20:51:32 capture at present 42952. From the save, walk down, left around the obstruction, then down again. The camera reached (−0.568, 13.306, 43.366), within 0.083 of the reference with the same heading. The local route and benchmark can be reproduced from the project root with that save.
+
+```powershell
+$route = "$PWD/data/local/room-bottom-measure.md"
+@(
+    for ($n = 300; $n -le 4180; $n += 20) { "present $n for 8: A" }
+    "present 4550 for 90: stick_l=0,-1"
+    "present 4640 for 43: stick_l=-1,0"
+    "present 4683 for 26: stick_l=0,-1"
+) | Set-Content -Encoding ascii -LiteralPath $route
+& "$PWD/build/release/ttyd.exe" --benchmark-updates 144 5200 840 --inputs $route
+```
+
+At 1× docked resolution the original 1,200 updates averaged 121.13 FPS. Comparing the first 840 complete updates of each recording gives the following results. This benchmark advances the game on every frame. The optimized build still exceeded the 6.94 ms target on 626 of 840 frames.
+
+| Measurement | Original | Optimized |
+| --- | ---: | ---: |
+| Updates per second | 119.76 | 134.77 |
+| Median frame time | 8.21 ms | 7.33 ms |
+| 99th percentile frame time | 11.52 ms | 9.66 ms |
+| Median GPU time | 7.50 ms | 6.31 ms |
+
+The most expensive draw group sampled textures by ID. The renderer had to assume that it might read both of its own color targets, so it copied them repeatedly. Shader translation now records which uniform buffers can supply those IDs. When the recorder can read all possible IDs safely, it checks only the textures they identify. Unknown sources and older shader indexes keep the full check. Regenerate the index with `ttyd-tool shader --translate` and `ttyd-tool shader --prepare`.
+
+The build also resolves NVN command argument layouts at compile time. The CPU measurements include the updated hot function list (`ttyd-tool recompile --stage all`) and a local release profile combining this route with the earlier training run at a 3 to 1 weight.
+
+## Merlon's house in Rogueport East (2026-12-26)
+
+At the door with the Shine Sprite, the live 144 Hz run measured 143.86 FPS outside and 68.35 inside. The indoor frame at present 19302 had 132 consecutive draws (349–480) using vertex stage `9635d67d632a` and pixel stage `4012aee29b8d`. Each shaded about 255 fragments on average, yet the renderer isolated two 1600×900 color targets and the depth target on every draw. It had to allow for sampling any of them through a texture ID fetched from GPU memory.
+
+In all 132 draws the word at byte 28 of pixel uniform bank 6 was zero. This takes a branch around the GPU memory load. The remaining possible texture IDs come from fixed slots or zero. The translator now follows direct uniform zero tests through the shader's control flow and records a conditional set of texture sources when it can prove one. The recorder checks the condition in the same unmodified CPU-visible buffer as the draw. A nonzero, unavailable, potentially modified or interpolated input retains the full pool check.
+
+Two live F10 captures in the room at 144 Hz each contained 150 frames and 19,800 executions of that draw group.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Frames per second | 68.35 | 143.74 |
+| Median GPU time | 13.97 ms | 3.26 ms |
+| GPU time per frame for the group | 10.33 ms | 0.13 ms |
+| 99th percentile frame interval | 21.43 ms | 8.54 ms |
+| Frames ready after their display slot | 150 | 0 |
+
+The last 20 complete seconds of the second session contained 2,880 presentations and 600 game updates. The indoor capture covers just over a second of that session. Rebuild both executables and regenerate the index with `ttyd-tool shader --translate` and `ttyd-tool shader --prepare`. All 10,675 shader stages validated with unchanged SPIR-V hashes. The new conditional check applies to 401 stages.
+
 ## Aspect ratio (2026-12-05)
 
 - **Title scenery (2026-12-21).** In the 21:9 capture at present 2372, draws 429–435 placed the sky, ground and five hills of `Mobj_TitleBG` in the middle of a 2134×900 target. The sky reached columns 265–1868. The cast, logo, curtains and text use separate models. The vertex c10 bind now marks the backdrop for a uniform zoom at 21:9. The viewport grows equally in both directions around the crest of the hill, one third up from the bottom. The scissor crops sky and grass while keeping the stage beneath the cast. The viewport choice is part of the cached render state so the next model returns to its own framing.

@@ -454,14 +454,15 @@ u64 vk_pool_sync_writes(VkPoolData& d, u64 offset, u64 size) {
     if (t_coalesce.depth == 0 || !whole_pool) return sync_writes(d, offset, size);
     for (u32 i = 0; i < t_coalesce.count; ++i)
         if (t_coalesce.done[i].first == &d) return t_coalesce.done[i].second;
-    const u64 version = sync_writes(d, offset, size);
+    // Only a coalesced walk can answer a later request for different pages.
+    const u64 version = sync_writes(d, 0, d.size);
     if (t_coalesce.count < t_coalesce.done.size()) t_coalesce.done[t_coalesce.count++] = {&d, version};
     return version;
 }
 
 namespace {
-u64 sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unused]] u64 size) {
-    if (!d.host_visible) return vk_write_version();
+u64 sync_writes(VkPoolData& d, u64 offset, u64 size) {
+    if (!d.host_visible || !size || offset >= d.size) return vk_write_version();
     std::lock_guard lock(g_pool_lock);
     const auto started = std::chrono::steady_clock::now();
     struct Timer {
@@ -471,8 +472,10 @@ u64 sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unused]] u64
     vk_count(kVcWriteWatchChecks);
     const u64 version = g_write_version.fetch_add(1, std::memory_order_acq_rel) + 1;
 #ifdef _WIN32
-    const u64 base = d.pool->memory, end = base + d.size;
-    u64 start = base;
+    // A direct texture lookup only needs its own pages. Leave the write
+    // watch armed on the rest of the pool until those pages are requested.
+    const u64 base = d.pool->memory, end = base + offset + std::min(size, d.size - offset);
+    u64 start = base + offset / kPage * kPage;
     while (d.write_watch) {
         PVOID addresses[1024];
         ULONG_PTR count = 1024;
@@ -509,6 +512,7 @@ u64 sync_writes(VkPoolData& d, [[maybe_unused]] u64 offset, [[maybe_unused]] u64
 void vk_pool_gpu_write(VkQueueData& q, const VkBufferRange& range, u64 size) {
     if (!size) return;
     auto& d = *range.pool;
+    d.note_buffer_write(range.offset, size);
     if (d.host_visible) {
         vk_barrier_readback(q.cb);
         if (capture_full()) capture_gpu_write(q, d.address + range.offset, size);
@@ -553,7 +557,7 @@ VkOwnedBuffer vk_create_buffer(u64 size, VkBufferKind kind) {
             if (kind == VkBufferKind::CaptureReadback) allocation.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
             break;
         case VkBufferKind::DeviceScratch:
-            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
             allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
             allocation.flags = size >= (32u << 20) ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
             break;

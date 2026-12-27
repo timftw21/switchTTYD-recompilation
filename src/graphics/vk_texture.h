@@ -94,6 +94,7 @@ struct VkImageRec {
     // A draw that also samples an attachment renders to this independent image. Both live until the last use of the texture retires.
     VkImage feedback = VK_NULL_HANDLE;
     VmaAllocation feedback_allocation = nullptr;
+    VkImageSubresourceLayers feedback_contents{};  // last range copied in either direction, invalidated by any other write
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkFormatInfo info;
     VkImageUsageFlags usage = 0;
@@ -153,7 +154,7 @@ void vk_resize_targets(RenderScale scale);
 bool vk_screen_target(const NvnTexture& texture, const VkFormatInfo& info);
 // The buffer always uses the NVN size and packing, including for scaled targets and the floating-point diagnostic.
 void vk_texture_buffer_copy(VkQueueData& q, VkImageRec& img, VkBuffer buffer, VkDeviceAddress address, std::span<const VkBufferImageCopy2> regions, bool upload);
-void vk_texture_written(VkQueueData& q, NvnTexture& texture);
+void vk_texture_written(VkQueueData& q, NvnTexture& texture, bool from_feedback = false);
 bool vk_texture_overlaps(const VkBufferRange& range, u64 size);
 void vk_texture_sync_buffer(VkQueueData& q, const VkBufferRange& range, u64 size, const VkImageRec* exclude = nullptr);
 // What the report's resolution_scale object counts.
@@ -187,7 +188,7 @@ bool vk_preview_blit(VkCommandBuffer cb, const VkImageRec& img, u32 level, u32 l
 void vk_preview_release(VkQueueData& q, VkPreviewImage preview);
 
 VkImageView vk_texture_view(NvnTexture& texture, const VkViewInfo& view, bool separate = false);
-void vk_feedback_copy(VkCommandBuffer cb, NvnTexture& texture, const VkViewInfo& view, bool commit);
+bool vk_feedback_copy(VkCommandBuffer cb, NvnTexture& texture, const VkViewInfo& view, bool commit);
 VkImageSubresourceRange vk_texture_range(NvnTexture& texture, const VkViewInfo& view);
 // The index of the view type a sampled view of the texture has in the global descriptor set (shader_translate.h: 0 1D, 1 2D, 2 2D array, 3 3D, 4 cube, 5 cube array).
 u32 vk_texture_view_class(NvnTexture& texture, const VkViewInfo& view);

@@ -398,7 +398,7 @@ void op_tex(Tx& t, const MxInst& i) {
     if (!dimension_of(t, i, field(i, 28, 3), r)) return;
     const u32 mode = field(i, lod_bit, 3);
     Seq a{i.ra()}, b{i.rb()};
-    r.handle = bindless ? t.ld_reg(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    r.handle = bindless ? t.ld_texture_handle(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
     u32 layer = 0;
     if (r.dim == D2A || r.dim == DCA) layer = layer_to_float(t, t.ld_reg(a.take()));
     const u32 count = r.dim == D1 ? 1 : (r.dim == D2 || r.dim == D2A ? 2 : 3);
@@ -440,7 +440,7 @@ void op_tld(Tx& t, const MxInst& i) {
         return;
     }
     Seq a{i.ra()}, b{i.rb()};
-    r.handle = bindless ? t.ld_reg(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    r.handle = bindless ? t.ld_texture_handle(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
     u32 layer = 0;
     if (r.dim == D2A) layer = t.ld_reg(a.take());
     const u32 count = r.dim == D1 ? 1 : (r.dim == D2 || r.dim == D2A ? 2 : 3);
@@ -586,7 +586,7 @@ void op_txq(Tx& t, const MxInst& i) {
     t.m.capability(spv::Capability::ImageQuery);
     Seq a{i.ra()};
     const u32 offset = bindless ? 0 : field(i, 36, 13) * 4;
-    const u32 handle = bindless ? t.ld_reg(a.take()) : t.cbuf_word(2, offset);
+    const u32 handle = bindless ? t.ld_texture_handle(a.take()) : t.cbuf_word(2, offset);
     const u32 lod = t.ld_reg(a.take());
     const u32 mask = field(i, 31, 4);
     u32 outputs[4];
@@ -703,7 +703,7 @@ void op_tmml(Tx& t, const MxInst& i) {
         return;
     }
     Seq a{i.ra()}, b{i.rb()};
-    r.handle = bindless ? t.ld_reg(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
+    r.handle = bindless ? t.ld_texture_handle(b.take()) : t.cbuf_word(2, field(i, 36, 13) * 4);
     const u32 count = r.dim == D1 ? 1 : (r.dim == D2 ? 2 : 3);
     for (u32 k = 0; k < count; ++k) r.coords.push_back(t.ld_reg_f(a.take()));
     t.m.capability(spv::Capability::ImageQuery);

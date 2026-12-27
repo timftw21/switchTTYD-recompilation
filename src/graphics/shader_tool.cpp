@@ -614,6 +614,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
         std::string head{};
         std::string group = "-";
         std::string module_hash{};
+        std::string alpha_always_hash = "-";
         bool bindless = false;
         bool vertex_animation = false;
         ParticleShaderInputs particle{};
@@ -878,6 +879,23 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                     const fs::path file = directory / (blob.hash + ".spv");
                     kept.insert(blob.hash + ".spv");
                     (write_if_changed(file, bytes) ? files_changed : files_unchanged) += 1;
+                    // Screen passes often shade the whole viewport through a small stencil mask.
+                    // Even a uniform branch around a possible discard can force late stencil tests.
+                    // Limit the extra modules to single-target filters with at most one varying,
+                    // no other reason for late tests and an actual alpha output.
+                    if (stage.kind == ShaderKind::Pixel && (stage.sph.ps_omap_targets & 8) && r.iface.color_targets == 1 &&
+                        r.iface.inputs.size() <= 1 && !r.iface.kills && !r.iface.writes_depth && !r.iface.writes_sample_mask && !r.iface.writes_global) {
+                        topt.alpha_always = true;
+                        const auto variant = translate_shader(stage, topt);
+                        if (!variant.ok || !spirv_validate(variant.spirv, message, available))
+                            fail("alpha-always variant of {}: {}", blob.hash, variant.ok ? message : variant.error);
+                        row.alpha_always_hash = shader_module_hash(variant.spirv);
+                        const auto name = blob.hash + ".always.spv";
+                        kept.insert(name);
+                        const auto* code = reinterpret_cast<const u8*>(variant.spirv.data());
+                        bytes.assign(code, code + variant.spirv.size() * sizeof(u32));
+                        (write_if_changed(directory / name, bytes) ? files_changed : files_unchanged) += 1;
+                    }
                 }
             }
         }
@@ -891,7 +909,7 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
     }
 
     // the index, and the files of stages that no longer translate
-    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\tblob_bytes\thead\tgroup\tc0\tc2\tspirv_sha256\tshader_abi\tinterpolation_lanes\n";
+    std::string index = "hash\tkind\ttranslated\ttier\ttier_reason\tblocks\tinstructions\tspirv_bytes\tbanks\treads_c1\tindirect_c1\tinputs\toutputs\tcolor_targets\tflags\tunsupported\tblob_bytes\thead\tgroup\tc0\tc2\tspirv_sha256\tshader_abi\tinterpolation_lanes\talpha_always_sha256\tbindless_banks\tbindless_if_zero\n";
     for (const Row& r : rows) {
         std::string flags;
         auto flag = [&](bool on, const char* name) {
@@ -958,7 +976,8 @@ int command_shader_translate(const InstallPaths& paths, const ShaderOptions& opt
                              r.blocks, r.instructions, r.spirv_bytes, r.iface.banks_used, r.iface.reads_c1 ? 1 : 0, r.iface.indirect_c1 ? 1 : 0, interface_text(r.iface.inputs), interface_text(r.iface.outputs),
                              r.iface.color_targets, flags.empty() ? "-" : flags, unsupported.empty() ? "-" : unsupported, r.blob_bytes, r.head, r.group, bank_text(r.iface.c0_offsets, r.iface.c0_indirect),
                              bank_text(r.iface.c2_offsets, r.iface.c2_indirect), r.module_hash, options.hang_guard ? std::format("{}-guard-{}", kShaderTranslatorVersion, options.hang_guard) : kShaderTranslatorVersion,
-                             uniform_reads);
+                             std::format("{}\t{}\t{:x}\t{}", uniform_reads, r.alpha_always_hash, r.iface.bindless_zero_word ? 0u : r.iface.bindless_banks,
+                                         r.iface.bindless_zero_word ? std::format("{:x}:{:x}", r.iface.bindless_zero_word, r.iface.bindless_banks) : "-"));
     }
     // The pass-through control stage is made by the runtime and in no file, so the loop above never sees it: a few patch sizes and location masks of it are validated here.
     for (const u32 patch : {1u, 3u, 32u})

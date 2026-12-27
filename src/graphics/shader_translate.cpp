@@ -127,6 +127,11 @@ u32 Tx::ld_reg(u32 r) {
     if (handle_regs[r] && !reading_handle) note_unsupported("the result of ISBERD read other than as the vertex register of an ALD");
     return m.op(spv::Op::OpLoad, t_u32, {reg_ptr(r)});
 }
+u32 Tx::ld_texture_handle(u32 r) {
+    const u32 value = ld_reg(r);
+    texture_handles.push_back(value);
+    return value;
+}
 u32 Tx::ld_pred(u32 p, bool negated) {
     u32 v = p >= kMxPT ? c_true : m.op(spv::Op::OpLoad, t_bool, {pred_ptr(p)});
     return negated ? bnot(v) : v;
@@ -748,8 +753,8 @@ void Tx::emit_pixel_epilogue() {
         }
         m.op_void(spv::Op::OpStore, {depth_out, ld_reg_f(src + 1)});
     }
-    if (alpha_value) {
-        // The alpha test: function from NVN's compare enum minus one (0 never .. 7 always); "always" costs one uniform branch.
+    if (alpha_value && !options.alpha_always) {
+        // The alpha test: function from NVN's compare enum minus one (0 never .. 7 always).
         const u32 function = render_param(0);
         const u32 reference = bits_to_f(render_param(1));
         const u32 test_label = m.new_id(), merge_label = m.new_id(), not_always = ine(function, cu(7));

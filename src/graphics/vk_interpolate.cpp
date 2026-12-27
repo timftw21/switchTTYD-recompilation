@@ -1129,7 +1129,11 @@ const CameraRingSource& camera_ring_source(State& s, u64 address, const u32* wor
 
 }  // namespace
 
-bool vk_interp_on() { return frame_rate_interpolating(); }
+bool vk_interp_on() {
+    // With one slot per step, sampling one slot ahead lands on the current
+    // state exactly. Movies use their own clock and can still need history.
+    return frame_rate_interpolating() && (frame_rate_paced() || frame_rate_step_slots() > 1.0 || frame_rate_movie_interpolation_epoch());
+}
 void vk_interp_reset_clock() { state().reset_clock = true; }
 u64 vk_interp_ticks() { return ticks(); }
 

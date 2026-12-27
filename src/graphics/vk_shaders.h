@@ -32,6 +32,8 @@ struct ShaderRow {
     // The stage names a texture by a handle in a register (the bindless forms of TEX, TLD, TLD4, TXD, TXQ and TMML): a handle from the game's own data, not from bank 2, so a draw
     // with it makes the global arrays hold the whole texture and sampler pools (vk_draw.cpp bind_pools). Recorded during offline translation.
     bool bindless = false;
+    u32 bindless_banks = 0;  // only when every register handle comes from a known uniform bank
+    u32 bindless_zero_word = 0;  // optional condition on an unmodified uniform
     bool vertex_animation = false;
     ParticleShaderInputs particle;
     u32 input_locations = 0;   // vertex: bit n is generic attribute n read by the stage
@@ -45,6 +47,7 @@ struct ShaderRow {
     mutable std::string load_error;
     mutable std::atomic<bool> queued{false}, ready{false};
     mutable VkShaderEXT object = VK_NULL_HANDLE;
+    const ShaderRow* alpha_always = nullptr;  // optional precompiled fragment variant
     mutable std::atomic<u64> draws{0};
     mutable std::atomic<u8> game_anti_aliasing{0};  // vk_smaa.cpp: 0 not looked at yet, 1 one of the game's FXAA stages (shaders/aa.bfsha), 2 any other
     mutable const void* draw_plan = nullptr;  // vk_draw.cpp's StagePlan of the stage: the words of the driver banks it reads (made at its first draw, by the recording thread)
@@ -59,7 +62,7 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash);
 // The stage whose SHA-256 begins with the 32 bits `tag` (the hang guard's tag of a stage), or null.
 const ShaderRow* vk_shader_with_tag(u32 tag);
 void vk_shader_prefetch(const ShaderRow& row);
-VkShaderEXT vk_shader_object(const ShaderRow& row);
+VkShaderEXT vk_shader_object(const ShaderRow& row, bool alpha_always = false);
 VkShaderEXT vk_tess_control_object(u32 patch_size, u32 input_locations);
 // The one creator (its layouts are every draw's pipeline layout).
 ShaderObjectCreator& vk_shader_creator();

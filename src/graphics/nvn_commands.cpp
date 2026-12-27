@@ -59,19 +59,17 @@ void call_memory_callback(Context& c, NvnCommandBuffer& cmd, u32 event, u64 mini
     std::memcpy(c.v, v, sizeof v);
 }
 
-// Makes room for `words` more 32-bit words in the command memory, calling the game's callback when the chunk is full.
-void ensure_command_space(Context& c, NvnCommandBuffer& cmd, u32 words) {
-    if (cmd.cursor + words <= cmd.soft_end) return;
+}  // namespace
+
+void nvn_grow_command_memory(Context& c, NvnCommandBuffer& cmd, u32 words) {
     const u64 needed = u64{words} * 4;
     call_memory_callback(c, cmd, 0, std::max(needed + kJumpReserveBytes, kMinCommandMemoryEvent));
     if (cmd.cursor + words > cmd.soft_end) nvn_unsupported(c, "nvnCommandBuffer", "the memory callback did not add enough command memory");
 }
 
-}  // namespace
-
 NvnCommandBuffer* nvn_command_buffer_at(u64 storage) { return nvn_object_at<NvnCommandBuffer>(storage); }
 
-// The 32-bit header and arguments of a command are written by record_command (below); the opcode table is shared with the walk.
+// The opcode table is shared by record_command and the walk.
 u32 nvn_command_register(const char* name, const char* spec) {
     command_table().push_back({name, std::string_view(name), spec});
     return static_cast<u32>(command_table().size() - 1);
@@ -87,115 +85,6 @@ std::string_view nvn_command_name_view(u32 opcode) {
     return opcode < command_table().size() ? command_table()[opcode].name_view : "?";
 }
 u32 nvn_command_count() { return static_cast<u32>(command_table().size()); }
-
-// Writes one command. `spec` says how the registers become the command's words:
-//   i  a 32-bit integer (from x1, x2, ... in order)    q  a 64-bit integer or pointer, kept as a value    f  a float (from v0, v1, ...)
-//   pN a pointer whose N words are copied in           nN the same when it may be null: a presence word, then N words (zeros when null)
-//   aN an array of N-word elements, as many as the last i said
-//   d  a block of bytes the pointer points at, as many as the last q said, rounded up to whole words with zeros (UpdateUniformBuffer's data)
-//   T  the SetRenderTargets block (colour textures, their views, the depth texture and its view; see below)
-//   S  the command buffer's copy row stride and image stride (nvnCommandBufferSetCopyRowStride and SetCopyImageStride), two words, no register
-// Two passes over the spec: the first counts the words (so one check makes room), the second writes.
-void record_command(Context& c, u32 opcode, const char* spec, u64 metadata, std::span<const std::byte> extra) {
-    NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
-    unsigned next_int = 1, next_fp = 0;
-    const u32 extra_words = static_cast<u32>((extra.size() + sizeof(u32) - 1) / sizeof(u32));
-    u32 total_words = 1 + (metadata ? 2 : 0) + extra_words, last_int = 0;
-    u64 last_quad = 0;
-    for (const char* s = spec; *s;) {
-        const char kind = *s++;
-        u32 n = 0;
-        while (*s >= '0' && *s <= '9') n = n * 10 + static_cast<u32>(*s++ - '0');
-        switch (kind) {
-            case 'i': last_int = arg32(c, next_int++); total_words += 1; break;
-            case 'q': last_quad = arg(c, next_int++); total_words += 2; break;
-            case 'd': ++next_int; total_words += static_cast<u32>((last_quad + 3) / 4); break;
-            case 'f': ++next_fp; total_words += 1; break;
-            case 'p': ++next_int; total_words += n; break;
-            case 'n': ++next_int; total_words += n + 1; break;
-            case 'a': ++next_int; total_words += n * last_int; break;
-            case 'T': last_int = arg32(c, next_int); total_words += 1 + last_int * (2 + 5) + 2 + 5; next_int += 5; break;  // count, then per target: texture, view; depth: texture, view
-            case 'S': total_words += 2; break;  // takes no register: the copy strides the command buffer holds now
-            default: break;
-        }
-    }
-    ensure_command_space(c, cmd, total_words);
-    u32* out = cmd.cursor;
-    *out++ = command_header(total_words, opcode);
-    next_int = 1;
-    next_fp = 0;
-    last_int = 0;
-    last_quad = 0;
-    auto copy_words = [&](u64 address, u32 words) {
-        std::memcpy(out, reinterpret_cast<const void*>(address), u64{words} * 4);
-        out += words;
-    };
-    auto copy_nullable = [&](u64 address, u32 words) {
-        *out++ = address ? 1 : 0;
-        if (address) copy_words(address, words);
-        else {
-            std::memset(out, 0, u64{words} * 4);
-            out += words;
-        }
-    };
-    for (const char* s = spec; *s;) {
-        const char kind = *s++;
-        u32 n = 0;
-        while (*s >= '0' && *s <= '9') n = n * 10 + static_cast<u32>(*s++ - '0');
-        switch (kind) {
-            case 'i': last_int = arg32(c, next_int++); *out++ = last_int; break;
-            case 'q': { const u64 v = arg(c, next_int++); last_quad = v; *out++ = static_cast<u32>(v); *out++ = static_cast<u32>(v >> 32); break; }
-            case 'd': {
-                const u32 words = static_cast<u32>((last_quad + 3) / 4);
-                const u64 address = arg(c, next_int++);
-                if (words) {
-                    out[words - 1] = 0;  // the bytes past the data's end in the last word
-                    std::memcpy(out, reinterpret_cast<const void*>(address), last_quad);
-                }
-                out += words;
-                break;
-            }
-            case 'f': *out++ = static_cast<u32>(c.v[next_fp++][0]); break;
-            case 'p': copy_words(arg(c, next_int++), n); break;
-            case 'n': copy_nullable(arg(c, next_int++), n); break;
-            case 'a': copy_words(arg(c, next_int++), n * last_int); break;
-            case 'T': {
-                // SetRenderTargets(count, textures**, views**, depth, depthView): the texture pointers are kept as values, a view is 4 words
-                // (its 16 bytes of state); views may be null as a whole or one by one.
-                const u32 count = arg32(c, next_int++);
-                const u64* textures = arg_ptr<const u64>(c, next_int++);
-                const u64* views = arg_ptr<const u64>(c, next_int++);
-                const u64 depth = arg(c, next_int++), depth_view = arg(c, next_int++);
-                *out++ = count;
-                for (u32 i = 0; i < count; ++i) {
-                    *out++ = static_cast<u32>(textures[i]);
-                    *out++ = static_cast<u32>(textures[i] >> 32);
-                    copy_nullable(views ? views[i] : 0, 4);
-                }
-                *out++ = static_cast<u32>(depth);
-                *out++ = static_cast<u32>(depth >> 32);
-                copy_nullable(depth_view, 4);
-                break;
-            }
-            case 'S': *out++ = cmd.copy_row_stride; *out++ = cmd.copy_image_stride; break;  // the strides are the command buffer's state when the copy is recorded
-            default: break;
-        }
-    }
-    // Keep the optional producer identity with the recorded bind through queue submission,
-    // nested command buffers and command copies. The header includes these two words.
-    if (metadata) {
-        *out++ = static_cast<u32>(metadata);
-        *out++ = static_cast<u32>(metadata >> 32);
-    }
-    if (!extra.empty()) {
-        if (extra.size() % sizeof(u32)) out[extra_words - 1] = 0;
-        std::memcpy(out, extra.data(), extra.size_bytes());
-        out += extra_words;
-    }
-    cmd.cursor = out;
-    ++cmd.commands_recorded;
-}
-
 
 }  // namespace ttyd
 
@@ -287,7 +176,7 @@ NVN_FN(CommandBufferBeginRecording) {
 NVN_FN(CommandBufferEndRecording) {
     NvnCommandBuffer& cmd = *nvn_command_buffer_at(arg(c, 0));
     if (!cmd.recording) nvn_unsupported(c, __func__, "a command buffer that is not recording");
-    ensure_command_space(c, cmd, 1);
+    if (cmd.cursor + 1 > cmd.soft_end) nvn_grow_command_memory(c, cmd, 1);
     *cmd.cursor++ = command_header(1, kOpEnd);
     ensure_control_space(c, cmd, __func__);
     write_control_record(cmd);
@@ -374,7 +263,7 @@ NVN_FN(CommandBufferCopyCommands) {
                 at = reinterpret_cast<const u32*>(*reinterpret_cast<const u64*>(at + 1));
                 continue;
             }
-            ensure_command_space(c, cmd, words);
+            if (cmd.cursor + words > cmd.soft_end) nvn_grow_command_memory(c, cmd, words);
             std::memcpy(cmd.cursor, at, u64{words} * 4);
             cmd.cursor += words;
             ++cmd.commands_recorded;

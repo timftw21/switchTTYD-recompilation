@@ -36,9 +36,9 @@ constexpr u32 kDepthBuckets = 9;    // the histogram of items pending when one i
 constexpr auto kWaitLimit = std::chrono::seconds(30);  // as every wait on the GPU has a limit (vk_queue.cpp): a wait for the recorder that would not end is a stop that says what it was doing
 constexpr auto kEndLimit = std::chrono::seconds(10);
 
-enum class Kind : u8 { Submit, FenceSync, WaitSync, Flush, AcquireArm, FlipCopy, Present, Count };
+enum class Kind : u8 { Submit, FenceSync, WaitSync, Flush, AcquireArm, FlipCopy, Present, RegisterTexture, Count };
 constexpr u32 kKinds = static_cast<u32>(Kind::Count);
-constexpr const char* kKindNames[kKinds] = {"submit", "fence_sync", "wait_sync", "flush", "acquire_arm", "flip_copy", "present"};
+constexpr const char* kKindNames[kKinds] = {"submit", "fence_sync", "wait_sync", "flush", "acquire_arm", "flip_copy", "present", "register_texture"};
 
 struct Item {
     Kind kind = Kind::Submit;
@@ -47,6 +47,9 @@ struct Item {
     NvnQueue* queue = nullptr;
     NvnSync* sync = nullptr;
     NvnWindow* window = nullptr;
+    NvnDescriptorPool* textures = nullptr;
+    u64 texture = 0, serial = 0;
+    std::array<u8, 16> texture_view{};
     u32 crop[4] = {};
     Clock::time_point slot_start{};
     PresentNote note;
@@ -165,6 +168,7 @@ void run(Recorder& r, Item& it) {
         }
         case Kind::FenceSync: nvn_queue_fence_body(*it.queue, *it.sync, it.epoch); break;
         case Kind::WaitSync: nvn_queue_wait_body(it.ctx, *it.queue, *it.sync); break;
+        case Kind::RegisterTexture: nvn_descriptor_write(*it.textures, it.index, it.texture, it.serial, it.texture_view.data(), it.texture_view.size()); break;
         case Kind::Flush: nvn_queue_flush_body(*it.queue); break;
         case Kind::AcquireArm: vk_window_acquire(*it.window, it.index, it.sync, it.epoch); break;
         case Kind::FlipCopy: nvn_queue_flip_copy_body(it.ctx, *it.queue, *it.window, it.index, it.flip, it.crop, it.frame, it.slot_start); break;
@@ -350,6 +354,19 @@ u64 vk_recorder_submit(Context& c, NvnQueue& queue, u32 count, const u64* handle
         it.queue = &queue;
         it.count = count;
         std::copy_n(handles, count, it.handles);
+    });
+}
+
+void vk_recorder_register_texture(Context& c, NvnDescriptorPool& pool, u32 id, u64 texture, u64 serial, const u8* view) {
+    // Earlier submits still need the old descriptor. Snapshot the view (often on
+    // the caller's stack) and publish in submit order. Pool finalization drains us.
+    enqueue(Kind::RegisterTexture, c, nullptr, [&](Item& it) {
+        it.textures = &pool;
+        it.index = id;
+        it.texture = texture;
+        it.serial = serial;
+        if (view) std::copy_n(view, it.texture_view.size(), it.texture_view.begin());
+        else it.texture_view.fill(0);
     });
 }
 

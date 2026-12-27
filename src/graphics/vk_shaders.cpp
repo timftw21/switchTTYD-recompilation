@@ -40,6 +40,7 @@ struct Shaders {
     fs::path directory;
     bool loaded = false;
     std::vector<std::unique_ptr<ShaderRow>> rows;
+    std::unique_ptr<Shaders> alpha_always;
     // Prefer the longest full match if one blob is a prefix of another.
     std::unordered_map<u64, std::map<u64, std::unordered_map<std::string, ShaderRow*>, std::greater<>>> by_head;
     std::mutex identify_lock;
@@ -107,7 +108,7 @@ std::vector<u32> offsets_of(std::string_view text, bool& indirect) {  // "20,28,
     return out;
 }
 
-std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget) {
+std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget, const Shaders* alternate = nullptr) {
     Sha256 sha;
     auto feed = [&](std::string_view text) { sha.update({reinterpret_cast<const u8*>(text.data()), text.size()}); };
     // The module set (shaders or shaders-guard) and the guard's budget: a guarded stage has the same hash as the plain one, and its binary must never stand in for it (a
@@ -115,12 +116,16 @@ std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget) {
     feed("device-pack-deflate-1");
     const std::string_view index_text(reinterpret_cast<const char*>(index.data()), index.size());
     const std::string_view header = index_text.substr(0, index_text.find('\n'));
-    if (header.ends_with("\tinterpolation_lanes")) {
-        // These offsets affect CPU-side interpolation only. Keep shader binaries prepared with the earlier index.
+    const size_t metadata = header.find("\tinterpolation_lanes");
+    if (metadata != std::string_view::npos) {
+        // The CPU metadata after the shader ABI and the separate alpha pack do not change the base modules.
+        const auto columns = std::count(header.begin() + metadata, header.end(), '\t');
         for (size_t start = 0; start < index_text.size();) {
             const size_t end = index_text.find('\n', start);
             const std::string_view line = index_text.substr(start, end == std::string_view::npos ? end : end - start);
-            feed(line.substr(0, line.rfind('\t')));
+            auto base = line;
+            for (auto n = columns; n; --n) base = base.substr(0, base.rfind('\t'));
+            feed(base);
             if (end == std::string_view::npos) break;
             feed("\n");
             start = end + 1;
@@ -129,6 +134,13 @@ std::string cache_key(const Shaders& s, std::span<const u8> index, u32 budget) {
         sha.update(index);
     }
     for (const auto& [key, row] : s.controls) feed(row->module_hash);
+    if (alternate) {
+        feed("alpha-always");
+        for (const auto& row : alternate->rows) {
+            feed(row->hash);
+            feed(row->module_hash);
+        }
+    }
     feed(display(s.directory.filename()));
     sha.update({reinterpret_cast<const u8*>(&budget), 4});
     if (!vk().robust_images) feed("robust-images-off");
@@ -353,6 +365,9 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
             if (header[i] == name) return static_cast<int>(i);
         return -1;
     };
+    const int c_always = column("alpha_always_sha256");
+    const int c_handle_banks = column("bindless_banks");
+    const int c_if_zero = column("bindless_if_zero");
     const int c_hash = column("hash"), c_kind = column("kind"), c_translated = column("translated"), c_banks = column("banks"), c_inputs = column("inputs"),
               c_blob = column("blob_bytes"), c_head = column("head"), c_group = column("group"), c_c0 = column("c0"), c_c2 = column("c2"),
               c_module = column("spirv_sha256"), c_abi = column("shader_abi"), c_flags = column("flags"), c_uniform_reads = column("interpolation_lanes");
@@ -403,6 +418,19 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
             std::sscanf(g.c_str(), "%ux%ux%u", &row->group[0], &row->group[1], &row->group[2]);
         }
         row->banks = static_cast<u32>(std::strtoull(std::string(f[c_banks]).c_str(), nullptr, 16));
+        if (row->bindless && c_handle_banks >= 0) {
+            const u32 mask = static_cast<u32>(std::strtoul(std::string(f[c_handle_banks]).c_str(), nullptr, 16));
+            if (!(mask & ~row->banks) && !(mask & 3u)) row->bindless_banks = mask;
+            if (!row->bindless_banks && c_if_zero >= 0 && f[c_if_zero] != "-") {
+                u32 word = 0, banks = 0;
+                char extra = 0;
+                if (std::sscanf(std::string(f[c_if_zero]).c_str(), "%x:%x%c", &word, &banks, &extra) == 2 &&
+                    (word >> 14) >= 3 && (word >> 14) < 18 && (row->banks & (1u << (word >> 14))) && banks && !(banks & (~row->banks | 3u))) {
+                    row->bindless_zero_word = word;
+                    row->bindless_banks = banks;
+                }
+            }
+        }
         row->input_locations = location_mask(f[c_inputs]);
         row->c0 = offsets_of(f[c_c0], row->c0_indirect);
         row->c2 = offsets_of(f[c_c2], row->c2_indirect);
@@ -425,6 +453,22 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 why = std::format("invalid uniform read offsets for shader {}; run {}", f[c_hash], translate);
                 return false;
             }
+        }
+        if (c_always >= 0 && f[c_always] != "-" && vk().validation_mode != "gpu-av" && nvn_options().probe_stage.empty()) {
+            if (row->kind != ShaderKind::Pixel || f[c_always].size() != 64) {
+                why = std::format("invalid alpha variant for shader {}; run {}", row->hash, translate);
+                return false;
+            }
+            if (!s.alpha_always) {
+                s.alpha_always = std::make_unique<Shaders>();
+                s.alpha_always->directory = directory;
+            }
+            auto variant = std::make_unique<ShaderRow>();
+            variant->kind = ShaderKind::Pixel;
+            variant->hash = row->hash + ".always";
+            variant->module_hash = f[c_always];
+            row->alpha_always = variant.get();
+            s.alpha_always->rows.push_back(std::move(variant));
         }
         s.by_head[row->head][row->blob_bytes].emplace(row->hash, row.get());
         s.rows.push_back(std::move(row));
@@ -454,6 +498,11 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
         }
         if (vk().validation_mode != "gpu-av") {
             prepare_pack(s, cache_key(s, bytes, budget));
+            if (s.alpha_always) {
+                prepare_pack(*s.alpha_always, cache_key(s, bytes, budget, s.alpha_always.get()));
+                s.compiled += s.alpha_always->compiled;
+                for (const auto& variant : s.alpha_always->rows) s.binary_bytes += variant->compressed_bytes;
+            }
             for (const auto& row : s.rows) s.binary_bytes += row->compressed_bytes;
         }
         const auto& options = nvn_options();
@@ -567,18 +616,24 @@ void load_object(const ShaderRow& row) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
-    std::vector<u8> payload(row.compressed_bytes);
-    s.pack_file->read(row.binary_offset, payload);
-    if (Sha256::of(payload) != row.binary_digest) fail("device shader pack changed after verification for {}", row.hash);
-    row.object = load_native_binary(row, payload);
-    ++s.binary_loads;
+    auto load = [&](const Shaders& pack, const ShaderRow& stage) {
+        std::vector<u8> payload(stage.compressed_bytes);
+        pack.pack_file->read(stage.binary_offset, payload);
+        if (Sha256::of(payload) != stage.binary_digest) fail("device shader pack changed after verification for {}", stage.hash);
+        stage.object = load_native_binary(stage, payload);
+        ++s.binary_loads;
+    };
+    if (row.alpha_always) load(*s.alpha_always, *row.alpha_always);
+    load(s, row);
     s.binary_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 }
 
 }  // namespace
 
-VkShaderEXT vk_shader_object(const ShaderRow& row) {
-    if (row.ready.load(std::memory_order_acquire) && row.object) return row.object;
+VkShaderEXT vk_shader_object(const ShaderRow& row, bool alpha_always) {
+    // The loader publishes both shader objects together under the base row's ready flag.
+    const ShaderRow& selected = alpha_always && row.alpha_always ? *row.alpha_always : row;
+    if (row.ready.load(std::memory_order_acquire) && row.object) return selected.object;
     PerfScope zone(PerfZone::VkShaderWait);
     const auto start = std::chrono::steady_clock::now();
     vk_shader_prefetch(row);
@@ -594,7 +649,7 @@ VkShaderEXT vk_shader_object(const ShaderRow& row) {
     if (!row.object) vk_stop("shader", row.load_error);
     ++shaders().draw_loads;
     shaders().draw_load_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-    return row.object;
+    return selected.object;
 }
 
 VkShaderEXT vk_tess_control_object(u32 patch_size, u32 input_locations) {
@@ -626,6 +681,7 @@ void vk_shaders_report(JsonWriter& json) {
         } catch (const std::exception&) { std::error_code ignored; fs::remove(tmp, ignored); }
     }
     json.key("shaders").begin_object().field("index_rows", s.rows.size() - s.controls.size()).field("generated_control_stages", s.controls.size());
+    json.field("alpha_always_variants", s.alpha_always ? s.alpha_always->rows.size() : 0);
     json.field("binary_pack", display(s.pack)).field("compressed_binary_bytes", s.binary_bytes).field("startup_compiles", s.compiled).field("preloaded_objects", s.prewarmed).field("startup_seconds", s.prepare_seconds);
     json.field("stages_identified", s.identified).field("stages_not_in_the_index", s.not_found).field("objects_in_use", used).field("draw_binds", draws);
     json.field("render_thread_waits", s.draw_loads.load()).field("render_thread_wait_seconds", s.draw_load_ns.load() / 1e9);

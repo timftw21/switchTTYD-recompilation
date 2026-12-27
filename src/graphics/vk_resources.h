@@ -59,6 +59,13 @@ struct VkPoolData {
         image_begin = std::min(image_begin, offset);
         image_end = std::max(image_end, offset + bytes);
     }
+    // A uniform in a range the GPU can write need not have its draw-time
+    // contents on the host yet. Keep these bounds under the submit lock too.
+    u64 gpu_write_begin = ~u64{0}, gpu_write_end = 0;
+    void note_buffer_write(u64 offset, u64 bytes) {
+        gpu_write_begin = std::min(gpu_write_begin, offset);
+        gpu_write_end = std::max(gpu_write_end, offset + bytes);
+    }
     // Most recent observed CPU or recorded GPU buffer write to each 4 KiB page.
     std::vector<u64> page_version;
     u64 latest_version = 0;  // the highest of page_version (under g_pool_lock): vk_pool_written_since answers a version at or past it without looking at the pages

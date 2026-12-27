@@ -199,6 +199,7 @@ struct NvnDescriptorPool : NvnHeader {
         u32 sequence = 0;             // odd while a registration writes the entry (nvn_descriptor_write); only through std::atomic_ref
     };
     std::vector<Entry> entries;       // by id, sized once when the pool is initialized (never reallocated)
+    std::atomic<u32> registered_end{0};  // one past the highest id ever registered
     std::atomic<u64> generation{0};   // counts the registrations, raised after the entry is written (vk_draw.cpp bind_pools: a draw finds the global arrays as the pool is, or brings them up to it)
 };
 

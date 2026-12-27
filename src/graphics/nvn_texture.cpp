@@ -27,6 +27,7 @@
 #include "graphics/nvn_objects.h"
 #include "graphics/vk_diag.h"
 #include "graphics/vk_lifetime.h"
+#include "graphics/vk_recorder.h"
 #include "graphics/vk_survey.h"
 #include "graphics/vk_texture.h"
 #include "system/bindings.h"
@@ -545,6 +546,7 @@ void nvn_descriptor_write(NvnDescriptorPool& pool, u32 id, u64 object, u64 seria
     u64* state_words = reinterpret_cast<u64*>(e.state);
     for (size_t i = 2; i < kEntryWords; ++i) std::atomic_ref<u64>(state_words[i - 2]).store(words[i], std::memory_order_relaxed);
     sequence.store(s + 2, std::memory_order_release);
+    if (id >= pool.registered_end.load(std::memory_order_relaxed)) pool.registered_end.store(id + 1, std::memory_order_release);
     pool.generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -593,7 +595,13 @@ static void register_texture(Context& c) {
         if (const NvnTexture* t = nvn_texture_live_at_held(arg(c, 2))) serial = t->id;
     }
     // a texture view is 16 bytes (sdk 0x45eb00); none: zeros
-    nvn_descriptor_write(pool, id, arg(c, 2), serial, arg(c, 3) ? arg_ptr<const u8>(c, 3) : nullptr, arg(c, 3) ? 16 : 0);
+    const u8* view = arg(c, 3) ? arg_ptr<const u8>(c, 3) : nullptr;
+    if (vk_recorder_active() && !vk_lifetime_on()) {
+        vk_recorder_register_texture(c, pool, id, arg(c, 2), serial, view);
+        return;
+    }
+    if (vk_recorder_started()) vk_recorder_drain_other();
+    nvn_descriptor_write(pool, id, arg(c, 2), serial, view, 16);
     if (vk_lifetime_on()) vk_lifetime_texture_registered(pool, id, arg(c, 2) ? nvn_object_at<NvnTexture>(arg(c, 2)) : nullptr, c.x[30]);  // run --lifetime-check
 }
 NVN_FN(TexturePoolRegisterTexture) { register_texture(c); }

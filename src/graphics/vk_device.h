@@ -51,6 +51,7 @@ struct VkContext {
     // --robust-images off` is for measuring), the NVIDIA diagnostic checkpoints (the last command the GPU reached after a device loss) and VK_EXT_device_fault (the address of
     // a fault), each enabled when the device offers it.
     bool robust_images = false, checkpoints = false, device_fault = false;
+    bool separate_depth_stencil_access = false;
     bool buffer_marker = false;  // VK_AMD_buffer_marker: the GPU breadcrumbs in host memory (vk_diag.cpp), read after a hang without a driver call
     bool nv_diagnostics = false;  // run --nv-diagnostics: VK_NV_device_diagnostics_config was enabled with its checkpoint and tracking flags
     // The captures' GPU measurements (vk_gpu_timing.h): timestamps on the queue family (timestamp_bits > 0, timestamp_period nanoseconds per tick), host query reset and pipeline

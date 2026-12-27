@@ -59,12 +59,15 @@ u16 address_arithmetic(spv::Op op, u16 left, u16 right) {
 // Follow the raw values of uniform loads through the translated shader. Register
 // variables, bitcasts and value selection retain the original bits. Floating operations
 // interpret them as a number. Any other use is opaque for the words it can read.
-void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoad>& direct_loads,
-                   std::span<const Tx::IndexedUniformLoad> indexed_loads, std::span<const u32> ftz_operations,
-                   u32 float_type, u32 glsl, ShaderInterface& iface) {
+void uniform_types(std::span<const u32> module, Tx& tx, ShaderInterface& iface) {
+    auto& direct_loads = tx.direct_uniform_loads;
+    const auto& indexed_loads = tx.indexed_uniform_loads;
+    const auto& ftz_operations = tx.ftz_operations;
+    const auto& handles = tx.texture_handles;
+    const u32 float_type = tx.t_f32, glsl = tx.glsl;
     iface.uniform_indexed_opaque.fill(iface.uniform_indirect);
     for (const auto& load : direct_loads) iface.uniform_opaque_words.push_back(load.word);
-    if (direct_loads.empty() && indexed_loads.empty()) return;
+    if (direct_loads.empty() && indexed_loads.empty() && handles.empty()) return;
     constexpr u32 missing = ~0u;
     constexpr u32 tracked_banks = 15;  // c3 to c17 in each of four word-offset classes
     struct Block {
@@ -72,6 +75,7 @@ void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoa
         std::vector<u32> successors;
         std::vector<u16> addresses;
         std::vector<u64> registers;
+        bool reachable = false;
     };
     const u32 bound = module[3];
     std::vector<u32> labels(bound, missing), locals(bound, missing), constants(bound, missing);
@@ -205,11 +209,18 @@ void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoa
         }
     }
     std::vector<u64> registers(local_count);
+    // The handle pass uses bits above the bank mask for exact constants.
+    // The null texture is already included by bindless_ids.
+    constexpr u64 null_handle = u64{1} << 32, always_true = u64{1} << 33;
     struct UniformUses {
         u64 numeric, opaque;
+        bool complete = true;
     };
-    const auto classify = [&]() -> UniformUses {
-        for (Block& block : blocks) std::ranges::fill(block.registers, 0);
+    const auto classify = [&](bool tracking_handles = false) -> UniformUses {
+        for (Block& block : blocks) {
+            std::ranges::fill(block.registers, 0);
+            block.reachable = !tracking_handles || &block == &blocks.front();
+        }
         UniformUses uses{};
         // A write replaces a register on that path. The sets grow monotonically
         // where control-flow paths rejoin and where SSA values merge.
@@ -221,6 +232,8 @@ void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoa
             };
             const auto bits = [&](u32 id) { return id < bound ? values[id] : u64{0}; };
             for (const Block& block : blocks) {
+                if (!block.reachable) continue;
+                bool only_true_edge = false;
                 registers = block.registers;
                 for (size_t at = block.begin; at < block.end;) {
                     const u32 count = module[at] >> 16;
@@ -244,6 +257,10 @@ void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoa
                         case spv::Op::OpSelect:
                             uses.opaque |= bits(in[3]);
                             merge(values[in[2]], bits(in[4]) | bits(in[5]));
+                            break;
+                        case spv::Op::OpLogicalAnd:
+                            if (tracking_handles && in[4] == tx.c_true) merge(values[in[2]], bits(in[3]));
+                            else uses.opaque |= bits(in[3]) | bits(in[4]);
                             break;
                         case spv::Op::OpPhi:
                             for (u32 i = 3; i < count; i += 2) merge(values[in[2]], bits(in[i]));
@@ -273,10 +290,14 @@ void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoa
                             }
                             break;
                         case spv::Op::OpBranchConditional:
+                            only_true_edge = tracking_handles && bits(in[1]) == always_true;
+                            [[fallthrough]];
                         case spv::Op::OpSwitch:
                             uses.opaque |= bits(in[1]);
                             break;
                         case spv::Op::OpVariable:
+                            if (tracking_handles) registers[locals[in[2]]] = count > 4 ? bits(in[4]) : 1;
+                            break;
                         case spv::Op::OpBranch:
                         case spv::Op::OpSelectionMerge:
                         case spv::Op::OpLoopMerge:
@@ -289,13 +310,67 @@ void uniform_types(std::span<const u32> module, std::vector<Tx::DirectUniformLoa
                             break;
                     }
                 }
-                for (u32 successor : block.successors)
+                for (u32 successor : block.successors) {
+                    if (!blocks[successor].reachable) changed = blocks[successor].reachable = true;
                     for (u32 local = 0; local < local_count; ++local) merge(blocks[successor].registers[local], registers[local]);
+                    if (only_true_edge) break;  // OpBranchConditional lists its true successor first
+                }
             }
             if (!changed) return uses;
         }
-        return {0, ~u64{0}};  // unresolved provenance stays on the game clock
+        return {0, ~u64{0}, false};  // unresolved provenance stays on the game clock
     };
+
+    if (!handles.empty()) {
+        // A zero-valued uniform can bypass a path which fetches handles
+        // from arbitrary GPU memory. Keep the ordinary proof unconditional.
+        // If that fails, try each direct zero test independently.
+        std::map<u32, std::vector<u32>> zero_tests;
+        std::vector<u32> direct_word(bound);
+        for (const auto& load : direct_loads) direct_word[load.value] = load.word;
+        std::ranges::fill(values, 1);  // bit zero means an unknown origin
+        values[tx.c0] = null_handle;
+        for (const Block& block : blocks) {
+            for (size_t at = block.begin; at < block.end; at += module[at] >> 16) {
+                const auto op = static_cast<spv::Op>(module[at] & 0xffffu);
+                const u32* in = module.data() + at;
+                if (op == spv::Op::OpIEqual && (in[3] == tx.c0 || in[4] == tx.c0)) {
+                    const u32 word = direct_word[in[3] == tx.c0 ? in[4] : in[3]];
+                    if (word) zero_tests[word].push_back(in[2]);
+                }
+                if (op == spv::Op::OpCopyObject || op == spv::Op::OpBitcast || op == spv::Op::OpSelect || op == spv::Op::OpPhi ||
+                    (op == spv::Op::OpLogicalAnd && in[4] == tx.c_true) ||
+                    (op == spv::Op::OpLoad && locals[in[3]] != missing && !escaped[locals[in[3]]])) values[in[2]] = 0;
+            }
+        }
+        for (const auto& load : direct_loads) values[load.value] = 1u << (load.word >> 14);
+        for (const auto& load : indexed_loads) values[load.value] = 1u << load.bank;
+        // A texture slot read at a fixed c2 offset is also known to
+        // bind_handles, even when a later instruction uses it via a register.
+        for (const auto& [value, offset] : tx.c2_static_offsets)
+            if (offset >= 0x20 && offset < 0x120 && offset % 8 == 0) values[value] = 1u << 2;
+        const auto handle_banks = [&]() -> u32 {
+            if (!classify(true).complete) return 0;
+            u64 banks = 0;
+            for (const u32 id : handles) {
+                if (!values[id] || (values[id] & 1)) return 0;
+                banks |= values[id];
+            }
+            return static_cast<u32>(banks);
+        };
+        const auto initial = values;
+        iface.bindless_banks = handle_banks();
+        for (const auto& [word, tests] : zero_tests) {
+            if (iface.bindless_banks) break;
+            values = initial;
+            for (const u32 id : tests) values[id] = always_true;
+            if (const u32 banks = handle_banks()) {
+                iface.bindless_banks = banks;
+                iface.bindless_zero_word = word;
+            }
+        }
+        std::ranges::fill(values, 0);
+    }
 
     if (!indexed_loads.empty()) {
         u64 touched = 0;
@@ -1824,7 +1899,7 @@ bool translate_once(const ShaderStage& stage, const TranslateOptions& options, b
         m.execution_mode(main_fn, spv::ExecutionMode::MaximallyReconvergesKHR);
     }
     result.spirv = m.finish();
-    uniform_types(result.spirv, t.direct_uniform_loads, t.indexed_uniform_loads, t.ftz_operations, t.t_f32, t.glsl, result.iface);
+    uniform_types(result.spirv, t, result.iface);
     result.ok = t.unsupported.empty();
     for (auto& [what, u] : t.unsupported) result.iface.unsupported.push_back(u);
     return true;
