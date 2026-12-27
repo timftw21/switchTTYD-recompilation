@@ -2,6 +2,7 @@
 // switch for jump tables, and the assembly of the final text with its register save and load macros.
 
 #include <algorithm>
+#include <bit>
 
 #include "recompiler/disasm.h"
 #include "recompiler/emit_internal.h"
@@ -721,9 +722,14 @@ std::string FunctionEmitter::assemble() {
             out += ";\n";
         }
     };
+    // For call-heavy functions, spilling every integer register written anywhere in the
+    // function at every call can cost more stores than there are guest instructions.
+    // Refer to the context directly in those functions so each call only needs the changes.
+    const u64 calls = function_.calls + function_.indirect_calls;
+    const bool in_place = calls * std::popcount(x_written_) > insts_.size();
     std::vector<std::string> items;
     for (u32 n = 0; n < 31; ++n)
-        if ((x_used >> n) & 1) items.push_back(std::format("x{} = c.x[{}]", n, n));
+        if ((x_used >> n) & 1) items.push_back(std::format("{}x{} = c.x[{}]", in_place ? "&" : "", n, n));
     if (sp_used) items.push_back("sp = c.sp");
     if (keeps_entry_x30_) items.push_back("x30_entry = c.x[30]");
     declare("u64", items);
@@ -734,7 +740,7 @@ std::string FunctionEmitter::assemble() {
     if (flags_used) out += "    auto [nf, zf, cf, vf] = c.nzcv;\n";
 
     std::string save = "#define G_SAVE ", load = "#define G_LOAD ";
-    for (u32 n = 0; n < 31; ++n) {
+    for (u32 n = 0; !in_place && n < 31; ++n) {
         if ((x_written_ >> n) & 1) save += std::format("c.x[{}] = x{}; ", n, n);
         if ((x_used >> n) & 1) load += std::format("x{} = c.x[{}]; ", n, n);
     }

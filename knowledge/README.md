@@ -108,9 +108,9 @@ full optimization. A missing or empty profile selects full optimization
 for every function the next time code is generated.
 
 The profile comes from CPU stack samples during startup, title and file
-selection, loading and scripted movement. The regular `run --perf-capture`
-window starts at a present. A separate measurement began before the main
-thread started to cover sound setup and other work before the first frame.
+selection, loading and scripted movement. The original profile used a separate
+measurement for sound setup and other work before the first frame. Use
+`run --perf-capture 1:1` to sample from guest entry through the first present.
 Samples came from both fully optimized and split builds, so code that became
 expensive in the compact build could be promoted.
 
@@ -128,6 +128,34 @@ call counts brought the list to 1,795 functions. The list only affects
 compilation. Run `ttyd-tool recompile --stage all` after edits, then rebuild
 and compare time to first frame, CPU use and frame times with the previous
 build, including a scene outside the training run.
+
+### Time to first frame
+
+On the Ryzen 5 5600X and RTX 5060 Ti, five alternating pairs of Windows
+Release launches with prepared shaders gave these medians. Both builds used
+the same local LLVM profile, Original settings, docked 1× and the same four
+preloaded shaders. The baseline was `d96c133`.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Process launch to first present | 3,609 ms | 1,557 ms |
+| Device shader setup | 1,384 ms | 15 ms |
+| Guest startup | 1,970 ms | 1,263 ms |
+
+Run `ttyd-tool run --headless --capture off --until first-present`. For both
+builds the launch measurement combines time to the main-thread startup message
+with `timing.seconds`. This excludes the diagnostic report written after the
+first frame. The new `timing.first_present_seconds` measures from entry to
+`command_run`, including platform and graphics setup. Its median was 1.534 s.
+
+`shader --prepare` verifies the full device packs and saves each record's
+lengths and digest. A missing or stale index costs one full check on launch.
+Play verifies each binary as it loads. The loader works through the previous
+session's shaders while the game starts, giving current requests priority.
+Stages with the same header share one pass over their code for all candidate
+lengths. The recompiler uses the context's integer registers directly when
+saving all written registers at each call would exceed the instruction count.
+Run `ttyd-tool recompile --stage all` and rebuild to apply this last change.
 
 ## Findings from step 2 so far (2026-11-26)
 

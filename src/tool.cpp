@@ -156,7 +156,7 @@ commands:
                --guest-peek <present>:<hex address>:<bytes>  the same file: that many bytes of guest memory after that present
                --perf-capture <n>[:<frames>]  the performance capture ttyd takes with F10 (src/diagnostics/perf.h): from present n, <frames> presents
                                 (default 150) of frame times, per-thread CPU time, runtime zones, a 1 kHz stack sampler, GPU time per command, into
-                                data/local/debug/perf-<time>-p<n> (summary.txt, perf.json, stacks.folded)
+                                data/local/debug/perf-<time>-p<n> (summary.txt, perf.json, stacks.folded). Use 1:1 to profile guest startup through the first present.
                --trace-svc      log every supervisor call with its arguments and results to data/local/reports/guest-log.txt
                --language <c>   the system language code the console reports (default en-US; ja, en-GB, fr-CA, es-419, ...)
                --handheld       Joy-Cons attached instead of docked (the operation mode, performance mode and controller follow)
@@ -167,6 +167,7 @@ commands:
                --enabled-only   with recompile --mod-settings, skip disabled packages
                --save <dir>     copy a console save into the run's save directory (data/local/runs/save) before the game starts
                --frames <n>     stop after n presented frames (exit 0, reason frames_done; default 1). --until first-present is --frames 1
+                                timing.first_present_seconds includes platform and graphics setup before the guest starts
                --frame-rate <hz>  the frame-rate enhancement (never in accuracy runs): a whole number of Hz from 30 to 360, 30 (the default) being the game as it shipped. The game
                                 still steps 30 times a second; the window's virtual vblank is hz Hz and every pass flips at its interval 1. A step is due every n/60 s (n: the
                                 game's present interval, 2); the pass that follows the render task is the step's update (every task of the main loop runs) when its planned

@@ -93,7 +93,8 @@ constexpr const char* kStartSymbol = "_ZN2nn4init5StartEmmPFvvES2_S2_";
 struct RunState {
     InstallPaths paths;
     RunOptions options;
-    std::chrono::steady_clock::time_point started;
+    std::chrono::steady_clock::time_point boot_started, started;
+    std::atomic<double> first_present_seconds{0};
     u64 start_function = 0;
     double cpu_at_start = 0;  // process CPU seconds when the guest started (the arena mapping before it is not the guest's)
     std::atomic<u64> calls[8]{};
@@ -130,6 +131,8 @@ u64 host_memory_now(u64* vram_out = nullptr) {
 // ---- the stand-ins for rtld -----------------------------------------------------------------------------------------
 
 void rtld_start(Context& c) {
+    // A capture starting at the first present has no preceding present to start the sampler.
+    if (g_run.options.perf_capture == 1) perf_present(0);
     const GuestTables& tables = *tables_installed();
     ++g_run.calls[kEntryStart];
     const u64 handle = static_cast<u32>(c.x[1]);  // rtld: w19 = w1
@@ -469,6 +472,7 @@ std::string screenshot_error(const RunOptions& options) {
     json.field("vram_scaled_images_bytes", nvn_scaled_vram_bytes()).field("vram_limit_with_scaled_images_bytes", vram_limit());
     json.field("heap_committed_by_touch_bytes", arena_demand_committed()).field("guest_used_memory_bytes", memory_used_bytes()).end_object();
     json.key("timing").begin_object().field("seconds", seconds).field("limit_seconds", g_run.options.seconds).field("cpu_seconds", cpu).field("time_scale", g_run.options.time_scale_milli / 1000.0);
+    if (const double first = g_run.first_present_seconds.load(); first > 0) json.field("first_present_seconds", first);
     json.field("average_cores", seconds > 0 ? cpu / seconds : 0.0).field("guest_threads", thread_count()).end_object();
     aspect_ratio_report(json);
     opening_skip_report(json);
@@ -595,6 +599,7 @@ void run_guest_probe(const RunOptions::GuestProbe& probe, const fs::path& file) 
 }  // namespace
 
 void run_presented(u64 presents) {
+    if (presents == 1) g_run.first_present_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_run.boot_started).count();
     if (!frame_rate_scheduled()) input_script_after_present(presents);
     for (const auto& [present, hz] : g_run.options.frame_rate_at)
         if (present == presents) frame_rate_request(hz);
@@ -727,6 +732,7 @@ void on_stop(const std::string&) {
 }  // namespace
 
 int command_run(const InstallPaths& paths, const RunOptions& options, JsonWriter& result) {
+    g_run.boot_started = std::chrono::steady_clock::now();  // include platform setup, image mapping and Vulkan in time to first present
     if (!options.headless && !options.host) fail("run needs --headless (windowed play is ttyd's job)");
     if (!options.selftest.empty() && !options.mods.empty()) fail("Self-tests require the original game");
     (void)result;  // the report is written by finish(), which ends the process

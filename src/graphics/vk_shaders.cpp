@@ -42,8 +42,8 @@ struct Shaders {
     std::vector<std::unique_ptr<ShaderRow>> rows;
     std::unique_ptr<Shaders> alpha_always;
     std::unique_ptr<Shaders> sampling;
-    // Prefer the longest full match if one blob is a prefix of another.
-    std::unordered_map<u64, std::map<u64, std::unordered_map<std::string, ShaderRow*>, std::greater<>>> by_head;
+    // Increasing sizes let candidates with the same head share one pass over the code.
+    std::unordered_map<u64, std::map<u64, std::map<Sha256::Digest, ShaderRow*>>> by_head;
     std::mutex identify_lock;
     std::map<std::pair<u32, u32>, ShaderRow*> controls;
     fs::path pack;
@@ -52,8 +52,8 @@ struct Shaders {
     std::condition_variable job_ready, object_ready;
     std::deque<const ShaderRow*> jobs;
     std::atomic<u64> draw_loads{0}, draw_load_ns{0};
-    u64 compiled = 0, binary_bytes = 0, prewarmed = 0;
-    std::atomic<u64> binary_loads{0}, binary_ns{0}, diagnostic_compiles{0};
+    u64 compiled = 0, binary_bytes = 0;
+    std::atomic<u64> prewarmed{0}, binary_loads{0}, binary_ns{0}, diagnostic_compiles{0};
     double prepare_seconds = 0;
     u64 identify_calls = 0, identified = 0, not_found = 0;
 };
@@ -183,44 +183,98 @@ VkShaderEXT load_native_binary(const ShaderRow& row, std::span<const u8> payload
     return object;
 }
 
-// The pack is in index order. Hash each length and payload, so damaged records can never
-// silently attach one stage's otherwise valid machine code to a different stage.
+// Save the lengths and individual payload digests from a full pack verification. The index
+// belongs to that exact pack and ordering. The loader still verifies every binary it uses.
+struct PackRecord {
+    u32 compressed, native;
+    Sha256::Digest digest;
+};
+static_assert(sizeof(PackRecord) == 40);
+
 void read_pack(Shaders& s, std::string_view key) {
-    // Index a verified open file. A guarded pack can approach 1 GiB, but a scene uses only a small
-    // fraction of its programs. Only the preload pass and the shader loader read those payloads.
     auto source = std::make_unique<InputFile>(s.pack);
     const InputFile& file = *source;
+    std::array<u8, 16> header{};
+    Sha256::Digest expected{};
+    if (file.size() < header.size() + expected.size()) fail("truncated device shader pack");
+    file.read(0, header);
+    if (std::string_view(reinterpret_cast<const char*>(header.data()), header.size()) != key) fail("wrong device shader pack");
+    const u64 end = file.size() - expected.size();
+    file.read(end, expected);
+
+    const auto index = fs::path(s.pack).concat(".index");
+    std::error_code ec;
+    const auto stamp = fs::last_write_time(s.pack, ec).time_since_epoch().count();
+    std::vector<PackRecord> records(s.rows.size());
+    std::span index_bytes(reinterpret_cast<u8*>(records.data()), records.size() * sizeof(PackRecord));
+    auto index_digest = [&] {
+        Sha256 hash;
+        hash.update(header);
+        hash.update(expected);
+        hash.update({reinterpret_cast<const u8*>(&stamp), sizeof stamp});
+        hash.update({reinterpret_cast<const u8*>(&end), sizeof end});
+        hash.update(index_bytes);
+        return hash.finish();
+    };
+    bool indexed = false;
+    if (!ec && !nvn_options().shader_dir.empty()) {  // shader --prepare always checks the entire pack
+        try {
+            InputFile saved(index);
+            Sha256::Digest digest;
+            if (saved.size() == index_bytes.size() + digest.size()) {
+                saved.read(0, index_bytes);
+                saved.read(index_bytes.size(), digest);
+                indexed = digest == index_digest();
+            }
+        } catch (const Failure&) {}  // first use, or an unreadable index
+    }
+
     std::array<u8, 64 * 1024> chunk;
-    u64 pos = 0;
+    u64 pos = header.size();
     Sha256 checksum;
+    checksum.update(header);
     auto read = [&](std::span<u8> bytes) {
         file.read(pos, bytes);
         pos += bytes.size();
         checksum.update(bytes);
     };
-    std::array<u8, 16> header{};
-    read(header);
-    if (std::string_view(reinterpret_cast<const char*>(header.data()), header.size()) != key) fail("wrong device shader pack");
-    for (auto& row : s.rows) {
-        std::array<u8, 8> length;
-        read(length);
-        const u32 n = load<u32>(length.data());
-        row->native_bytes = load<u32>(length.data() + 4);
-        if (!n || n > INT_MAX || !row->native_bytes || row->native_bytes > INT_MAX || n > file.size() - pos) fail("invalid shader pack record for {}", row->hash);
+    for (size_t i = 0; i < s.rows.size(); ++i) {
+        auto& row = s.rows[i];
+        auto& record = records[i];
+        constexpr size_t lengths = sizeof(record.compressed) + sizeof(record.native);
+        if (end - pos < lengths) fail("truncated shader pack record for {}", row->hash);
+        if (indexed) pos += lengths;
+        else read({reinterpret_cast<u8*>(&record), lengths});
+        if (!record.compressed || record.compressed > INT_MAX || !record.native || record.native > INT_MAX || record.compressed > end - pos)
+            fail("invalid shader pack record for {}", row->hash);
         row->binary_offset = pos;
-        row->compressed_bytes = n;
-        Sha256 payload;
-        for (size_t left = n; left;) {
-            auto part = std::span(chunk).first(std::min(left, chunk.size()));
-            read(part);
-            payload.update(part);
-            left -= part.size();
+        row->compressed_bytes = record.compressed;
+        row->native_bytes = record.native;
+        if (indexed) {
+            pos += record.compressed;
+        } else {
+            Sha256 payload;
+            for (size_t left = record.compressed; left;) {
+                auto part = std::span(chunk).first(std::min(left, chunk.size()));
+                read(part);
+                payload.update(part);
+                left -= part.size();
+            }
+            record.digest = payload.finish();
         }
-        row->binary_digest = payload.finish();
+        row->binary_digest = record.digest;
     }
-    Sha256::Digest expected{};
-    file.read(pos, expected);
-    if (pos + expected.size() != file.size() || checksum.finish() != expected) fail("shader pack checksum mismatch");
+    if (pos != end || (!indexed && checksum.finish() != expected)) fail("shader pack checksum mismatch");
+    if (!indexed && !ec) {
+        const auto tmp = fs::path(index).concat(std::format(".{:x}.tmp", std::random_device{}()));
+        try {
+            OutputFile out(tmp);
+            out.write(index_bytes);
+            out.write(index_digest());
+            out.close();
+            fs::rename(tmp, index);
+        } catch (const std::exception&) { fs::remove(tmp, ec); }  // a read-only installation can still play
+    }
     s.pack_file = std::move(source);
 }
 
@@ -484,7 +538,10 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
             }
             row->sampling = add_variant(s.sampling, c_sampling, true);
         }
-        s.by_head[row->head][row->blob_bytes].emplace(row->hash, row.get());
+        Sha256::Digest digest;
+        const auto parsed = parse_hex(row->hash);  // already validated above
+        std::copy(parsed->begin(), parsed->end(), digest.begin());
+        s.by_head[row->head][row->blob_bytes].emplace(digest, row.get());
         s.rows.push_back(std::move(row));
     }
     if (s.rows.empty()) { why = "index.tsv has no rows"; return false; }
@@ -551,6 +608,7 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 }
             });
         }
+        std::deque<const ShaderRow*> preload;
         if (!options.shader_dir.empty() && vk().validation_mode != "gpu-av") {
             // Only materialize the last session's working set; keeping every VkShaderEXT would exhaust the host budget.
             std::ifstream recent(fs::path(s.pack).concat(".used"));
@@ -560,25 +618,27 @@ bool vk_shaders_load(const fs::path& directory, u32 budget, std::string& why) {
                 if (line.size() <= 73) used.insert(line);
             for (auto* pack : {&s, s.sampling.get()}) {
                 if (!pack) continue;
-                for (const auto& row : pack->rows) {
-                    if (!used.contains(row->hash)) continue;
-                    load_object(*row);
-                    row->ready.store(true);
-                    ++s.prewarmed;
-                }
+                for (const auto& row : pack->rows)
+                    if (used.contains(row->hash)) preload.push_back(row.get());
             }
         }
         if (!options.shader_dir.empty()) {
-            std::thread([&s] {
+            // Overlap last session's preloads with game initialization. A current bind takes
+            // priority and can promote a pending preload without creating the object twice.
+            std::thread([&s, preload = std::move(preload)]() mutable {
                 perf_thread_register("shader loader");
                 for (;;) {
                     std::unique_lock guard(s.job_lock);
-                    s.job_ready.wait(guard, [&] { return !s.jobs.empty(); });
-                    const auto* row = s.jobs.front();
-                    s.jobs.pop_front();
+                    s.job_ready.wait(guard, [&] { return !s.jobs.empty() || !preload.empty(); });
+                    const bool warming = s.jobs.empty();
+                    auto& queue = warming ? preload : s.jobs;
+                    const auto* row = queue.front();
+                    queue.pop_front();
+                    if (warming && row->queued.exchange(true)) continue;
                     guard.unlock();
                     try {
                         load_object(*row);
+                        if (warming) ++s.prewarmed;
                     } catch (const std::exception& e) {
                         row->load_error = e.what();
                     }
@@ -605,17 +665,20 @@ const ShaderRow* vk_shader_identify(u64 code_address, u64 head_hash) {
     const auto candidates = s.by_head.find(head_hash);
     ShaderRow* found = nullptr;
     if (candidates != s.by_head.end()) {
+        Sha256 sha;
+        u64 hashed = 0;
         for (const auto& [size, hashes] : candidates->second) {
             const auto* code = static_cast<const u8*>(nvn_gpu_memory(code_address, size));
-            if (!code) continue;
-            const auto match = hashes.find(hex(Sha256::of({code, size})));
-            if (match == hashes.end()) continue;
-            found = match->second;
-            ++s.identified;
-            break;
+            if (!code) break;
+            sha.update({code + hashed, size - hashed});
+            hashed = size;
+            // finish() leaves the running hash intact. Keep the longest complete match.
+            const auto match = hashes.find(sha.finish());
+            if (match != hashes.end()) found = match->second;
         }
     }
-    if (!found) ++s.not_found;
+    if (found) ++s.identified;
+    else ++s.not_found;
     return found;
 }
 
@@ -719,7 +782,7 @@ void vk_shaders_report(JsonWriter& json) {
     json.key("shaders").begin_object().field("index_rows", s.rows.size() - s.controls.size()).field("generated_control_stages", s.controls.size());
     json.field("alpha_always_variants", s.alpha_always ? s.alpha_always->rows.size() : 0);
     json.field("sampling_variants", s.sampling ? s.sampling->rows.size() : 0).field("sampling_variant_binds", sampling_binds);
-    json.field("binary_pack", display(s.pack)).field("compressed_binary_bytes", s.binary_bytes).field("startup_compiles", s.compiled).field("preloaded_objects", s.prewarmed).field("startup_seconds", s.prepare_seconds);
+    json.field("binary_pack", display(s.pack)).field("compressed_binary_bytes", s.binary_bytes).field("startup_compiles", s.compiled).field("preloaded_objects", s.prewarmed.load()).field("startup_seconds", s.prepare_seconds);
     json.field("stages_identified", s.identified).field("stages_not_in_the_index", s.not_found).field("objects_in_use", used).field("draw_binds", draws);
     json.field("render_thread_waits", s.draw_loads.load()).field("render_thread_wait_seconds", s.draw_load_ns.load() / 1e9);
     json.field("made_from_the_driver_binary", s.binary_loads.load()).field("binary_load_seconds", s.binary_ns.load() / 1e9).field("gameplay_spirv_compiles", s.diagnostic_compiles.load()).end_object();
