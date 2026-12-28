@@ -18,21 +18,17 @@ Paper Mache is an unofficial native version of the Nintendo Switch game *Paper M
 
 **Early development.** The game starts, plays its opening and has been played through Chapter 1 into Chapter 2. Most of the game has not been tested yet, so expect bugs, slowdowns and stops.
 
-**[Download Paper Mache Setup 0.5.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.5.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
+**[Download Paper Mache Setup 0.6.0 for Windows x64](https://github.com/timftw21/switchTTYD-recompilation/releases/download/v0.6.0/PaperMacheSetup.exe)** · [Build instructions](#building-the-game-windows-x64) · [Updating an existing installation](#updating-an-existing-installation)
 
-## What's new in 0.5.0
+## What's new in 0.6.0
 
-- **Saves.** A save is no longer lost when another program has the save folder open. If a save still cannot be written, the game tells you. Closing the window now lets a running save finish.
-- **Sound.** Stereo speakers and headphones now play at full volume. They were about 11 dB too quiet before, so check your volume before you play.
-- **Controller rumble.** Rumble now suits the motors in Xbox and other conventional controllers, and strong hits are softer. Switch controllers work as before.
-- **Higher frame rates.** The game no longer runs too fast at some display rates, such as 70 Hz. Cameras and models move together, and pipe transitions, landing dust and Flurrie's paper animation are smoother. The sky no longer flashes when Mario enters certain background pipes.
-- **Ultrawide.** The title screen's scenery, pipe transitions and Flurrie's wall effect now fill a 21:9 display.
-- **Graphics.** Fixed ambient occlusion and the detail of particles seen up close.
-- **Performance.** Game updates now overlap with rendering work, and the busiest thread does less for each frame. The game's code also compiles faster during installation.
+- **Faster startup.** Median time from launch to the first frame fell **57%**, from **3.61 seconds to 1.56 seconds**. The [five paired headless runs](knowledge/README.md#time-to-first-frame) used **Original** settings and prepared shaders on a Ryzen 5 5600X and GeForce RTX 5060 Ti.
+- **Smoother gameplay.** The renderer avoids unnecessary copies. In [Merlon's house](knowledge/README.md#merlons-house-in-rogueport-east-2026-12-26), the measured frame rate rose from 68 to 144 FPS with the game set to 144 Hz.
+- **Crash fixes.** Fixed crashes when opening **Brightness** in the pause menu, entering the Petal Meadows shop and closing the game after a graphics error.
+- **Graphics.** Improved how the renderer copies textures, preserves individual samples along edges and blends overlapping effects.
+- **Mods.** Each [mod](#mods) has its own **On/Off** button. Enabled mods load from top to bottom, starting at 1. If two mods replace the same RomFS file, the lower one wins.
 
-These fixes include the results of a [second correctness audit](knowledge/source-correctness-audit-2026-12-22.md) of all the source code.
-
-See the [release notes](https://github.com/timftw21/switchTTYD-recompilation/releases/tag/v0.5.0) or [update your existing installation](#updating-an-existing-installation).
+**Upgrading?** [Update the source and run `Install.cmd` again](#updating-an-existing-installation) to rebuild the game and prepare the new shaders. See the [0.6.0 release notes](https://github.com/timftw21/switchTTYD-recompilation/releases/tag/v0.6.0).
 
 ## AI disclosure
 
@@ -64,6 +60,7 @@ This section describes the project's policy. It is not legal advice, and you are
 - Timing issues at higher frame rates.
 - Ultrawide rendering issues during battles and certain other scenes.
 - High frame rates may not hold steady in busy scenes. Selecting a frame rate does not guarantee the hardware can reach it.
+- Some [graphics commands](knowledge/graphics-accuracy-priorities.md#what-could-interrupt-play) remain unsupported. A scene that uses one could stop the game.
 - Bugs and stops in parts of the game that have not been played yet.
 
 ### What works
